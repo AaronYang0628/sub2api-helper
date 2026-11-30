@@ -9,7 +9,8 @@
   const PLATFORMS = new Set(['anthropic', 'openai', 'gemini', 'antigravity', 'grok', 'kimi', 'zhipu', 'deepseek', 'minimax', 'composite']);
   const platformClass = value => PLATFORMS.has(str(value).toLowerCase()) ? str(value).toLowerCase() : 'default';
   const str = value => value === undefined || value === null ? '' : String(value);
-  function modelSettings(model, effort) { return [str(model), EFFORT_LABELS.has(effort) ? `思考强度：${EFFORT_LABELS.get(effort)}` : ''].filter(Boolean).join(' · '); }
+  function effortLabel(effort) { return EFFORT_LABELS.has(effort) ? `思考强度：${EFFORT_LABELS.get(effort)}` : ''; }
+  function modelSettings(model, effort) { return [str(model), effortLabel(effort)].filter(Boolean).join(' · '); }
   function el(tag, attrs = {}, ...children) {
     const node = document.createElement(tag);
     for (const [key, value] of Object.entries(attrs)) {
@@ -150,21 +151,25 @@
       const serial = ++cardSequence, sourceID = `helper-gallery-source-${serial}`, modelID = `helper-gallery-model-${serial}`;
       const metaTime = work?.created_at || item.created_at;
       const metaLatency = work?.latency_ms;
+      const metaTitle = id && work?.title ? el('span', { class: 'helper-gallery-work-title' }, title) : null;
+      const effortText = effortLabel(effort);
       const statusBadges = [
         ['queued', 'running'].includes(status) ? statusBadge(status) : null,
         ['failed', 'interrupted'].includes(status) ? statusBadge(status) : null,
       ];
       const info = el('div', { class: 'helper-gallery-row-info' },
+        // The model is the headline; its settings sit with time and latency in the quiet meta line.
         el('div', { class: 'helper-gallery-row-head' },
           el('span', { class: `helper-group-badge helper-group-${platformClass(item.platform)}`, id: sourceID }, source),
-          el('h3', { class: 'helper-gallery-model', id: modelID }, modelSettings(model, effort)),
+          el('h3', { class: 'helper-gallery-model', id: modelID }, model),
         ),
         el('div', { class: 'helper-gallery-row-status' },
           statusBadges,
           el('div', { class: 'helper-gallery-meta' },
+            effortText ? el('span', { class: 'helper-gallery-effort' }, effortText) : null,
             metaTime ? el('time', { datetime: str(metaTime) }, formatDate(metaTime)) : null,
             el('span', {}, `耗时 ${latency(metaLatency)}`),
-            id && work?.title ? el('span', { class: 'helper-gallery-work-title' }, title) : null,
+            metaTitle,
           ),
         ),
         work?.error ? el('p', { class: 'helper-gallery-card-error' }, str(work.error)) : null,

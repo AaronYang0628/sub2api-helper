@@ -31,8 +31,7 @@ const { chromium } = requireDependency(process.env.HELPER_PLAYWRIGHT_PATH || 'pl
         if (url.pathname === '/_helper/api/session/revoke') return send(200, { ok: true });
         if (!['Bearer fixture-admin-jwt', 'Bearer fixture-admin-two'].includes(request.headers.authorization)) return send(403, { detail: '需要管理员身份' });
         if (url.pathname.endsWith('/status')) { if (statusFailure) { statusFailure = false; return send(503, { detail: '模拟暂时不可用' }); } return send(200, { timezone: 'America/New_York', mail_configured: true }); }
-        if (url.pathname.endsWith('/session')) return send(200, { session: 'fixture-opaque-helper-session' });
-        const sharedRule = { id: 10, name: '夜间共享规则', start: '23:00', end: '09:00', timezone: 'America/New_York', weekdays: [0, 1, 2, 3, 4, 5, 6], enabled: true, account_count: 1, in_window_now: true };
+        const sharedRule ={ id: 10, name: '夜间共享规则', start: '23:00', end: '09:00', timezone: 'America/New_York', weekdays: [0, 1, 2, 3, 4, 5, 6], enabled: true, account_count: 1, in_window_now: true };
         let match = url.pathname.match(/\/accounts\/(\d+)\/schedule$/);
         if (match) {
           const id = Number(match[1]);
@@ -84,11 +83,7 @@ const { chromium } = requireDependency(process.env.HELPER_PLAYWRIGHT_PATH || 'pl
         }
         return send(404, { detail: 'Unknown fixture API' });
       }
-      if (url.pathname === '/_helper/console') {
-        response.writeHead(200, { 'Content-Type': 'text/html' }); response.end('<!doctype html><html><body><p id="session"></p><script src="/advanced.js"></script></body></html>'); return;
-      }
-      if (url.pathname === '/advanced.js') { response.writeHead(200, { 'Content-Type': 'text/javascript' }); response.end("document.getElementById('session').textContent=sessionStorage.getItem('helper_native_console_session') === 'fixture-opaque-helper-session' ? '高级功能会话已验证' : 'missing session';"); return; }
-      const files = { '/native.js': path.join(root, 'helper/static/native.js'), '/native.css': path.join(root, 'helper/static/native.css'), '/fixture.js': path.join(__dirname, 'fixture.js'), '/fixture.css': path.join(__dirname, 'fixture.css'), '/fixture-native.css': css };
+      const files ={ '/native.js': path.join(root, 'helper/static/native.js'), '/native.css': path.join(root, 'helper/static/native.css'), '/fixture.js': path.join(__dirname, 'fixture.js'), '/fixture.css': path.join(__dirname, 'fixture.css'), '/fixture-native.css': css };
       const file = files[url.pathname] || path.join(__dirname, 'index.html');
       const type = file.endsWith('.js') ? 'text/javascript' : file.endsWith('.css') ? 'text/css' : 'text/html';
       let body = await fs.readFile(file);
@@ -125,11 +120,17 @@ const { chromium } = requireDependency(process.env.HELPER_PLAYWRIGHT_PATH || 'pl
     await page.locator('tr[data-row-id="1"] [data-helper-native-action]').click();
     await dialog.getByText('全天（未接管）', { exact: true }).waitFor();
     assert.equal(await dialog.locator('[name="mode"][value="all_day"]').isChecked(), true);
+    // The dialog ends with its own actions only: no launcher for the management console.
+    assert.equal(await dialog.locator('.helper-native-advanced, iframe').count(), 0, 'schedule dialog has no advanced-console launcher');
+    assert.deepEqual(await dialog.locator('.modal-footer button').allTextContents(), ['取消', '保存设置']);
+    assert(!(await dialog.textContent()).includes('高级功能'));
     await dialog.getByText(/当前参与调度：关闭/).waitFor();
     assert.equal(calls.filter(c => c.method === 'PUT').length, 0, 'default/opening performs no writes');
+    assert.equal(calls.filter(c => c.path.endsWith('/session')).length, 0, 'opening a dialog never requests a console session');
     await page.screenshot({ path: path.join(directory, 'accounts-default-all-day.png'), fullPage: true });
     await dialog.getByRole('button', { name: '保存设置', exact: true }).click();
     await dialog.getByText('设置已保存。原生列表的调度状态将在下次刷新时同步。', { exact: true }).waitFor();
+    assert.deepEqual(await dialog.locator('.modal-footer button').allTextContents(), ['关闭'], 'saved dialog offers nothing but close');
     assert.deepEqual(calls.find(c => c.method === 'PUT').body, { mode: 'all_day' }); await close();
     await page.locator('tr[data-row-id="1"] [data-helper-native-action]').click();
     await dialog.locator('[name="mode"][value="window"]').check();
@@ -207,12 +208,11 @@ const { chromium } = requireDependency(process.env.HELPER_PLAYWRIGHT_PATH || 'pl
     await dialog.getByText('操作过于频繁，请 60 秒后重试。', { exact: true }).waitFor(); assert.equal(calls.filter(c => c.path.endsWith('/email')).length, 2); await close();
     await page.evaluate(() => sessionStorage.setItem('helper_setup_session', 'keep-standalone-setup'));
     await page.locator('tr[data-row-id="7"] [data-helper-native-action]').click(); await dialog.getByText('fresh7@example.invalid', { exact: true }).waitFor();
-    await dialog.locator('summary').click();
-    const advanced = dialog.locator('[aria-label="高级功能"]');
-    assert.equal(await advanced.locator('option[value="rewards"]').textContent(), '排名与奖励');
-    await advanced.selectOption('rewards'); await dialog.getByRole('button', { name: '打开', exact: true }).click();
-    await page.frameLocator('.helper-native-console').getByText('高级功能会话已验证', { exact: true }).waitFor();
-    const frameSource = await page.locator('.helper-native-console').getAttribute('src'); assert(!frameSource.includes('jwt')); assert(frameSource.endsWith('#rewards'));
+    // The mail dialog ends with its own actions only: no launcher, iframe or session for the management console.
+    assert.equal(await dialog.locator('.helper-native-advanced, iframe').count(), 0, 'mail dialog has no advanced-console launcher');
+    assert.deepEqual(await dialog.locator('.modal-footer button').allTextContents(), ['取消', '发送邮件']);
+    assert(!(await dialog.textContent()).includes('高级功能'));
+    assert.equal(calls.filter(c => c.path.endsWith('/session')).length, 0, 'opening a dialog never requests a console session');
     assert.equal(calls.filter(c => c.path === '/_helper/api/session/revoke').length, 0, 'initial login and unchanged identity must not revoke sessions');
     const revokeFirst = page.waitForResponse(value => new URL(value.url()).pathname === '/_helper/api/session/revoke' && value.request().headers().authorization === 'Bearer fixture-admin-jwt');
     await page.evaluate(() => fixture.identity('fixture-admin-two'));
@@ -220,7 +220,6 @@ const { chromium } = requireDependency(process.env.HELPER_PLAYWRIGHT_PATH || 'pl
     const revoked = calls.find(c => c.path === '/_helper/api/session/revoke');
     assert.equal(revoked.method, 'POST'); assert.equal(revoked.body, undefined); assert.equal(revoked.ui, '1');
     await dialog.waitFor({ state: 'detached' });
-    assert.equal(await page.evaluate(() => sessionStorage.getItem('helper_native_console_session')), null, 'identity change clears advanced console session');
     assert.equal(await page.evaluate(() => sessionStorage.getItem('helper_setup_session')), 'keep-standalone-setup', 'native identity change never wipes standalone setup session');
     await actions('users').first().waitFor(); await actions('users').first().click(); await dialog.getByText('fresh7@example.invalid', { exact: true }).waitFor();
     assert.equal(calls.at(-1).authorization, 'Bearer fixture-admin-two', 'per-request current native JWT'); await close();
@@ -251,8 +250,7 @@ const { chromium } = requireDependency(process.env.HELPER_PLAYWRIGHT_PATH || 'pl
     await page.getByRole('button', { name: '重试连接助手' }).click(); await actions('users').first().waitFor();
     await page.getByRole('button', { name: '深色', exact: true }).click(); await actions('users').first().click(); await dialog.getByText('fresh7@example.invalid', { exact: true }).waitFor();
     await page.screenshot({ path: path.join(directory, 'desktop-mail-dark.png'), fullPage: true });
-    await dialog.locator('summary').click(); await dialog.getByRole('button', { name: '打开', exact: true }).click(); await page.locator('.helper-native-console').waitFor();
-    await page.evaluate(() => history.pushState({}, '', '/login')); await dialog.waitFor({ state: 'detached' }); assert.equal(await page.evaluate(() => sessionStorage.getItem('helper_native_console_session')), null); assert.equal(await page.evaluate(() => sessionStorage.getItem('helper_setup_session')), 'keep-standalone-setup', 'route exit never wipes standalone setup session');
+    await page.evaluate(() => history.pushState({}, '', '/login')); await dialog.waitFor({ state: 'detached' }); assert.equal(await page.evaluate(() => sessionStorage.getItem('helper_setup_session')), 'keep-standalone-setup', 'route exit never wipes standalone setup session');
     enhancementEnabled = false;
     await page.goto(origin + '/admin/accounts');
     await page.locator('tr[data-row-id="1"]').waitFor();
@@ -264,6 +262,6 @@ const { chromium } = requireDependency(process.env.HELPER_PLAYWRIGHT_PATH || 'pl
     assert.deepEqual(browserDialogs, [], 'native flows use explicit modal buttons, no browser confirm');
     assert.equal(await page.evaluate(() => window.fetch === window.fixtureOriginalFetch && XMLHttpRequest.prototype.open === window.fixtureOriginalXHROpen && XMLHttpRequest.prototype.send === window.fixtureOriginalXHRSend), true, 'navigation/logout must keep native fetch/XHR unchanged');
     assert.deepEqual(errors, []);
-    console.log(JSON.stringify({ passed: true, screenshots: directory, apiCalls: calls.length, checks: ['unmanaged read makes zero writes', 'explicit all-day/window saves', 'foreign plan read-only', 'virtual row current-ID lookup', 'observer dedupe/no polling', 'SPA route changes', 'fresh selected user only', 'untrusted labels text-only', '429 no retry', 'opaque advanced session/no JWT URL', 'identity/logout clears iframe+session', 'explicit best-effort session revoke', 'no business fetch/XHR interception', 'regular user denied', 'mobile visible ID only', 'transient failure explicit retry', 'dark/mobile modal bounds', 'no browser confirm'] }, null, 2));
+    console.log(JSON.stringify({ passed: true, screenshots: directory, apiCalls: calls.length, checks: ['unmanaged read makes zero writes', 'explicit all-day/window saves', 'foreign plan read-only', 'virtual row current-ID lookup', 'observer dedupe/no polling', 'SPA route changes', 'fresh selected user only', 'untrusted labels text-only', '429 no retry', 'dialogs have no console launcher or extra session', 'identity change closes dialog and revokes session', 'explicit best-effort session revoke', 'no business fetch/XHR interception', 'regular user denied', 'mobile visible ID only', 'transient failure explicit retry', 'dark/mobile modal bounds', 'no browser confirm'] }, null, 2));
   } finally { await browser.close(); await new Promise(resolve => server.close(resolve)); }
 })().catch(error => { console.error(error); process.exitCode = 1; });

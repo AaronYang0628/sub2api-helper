@@ -257,7 +257,16 @@ uvicorn.Server(uvicorn.Config(app, host='127.0.0.1', log_level='error', access_l
     assert.equal((await badge.textContent()).trim(), 'OpenAI 主力', 'the official group name is shown');
     assert(await badge.evaluate(node => node.classList.contains('helper-group-openai')));
     assert.notEqual(await badge.evaluate(node => getComputedStyle(node).backgroundColor), await page.locator('.helper-gallery-work[data-group-id="2"] .helper-group-badge').evaluate(node => getComputedStyle(node).backgroundColor), 'platforms use distinct official colors');
-    assert((await page.locator('.helper-gallery-work[data-group-id="1"]').first().locator('.helper-gallery-model').textContent()).includes('思考强度：高'));
+    // The model is the headline; its effort is quiet meta text beside the time and latency.
+    const firstWork = page.locator('.helper-gallery-work[data-group-id="1"]').first();
+    const headline = firstWork.locator('.helper-gallery-model'), effort = firstWork.locator('.helper-gallery-effort');
+    assert.equal((await headline.textContent()).trim(), 'fixture-html', 'model heading carries the model name only');
+    assert.equal(await headline.evaluate(node => getComputedStyle(node).fontWeight), '600', 'model heading stays the emphasised element');
+    assert.equal((await effort.textContent()).trim(), '思考强度：高');
+    const effortStyle = await effort.evaluate(node => ({ weight: getComputedStyle(node).fontWeight, size: getComputedStyle(node).fontSize, colour: getComputedStyle(node).color }));
+    assert.equal(effortStyle.weight, '400', 'effort is not bold');
+    assert.equal(effortStyle.size, '12px', 'effort uses the meta line size, below the 15px model heading');
+    assert.equal(effortStyle.colour, await firstWork.locator('.helper-gallery-meta').evaluate(node => getComputedStyle(node).color), 'effort shares the muted meta colour');
     assert((await page.locator('.helper-gallery-work[data-group-id="3"]').textContent()).includes('失败'));
     assert((await page.locator('.helper-gallery-work[data-group-id="3"]').textContent()).includes('fixture-failed'));
     const queued = page.locator('.helper-gallery-work[data-group-id="4"]');
@@ -389,7 +398,7 @@ uvicorn.Server(uvicorn.Config(app, host='127.0.0.1', log_level='error', access_l
       assert.equal(await menu().locator('select,[role="tab"],[role="tablist"]').count(), 0);
       assert.deepEqual(await menu().locator('.helper-gallery-work').evaluateAll(nodes => [...new Set(nodes.map(node => node.dataset.groupId))]), ['3'], 'real portal exposes only the JWT user’s current group');
       assert((await menu().locator('.helper-gallery-model').first().textContent()).includes('fixture-loopback-model'));
-      assert((await menu().locator('.helper-gallery-model').first().textContent()).includes('思考强度：高'));
+      assert.equal((await menu().locator('.helper-gallery-effort').first().textContent()).trim(), '思考强度：高');
       assert.equal(await menu().locator('#feature-main h1,.page-head').count(), 0);
       assert.equal(await menu().locator('.helper-gallery-stat').count(), 0);
       assert.equal(await menu().getByText('禁止泄露分组', { exact: true }).count(), 0);

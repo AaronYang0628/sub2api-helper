@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // Static Pages demo: native row extensions use only in-memory example data.
-import { readFile, writeFile, mkdir, cp, rm } from 'node:fs/promises';
+import { writeFile, mkdir, cp, rm } from 'node:fs/promises';
 import { dirname, resolve, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 const source = dirname(fileURLToPath(import.meta.url));
@@ -9,37 +9,9 @@ const target = join(root, '_site');
 const assets = join(target, 'assets');
 await rm(target, { recursive: true, force: true });
 await mkdir(assets, { recursive: true });
-let html = await readFile(join(root, 'helper/static/index.html'), 'utf8');
-// Normalize either source spelling before rewriting all assets for Pages.
-html = html.replaceAll('"/_helper/static/', '"/static/');
-const appSource = await readFile(join(root, 'helper/static/app.js'), 'utf8');
-if (!appSource.includes('let token = readSession();') || !html.includes('<div class="embed-shell">')) throw new Error('Helper UI structure changed; update the static demo adapter.');
-html = html.replace('<head>', '<head>\n  <link rel="icon" href="data:,">').replace('<title>sub2api Helper · 管理助手</title>', '<title>sub2api Helper · 交互演示</title>')
-  .replace('<meta name="referrer" content="no-referrer">', '<meta name="referrer" content="no-referrer">\n  <meta http-equiv="Content-Security-Policy" content="default-src \'self\'; script-src \'self\'; style-src \'self\' \'unsafe-inline\'; img-src \'self\' data:; connect-src \'none\'; object-src \'none\'; base-uri \'none\'; form-action \'none\'">')
-  .replace('<script src="/static/icons.js"', '<script src="./assets/demo-adapter.js" defer></script>\n  <script src="/static/icons.js"')
-  .replaceAll('"/static/', '"./assets/')
-  .replace('<link rel="stylesheet" href="./assets/style.css">', '<link rel="stylesheet" href="./assets/style.css">\n  <link rel="stylesheet" href="./assets/demo.css">\n  <link rel="stylesheet" href="./assets/native-console.css">')
-  .replace('<span>管理员 API Key</span>', '<span>演示凭据（固定示例）</span>')
-  .replace('id="connection-url" name="url"', 'id="connection-url" readonly name="url"')
-  .replace('id="connection-key" name="admin_key"', 'id="connection-key" disabled name="admin_key"')
-  .replace('id="connect" class=', 'id="connect" disabled class=');
-let app = appSource.replace('let token = readSession();', "let token = 'demo-session';")
-  .replace('function toast(message, error = false) {', "function toast(message, error = false) {\n  message = '演示：' + message;")
-  .replace('检测将使用所选分组的 API Key 调用模型并消耗额度，确认开始？', '演示将展示固定示例结果，不会调用模型或消耗额度，确认开始？')
-  .replace('该检测会实际调用模型并消耗所选 Key 的额度。固定题集只反映本次回答表现，不代表全面的模型能力。', '演示检测使用固定示例结果，不会调用模型或消耗额度。实际部署后会通过用户自己的 Key 调用模型。');
-await writeFile(join(target, 'advanced.html'), html);
-await writeFile(join(assets, 'app.js'), app);
-for (const name of ['icons.js', 'style.css', 'native.css', 'native-console.css', 'benchmark-results.js', 'benchmark-results.css', 'gallery-view.js', 'gallery-view.css', 'gallery-admin.css']) await cp(join(root, 'helper/static', name), join(assets, name));
-const galleryAdmin = await readFile(join(root, 'helper/static/gallery-admin.js'), 'utf8');
-await writeFile(join(assets, 'gallery-admin.js'), galleryAdmin.replace(
-  '生成会实际调用所选模型并消耗该分组 Key 的额度。手动生成使用已保存的配置；暂停只停止后续定时生成。',
-  '离线演示只修改本页示例，不调用模型、不消耗额度。刷新后恢复初始作品与配置。').replace(
-  '每轮会调用所选分组的模型并消耗额度。智商检测菜单上线后才执行定时生成；参与分组的单独定时和手动生成会停用。',
-  '离线演示把各参与组的固定场景保存为同一轮，不调用模型、不消耗额度。刷新后恢复初始配置和作品。'));
-const nativeSource = await readFile(join(root, 'helper/static/native.js'), 'utf8');
-const consoleSource = "new URL('/_helper/console', location.origin)";
-if (!nativeSource.includes(consoleSource)) throw new Error('Native advanced-console path changed; update the Pages-only URL rewrite.');
-await writeFile(join(assets, 'native.js'), nativeSource.replace(consoleSource, "new URL('../../advanced.html', location.href)"));
+// The management console has no entry point in the demo any more: the native dialogs
+// no longer open it, so only the assets of the list, gallery and results pages are copied.
+for (const name of ['icons.js', 'style.css', 'native.css', 'native.js', 'benchmark-results.js', 'benchmark-results.css', 'gallery-view.js', 'gallery-view.css']) await cp(join(root, 'helper/static', name), join(assets, name));
 for (const name of ['demo-adapter.js', 'demo.css']) await cp(join(source, name), join(assets, name));
 const nativeHtml = `<!doctype html>
 <html lang="zh-CN">

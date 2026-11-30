@@ -20,8 +20,8 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
     { id: '1', name: '旧订阅倍率规则', type: 'subscription_multiplier', timezone: 'Europe/London', enabled: false, group_id: 88, expires_within_days: 2, remaining_fraction_gt: 0.5, quota_period: 'month', multiplier: 0.5, scope: 'user_group', restore_on_exit: false },
     { id: '2', name: '旧月度奖励规则', type: 'monthly_rewards', timezone: 'Europe/London', enabled: false, mode: 'approval', rewards: [{ rank: 1, amount: 50 }, { rank: 2, amount: 30 }, { rank: 3, amount: 10 }] }
   ];
-  let delayPreviewMs = 0, holdMetrics = false, failSettlements = false;
-  const metricFailure = {};
+  let delayPreviewMs = 0, holdMetrics = false, failSettlements = false, holdCompatibility = false;
+  const metricFailure = {}, pendingCompatibility = [];
   const metricReply = route => route === '/analytics/models'
     ? { models: [{ model: 'fixture-model', requests: 12, input_tokens: 30, output_tokens: 10, total_tokens: 40, cost: 0.5, actual_cost: 0.4 }] }
     : { ranking: [{ rank: 1, user_id: 7, username: 'fixture-user', requests: 9, tokens: 100, actual_cost: 1.25 }] };
@@ -49,6 +49,7 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
         if (holdMetrics) { pendingMetrics.push(res); return; }
         if (metricFailure[route]) { code = metricFailure[route]; result = { detail: '此统计暂不可用' }; } else result = metricReply(route);
       }
+      if (route === '/compatibility') { if (holdCompatibility) { pendingCompatibility.push(res); return; } result = { checks: [] }; }
       if (route === '/connection') result = { configured: true, upstream_url: 'https://api.example.test', public_url: publicOrigin };
       else if (route === '/status') {
         if (unverified) { code = 401; result = { detail: '未授权' }; }
@@ -158,7 +159,7 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
     assert.equal(await page.getByRole('button', { name: '同步菜单', exact: true }).isDisabled(), true);
     rejectSave = true; await page.getByRole('button', { name: '保存域名', exact: true }).click(); await page.getByText('访问域名保存失败：此地址不能供用户访问', { exact: true }).waitFor(); assert.equal(await originInput.inputValue(), 'https://new.example.test');
     rejectSave = false; await page.getByRole('button', { name: '保存域名', exact: true }).click(); await page.getByText('访问域名已保存。点击“同步菜单”后才会更新上游入口。', { exact: true }).waitFor(); assert.equal(syncedOrigin, 'https://api.example.test', 'saving origin never silently syncs');
-    rejectSync = true; await page.getByRole('button', { name: '同步菜单', exact: true }).click(); await page.getByText('上次同步未得到确认。当前菜单状态未知，请先刷新核对。', { exact: true }).waitFor(); assert.equal(await page.getByText('上游菜单与已保存的配置一致。', { exact: true }).count(), 0);
+    rejectSync = true; await page.getByRole('button', { name: '同步菜单', exact: true }).click(); await page.getByText('上次同步未得到确认。当前菜单状态未知，请刷新页面核对。', { exact: true }).waitFor(); assert.equal(await page.getByText('上游菜单与已保存的配置一致。', { exact: true }).count(), 0);
     rejectSync = false; await page.getByRole('button', { name: '同步菜单', exact: true }).click(); await page.getByText('菜单已同步，并通过上游回读确认。', { exact: true }).waitFor();
     await page.getByRole('button', { name: '使用 sub2api 地址', exact: true }).click(); assert.equal(await originInput.inputValue(), 'https://api.example.test', 'known sub2api public origin wins over the local Helper host'); assert.equal(publicOrigin, 'https://new.example.test', 'autodetect is a draft, not a write');
     await originInput.fill('https://new.example.test');
@@ -166,10 +167,46 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
     await page.getByRole('button', { name: '关闭通知', exact: true }).click();
     for (const width of [390, 320]) { await page.setViewportSize({ width, height: 844 }); await measureSwitches(); assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), 'no page-wide overflow at narrow widths'); await page.locator('.module-card').last().scrollIntoViewIfNeeded(); await page.getByRole('link', { name: '功能与菜单', exact: true }).scrollIntoViewIfNeeded(); assert.equal(await page.getByRole('link', { name: '功能与菜单', exact: true }).getAttribute('aria-current'), 'page'); }
     await page.evaluate(() => document.documentElement.classList.add('dark')); await page.waitForTimeout(350); assert.equal(await page.locator('.module-card').first().evaluate(node => getComputedStyle(node).backgroundColor), 'rgba(30, 41, 59, 0.5)'); await page.screenshot({ path: path.join(directory, 'modules-mobile-dark.png'), fullPage: true });
-    await page.goto(origin + '/_helper/setup#accounts'); await page.getByRole('heading', { name: '账号管理（备用入口）', exact: true }).waitFor();
+    await page.goto(origin + '/_helper/setup#accounts'); await page.locator('#main th').first().waitFor();
+    assert.equal(await page.locator('#main').getAttribute('aria-label'), '账号管理', 'fallback page names the main landmark instead of repeating a title row');
     const tableStyle = await page.locator('th').first().evaluate(node => { const s = getComputedStyle(node); return { font: s.fontSize, line: s.lineHeight, x: s.paddingLeft, y: s.paddingTop }; });
     assert.deepEqual(tableStyle, { font: '14px', line: '20px', x: '20px', y: '16px' }, 'native TablePageLayout.vue admin cell typography and spacing');
     assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+    // Every tab is named by the navigation only: no title row and no page-level refresh button.
+    for (const [hash, ready] of [['rules', '#rules-schedules'], ['modules', '[name=public_origin]'], ['analytics', '.helper-gallery-admin-catalog'], ['rewards', '#rewards-settlements'], ['system', '.detail-grid']]) {
+      await page.goto(`${origin}/_helper/setup#${hash}`); await page.locator(ready).waitFor();
+      const tab = (await page.locator('#navigation .nav-item[aria-current="page"]').textContent()).trim();
+      assert.equal(await page.locator('.page-head, #main h1').count(), 0, `${hash} renders no page-head`);
+      assert.equal(await page.locator('#main').getAttribute('aria-label'), tab, `${hash} names the main landmark after its tab`);
+      // The gallery keeps its own 「刷新分组」 action; only the page-level refresh goes with the page-head.
+      assert.equal(await page.locator('#main').getByRole('button', { name: /^(刷新|刷新状态|刷新核对)$/ }).count(), 0, `${hash} has no page-level refresh button`);
+    }
+    const facts = page.locator('.detail-grid');
+    assert.deepEqual(await facts.locator('dt').allTextContents(), ['服务地址', '默认时区', '邮件服务', '外链域名', '版本', '调度引擎']);
+    assert.deepEqual(await facts.locator('dd').allTextContents(), ['https://api.example.test', 'America/New_York', '已配置', publicOrigin, 'fixture', '运行中']);
+    const viewport = page.viewportSize(), measure = () => facts.evaluate(node => ({ columns: getComputedStyle(node).gridTemplateColumns.split(' ').length, height: node.getBoundingClientRect().height }));
+    await page.setViewportSize({ width: 1280, height: 1000 });
+    const compact = await measure();
+    assert(compact.columns === 3 && compact.height < 140, `runtime facts sit in a compact grid instead of six stacked rows: ${JSON.stringify(compact)}`);
+    await page.screenshot({ path: path.join(directory, 'system-compact-facts.png'), fullPage: true });
+    await page.setViewportSize({ width: 390, height: 844 });
+    const narrow = await measure();
+    assert(narrow.columns === 2 && narrow.height < 260, `runtime facts reflow to two columns on a phone: ${JSON.stringify(narrow)}`);
+    assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), 'compact facts never widen the page');
+    await page.setViewportSize(viewport);
+    // A page that finishes after the user moved on must neither replace nor rename the page on screen.
+    await page.goto(origin + '/_helper/setup#rules'); await page.locator('#rules-schedules').waitFor();
+    holdCompatibility = true;
+    await page.goto(origin + '/_helper/setup#system'); await page.locator('#main .loading').waitFor();
+    for (let tries = 0; !pendingCompatibility.length && tries < 200; tries++) await new Promise(resolve => setTimeout(resolve, 10));
+    assert.equal(pendingCompatibility.length, 1, 'the slow page is waiting on its held request');
+    await page.goto(origin + '/_helper/setup#analytics'); await page.locator('.helper-gallery-admin-catalog').waitFor();
+    holdCompatibility = false;
+    for (const response of pendingCompatibility.splice(0)) { response.writeHead(200, { 'Content-Type': 'application/json' }); response.end('{}'); }
+    await page.waitForLoadState('networkidle');
+    assert.equal(await page.locator('.helper-gallery-admin-catalog').count(), 1, 'late page never replaces the current one');
+    assert.equal(await page.locator('#main .detail-grid').count(), 0);
+    assert.equal(await page.locator('#main').getAttribute('aria-label'), '智商检测', 'late page never renames the current one');
     const schedulesSection = page.locator('#rules-schedules');
     const usersSection = page.locator('#rules-users');
     const automationsSection = page.locator('#rules-automations');
@@ -275,18 +312,17 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
     assert.equal(await automationsSection.getByRole('link', { name: '结算记录', exact: true }).getAttribute('href'), '#rewards', 'rules link to the relocated settlement history');
 
     // 智商检测 keeps the gallery only: no fixed-question self-test and no statistics.
-    requests.length = 0; await page.goto(origin + '/_helper/setup#analytics'); await page.getByRole('heading', { name: '智商检测', exact: true }).waitFor(); await page.locator('.helper-gallery-admin-catalog').waitFor(); await page.waitForLoadState('networkidle');
+    requests.length = 0; await page.goto(origin + '/_helper/setup#analytics'); await page.locator('.helper-gallery-admin-catalog').waitFor(); await page.waitForLoadState('networkidle');
     assert.equal(await page.locator('#main .benchmark-form, #main .secondary-analytics').count(), 0, 'fixed-question self-test and statistics sections removed from 智商检测');
     assert.equal(await page.locator('#main').getByText('固定题', { exact: false }).count(), 0, 'no self-test wording remains');
     assert.deepEqual(statisticsRequests(), [], '智商检测 requests no statistics or self-test endpoints');
-    assert.equal(await page.locator('.page-head h1').evaluate(node => getComputedStyle(node).fontSize), '18px', 'standalone setup keeps page-head h1');
     await page.screenshot({ path: path.join(directory, 'analytics-gallery-only.png'), fullPage: true });
 
     // 排名与奖励: settlement records, model costs and user ranking each load and fail on their own.
     const mainRegion = page.locator('#main'), records = page.locator('#rewards-settlements');
     const rowText = async index => (await records.locator('tbody tr').nth(index).textContent()).replace(/\s+/g, ' ');
     requests.length = 0; holdMetrics = true;
-    await page.goto(origin + '/_helper/setup#rewards'); await page.getByRole('heading', { name: '排名与奖励', exact: true }).waitFor();
+    await page.goto(origin + '/_helper/setup#rewards'); await page.locator('#rewards-settlements .card').waitFor();
     await records.locator('table').waitFor();
     assert.equal(await mainRegion.getByText('正在读取统计数据…', { exact: true }).count(), 2, 'both metric cards show their own loading state');
     assert.equal(await records.getByText('正在读取结算记录…', { exact: true }).count(), 0, 'settlement records do not wait for metrics');
@@ -338,9 +374,8 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
     assert.equal(await automationsSection.getByRole('button', { name: '预览 / 执行', exact: true }).count(), automations.length, 'automation configuration and preview stay in rules');
     assert.deepEqual(statisticsRequests(), [], 'legacy #automations stays on rule configuration without requesting history or metrics');
     await page.setViewportSize({ width: 1280, height: 1000 }); await page.goto(origin + '/host');
-    const embedded = page.frameLocator('iframe'); await embedded.getByRole('button', { name: '刷新核对', exact: true }).waitFor();
-    assert.equal(await embedded.locator('.page-head h1').count(), 0, 'embedded console removes duplicate page-head h1');
-    assert.equal(await embedded.locator('.page-head p').count(), 0, 'embedded console removes duplicate page-head description');
+    const embedded = page.frameLocator('iframe'); await embedded.getByRole('button', { name: '保存域名', exact: true }).waitFor();
+    assert.equal(await embedded.locator('.page-head, main h1').count(), 0, 'embedded console has no page-head or duplicate title');
     assert.equal(await embedded.locator('main').getAttribute('aria-label'), '功能与菜单', 'embedded console preserves accessible landmark name');
     const reference = await page.locator('.native-reference button').evaluate(node => { const s = getComputedStyle(node); return { font: s.fontSize, line: s.lineHeight, family: s.fontFamily, padX: s.paddingLeft, padY: s.paddingTop, radius: s.borderRadius }; });
     const actual = await embedded.getByRole('button', { name: '保存域名', exact: true }).evaluate(node => { const s = getComputedStyle(node); return { font: s.fontSize, line: s.lineHeight, family: s.fontFamily, padX: s.paddingLeft, padY: s.paddingTop, radius: s.borderRadius }; });
@@ -360,8 +395,8 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
     assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)); await page.screenshot({ path: path.join(directory, 'modules-iframe-zoom.png'), fullPage: true });
     await page.evaluate(() => { document.querySelector('iframe').contentWindow.location.hash = 'rewards'; });
     await embedded.locator('#rewards-settlements table').waitFor(); await embedded.locator('.overview-grid tbody tr').first().waitFor();
-    assert.equal(await embedded.locator('main').getAttribute('aria-label'), '排名与奖励', 'native advanced console opens #rewards as a named landmark without a duplicate heading');
-    assert.equal(await embedded.locator('.page-head h1, .page-head p').count(), 0);
+    assert.equal(await embedded.locator('main').getAttribute('aria-label'), '排名与奖励', 'embedded console names #rewards after its tab without a duplicate heading');
+    assert.equal(await embedded.locator('.page-head, main h1').count(), 0);
     assert.equal(await embedded.locator('#navigation .nav-item').count(), 5, 'embedded console offers the same five tabs');
     unverified = true;
     await page.evaluate(() => { document.body.style.zoom = ''; sessionStorage.removeItem('helper_setup_session'); });
@@ -373,5 +408,5 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
     assert(resources.length >= 9 && resources.every(item => item.status === 200)); assert.deepEqual(errors, []);
     assert(writes.some(item => item.path.endsWith('/menu-settings') && item.method === 'PUT')); assert(writes.some(item => item.path.endsWith('/menu-settings/sync')));
     console.log(JSON.stringify({ passed: true, screenshots: directory, nativeButton: reference, nativeInput, tableStyle, checks: ['horizontal switches at320/390', 'native iframe typography and zoom', 'table and modal metrics', 'local SVG assets', 'origin draft/save/autodetect', 'explicit verified sync/errors', 'slow, denied and failed cards stay independent', 'rules and 智商检测 request no history or metrics', 'legacy #settlements and #automations hashes', 'embedded #rewards console', 'native controls remain interactive'] }, null, 2));
-  } finally { for (const response of pendingMetrics) response.end('{}'); await browser.close(); await new Promise(resolve => server.close(resolve)); }
+  } finally { holdCompatibility = false; for (const response of [...pendingMetrics, ...pendingCompatibility]) { try { response.end('{}'); } catch (_) { /* already answered */ } } await browser.close(); await new Promise(resolve => server.close(resolve)); }
 })().catch(error => { console.error(error); process.exitCode = 1; });

@@ -97,14 +97,6 @@ async function run(action, message, reload = true) {
   try { await action(); if (message) toast(message); if (reload) await render(); }
   catch (error) { toast(errorText(error), true); }
 }
-function pageHead(title, desc, actions) {
-  if (isNativeConsole) {
-    main.setAttribute('aria-label', title);
-    return actions ? el('div', { class: 'page-head page-head-compact' }, actions) : null;
-  }
-  main.removeAttribute('aria-label');
-  return el('div', { class: 'page-head' }, el('div', {}, el('h1', {}, title), desc ? el('p', {}, desc) : null), actions);
-}
 function card(title, subtitle, content, action) { return el('section', { class: 'card' }, title ? el('div', { class: 'card-header' }, el('div', {}, el('h2', {}, title), subtitle ? el('p', {}, subtitle) : null), action) : null, content); }
 function table(headers, rows) {
   return el('div', { class: 'table-wrap' }, el('table', { class: 'table' }, el('thead', {}, el('tr', {}, headers.map(h => el('th', {}, h)))), el('tbody', {}, rows)));
@@ -177,6 +169,7 @@ function setConnectionState(connected) {
   }
 }
 function disconnected() {
+  main.removeAttribute('aria-label');
   setConnectionState(false);
   if (configured) {
     main.replaceChildren(el('section', { class: 'card connection-empty' },
@@ -243,22 +236,6 @@ $('#toggle-connection-form')?.addEventListener('click', () => {
   setConnectionState(authorized);
   if (showCredentialForm) $('#connection-key')?.focus();
 });
-async function overview() {
-  const results = await Promise.allSettled(['/accounts', '/schedules', '/rules', '/modules', '/automations'].map(path => api(path)));
-  results.forEach((res, i) => { if (res.status === 'fulfilled') state[['accounts', 'schedules', 'rules', 'modules', 'automations'][i]] = res.value; });
-  const failed = results.filter(r => r.status === 'rejected');
-  const stats = [
-    ['管理账号', Array.isArray(state.accounts) ? state.accounts.length : '—', 'database'],
-    ['调度中', Array.isArray(state.accounts) ? state.accounts.filter(a => a.schedulable).length : '—', 'play'],
-    ['定时任务', state.schedules.filter(s => s.enabled).length, 'clock'],
-    ['自动化规则', state.rules.filter(r => r.enabled).length + state.automations.filter(r => r.enabled).length, 'cog']
-  ];
-  const details = [ ['服务地址', state.status.upstream_url || '—'], ['默认时区', state.status.timezone || 'Asia/Shanghai'], ['邮件服务', state.status.mail_configured ? pill('已配置', 'green') : pill('未配置', 'amber')], ['外部访问地址', state.status.public_url || '未设置'], ['调度服务', pill(state.status.engine?.running ? '运行中' : '未运行', state.status.engine?.running ? 'green' : 'amber')], ['最近检查', fmtTime(state.status.engine?.last_tick_at)], ['Helper 版本', state.status.version || '—'] ];
-  return [pageHead('工作空间概览', '账号调度、用户维护与功能开关', button('↻  刷新状态', () => render())),
-    failed.length ? notice(`部分上游数据未能加载：${failed.map(x => errorText(x.reason)).join('；')}`, 'warning') : null, state.status.engine?.last_error ? notice(`后台任务最近一次错误：${state.status.engine.last_error}。请查看执行记录。`, 'warning') : null,
-    el('div', { class: 'stats-grid' }, stats.map(([label, value, icon]) => el('div', { class: 'stat-card' }, el('div', { class: 'stat-icon stat-icon-primary' }, helperIcon(icon)), el('div', { class: 'stat-content' }, el('div', { class: 'stat-label' }, label), el('div', { class: 'stat-value' }, value))))),
-    el('div', { class: 'overview-grid' }, card('连接与环境', '', el('div', { class: 'card-body' }, details.map(([k, v]) => el('div', { class: 'detail-row' }, el('span', { class: 'muted' }, k), el('span', { class: 'value' }, v))))), card('开始管理', '', el('div', { class: 'card-body quick-actions' }, [ ['schedules', 'clock', '设置账号免费时段'], ['rules', 'cog', '维护不活跃用户'], ['modules', 'grid', '上线用户功能'] ].map(([href, icon, title]) => el('a', { class: 'quick-action', href: `#${href}` }, el('span', { class: 'big-icon' }, helperIcon(icon)), el('div', {}, el('strong', {}, title)), helperIcon('chevronRight', 'arrow'))))))];
-}
 async function accountsPage() {
   state.accounts = await api('/accounts');
   const tbody = el('div');
@@ -274,7 +251,7 @@ async function accountsPage() {
   }
   paint();
   const search = input('search', '', 'search', { placeholder: '搜索账号名称、ID 或平台', oninput: e => paint(e.target.value) });
-  return [pageHead('账号管理（备用入口）', '未开启页内增强时，可在此控制账号是否参与调度', el('div', { class: 'button-group' }, el('a', { href: '#system', class: 'button ghost' }, '← 返回运行与系统'), button('↻  刷新', () => render()))), card('', '', [el('div', { class: 'toolbar' }, el('div', { class: 'search' }, search), el('span', { class: 'count' }, `共 ${state.accounts.length} 个账号`)), tbody])];
+  return [card('', '', [el('div', { class: 'toolbar' }, el('div', { class: 'search' }, search), el('span', { class: 'count' }, `共 ${state.accounts.length} 个账号`)), tbody])];
 }
 async function editSchedule(item = {}) {
   try { state.accounts = await api('/accounts'); } catch (error) { toast(errorText(error), true); return; }
@@ -333,16 +310,6 @@ async function editSchedule(item = {}) {
     await api(`/schedules${item.id ? `/${item.id}` : ''}`, item.id ? 'PUT' : 'POST', { name, start, end, timezone, account_ids: ids, weekdays: days, enabled: data.has('enabled') }); toast('定时调度已保存');
   });
 }
-async function schedulesPage() {
-  state.schedules = await api('/schedules');
-  const rows = state.schedules.map(s => row([
-    nameCell(s.name, `规则 #${s.id}`), el('span', { class: 'code' }, `${s.start} → ${s.end}${s.end < s.start ? '（次日）' : ''}`), s.timezone,
-    el('span', { class: 'tiny' }, (s.weekdays || []).map(n => dayNames[n]).join(' / ')), `${s.account_ids.length} 个账号`,
-    switcher(s.enabled, async enabled => { await api(`/schedules/${s.id}`, 'PUT', { name: s.name, account_ids: s.account_ids, start: s.start, end: s.end, timezone: s.timezone, weekdays: s.weekdays, enabled }); toast(enabled ? '规则已启用' : '规则已暂停'); }, s.enabled ? '已启用' : '已暂停'),
-    el('div', { class: 'button-group' }, button('编辑', () => editSchedule(s), 'link'), button('删除', () => { if (confirm(`删除「${s.name}」？删除后停止管理这些账号，保留账号当前调度状态。`)) run(() => api(`/schedules/${s.id}`, 'DELETE'), '规则已删除'); }, 'link danger'))
-  ]));
-  return [pageHead('定时调度', '按每天的时间窗口自动开关账号调度', button('＋  新建调度', () => editSchedule(), 'primary')), card('调度规则', `共 ${rows.length} 条规则`, rows.length ? table(['规则', '调度窗口', '时区', '开启日期', '管理范围', '启用状态', '操作'], rows) : empty('还没有定时调度'))];
-}
 function sendEmail(user) {
   if (!state.status.mail_configured) { toast('请先在服务端配置 SMTP，配置完成后重启 Helper。', true); return; }
   modal(`发送邮件 · ${user.email}`, [field('邮件主题', input('subject', '', 'text', { required: true, maxlength: 200 })), field('邮件正文', textArea('body', '', { required: true, rows: 7 }), '以纯文本邮件发送。')], async form => {
@@ -364,7 +331,7 @@ async function usersPage() {
   let query = ''; let active = true;
   const search = input('search', '', 'search', { placeholder: '搜索邮箱、用户名或 ID', oninput: e => { query = e.target.value; paint(query, active); } });
   paint();
-  return [pageHead('用户维护（备用入口）', '未开启页内增强时，可在此查看活跃情况、发送提醒或停用账户', el('div', { class: 'button-group' }, el('a', { href: '#system', class: 'button ghost' }, '← 返回运行与系统'), button('↻  刷新', () => render()))), !state.status.mail_configured ? notice('邮件功能尚未启用：请在服务端配置 SMTP_HOST、SMTP_FROM 等参数。未配置时不会执行邮件提醒及后续自动禁用。', 'warning') : null,
+  return [!state.status.mail_configured ? notice('邮件功能尚未启用：请在服务端配置 SMTP_HOST、SMTP_FROM 等参数。未配置时不会执行邮件提醒及后续自动禁用。', 'warning') : null,
     card('', '', [el('div', { class: 'toolbar' }, el('div', { class: 'search' }, search), switcher(true, async value => { active = value; paint(query, active); }, '仅启用用户'), el('span', { class: 'count' }, `共 ${state.users.length} 位用户`)), target])];
 }
 function editEmailTemplate(item = {}) {
@@ -397,15 +364,6 @@ function editRule(item = {}) {
     if (enabled && !confirm('启用此规则后，符合条件的用户可能在下次检查时被发信或禁用。确认保存？')) throw new Error('已取消保存。');
     await api(`/rules${item.id ? `/${item.id}` : ''}`, item.id ? 'PUT' : 'POST', { name, days, subject: data.get('subject'), body: data.get('body'), disable_after_email: data.has('disable_after_email'), enabled }); toast('自动化规则已保存');
   });
-}
-async function rulesPage() {
-  state.rules = await api('/rules');
-  return [pageHead('闲置用户提醒', '为长期未使用的用户发送提醒，并按需停用账户', button('＋  新建规则', () => editRule(), 'primary')), !state.status.mail_configured ? notice('SMTP 尚未配置。可以先保存规则，配置邮件服务后再启用执行。', 'warning') : null,
-    card('用户维护规则', `共 ${state.rules.length} 条规则`, state.rules.length ? table(['规则', '触发条件', '执行动作', '启用状态', '操作'], state.rules.map(r => row([
-      nameCell(r.name, r.subject), pill(`超过 ${r.days} 天未使用`, 'blue'), r.disable_after_email ? '发送邮件 → 禁用用户' : '仅发送提醒邮件',
-      switcher(r.enabled, async enabled => { if (enabled && !confirm('确认启用？规则将自动发送邮件并执行配置的状态变更。')) throw new Error('已取消操作'); await api(`/rules/${r.id}`, 'PUT', { name: r.name, days: r.days, subject: r.subject, body: r.body, disable_after_email: r.disable_after_email, enabled }); toast(enabled ? '规则已启用' : '规则已暂停'); }, r.enabled ? '已启用' : '已暂停'),
-      el('div', { class: 'button-group' }, button('编辑', () => editRule(r), 'link'), button('删除', () => { if (confirm(`确认删除规则「${r.name}」？`)) run(() => api(`/rules/${r.id}`, 'DELETE'), '规则已删除'); }, 'link danger'))
-    ]))) : empty('还没有自动化规则'))];
 }
 const automationTypes = { subscription_multiplier: '订阅到期倍率调整', monthly_rewards: '月度用量排名奖励' };
 function automationPayload(item, enabled = item.enabled) {
@@ -597,21 +555,13 @@ function lazyCard(version, title, description, busy, load, paint, refresh = []) 
 }
 function rewardsPage() {
   const version = generation;
-  return [pageHead('排名与奖励', '查看月度结算记录与用量排名', button('↻  刷新', () => render())),
+  return [
     el('section', { id: 'rewards-settlements', class: 'rules-section' }, lazyCard(version, '月度结算记录', '', '正在读取结算记录…',
       () => api('/settlements').catch(error => { throw new Error(`结算记录读取失败：${errorText(error)}`); }), data => settlementContent(data, state.automations, ''),
       [api('/automations').then(rules => { state.automations = Array.isArray(rules) ? rules : []; })])),
     el('div', { class: 'overview-grid' },
       lazyCard(version, '模型维度价格统计', '', '正在读取统计数据…', () => api('/analytics/models'), data => metricsTable(data, 'models')),
       lazyCard(version, '用户用量排名', '', '正在读取统计数据…', () => api('/analytics/ranking'), data => metricsTable(data, 'ranking')))];
-}
-async function automationsPage() {
-  state.automations = await api('/automations');
-  const rows = state.automations.map(item => row([nameCell(item.name, automationTypes[item.type] || item.type), item.type === 'subscription_multiplier' ? `分组 #${item.group_id} · 到期前 ${item.expires_within_days} 天 · 余量 > ${item.remaining_fraction_gt * 100}%` : (item.rewards || []).map(t => `第 ${t.rank} 名 $${t.amount}`).join(' / '), pill(automationScope(item), item.scope === 'global_group' ? 'amber' : 'blue'), item.timezone,
-    switcher(item.enabled, async enabled => { if (enabled && !confirm(`确认启用「${item.name}」？作用范围：${automationScope(item)}。`)) throw new Error('已取消操作'); await api(`/automations/${item.id}`, 'PUT', automationPayload(item, enabled)); item.enabled = enabled; toast(enabled ? '规则已启用' : '规则已暂停'); }, item.enabled ? '已启用' : '已暂停'),
-    el('div', { class: 'button-group' }, button('预览 / 执行', () => previewAutomation(item), 'link'), button('编辑', () => editAutomation(item), 'link'), button('删除', () => { if (confirm(`确认删除「${item.name}」？服务端会先尝试安全恢复本规则写入的倍率；存在恢复错误时会阻止删除。`)) run(() => api(`/automations/${item.id}`, 'DELETE'), '规则已删除'); }, 'link danger'))
-  ]));
-  return [pageHead('自动化规则', '按订阅状态调整倍率，或按月发放余额奖励', button('＋ 新建规则', () => editAutomation(), 'primary')), card('规则列表', `共 ${rows.length} 条规则`, rows.length ? table(['规则', '触发条件 / 奖励', '作用范围', '时区', '启用状态', '操作'], rows) : empty('还没有自动化规则'))];
 }
 async function modulesPage() {
   state.modules = await api('/modules');
@@ -632,9 +582,9 @@ async function modulesPage() {
     busy = true; paint(); setFeedback('正在同步菜单并核对上游结果…');
     try {
       const data = await api('/menu-settings/sync', 'POST', {});
-      if (data?.sync_status !== 'verified') throw new Error('菜单同步结果尚未确认，请刷新核对。');
+      if (data?.sync_status !== 'verified') throw new Error('菜单同步结果尚未确认，请刷新页面核对。');
       accept(data); setFeedback(data.changed ? '菜单已同步，并通过上游回读确认。' : '上游菜单已与当前配置一致。');
-    } catch (error) { syncUncertain = true; setFeedback(`菜单同步未确认：${errorText(error)}。请刷新核对后再重试。`, true); }
+    } catch (error) { syncUncertain = true; setFeedback(`菜单同步未确认：${errorText(error)}。请刷新页面核对后再重试。`, true); }
     finally { busy = false; paint(); }
   });
   function setFeedback(text, failed = false) { feedback.textContent = text; feedback.className = `connection-feedback${failed ? ' error' : ''}`; }
@@ -649,20 +599,9 @@ async function modulesPage() {
     origin.disabled = busy; save.disabled = busy || (!changed && Boolean(settings)); detect.disabled = busy || !detectedOrigin(); detect.textContent = settings?.sub2api_public_origin ? '使用 sub2api 地址' : '使用当前域名';
     sync.disabled = busy || changed || !settings?.ready;
     for (const { control, key } of switches) control.disabled = busy || changed || (!settings?.ready && !state.modules[key]);
-    status.replaceChildren(syncUncertain ? notice('上次同步未得到确认。当前菜单状态未知，请先刷新核对。', 'warning') : settingsError ? notice(`菜单状态读取失败：${settingsError}`, 'warning') : settings?.in_sync ? notice('上游菜单与已保存的配置一致。', 'success') : notice('菜单尚未同步到已保存的配置。', 'warning'), ...(settings?.problems || []).map(problem => notice(String(problem), 'warning')));
+    status.replaceChildren(syncUncertain ? notice('上次同步未得到确认。当前菜单状态未知，请刷新页面核对。', 'warning') : settingsError ? notice(`菜单状态读取失败：${settingsError}`, 'warning') : settings?.in_sync ? notice('上游菜单与已保存的配置一致。', 'success') : notice('菜单尚未同步到已保存的配置。', 'warning'), ...(settings?.problems || []).map(problem => notice(String(problem), 'warning')));
     previewLabel.textContent = changed ? '以下为未保存的菜单地址预览。先保存域名，再同步菜单。' : '以下为已保存配置的菜单地址预览；同步结果以上方核对状态为准。';
     for (const [key, target] of previews) target.textContent = previewOrigin ? `${previewOrigin}/_helper/features/${key}` : '填写有效访问域名后显示预览地址';
-  }
-  async function refreshSettings() {
-    busy = true; paint();
-    try {
-      const edited = origin.value;
-      const changed = dirty();
-      settings = await api('/menu-settings'); savedOrigin = settings.public_origin || ''; state.status.public_url = savedOrigin;
-      if (!changed) origin.value = savedOrigin || detectedOrigin(); else origin.value = edited;
-      settingsError = ''; syncUncertain = false; setFeedback('已重新读取上游菜单状态。');
-    } catch (error) { settingsError = errorText(error); setFeedback(`菜单状态读取失败：${settingsError}`, true); }
-    finally { busy = false; paint(); }
   }
   origin.addEventListener('input', () => { setFeedback(''); paint(); });
   form.addEventListener('submit', async event => {
@@ -689,7 +628,7 @@ async function modulesPage() {
     return el('section', { class: 'card module-card' }, el('div', { class: 'module-icon' }, helperIcon(icon)), el('h2', {}, title), el('div', { class: 'module-bottom' }, pill(state.modules[key] ? '功能已启用' : '功能已关闭', state.modules[key] ? 'green' : ''), toggle), url);
   }));
   paint();
-  return [pageHead('功能与菜单', '设置访问域名并核对自定义菜单', button('↻  刷新核对', refreshSettings)), card('菜单访问地址', '', el('div', { class: 'card-body' }, form)), previewLabel, cards];
+  return [card('菜单访问地址', '', el('div', { class: 'card-body' }, form)), previewLabel, cards];
 }
 function extractRows(data, keys) {
   if (Array.isArray(data)) return data;
@@ -801,7 +740,6 @@ async function rulesHubPage() {
       : empty('还没有自动化规则')));
 
   return [
-    pageHead('规则管理', '', button('↻  刷新', () => render())),
     scheduleSection,
     usersSection,
     automationsSection
@@ -810,7 +748,7 @@ async function rulesHubPage() {
 async function analyticsPage() {
   const gallery = el('div');
   helperGalleryAdmin(gallery, { request: api });
-  return [pageHead('智商检测', '管理参测分组与同题对比'), gallery];
+  return [gallery];
 }
 async function systemPage() {
   const results = await Promise.allSettled(['/accounts', '/schedules', '/rules', '/modules', '/automations', '/audit', '/compatibility'].map(path => api(path)));
@@ -840,9 +778,8 @@ async function systemPage() {
   const auditRows = Array.isArray(auditData) ? auditData : auditData?.items || [];
   const checks = compatData?.checks || [];
   return [
-    pageHead('运行与系统', '查看运行状态、执行记录与接口兼容性', button('↻  刷新', () => render())),
     el('section', { class: 'stats-grid' }, stats.map(([label, value, icon]) => el('div', { class: 'stat-card' }, el('div', { class: 'stat-icon' }, helperIcon(icon)), el('div', {}, el('div', { class: 'stat-label' }, label), el('div', { class: 'stat-value' }, String(value)))))),
-    card('运行状态', '', el('div', { class: 'card-body' }, details.map(([k, v]) => el('div', { class: 'detail-row' }, el('span', { class: 'muted' }, k), el('span', { class: 'value' }, v))))),
+    card('运行状态', '', el('div', { class: 'card-body' }, el('dl', { class: 'detail-grid' }, details.map(([k, v]) => el('div', { class: 'detail-item' }, el('dt', {}, k), el('dd', {}, v)))))),
     el('section', { id: 'system-audit', class: 'rules-section' },
       card('执行记录', `展示最近 ${auditRows.length} 条记录`, auditErr ? el('div', { class: 'card-body' }, notice(`执行记录读取失败：${auditErr}`, 'error')) : auditRows.length ? table(['时间', '动作', '对象', '结果', '详情'], auditRows.map(a => row([
         fmtTime(a.created_at || a.time || a.timestamp || a.at),
@@ -884,6 +821,9 @@ async function render() {
   setConnectionState(authorized);
   $('#navigation').replaceChildren(...views.map(([key, text, icon]) => el('a', { href: `#${key}`, class: `nav-item ${key === target.nav ? 'active' : ''}`, ...(key === target.nav ? { 'aria-current': 'page' } : {}) }, helperIcon(icon, 'nav-icon'), text)));
   if (!authorized && (sessionChecked || isNativeConsole)) { disconnected(); return; }
+  // The active tab is the page title. render() names the main landmark for the requested page
+  // here, once: a slower page finishing late must not rename the page that replaced it.
+  main.setAttribute('aria-label', target.title);
   main.replaceChildren(el('div', { class: 'loading' }, el('span', { class: 'spinner' }), '正在加载…'));
   try {
     state.status = await api('/status');
@@ -902,7 +842,7 @@ async function render() {
     if (version !== generation) return;
     sessionChecked = true;
     if (!authorized) { disconnected(); return; }
-    main.replaceChildren(...[pageHead(target.title, '数据暂时无法加载。'), notice(errorText(error), 'error'), button('重试', () => render(), 'primary')].filter(Boolean));
+    main.replaceChildren(notice(errorText(error), 'error'), button('重试', () => render(), 'primary'));
   }
 }
 async function handleDisconnect() {
