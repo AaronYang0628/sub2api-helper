@@ -259,8 +259,22 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
     await page.goto(origin + '/_helper/setup#rules'); await usersSection.getByText('旧闲置提醒规则', { exact: true }).waitFor();
     await usersSection.getByRole('button', { name: '编辑', exact: true }).first().click();
     assert.equal(await dialog.locator('details.more-settings').evaluate(node => node.open), false);
+    // A plain form checkbox must never borrow the small pill .switch track: it should read as one
+    // normal-width line next to its caption, and write nothing to the server until Save is clicked.
+    assert.equal(await dialog.locator('label.switch').count(), 0, 'no form checkbox borrows the switch-track pill');
+    const checkRow = dialog.locator('label.check-row:has(input[name="disable_after_email"])');
+    const writesBeforeToggle = writes.length;
+    const rowGeometry = await checkRow.evaluate(label => {
+      const box = label.getBoundingClientRect(), style = getComputedStyle(label);
+      const range = document.createRange(); range.selectNodeContents(label.lastChild);
+      return { width: box.width, radius: style.borderRadius, lines: Math.round(range.getBoundingClientRect().height / parseFloat(style.lineHeight)) };
+    });
+    assert(rowGeometry.width > 150, `checkbox row should fit its caption on one line, not be squeezed into the 44px switch-track pill, got ${rowGeometry.width}`);
+    assert.equal(rowGeometry.radius, '0px', 'not shaped like the switch-track pill');
+    assert.equal(rowGeometry.lines, 1, 'caption stays on one line instead of wrapping character by character');
     await dialog.locator('input[name="days"]').fill('45');
     await dialog.locator('input[name="disable_after_email"]').check();
+    assert.equal(writes.length, writesBeforeToggle, 'a form checkbox writes nothing until Save');
     await dialog.getByRole('button', { name: '保存', exact: true }).click();
     await usersSection.getByText('超过 45 天未使用', { exact: true }).waitFor();
     assert.equal(rules[0].name, '旧闲置提醒规则');

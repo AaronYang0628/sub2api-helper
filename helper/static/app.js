@@ -296,7 +296,7 @@ async function editSchedule(item = {}) {
     el('div', { class: 'field-row' }, field('开启时间', startInput), field('关闭时间', endInput)),
     summary,
     moreSettings,
-    el('label', { class: 'switch' }, input('enabled', 'yes', 'checkbox', { checked: item.enabled ?? true }), '启用此规则'),
+    el('label', { class: 'check-row' }, input('enabled', 'yes', 'checkbox', { checked: item.enabled ?? true }), '启用此规则'),
   ], async form => {
     const data = new FormData(form); const ids = data.getAll('account_ids').map(Number); const days = data.getAll('weekdays').map(Number);
     if (!ids.length) throw new Error('请至少选择一个账号。'); if (!days.length) throw new Error('请至少选择一天。');
@@ -355,9 +355,9 @@ function editRule(item = {}) {
     field('连续未使用天数', input('days', item.days || 30, 'number', { required: true, min: 1, max: 3650 }), '按最后模型调用时间判断，管理员不参与。'),
     field('提醒邮件主题', input('subject', item.subject || '账户长期未使用提醒', 'text', { required: true, maxlength: 200 })),
     field('提醒邮件正文', textArea('body', item.body || '您好，您的账户已超过 {days} 天未使用，请及时登录查看。如有疑问请联系管理员。', { required: true, rows: 5 }), '支持模板变量：{email}、{username}、{days}、{last_used_at}。'),
-    el('div', { class: 'field' }, el('label', { class: 'switch' }, input('disable_after_email', 'yes', 'checkbox', { checked: item.disable_after_email ?? false }), '提醒邮件发送成功后禁用用户')),
+    el('div', { class: 'field' }, el('label', { class: 'check-row' }, input('disable_after_email', 'yes', 'checkbox', { checked: item.disable_after_email ?? false }), '提醒邮件发送成功后禁用用户')),
     moreSettings,
-    el('label', { class: 'switch' }, input('enabled', 'yes', 'checkbox', { checked: item.enabled ?? false }), '启用此规则'),
+    el('label', { class: 'check-row' }, input('enabled', 'yes', 'checkbox', { checked: item.enabled ?? false }), '启用此规则'),
   ], async form => {
     const data = new FormData(form); const enabled = data.has('enabled'), days = Number(data.get('days'));
     const name = String(data.get('name') || '').trim() || item.name || `闲置 ${days} 天提醒`;
@@ -402,7 +402,7 @@ async function editAutomation(item = {}) {
         el('div', { class: 'more-settings-body' },
           field('规则名称', nameInput),
           field('规则时区', zoneInput),
-          el('div', { class: 'field' }, el('label', { class: 'switch' }, input('restore_on_exit', 'yes', 'checkbox', { checked: item.restore_on_exit ?? true }), '不再满足条件时恢复原倍率'))));
+          el('div', { class: 'field' }, el('label', { class: 'check-row' }, input('restore_on_exit', 'yes', 'checkbox', { checked: item.restore_on_exit ?? true }), '不再满足条件时恢复原倍率'))));
       details.replaceChildren(
         field('订阅分组', group),
         el('div', { class: 'field-row' }, field('距离到期不超过（天）', input('expires_within_days', item.expires_within_days ?? 2, 'number', { required: true, min: 1, max: 365 })), field('检查额度周期', period)),
@@ -473,7 +473,7 @@ async function editAutomation(item = {}) {
     }
   }
   type.addEventListener('change', paint); paint();
-  modal(item.id ? '编辑自动化规则' : '新建自动化规则', [field('规则类型', type), details, el('div', { class: 'field mt' }, el('label', { class: 'switch' }, input('enabled', 'yes', 'checkbox', { checked: item.enabled ?? false }), '启用此规则'))], async form => {
+  modal(item.id ? '编辑自动化规则' : '新建自动化规则', [field('规则类型', type), details, el('div', { class: 'field mt' }, el('label', { class: 'check-row' }, input('enabled', 'yes', 'checkbox', { checked: item.enabled ?? false }), '启用此规则'))], async form => {
     const data = new FormData(form);
     const timezone = String(data.get('timezone') || '').trim() || item.timezone || defaultZone;
     const rawName = String(data.get('name') || '').trim();

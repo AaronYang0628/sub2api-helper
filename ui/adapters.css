@@ -109,9 +109,13 @@
   textarea { @apply resize-y; }
   .checklist { @apply flex flex-wrap gap-2; }
   .check-chip { @apply flex items-center gap-2 rounded-lg border border-gray-200 bg-gray-50 px-3 py-1.5 text-xs dark:border-dark-600 dark:bg-dark-800; }
-  .check-chip input, .account-picker input { @apply h-4 w-4 shrink-0; }
+  .check-chip input, .account-picker input, .check-row > input { @apply h-4 w-4 shrink-0; }
   .account-picker { @apply grid max-h-48 gap-2 overflow-y-auto rounded-xl border border-gray-200 p-3 dark:border-dark-600; }
   .account-picker label { @apply flex items-center gap-2 text-sm font-normal; }
+  /* A plain form checkbox submitted with the rest of the modal on Save. .switch (the small
+     pill track) is for switcher()'s immediate-save toggle only and must never sit on this label. */
+  .check-row { @apply mb-4 flex items-center gap-2 text-sm font-normal text-gray-700 dark:text-gray-300; }
+  .field > .check-row { @apply mb-0; }
   .editor-dialog { @apply w-[calc(100%-2rem)] max-w-2xl overflow-hidden rounded-2xl border border-gray-200 bg-white p-0 text-gray-900 shadow-2xl dark:border-dark-700 dark:bg-dark-800 dark:text-gray-100; max-height: 90vh; }
   .editor-dialog::backdrop { @apply bg-black/50 backdrop-blur-sm; }
   .dialog-header { @apply flex items-center justify-between gap-4 border-b border-gray-200 px-4 py-3 dark:border-dark-700 sm:px-6 sm:py-4; }
