@@ -10,6 +10,7 @@ import asyncio
 from datetime import date, datetime, timezone
 from decimal import Decimal
 import math
+import re
 from typing import Any
 from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
@@ -19,6 +20,12 @@ import httpx
 # Upstream caps user-breakdown at this many rows; a capped list may be incomplete.
 USER_BREAKDOWN_LIMIT = 200
 USER_BREAKDOWN_COUNTS = ("requests", "input_tokens", "output_tokens", "cache_tokens", "total_tokens")
+# Reasoning efforts in the order the public model catalog advertises them (LiteLLM's
+# REASONING_EFFORT). The gallery accepts the same vocabulary.
+REASONING_EFFORT_ORDER = ("none", "minimal", "low", "medium", "high", "xhigh", "max")
+MODEL_NAME_LIMIT = 200
+# One interface language tag (zh-CN, en), the same shape upstream accepts for a group translation.
+LOCALE_PATTERN = re.compile(r"[A-Za-z]{2,8}(-[A-Za-z0-9]{1,8})*")
 
 
 class UpstreamError(RuntimeError):
@@ -37,6 +44,50 @@ def _setting(config: Any, *names: str, default: Any = None) -> Any:
         if value is not None:
             return value.get_secret_value() if hasattr(value, "get_secret_value") else value
     return default
+
+
+def safe_locale(value: Any) -> str | None:
+    """An interface language as supplied by a request, or None unless it is one plain tag.
+    Sub2api uses it only to choose among the translations a group already has."""
+    return value if isinstance(value, str) and LOCALE_PATTERN.fullmatch(value) else None
+
+
+def canonical_locale(tag: str) -> str:
+    """BCP 47's conventional casing, exactly as upstream's domain.CanonicalLocale writes it
+    (zh-hant-tw -> zh-Hant-TW); it only adjusts case and validates nothing."""
+    subtags, extension = tag.split("-"), False
+    for index, subtag in enumerate(subtags):
+        subtag = subtag.lower()
+        if index and not extension:
+            if len(subtag) == 1:
+                extension = True
+            elif len(subtag) == 2:
+                subtag = subtag.upper()
+            elif len(subtag) == 4:
+                subtag = subtag[:1].upper() + subtag[1:]
+        subtags[index] = subtag
+    return "-".join(subtags)
+
+
+def localized_group_name(row: dict[str, Any], locale: str | None) -> Any:
+    """A group's name in one interface language, chosen exactly as upstream's GroupI18n.Lookup
+    chooses it: the whole language first, then the primary language, ignoring case; a
+    translation without a name keeps the group's own name. Sub2api localises names for its
+    user API but returns them unlocalised with their translations to the admin API, so the
+    helper does here what upstream does there."""
+    translations = row.get("i18n")
+    if not locale or not isinstance(translations, dict):
+        return row.get("name")
+    for candidate in (locale, locale.split("-")[0]):
+        canonical = canonical_locale(candidate)
+        entry = translations.get(canonical)
+        if not isinstance(entry, dict):
+            matched = sorted(key for key in translations if isinstance(key, str) and key.lower() == canonical.lower())
+            entry = translations.get(matched[0]) if matched else None
+        if isinstance(entry, dict):
+            name = entry.get("name")
+            return name if isinstance(name, str) and name else row.get("name")
+    return row.get("name")
 
 
 class Upstream:
@@ -58,7 +109,10 @@ class Upstream:
         json: Any = None,
         token: str | None = None,
         headers: dict[str, str] | None = None,
+        accept_language: str | None = None,
     ) -> Any:
+        if accept_language is not None and safe_locale(accept_language) is None:
+            raise ValueError("界面语言必须是单个语言代码")
         parsed = urlsplit(path)
         if not self.base_url:
             raise UpstreamError("请先在顶部连接 sub2api 服务", 503)
@@ -80,8 +134,11 @@ class Upstream:
             # A supplied client may have default credentials/cookies. Strip them
             # from the built request rather than relying on header merging.
             request = self.client.build_request(method, self.base_url + path, params=params, json=json)
-            for header in ("x-api-key", "authorization", "cookie", "x-goog-api-key", "proxy-authorization", "idempotency-key"):
+            for header in ("x-api-key", "authorization", "cookie", "x-goog-api-key", "proxy-authorization", "idempotency-key",
+                           "accept-language"):
                 request.headers.pop(header, None)
+            if accept_language is not None:
+                request.headers["accept-language"] = accept_language
             if admin_request:
                 request.headers["x-api-key"] = self.admin_key
             elif token is not None:
@@ -345,8 +402,10 @@ class Upstream:
     async def profile(self, token: str) -> dict[str, Any]:
         return await self.request("GET", "/api/v1/user/profile", token=token)
 
-    async def available_group_rows(self, token: str) -> list[dict[str, Any]]:
-        rows = await self.request("GET", "/api/v1/groups/available", token=token)
+    async def available_group_rows(self, token: str, accept_language: str | None = None) -> list[dict[str, Any]]:
+        # With an interface language sub2api answers with each group's name in that language,
+        # as its own frontend asks for it.
+        rows = await self.request("GET", "/api/v1/groups/available", token=token, accept_language=accept_language)
         if not isinstance(rows, list) or any(not isinstance(row, dict) or type(row.get("id")) is not int
                                              or row["id"] <= 0 for row in rows):
             raise UpstreamError("上游可用分组响应不兼容")
@@ -354,6 +413,63 @@ class Upstream:
 
     async def available_groups(self, token: str) -> set[int]:
         return {row["id"] for row in await self.available_group_rows(token) if row.get("status") == "active"}
+
+    async def list_models(self, api_key: str) -> list[dict[str, Any]]:
+        """Model ids the gateway advertises to one ordinary key, exactly as clients of that
+        key's group see them (account mappings, group allowlist and platform defaults applied).
+
+        GET /v1/models passes the gateway's usual key authentication, so upstream may refresh
+        the key's last-used time, but it is not an inference request and books no usage. Only
+        names are returned, plus reasoning efforts where the gateway itself states them.
+        """
+        if not isinstance(api_key, str) or not api_key.strip():
+            raise UpstreamError("缺少分组模型 Key", 401)
+        payload = await self.request("GET", "/v1/models", token=api_key)
+        # An OpenAI-style list is {data: [{id}]}; a pinned Codex manifest is {models: [{slug}]}.
+        rows = next((payload.get(key) for key in ("data", "models") if isinstance(payload.get(key), list)), None)
+        if rows is None:
+            raise UpstreamError("sub2api 模型清单响应不兼容")
+        models: list[dict[str, Any]] = []
+        seen: set[str] = set()
+        for row in rows:
+            name = row.get("id") or row.get("slug") if isinstance(row, dict) else None
+            if not isinstance(name, str) or not name.strip() or len(name) > MODEL_NAME_LIMIT:
+                raise UpstreamError("sub2api 模型清单响应不兼容")
+            name = name.strip()
+            if name in seen:
+                continue
+            seen.add(name)
+            models.append({"name": name, **self.listed_efforts(row)})
+        return models
+
+    @staticmethod
+    def listed_efforts(row: dict[str, Any]) -> dict[str, Any]:
+        """Reasoning efforts the gateway states for one listed model. Grok lists carry
+        reasoningEfforts [{value, default}]; a Codex manifest carries supported_reasoning_levels
+        [{effort}] with default_reasoning_level. Anything else states nothing."""
+        levels: Any = row.get("supported_reasoning_efforts")
+        default: Any = None
+        for key, field in (("reasoningEfforts", "value"), ("supported_reasoning_levels", "effort")):
+            options = row.get(key)
+            if isinstance(options, list):
+                levels = [item.get(field) if isinstance(item, dict) else item for item in options]
+                default = next((item.get(field) for item in options if isinstance(item, dict) and item.get("default") is True), None)
+                break
+        manifest_default = row.get("default_reasoning_level")
+        if default is None and isinstance(manifest_default, dict):
+            default = manifest_default.get("effort")
+        if not isinstance(levels, list):
+            return {}
+        known = {level for level in levels if isinstance(level, str)}
+        efforts = [level for level in REASONING_EFFORT_ORDER if level in known]
+        if not efforts:
+            return {}
+        return {"efforts": efforts, **({"default": default} if default in efforts else {})}
+
+    async def admin_model_keys(self) -> list[dict[str, Any]]:
+        """Usable ordinary keys owned by the administrator, each bound to one group. For
+        server-side use only: a caller must never send them to a browser."""
+        return await self._benchmark_keys()
 
     async def benchmark_completion(self, api_key: str, model: str, prompt: str) -> dict[str, Any]:
         """One bounded OpenAI-compatible request, authenticated by a user key."""

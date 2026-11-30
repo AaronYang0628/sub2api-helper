@@ -37,6 +37,7 @@ class FakeUpstream:
         self.profile_tokens = []
         self.model_tokens = []
         self.model_groups = []
+        self.group_language = None
         self.breakdown_calls = []
         self.writes = []
         self.menu_write_applies = True
@@ -107,7 +108,8 @@ class FakeUpstream:
     async def list_groups(self):
         return [{"id": 3, "name": "OpenAI 主力", "platform": "openai", "status": "active", "secret": "x"}]
 
-    async def available_group_rows(self, token):
+    async def available_group_rows(self, token, accept_language=None):
+        self.group_language = accept_language
         return [{"id": 3, "name": "OpenAI 主力", "platform": "openai", "status": "active"}]
 
     async def user_breakdown(self, start_date, end_date, timezone=None):
@@ -550,7 +552,8 @@ class AppTests(unittest.TestCase):
         self.assertEqual(menus[0], original)
         self.assertEqual(menus[1]["id"], "sub2api-helper-pricing")
         self.assertEqual(menus[1]["url"], "https://helper.example.test/_helper/features/pricing")
-        self.assertEqual(self.store.get_setting("modules"), {"benchmark": False, "pricing": True, "ranking": False})
+        self.assertEqual({key: self.store.get_setting("modules")[key] for key in ("benchmark", "pricing", "ranking", "catalog")},
+                         {"benchmark": False, "pricing": True, "ranking": False, "catalog": False})
         response = self.client.put("/_helper/api/admin/modules", json={}, headers=self.auth)
         self.assertEqual(response.status_code, 200)
         self.assertEqual(self.upstream.settings_data["custom_menu_items"], [original])

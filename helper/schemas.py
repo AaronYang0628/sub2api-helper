@@ -92,10 +92,24 @@ class UserStatus(Input):
     status: Literal["active", "disabled"]
 
 
+class ModuleVisibility(Input):
+    # Upstream's custom menu item has a single visibility. A "user" item is listed for ordinary
+    # users and in an administrator's personal section; an "admin" item only in the admin sidebar.
+    benchmark: Literal["user", "admin"] = "user"
+    pricing: Literal["user", "admin"] = "user"
+    ranking: Literal["user", "admin"] = "user"
+    catalog: Literal["user", "admin"] = "user"
+
+
 class Modules(Input):
     benchmark: bool = False
     pricing: bool = False
     ranking: bool = False
+    catalog: bool = False
+    # Reference prices from the public model catalog on the 可用模型 page. This site never
+    # computes, reads or sends its own prices there.
+    catalog_prices: bool = True
+    visibility: ModuleVisibility = Field(default_factory=ModuleVisibility)
 
 
 class Session(Input):

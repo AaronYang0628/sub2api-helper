@@ -102,18 +102,29 @@ class PriceCatalog:
                 self.retry_at = self.clock() + RETRY_SECONDS
         return bool(self.models)
 
-    def lookup(self, model: str) -> dict[str, float | None] | None:
+    def _entries(self, model: str):
+        """Catalog entries for a model name, best candidate first (see lookup)."""
         name = str(model or "").strip().lower()
         candidates = [name, name.rsplit("/", 1)[-1]]
         candidates += [_DATE_SUFFIX.sub("", item) for item in candidates]
         for candidate in dict.fromkeys(candidates):
             entry = self.models.get(candidate)
-            if isinstance(entry, dict) and isinstance(entry.get("alias_of"), str):
-                entry = self.models.get(entry["alias_of"].lower(), entry)
+            if isinstance(entry, dict):
+                if isinstance(entry.get("alias_of"), str):
+                    entry = self.models.get(entry["alias_of"].lower(), entry)
+                yield entry
+
+    def lookup(self, model: str) -> dict[str, float | None] | None:
+        for entry in self._entries(model):
             price = official_price(entry)
             if price:
                 return price
         return None
+
+    def entry_for(self, model: str) -> Any:
+        """The public catalog entry behind lookup(): the same name matching, but the
+        entry is returned even when it carries no price (modalities and reasoning levels)."""
+        return next(self._entries(model), None)
 
 
 def model_row(stat: dict[str, Any], catalog: PriceCatalog) -> dict[str, Any]:

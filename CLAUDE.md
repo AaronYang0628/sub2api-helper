@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## 项目概述
 
-sub2api-helper 是为 [Wei-Shaw/sub2api](https://github.com/Wei-Shaw/sub2api)（LLM API 网关）提供的 FastAPI 边车服务：账号定时调度（跨午夜时间窗切换 `schedulable`）、用户邮件维护、自动化规则（闲置提醒、订阅倍率、月度余额奖励）、同步到 sub2api 自定义菜单的功能页（智商检测画廊、模型用量与费用统计、用户用量排名），以及可选的原生列表行按钮试点。Helper 的页面、资源与 API 全部挂载在 `/_helper/`。版本号（helper/VERSION）与上游正式 Release 保持一致，不独立递增。
+sub2api-helper 是为 [Wei-Shaw/sub2api](https://github.com/Wei-Shaw/sub2api)（LLM API 网关）提供的 FastAPI 边车服务：账号定时调度（跨午夜时间窗切换 `schedulable`）、用户邮件维护、自动化规则（闲置提醒、订阅倍率、月度余额奖励）、同步到 sub2api 自定义菜单的功能页（智商检测画廊、模型用量与费用统计、用户用量排名、可用模型），以及可选的原生列表行按钮试点。Helper 的页面、资源与 API 全部挂载在 `/_helper/`。版本号（helper/VERSION）与上游正式 Release 保持一致，不独立递增。
 
 ## 常用命令
 
@@ -59,7 +59,19 @@ python3 tests/ingress_smoke.py sub2api-helper:test
 - 原生行按钮 `/_helper/api/*`（native_api.py）：浏览器中已登录的 sub2api 管理员 JWT；要求上游 `session_binding_enabled` 明确为 `false`，且逐次向上游重新验证身份。
 - 用户门户 `/_helper/api/portal/*`（自定义菜单内嵌页）：sub2api 用户 JWT 换会话。普通用户看到脱敏榜单（"用户 #N"、仅本人有 `is_me` 标记），管理员看到真实名称；榜单窗口为规则时区的本自然月，仅列出可评奖的正常普通用户，按结算排序给出 `rank` 与预计奖励 `reward`；排名页（`feature.js`）复刻上游 `UserTokenRanking.vue` 的用量表（请求数、输入/输出/缓存/总 Token、费用）并在末列追加「预计奖励」，页内排序与 Top N 只改变显示顺序，名次和奖励始终取自接口。响应另附只读的奖项摘要 `rewards`（金额、统计截止时间、模式，不含规则内部字段）；页面文案是“统计至月末 23:59:59，月结后自动发放”，截止时间不是到账时刻。价格页（`/portal/models`）按 `group_id` 对比实际与官方单价，官方价由 `helper/pricing_catalog.py` 从公开价格库拉取并校验 SHA-256，实际价为官方价 × (`actual_cost`/`cost`) 的推算值——脱敏面向的是已登录普通用户，不是匿名开放访问。
 
-菜单同步（app.py `sync_menu_modules`）只管理固定前缀 `sub2api-helper-<key>` 的 custom_menu_items 项，保留其他菜单，写后回读确认。
+用户门户里的分组名称跟随访客的界面语言，与 sub2api 自己显示的一致：嵌入页 URL 的 `lang`（上游按其界面语言构造）由 `feature.js` 经 `X-Locale` 传给接口，`named_groups()` 对普通用户给上游带 `Accept-Language`，对管理员则用 `upstream.localized_group_name()` 按上游 `GroupI18n.Lookup` 的同一规则从 `i18n` 取名；只接受单个语言代码，译文表不透出。
+
+菜单同步（app.py `sync_menu_modules`）只管理固定前缀 `sub2api-helper-<key>` 的 custom_menu_items 项，保留其他菜单，写后回读确认。每个功能页可独立选择显示在**用户端**还是**管理员端**（`Modules.visibility`，写入菜单项的 `visibility`；上游是单值，用户端项目同时出现在管理员「我的账户」区）。`module_access(module, identity)` 是全部 portal 数据路由（含画廊作品详情与旧路由别名）的唯一闸门：未启用 404，管理员端页面对已登录普通用户 403，切换对现有会话的下一次请求立即生效。`PUT /modules` 对原有三个开关保持整体替换（`{}` 即全部下线），请求未提交的 `catalog`、`catalog_prices`、`visibility` 保持原值，旧控制台不会重置它们。
+
+### 可用模型页（纯展示）
+
+`catalog` 模块（`/_helper/features/catalog`，`GET /_helper/api/portal/catalog`，`helper/model_catalog.py`）回答“每个分组能用哪些模型”并让用户一键复制模型名。它**不启用、不读取上游原生「可用渠道」**（`GET /api/v1/channels/available` 会向用户返回渠道名、各模型渠道价、分组倍率与高峰规则，会冲击站点自己的定价策略），也不读写任何渠道或定价配置、不发推理请求。
+
+- **模型名**：用该分组下**管理员名下的普通 API Key**（复用 `Upstream._benchmark_keys()`，经 `admin_model_keys()`，浏览器只拿 Key 名称与 ID）调用网关 `GET /v1/models`，即该分组客户端实际看到的清单（账号映射、分组白名单、平台默认值已应用）。`/v1/models` 走网关常规 Key 鉴权：订阅分组要求该 Key 的用户持有有效订阅，标准分组要求余额高于阈值。被 401/403 拒绝不回落旧清单；瞬时故障可沿用同一 Key 的上次清单并标 `stale`。鉴权可能刷新 Key 的最后使用时间或维护订阅窗口，文档不得承诺“上游零写入”。
+- **缓存**：按分组惰性缓存 5 分钟；失败或拒绝 60 秒内不重试；管理员 Key 列表 60 秒；每组单飞、最多 4 个并发、单次 8 秒超时；条目绑定产生它的 Key，Key 失效或重新绑定上游（`clear()`）即丢弃。**授权不缓存**：每次请求先按当前访客算出可见分组（普通用户取 `/api/v1/groups/available` 的 active 分组，管理员取全部分组中的 active 分组），只读取或刷新这些分组。
+- **模态、思考强度、上下文、参考价**：来自公开价格库（`pricing_catalog.py` 的 `entry_for()`，与 `lookup()` 同一套名称归一），缺失即显示“—”，不按名称猜测。思考档位优先用网关自述（Grok `reasoningEfforts`、Codex 清单 `supported_reasoning_levels`），否则按 LiteLLM 自己的推导（`resolve_supported_reasoning_efforts`，非 Azure 规则）：有档位字段 → `medium`/`high` + 未显式关闭的 `none`/`minimal`/`low` + 显式开启的 `xhigh`/`max`；只有 `supports_reasoning` → 仅显示「支持思考」。参考价只是公开库的厂商公开价，绝不使用 `actual_cost` 或倍率；控制台关闭「显示官方参考价」后服务端响应不再含 `price` 字段。
+- **分组三态**：`ok`、`empty`（网关返回空清单）、`unavailable`（没有可用的管理员 Key 或被网关拒绝）；`note`（原因）只发给管理员。**上线前提**：要展示的分组需有一个启用的管理员普通 Key，订阅分组还需管理员自己持有有效订阅。
+- **复制**：上游 iframe 没有 `allow="clipboard-write"`，`navigator.clipboard` 不可用或被拒时回退到隐藏 textarea + `execCommand('copy')`，再失败则选中模型名并提示手动复制。
 
 ### 入口隔离与原生 UI 试点
 

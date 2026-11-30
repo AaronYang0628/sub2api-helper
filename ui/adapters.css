@@ -118,12 +118,25 @@
   .dialog-body { @apply overflow-y-auto px-4 py-3 sm:px-6 sm:py-4; max-height: calc(90vh - 150px); }
   .dialog-footer { @apply flex justify-end gap-3 border-t border-gray-200 px-4 py-3 dark:border-dark-700 sm:px-6 sm:py-4; }
   .form-error { @apply mt-3 whitespace-pre-wrap break-words text-sm text-red-500; }
-  .module-grid { @apply grid gap-6 lg:grid-cols-3; }
+  .module-grid { @apply grid gap-6 sm:grid-cols-2 xl:grid-cols-4; }
   .module-card { @apply mb-0 flex flex-col p-6; }
   .module-icon { @apply mb-4 flex h-12 w-12 items-center justify-center rounded-xl bg-primary-100 text-primary-600 dark:bg-primary-900/30 dark:text-primary-400; }
   .module-icon > svg { @apply h-6 w-6; }
   .module-card h2 { @apply mb-4; }
+  .module-option { @apply mb-3 flex items-center justify-between gap-2 text-xs text-gray-500 dark:text-dark-400; }
   .module-bottom { @apply mt-auto flex items-center justify-between gap-2 border-t border-gray-100 pt-4 dark:border-dark-700; }
+  /* Placement follows upstream's single custom-menu visibility: user side, or admins only. */
+  .module-placement { @apply mt-3 flex flex-wrap items-center justify-between gap-2; }
+  .module-placement-label { @apply text-xs text-gray-500 dark:text-dark-400; }
+  .segmented { @apply inline-flex overflow-hidden rounded-lg border border-gray-200 bg-white dark:border-dark-600 dark:bg-dark-800; }
+  .segmented .segment { @apply relative cursor-pointer select-none; }
+  .segmented .segment + .segment { @apply border-l border-gray-200 dark:border-dark-600; }
+  .segmented .segment > input { @apply absolute inset-0 m-0 h-full w-full cursor-pointer opacity-0; }
+  .segmented .segment > span { @apply block px-3 py-1 text-xs text-gray-600 transition-colors dark:text-gray-300; }
+  .segmented .segment > input:checked + span { @apply bg-primary-50 font-medium text-primary-700 dark:bg-primary-900/40 dark:text-primary-300; }
+  .segmented .segment > input:focus-visible + span { @apply ring-2 ring-primary-500 ring-inset; }
+  .segmented .segment > input:disabled { @apply cursor-not-allowed; }
+  .segmented .segment > input:disabled + span { @apply opacity-60; }
   .module-url { @apply mt-3 break-all text-xs text-gray-400 dark:text-dark-400; }
   .menu-origin-form .field { @apply mb-3; }
   .menu-settings-status { @apply mt-4 grid gap-3; }

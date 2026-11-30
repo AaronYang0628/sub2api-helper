@@ -6,7 +6,7 @@ from zoneinfo import ZoneInfoNotFoundError
 
 import httpx
 
-from helper.upstream import Upstream, UpstreamError
+from helper.upstream import Upstream, UpstreamError, canonical_locale, localized_group_name, safe_locale
 
 
 def success(data):
@@ -521,6 +521,28 @@ class UpstreamTests(unittest.IsolatedAsyncioTestCase):
             await adapter.add_balance(9, 5, "helper-2026-10-user9")
         self.assertEqual(len(calls), 1)
 
+    async def test_group_names_are_asked_for_in_one_interface_language(self):
+        seen = []
+
+        def handler(request):
+            seen.append(request)
+            return success([{"id": 3, "name": "Subscription group"}])
+
+        # A client may carry its own default language: it must never leak into the helper's requests.
+        client = httpx.AsyncClient(transport=httpx.MockTransport(handler), headers={"Accept-Language": "fr-CH, fr;q=0.9"})
+        self.addAsyncCleanup(client.aclose)
+        adapter = Upstream(SimpleNamespace(upstream_url="https://upstream.test", admin_key="admin-secret", timezone="Asia/Shanghai"), client)
+        await adapter.available_group_rows("user-jwt")
+        await adapter.available_group_rows("user-jwt", accept_language="zh-CN")
+        self.assertEqual([request.headers.get("accept-language") for request in seen], [None, "zh-CN"])
+        self.assertEqual(seen[1].headers["authorization"], "Bearer user-jwt")
+        self.assertNotIn("x-api-key", seen[1].headers)
+        for value in ("", "zh-CN,zh;q=0.9", "zh CN", "a\r\nb", "<script>", 7, "a" * 40):
+            with self.subTest(value=value):
+                with self.assertRaises(ValueError):
+                    await adapter.available_group_rows("user-jwt", accept_language=value)
+        self.assertEqual(len(seen), 2)
+
     async def test_only_idempotency_extra_header_is_allowed(self):
         adapter = await self.use_adapter(lambda request: self.fail("must not request"))
         with self.assertRaises(ValueError):
@@ -529,6 +551,38 @@ class UpstreamTests(unittest.IsolatedAsyncioTestCase):
             await adapter.request("POST", "/v1/chat/completions", token="userkey", headers={"Idempotency-Key": "key"})
         with self.assertRaises(ValueError):
             await adapter.add_balance(9, 5, "invalid key with spaces")
+
+
+class GroupNameTests(unittest.TestCase):
+    def test_canonical_locale_writes_the_tag_exactly_like_upstream(self):
+        for tag, expected in (("zh-hant-tw", "zh-Hant-TW"), ("zh-cn", "zh-CN"), ("EN-us", "en-US"), ("zh-Hant", "zh-Hant"),
+                              ("zh-x-abc-DEF", "zh-x-abc-def"), ("en", "en")):
+            with self.subTest(tag=tag):
+                self.assertEqual(canonical_locale(tag), expected)
+
+    def test_a_request_supplies_one_plain_language_tag_or_none(self):
+        self.assertEqual(safe_locale("zh-CN"), "zh-CN")
+        for value in ("", "zh-CN,zh;q=0.9", "zh CN", "a\r\nb", "<script>", 7, "a" * 40):
+            with self.subTest(value=value):
+                self.assertIsNone(safe_locale(value))
+
+    def test_group_names_follow_the_interface_language_exactly_like_upstream(self):
+        row = {"name": "base-name", "i18n": {"zh": {"name": "简体"}, "zh-TW": {"name": "繁體"}, "en-US": {"name": "American"},
+                                             "FR": {"name": "Français"}, "ja": {"name": ""}, "de": {"description": "nur Beschreibung"}}}
+        self.assertEqual(localized_group_name(row, "zh-CN"), "简体", "the whole language first, then the primary one")
+        self.assertEqual(localized_group_name(row, "zh-TW"), "繁體")
+        self.assertEqual(localized_group_name(row, "zh-tw"), "繁體", "matching ignores case")
+        self.assertEqual(localized_group_name(row, "en-US"), "American")
+        self.assertEqual(localized_group_name(row, "en"), "base-name", "upstream never widens a plain language to a regional translation")
+        self.assertEqual(localized_group_name(row, "fr-CA"), "Français", "a translation stored with another casing is still found")
+        self.assertEqual(localized_group_name(row, "ja-JP"), "base-name", "a translation without a name keeps the group's own name")
+        self.assertEqual(localized_group_name(row, "de-DE"), "base-name")
+        self.assertEqual(localized_group_name(row, "ko"), "base-name", "no translation at all: the group's own name")
+        self.assertEqual(localized_group_name(row, None), "base-name")
+        self.assertEqual(localized_group_name({"name": "plain", "i18n": {}}, "zh-CN"), "plain")
+        self.assertEqual(localized_group_name({"name": "plain", "i18n": None}, "zh-CN"), "plain")
+        self.assertEqual(localized_group_name({"name": "plain", "i18n": {"zh-CN": "not a translation", 3: {"name": "x"}}}, "zh-CN"), "plain")
+        self.assertIsNone(localized_group_name({}, "zh-CN"))
 
 
 if __name__ == "__main__":

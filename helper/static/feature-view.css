@@ -21,3 +21,60 @@
 .fv-up { color: #dc2626; font-weight: 600; }
 .dark .fv-down { color: #34d399; }
 .dark .fv-up { color: #f87171; }
+
+/* 可用模型 page: one card per group, copy-first model names, the upstream table on wide screens
+ * and one grid per model on narrow ones. Plain CSS; nothing here is this site's pricing. */
+.fv-sr-only { position: absolute; width: 1px; height: 1px; margin: -1px; padding: 0; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; border: 0; }
+.fv-copy-source { position: fixed; top: 0; left: 0; width: 1px; height: 1px; opacity: 0; pointer-events: none; }
+.fv-cat-toolbar { justify-content: space-between; }
+.fv-cat-search { flex: 1 1 14rem; max-width: 22rem; }
+.fv-cat-groups { display: flex; flex-direction: column; gap: .75rem; }
+.fv-cat-head { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem .75rem; padding: .875rem 1.25rem .625rem; }
+.fv-cat-count { margin-right: auto; }
+.fv-cat-stale, .fv-cat-state { margin: 0; padding: 0 1.25rem .75rem; }
+.fv-cat-note { display: block; margin-top: .125rem; }
+.feature-shell .fv-cat-table th, .feature-shell .fv-cat-table td { padding: .625rem 1.25rem; white-space: normal; vertical-align: top; }
+.feature-shell .fv-cat-table tbody tr:last-child td { border-bottom: 0; }
+.fv-cat-model-cell { display: flex; align-items: center; gap: .375rem; }
+.fv-cat-name { display: flex; flex-wrap: wrap; align-items: center; gap: .375rem; min-width: 0; }
+.fv-cat-name code { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: .8125rem; color: inherit; overflow-wrap: anywhere; }
+.fv-cat-mode { flex: none; }
+.fv-copy { display: inline-flex; flex: none; align-items: center; justify-content: center; width: 1.75rem; height: 1.75rem; padding: 0; border: 0; border-radius: .5rem; background: transparent; color: #6b7280; cursor: pointer; transition: color .15s, background-color .15s; }
+.fv-copy:hover, .fv-copy:focus-visible { color: #0f766e; background: #f0fdfa; }
+.fv-copy:focus-visible { outline: 2px solid #14b8a6; outline-offset: 1px; }
+.fv-copy.is-copied, .fv-copy.is-copied:hover { color: #059669; background: transparent; }
+.fv-copy-icon { width: 1rem; height: 1rem; }
+.dark .fv-copy:hover, .dark .fv-copy:focus-visible { color: #5eead4; background: rgba(15, 118, 110, .25); }
+.dark .fv-copy.is-copied, .dark .fv-copy.is-copied:hover { color: #34d399; }
+.fv-cat-modal, .fv-cat-tokens, .fv-cat-reasoning { font-size: .8125rem; font-variant-numeric: tabular-nums; }
+.fv-cat-sep { color: #9ca3af; }
+.dark .fv-cat-sep { color: #64748b; }
+.fv-cat-efforts { display: inline-flex; flex-wrap: wrap; align-items: center; gap: .25rem; }
+.fv-cat-efforts .fv-muted { font-size: .75rem; }
+.fv-cat-effort { display: inline-flex; align-items: center; height: 1.375rem; padding: 0 .5rem; border-radius: .5rem; background: #f3f4f6; color: #374151; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: .75rem; font-weight: 500; }
+.fv-cat-effort.is-default { background: #f0fdfa; color: #0f766e; box-shadow: inset 0 0 0 1px #14b8a6; }
+.dark .fv-cat-effort { background: rgba(51, 65, 85, .6); color: #cbd5e1; }
+.dark .fv-cat-effort.is-default { background: rgba(15, 118, 110, .25); color: #5eead4; }
+.fv-cat-thinking { font-size: .8125rem; color: #6b7280; }
+.dark .fv-cat-thinking { color: #94a3b8; }
+.fv-cat-price { text-align: right; }
+.fv-cat-prices { display: inline-flex; flex-direction: column; align-items: flex-end; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.fv-cat-cache { font-size: .75rem; }
+.fv-cat-none { padding: 2rem .25rem; text-align: center; }
+.fv-cat-foot { padding-top: .25rem; }
+@media (max-width: 719px) {
+  .fv-cat-head { padding: .75rem 1rem .5rem; }
+  .fv-cat-stale, .fv-cat-state { padding: 0 1rem .75rem; }
+  .fv-cat-table thead { display: none; }
+  .fv-cat-table tbody { display: block; }
+  .fv-cat-table tr.fv-cat-row { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: .625rem 1rem; padding: .75rem 1rem; border-bottom: 1px solid #f3f4f6; }
+  .fv-cat-table tbody tr:last-child { border-bottom: 0; }
+  .dark .fv-cat-row { border-color: rgba(51, 65, 85, .6); }
+  .feature-shell .fv-cat-table td { display: block; padding: 0; border: 0; }
+  .fv-cat-table td[data-label]::before { content: attr(data-label); display: block; margin-bottom: .125rem; font-size: .75rem; line-height: 1rem; color: #6b7280; }
+  .dark .fv-cat-table td[data-label]::before { color: #94a3b8; }
+  .fv-cat-model, .fv-cat-price { grid-column: 1 / -1; }
+  .fv-cat-model-cell { justify-content: space-between; }
+  .fv-cat-price { text-align: left; }
+  .fv-cat-prices { align-items: flex-start; }
+}

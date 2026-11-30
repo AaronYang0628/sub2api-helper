@@ -3,7 +3,7 @@
 import asyncio
 from typing import Literal
 
-from fastapi import Depends, HTTPException, Path, Request
+from fastapi import Depends, Header, HTTPException, Path, Request
 from pydantic import Field, field_validator
 
 from .schemas import Input
@@ -111,24 +111,22 @@ def project_comparison(data, allowed):
     return {"config": visible_config, "round": visible_round}
 
 
-def install_gallery_api(admin_api, portal_api, gallery, upstream, config_provider, admin, portal, enabled, limit):
-    async def visible(identity):
+def install_gallery_api(admin_api, portal_api, gallery, upstream, config_provider, admin, portal, module_access, limit, named_groups):
+    async def visible(identity, locale=None):
         """Return (allowed ids or None for admins, id -> public name/platform)."""
-        enabled("benchmark")
+        # The single module gate for every portal gallery route, artwork details included.
+        module_access("benchmark", identity)
+        rows = await named_groups(identity, locale)
+        directory = {row["id"]: row for row in rows}
         if identity["profile"]["role"] == "admin":
-            try:
-                rows = await upstream.list_groups()
-            except UpstreamError:
-                rows = []
-            return None, {row["id"]: row for row in rows if isinstance(row, dict) and type(row.get("id")) is int}
-        rows = await upstream.available_group_rows(identity["token"])
-        return {row["id"] for row in rows if row.get("status") == "active"}, {row["id"]: row for row in rows}
+            return None, directory
+        return {row["id"] for row in rows if row.get("status") == "active"}, directory
 
-    async def visible_groups(identity):
-        return (await visible(identity))[0]
+    async def visible_groups(identity, locale=None):
+        return (await visible(identity, locale))[0]
 
-    async def check_access(identity, group_id):
-        allowed = await visible_groups(identity)
+    async def check_access(identity, group_id, locale=None):
+        allowed = await visible_groups(identity, locale)
         if allowed is not None and group_id not in allowed:
             raise HTTPException(404, "当前分组没有可用的作品")
 
@@ -221,32 +219,33 @@ def install_gallery_api(admin_api, portal_api, gallery, upstream, config_provide
         return gallery.work(group_id, work_id)
 
     @portal_api.get("/gallery")
-    async def portal_gallery(identity=Depends(portal)):
-        allowed = await visible_groups(identity)
+    async def portal_gallery(identity=Depends(portal), x_locale: str | None = Header(default=None, alias="X-Locale")):
+        allowed = await visible_groups(identity, x_locale)
         return {"groups": [project_group(group) for group in gallery.groups()
                            if allowed is None or group["group_id"] in allowed],
                 "timezone": config_provider().timezone}
 
     @portal_api.get("/gallery/feed")
-    async def portal_gallery_feed(identity=Depends(portal)):
+    async def portal_gallery_feed(identity=Depends(portal), x_locale: str | None = Header(default=None, alias="X-Locale")):
         # Resolve current group access once before any artwork or scheduling
         # reads, so hidden groups cannot affect even the returned next time.
-        allowed, directory = await visible(identity)
+        allowed, directory = await visible(identity, x_locale)
         return {**project_feed(gallery.feed(allowed=allowed), allowed, directory), "timezone": config_provider().timezone}
 
     @portal_api.get("/gallery/comparison")
-    async def portal_comparison(identity=Depends(portal)):
-        allowed = await visible_groups(identity)
+    async def portal_comparison(identity=Depends(portal), x_locale: str | None = Header(default=None, alias="X-Locale")):
+        allowed = await visible_groups(identity, x_locale)
         return {**project_comparison(gallery.comparison(), allowed), "timezone": config_provider().timezone}
 
     @portal_api.get("/gallery/{group_id}")
-    async def portal_gallery_group(group_id: int = Path(gt=0), identity=Depends(portal)):
-        await check_access(identity, group_id)
+    async def portal_gallery_group(group_id: int = Path(gt=0), identity=Depends(portal), x_locale: str | None = Header(default=None, alias="X-Locale")):
+        await check_access(identity, group_id, x_locale)
         view = gallery.view(group_id)
         return {"group": project_group(view["group"]), "stats": view["stats"],
                 "works": [project_work(work) for work in view["works"]]}
 
     @portal_api.get("/gallery/{group_id}/works/{work_id}")
-    async def portal_gallery_work(group_id: int = Path(gt=0), work_id: int = Path(gt=0), identity=Depends(portal)):
-        await check_access(identity, group_id)
+    async def portal_gallery_work(group_id: int = Path(gt=0), work_id: int = Path(gt=0), identity=Depends(portal),
+                                  x_locale: str | None = Header(default=None, alias="X-Locale")):
+        await check_access(identity, group_id, x_locale)
         return project_work(gallery.work(group_id, work_id), detail=True)

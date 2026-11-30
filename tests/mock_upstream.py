@@ -23,6 +23,12 @@ SETTINGS = {"session_binding_enabled": False, "custom_menu_items": [
     {"id": "existing-docs", "label": "原有文档", "url": "https://example.invalid", "visibility": "user", "sort_order": 0, "icon_svg": ""}
 ]}
 GIF_RESPONSE = "data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7"
+# Gateway listings per ordinary key, in the gateway's own shape (no code/data envelope).
+MODEL_LISTS = {
+    "fixture-model-key": {"object": "list", "data": [{"id": "fixture-model", "object": "model", "owned_by": "openai"}, {"id": "fixture-model"}]},
+    "fixture-other-model-key": {"object": "list", "data": [{"id": "fixture-other-model", "reasoningEffort": "high",
+                                                            "reasoningEfforts": [{"value": "low"}, {"value": "high", "default": True}]}]},
+}
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -80,7 +86,8 @@ class Handler(BaseHTTPRequestHandler):
                 data.update({key: value for key, value in body.items() if key != "group_rates"})
             data = {**data, "balance": BALANCES[uid]}
         elif path == "/api/v1/admin/groups":
-            data = self.page([GROUP])
+            # The admin API returns base names together with their translations.
+            data = self.page([{**GROUP, "i18n": {"zh-CN": {"name": "订阅分组（中文）"}}}])
         elif path == "/api/v1/admin/groups/3":
             if self.command == "PUT":
                 GROUP.update(body)
@@ -124,6 +131,15 @@ class Handler(BaseHTTPRequestHandler):
             if self.headers.get("Authorization") != "Bearer fixture-user-jwt":
                 return self.reply(401, {})
             data = [GROUP, {**GROUP, "id": 4, "name": "第二分组"}]
+            # Like sub2api's user API: names come back in the interface language that was asked for.
+            if self.headers.get("Accept-Language") == "en":
+                data = [{**group, "name": "Subscription group" if group["id"] == 3 else "Second group"} for group in data]
+        elif path == "/v1/models":
+            # Authenticated like any gateway call: the ordinary key only, never the management key.
+            key = self.headers.get("Authorization", "").removeprefix("Bearer ")
+            if key not in MODEL_LISTS:
+                return self.reply(401, {})
+            return self.reply(200, MODEL_LISTS[key])
         elif path.endswith("/models"):
             data = {"models": [{"model": "fixture-model", "requests": 10, "input_tokens": 100,
                                 "output_tokens": 20, "total_tokens": 120, "actual_cost": 0.01}]}

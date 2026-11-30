@@ -11,8 +11,8 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
 (async () => {
   const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'helper-console-ui-'));
   let publicOrigin = 'https://api.example.test', syncedOrigin = publicOrigin;
-  let modules = { benchmark: true, pricing: false, ranking: true };
-  let rejectSave = false, rejectSync = false, unverified = false;
+  let modules = { benchmark: true, pricing: false, ranking: true, catalog: true, catalog_prices: true, visibility: { benchmark: 'user', pricing: 'user', ranking: 'user', catalog: 'user' } };
+  let rejectSave = false, rejectSync = false, unverified = false, rejectModules = false;
   let schedules = [];
   let rules = [{ id: '1', name: '旧闲置提醒规则', days: 30, subject: '账户长期未使用提醒', body: '您好 {username}', disable_after_email: false, enabled: false }];
   let emailTemplates = [];
@@ -34,7 +34,7 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
       { user_id: 104, rank: 1, amount: '50', month: '2026-09', status: 'skipped' }] }
   ];
   const writes = [], errors = [], resources = [], pendingMetrics = [], requests = [];
-  const labels = { benchmark: '智商检测', pricing: '模型价格统计', ranking: '用户用量排名' };
+  const labels = { benchmark: '智商检测', pricing: '模型价格统计', ranking: '用户用量排名', catalog: '可用模型' };
   const settings = () => ({ public_origin: publicOrigin, origin_source: 'stored', sub2api_public_origin: 'https://api.example.test', modules, menus: Object.entries(labels).map(([key, label]) => ({ key, id: `sub2api-helper-${key}`, label, url: `${publicOrigin}/_helper/features/${key}`, enabled: modules[key], icon_svg: '' })), ready: Boolean(publicOrigin), problems: [], in_sync: publicOrigin === syncedOrigin });
   const server = http.createServer(async (req, res) => {
     const url = new URL(req.url, 'http://localhost');
@@ -55,7 +55,7 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
         if (unverified) { code = 401; result = { detail: '未授权' }; }
         else result = { upstream_url: 'https://api.example.test', public_url: publicOrigin, timezone: 'America/New_York', mail_configured: true, version: 'fixture', engine: { running: true } };
       }
-      else if (route === '/modules') { if (req.method === 'PUT') { modules = body; syncedOrigin = publicOrigin; } result = modules; }
+      else if (route === '/modules') { if (req.method === 'PUT') { if (rejectModules) { code = 502; result = { detail: '上游菜单回读不一致' }; } else { modules = body; syncedOrigin = publicOrigin; } } if (code === 200) result = modules; }
       else if (route === '/menu-settings') { if (req.method === 'PUT') { if (rejectSave) { code = 422; result = { detail: '此地址不能供用户访问' }; } else publicOrigin = body.public_origin; } if (code === 200) result = settings(); }
       else if (route === '/menu-settings/sync') { if (rejectSync) { code = 502; result = { detail: '上游菜单回读不一致' }; } else { const changed = syncedOrigin !== publicOrigin; syncedOrigin = publicOrigin; result = { ...settings(), sync_status: 'verified', changed }; } }
       else if (route === '/accounts') result = [
@@ -130,7 +130,7 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
     assert.equal(await page.locator('#connection-summary').isVisible(), true, 'connected setup shows compact connection summary bar');
     assert.equal(await page.locator('#connection-form').isVisible(), false, 'connected setup hides credential input form by default');
     const switches = page.locator('.module-bottom .helper-switch');
-    assert.equal(await switches.count(), 3);
+    assert.equal(await switches.count(), 4);
     const measureSwitches = async () => {
       const measured = await switches.evaluateAll(nodes => nodes.map(node => {
         const caption = node.lastElementChild;
@@ -165,6 +165,26 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
     await originInput.fill('https://new.example.test');
     await switches.nth(1).locator('input').check(); await page.getByText('功能状态与上游菜单已确认同步', { exact: true }).waitFor(); assert.equal(modules.pricing, true);
     await page.getByRole('button', { name: '关闭通知', exact: true }).click();
+    // Each page chooses where upstream lists it; the reference-price setting rides on the same verified save.
+    const placements = page.locator('.module-placement');
+    assert.deepEqual(await page.locator('.module-card h2').allTextContents(), ['智商检测', '模型价格统计', '用户用量排名', '可用模型']);
+    assert.equal(await placements.count(), 4);
+    assert.equal(await placements.locator('input[value="admin"]:checked').count(), 0, 'an existing deployment keeps every page on the user side');
+    assert.equal(await page.locator('.module-option input').getAttribute('aria-label'), '显示官方参考价');
+    const moduleWrite = () => writes.filter(item => item.path.endsWith('/modules') && item.method === 'PUT').at(-1).body;
+    await placements.nth(2).locator('input[value="admin"]').check(); await page.getByText('「用户用量排名」已移到管理员端，菜单已同步', { exact: true }).waitFor();
+    assert.equal(moduleWrite().visibility.ranking, 'admin'); assert.equal(moduleWrite().pricing, true, 'the save states the whole module configuration');
+    assert.deepEqual(modules.visibility, { benchmark: 'user', pricing: 'user', ranking: 'admin', catalog: 'user' });
+    assert((await page.locator('.module-card').nth(2).locator('.module-url').textContent()).endsWith('/_helper/features/ranking（仅管理员侧栏）'), 'the menu preview says where upstream will list the page');
+    assert.equal(await page.locator('.module-placement').nth(2).locator('input[value="admin"]').isChecked(), true);
+    await page.getByRole('button', { name: '关闭通知', exact: true }).click();
+    await page.locator('.module-option input').uncheck(); await page.getByText('已隐藏官方参考价', { exact: true }).waitFor();
+    assert.equal(modules.catalog_prices, false); assert.equal(moduleWrite().catalog, true, 'hiding prices leaves the page itself online');
+    await page.getByRole('button', { name: '关闭通知', exact: true }).click();
+    rejectModules = true; await page.locator('.module-placement').first().locator('input[value="admin"]').check();
+    await page.getByText('上游菜单回读不一致', { exact: true }).first().waitFor(); rejectModules = false;
+    assert.equal(await page.locator('.module-placement').first().locator('input[value="user"]').isChecked(), true, 'an unconfirmed save restores the stored placement');
+    assert.equal(modules.visibility.benchmark, 'user');
     for (const width of [390, 320]) { await page.setViewportSize({ width, height: 844 }); await measureSwitches(); assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), 'no page-wide overflow at narrow widths'); await page.locator('.module-card').last().scrollIntoViewIfNeeded(); await page.getByRole('link', { name: '功能与菜单', exact: true }).scrollIntoViewIfNeeded(); assert.equal(await page.getByRole('link', { name: '功能与菜单', exact: true }).getAttribute('aria-current'), 'page'); }
     await page.evaluate(() => document.documentElement.classList.add('dark')); await page.waitForTimeout(350); assert.equal(await page.locator('.module-card').first().evaluate(node => getComputedStyle(node).backgroundColor), 'rgba(30, 41, 59, 0.5)'); await page.screenshot({ path: path.join(directory, 'modules-mobile-dark.png'), fullPage: true });
     await page.goto(origin + '/_helper/setup#accounts'); await page.locator('#main th').first().waitFor();
@@ -407,6 +427,6 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
     unverified = false;
     assert(resources.length >= 9 && resources.every(item => item.status === 200)); assert.deepEqual(errors, []);
     assert(writes.some(item => item.path.endsWith('/menu-settings') && item.method === 'PUT')); assert(writes.some(item => item.path.endsWith('/menu-settings/sync')));
-    console.log(JSON.stringify({ passed: true, screenshots: directory, nativeButton: reference, nativeInput, tableStyle, checks: ['horizontal switches at320/390', 'native iframe typography and zoom', 'table and modal metrics', 'local SVG assets', 'origin draft/save/autodetect', 'explicit verified sync/errors', 'slow, denied and failed cards stay independent', 'rules and 智商检测 request no history or metrics', 'legacy #settlements and #automations hashes', 'embedded #rewards console', 'native controls remain interactive'] }, null, 2));
+    console.log(JSON.stringify({ passed: true, screenshots: directory, nativeButton: reference, nativeInput, tableStyle, checks: ['horizontal switches at320/390', 'native iframe typography and zoom', 'table and modal metrics', 'local SVG assets', 'origin draft/save/autodetect', 'explicit verified sync/errors', 'user/admin placement per page with unconfirmed-save restore', 'official reference-price switch', 'slow, denied and failed cards stay independent', 'rules and 智商检测 request no history or metrics', 'legacy #settlements and #automations hashes', 'embedded #rewards console', 'native controls remain interactive'] }, null, 2));
   } finally { holdCompatibility = false; for (const response of [...pendingMetrics, ...pendingCompatibility]) { try { response.end('{}'); } catch (_) { /* already answered */ } } await browser.close(); await new Promise(resolve => server.close(resolve)); }
 })().catch(error => { console.error(error); process.exitCode = 1; });

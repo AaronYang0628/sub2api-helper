@@ -65,7 +65,8 @@ class MenuSettingsTests(unittest.TestCase):
         self.assertTrue(view["ready"])
         self.assertEqual(view["origin_source"], "environment")
         self.assertEqual(view["sub2api_public_origin"], "https://sub2api.example.test")
-        self.assertEqual({item["key"] for item in view["menus"]}, {"benchmark", "pricing", "ranking"})
+        self.assertEqual({item["key"] for item in view["menus"]}, {"benchmark", "pricing", "ranking", "catalog"})
+        self.assertTrue(all(item["visibility"] == "user" for item in view["menus"]), "existing deployments keep their user-side menus until an admin moves a page")
         for item in view["menus"]:
             self.assertEqual(item["url"], "https://helper.example.test/_helper/features/" + item["key"])
             self.assertEqual(urlsplit(item["url"]).scheme, "https")
@@ -233,7 +234,7 @@ class MenuSettingsTests(unittest.TestCase):
         self.upstream.settings_data["session_binding_enabled"] = True
         response = self.client.put(PREFIX + "/modules", headers=self.auth, json={})
         self.assertEqual(response.status_code, 200, response.text)
-        self.assertFalse(any(self.store.get_setting("modules").values()))
+        self.assertFalse(any(self.store.get_setting("modules")[key] for key in ("benchmark", "pricing", "ranking", "catalog")))
         self.assertFalse(any(item["id"] == "sub2api-helper-benchmark" for item in self.upstream.settings_data["custom_menu_items"]))
 
     def test_unverified_write_and_readback_failures_never_change_local_modules(self):

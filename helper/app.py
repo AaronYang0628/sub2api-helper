@@ -32,16 +32,17 @@ from .gallery import Gallery, GalleryError
 from .gallery_api import install_gallery_api
 from .gallery_generation import GenerationFailure, generate_artwork
 from .mailer import Mailer
+from .model_catalog import ModelCatalog, model_profile
 from .native_proxy import NativeProxy, is_document_request
 from .native_api import install_native_api
 from .pricing_catalog import PriceCatalog, model_row
 from .schemas import Automation, Benchmark, BenchmarkSelection, Connection, Email, EmailTemplate, Modules, Rule, Schedule, Session, Toggle, UserStatus
 from .store import Store
-from .upstream import Upstream, UpstreamError, USER_BREAKDOWN_LIMIT
+from .upstream import Upstream, UpstreamError, USER_BREAKDOWN_LIMIT, localized_group_name, safe_locale
 
 BASELINE = json.loads((Path(__file__).resolve().parent.parent / "docs/upstream-baseline.json").read_text())["reviewed_commit"]
 STATIC = Path(__file__).parent / "static"
-MODULE_NAMES = {"benchmark": "智商检测", "pricing": "模型价格统计", "ranking": "用户用量排名"}
+MODULE_NAMES = {"benchmark": "智商检测", "pricing": "模型价格统计", "ranking": "用户用量排名", "catalog": "可用模型"}
 ACCOUNT_FIELDS = {"id", "name", "platform", "type", "status", "schedulable", "group_ids"}
 USER_FIELDS = {"id", "username", "email", "role", "status", "last_used_at", "last_active_at", "created_at"}
 HELPER_API_ROOTS = {"status", "connection", "accounts", "schedules", "users", "rules", "email-templates", "modules", "audit", "groups",
@@ -80,7 +81,10 @@ MENU_ICONS = {'benchmark': '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0
             '3 0 013 3h-15a3 3 0 013-3m9 0v-4.5A3.375 3.375 0 0012.75 11.25h-1.5A3.375 3.375 0 008.25 '
             '14.25v4.5m8.25-12V6.75a.75.75 0 00-.75-.75h-1.5a.75.75 0 00-.75.75v1.5m0 0V9a.75.75 0 '
             '01-.75.75H9.75A.75.75 0 019 9V8.25m0 0V6.75a.75.75 0 00-.75-.75h-1.5a.75.75 0 00-.75.75v1.5m12 '
-            '0h.008v.008h-.008V8.25zm-12 0h.008v.008H5.25V8.25z"/></svg>'}
+            '0h.008v.008h-.008V8.25zm-12 0h.008v.008H5.25V8.25z"/></svg>',
+ 'catalog': '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" '
+            'stroke-width="1.5"><path stroke-linecap="round" stroke-linejoin="round" d="M20 7l-8-4-8 '
+            '4m16 0l-8 4m8-4v10l-8 4m0-10L4 7m8 4v10M4 7v10l8 4"/></svg>'}
 
 
 class MenuOrigin(BaseModel):
@@ -145,7 +149,8 @@ def _default_public_origin(candidate):
     return ""
 
 
-def create_app(config=None, upstream=None, store=None, mailer=None, background=True, connector=None, native_proxy=None, price_catalog=None):
+def create_app(config=None, upstream=None, store=None, mailer=None, background=True, connector=None, native_proxy=None, price_catalog=None,
+               model_catalog=None):
     config = config or Config.from_env()
     environment_public_origin = config.public_url
     store = store or Store(config.db_path)
@@ -165,6 +170,7 @@ def create_app(config=None, upstream=None, store=None, mailer=None, background=T
         config = replace(config, public_url=_default_public_origin(config))
     upstream = upstream or Upstream(config)
     price_catalog = price_catalog or PriceCatalog(config.price_catalog_url)
+    model_catalog = model_catalog or ModelCatalog(upstream)
     mailer = mailer or Mailer(config)
     engine = Engine(store, upstream, mailer)
     native_proxy = native_proxy or NativeProxy(lambda: config.sub2api_url,
@@ -388,6 +394,29 @@ def create_app(config=None, upstream=None, store=None, mailer=None, background=T
         if not store.get_setting("modules", {}).get(module, False):
             raise HTTPException(404, "该功能尚未上线")
 
+    def module_access(module, identity):
+        """Gate every portal data route. The page shell only checks that a module is on;
+        an admin-only module must also refuse data to signed-in ordinary users."""
+        flags = Modules(**store.get_setting("modules", {}))
+        if module not in MODULE_NAMES or not getattr(flags, module):
+            raise HTTPException(404, "该功能尚未上线")
+        if getattr(flags.visibility, module) == "admin" and identity["profile"].get("role") != "admin":
+            raise HTTPException(403, "该功能仅管理员可用")
+        return flags.model_dump()
+
+    async def named_groups(identity, locale):
+        """The groups the viewer may use, named as sub2api shows them to this viewer. Sub2api
+        localises names for its user API by Accept-Language; its admin API returns the names
+        with their translations, so those are localised here."""
+        if identity["profile"].get("role") == "admin":
+            try:
+                rows = await upstream.list_groups()
+            except UpstreamError:
+                rows = []
+            return [{**row, "name": localized_group_name(row, safe_locale(locale))} for row in rows
+                    if isinstance(row, dict) and type(row.get("id")) is int]
+        return await upstream.available_group_rows(identity["token"], accept_language=safe_locale(locale))
+
     def menu_parent_origin(candidate=None):
         candidate = candidate or config
         try:
@@ -430,8 +459,8 @@ def create_app(config=None, upstream=None, store=None, mailer=None, background=T
 
     def menu_previews(flags, origin):
         return [{"key": key, "id": "sub2api-helper-" + key, "label": label, "icon_svg": MENU_ICONS[key],
-                 "url": origin + "/_helper/features/" + key if origin else "", "enabled": bool(flags.get(key)),
-                 "visibility": "user", "sort_order": 100 + index, "hide_open_button": True}
+                 "url": origin + "/_helper/features/" + key if origin else "", "enabled": bool(flags[key]),
+                 "visibility": flags["visibility"][key], "sort_order": 100 + index, "hide_open_button": True}
                 for index, (key, label) in enumerate(MODULE_NAMES.items())]
 
     def menu_plan(flags, origin, settings):
@@ -471,12 +500,14 @@ def create_app(config=None, upstream=None, store=None, mailer=None, background=T
 
     async def sync_menu_modules(value, request):
         flags = value.model_dump()
+        # Only the switches count: placement and the reference-price setting are not modules.
+        live = any(flags[key] for key in MODULE_NAMES)
         try:
-            origin = menu_origin(config.public_url, request) if any(flags.values()) else ""
+            origin = menu_origin(config.public_url, request) if live else ""
         except ValueError as exc:
             raise HTTPException(409, str(exc)) from None
         settings = await upstream.settings()
-        if any(flags.values()) and settings.get("session_binding_enabled") is not False:
+        if live and settings.get("session_binding_enabled") is not False:
             raise HTTPException(409, "上游会话绑定已启用或状态未知，菜单尚未同步；请先在 sub2api 设置中处理")
         current, merged = menu_plan(flags, origin, settings)
         changed = current != merged
@@ -649,6 +680,8 @@ def create_app(config=None, upstream=None, store=None, mailer=None, background=T
                     sessions.clear()
                 upstream.base_url = value.url
                 upstream.admin_key = value.admin_key
+                # Listings belong to the previous instance and administrator; never reuse them.
+                model_catalog.clear()
                 config = newconfig
                 now_wall = _wall_time()
                 token = secrets.token_urlsafe(32)
@@ -862,8 +895,21 @@ def create_app(config=None, upstream=None, store=None, mailer=None, background=T
     @admin_api.put("/modules", dependencies=[Depends(admin)])
     async def module_update(value: Modules, request: Request):
         async with mutations:
-            await sync_menu_modules(value, request)
-            return value.model_dump()
+            # The three original switches keep their contract: the request states all of them,
+            # so {} still takes every original module offline. Settings an older client cannot
+            # know about (可用模型, its reference prices, and each page's placement) change only
+            # when the request mentions them.
+            submitted = value.model_dump(exclude_unset=True)
+            stored = Modules(**store.get_setting("modules", {})).model_dump()
+            for key in ("benchmark", "pricing", "ranking"):
+                stored[key] = submitted.get(key, False)
+            for key in ("catalog", "catalog_prices"):
+                if key in submitted:
+                    stored[key] = submitted[key]
+            stored["visibility"].update(submitted.get("visibility") or {})
+            merged = Modules(**stored)
+            await sync_menu_modules(merged, request)
+            return merged.model_dump()
 
     @admin_api.get("/audit", dependencies=[Depends(admin)])
     async def audit():
@@ -1042,7 +1088,10 @@ def create_app(config=None, upstream=None, store=None, mailer=None, background=T
 
     @portal_api.get("/modules")
     async def portal_modules(identity=Depends(portal)):
-        return Modules(**store.get_setting("modules", {})).model_dump()
+        # An admin-only page reads as offline to ordinary users, exactly like a disabled one.
+        flags = Modules(**store.get_setting("modules", {}))
+        is_admin = identity["profile"].get("role") == "admin"
+        return {key: bool(getattr(flags, key)) and (is_admin or getattr(flags.visibility, key) == "user") for key in MODULE_NAMES}
 
     def month_window(timezone_name, now=None):
         # One shared instant keeps the window and the cutoff in the same month.
@@ -1075,20 +1124,15 @@ def create_app(config=None, upstream=None, store=None, mailer=None, background=T
 
     @portal_api.get("/models")
     async def portal_models(start_date: str | None = None, end_date: str | None = None,
-                            group_id: int | None = Query(default=None, gt=0), identity=Depends(portal)):
-        enabled("pricing")
+                            group_id: int | None = Query(default=None, gt=0), identity=Depends(portal),
+                            x_locale: str | None = Header(default=None, alias="X-Locale")):
+        module_access("pricing", identity)
         is_admin = identity["profile"].get("role") == "admin"
-        if is_admin:
-            try:
-                rows = await upstream.list_groups()
-            except UpstreamError:
-                rows = []
-            allowed = None
-        else:
-            rows = [row for row in await upstream.available_group_rows(identity["token"]) if row.get("status") == "active"]
-            allowed = {row["id"] for row in rows}
-        groups = [{key: row.get(key) for key in ("id", "name", "platform")} for row in rows
-                  if isinstance(row, dict) and type(row.get("id")) is int]
+        rows = await named_groups(identity, x_locale)
+        if not is_admin:  # an ordinary user may only query and see the groups they can actually use
+            rows = [row for row in rows if row.get("status") == "active"]
+        allowed = None if is_admin else {row["id"] for row in rows}
+        groups = [{key: row.get(key) for key in ("id", "name", "platform")} for row in rows]
         if group_id is not None and allowed is not None and group_id not in allowed:
             raise HTTPException(403, "无权查看该分组")
         start, end = dates(start_date, end_date)
@@ -1102,7 +1146,7 @@ def create_app(config=None, upstream=None, store=None, mailer=None, background=T
 
     @portal_api.get("/ranking")
     async def portal_ranking(identity=Depends(portal)):
-        enabled("ranking")
+        module_access("ranking", identity)
         now = datetime.now(timezone.utc)
         summary = rewards_summary(now)
         zone = summary["timezone"] if summary else config.timezone
@@ -1149,7 +1193,7 @@ def create_app(config=None, upstream=None, store=None, mailer=None, background=T
 
     @portal_api.post("/benchmark")
     async def portal_benchmark(value: BenchmarkSelection, request: Request, identity=Depends(portal)):
-        enabled("benchmark")
+        module_access("benchmark", identity)
         limit(request, "benchmark", 3, 300)
         key = await upstream.user_benchmark_key(identity["token"], value.key_id, value.group_id)
         resolved = Benchmark(model=value.model, api_key=key, api_format=value.api_format)
@@ -1157,8 +1201,36 @@ def create_app(config=None, upstream=None, store=None, mailer=None, background=T
 
     @portal_api.get("/benchmark/options")
     async def portal_benchmark_options(identity=Depends(portal)):
-        enabled("benchmark")
+        module_access("benchmark", identity)
         return {"keys": await upstream.user_benchmark_keys(identity["token"])}
+
+    @portal_api.get("/catalog")
+    async def portal_catalog(identity=Depends(portal), x_locale: str | None = Header(default=None, alias="X-Locale")):
+        flags = module_access("catalog", identity)
+        is_admin = identity["profile"].get("role") == "admin"
+        # Authorise first, then read: only the visitor's own active groups are listed or refreshed.
+        groups = [{key: row.get(key) for key in ("id", "name", "platform")} for row in await named_groups(identity, x_locale)
+                  if row.get("status") == "active"]
+        listings = await model_catalog.listings(groups)
+        has_catalog = await price_catalog.ensure()
+        include_price = flags["catalog_prices"]
+
+        def catalog_group(group):
+            listing = listings[group["id"]]
+            # Named fields only: a future cache-internal field must not leak by being passed through.
+            view = {"id": group["id"], "name": group["name"], "platform": group.get("platform"),
+                    "status": listing["status"], "stale": listing["stale"], "updated_at": listing["updated_at"]}
+            # Why a listing is missing is deployment detail for the administrator.
+            if is_admin:
+                view["note"] = listing["note"]
+            view["models"] = [model_profile(price_catalog.entry_for(model["name"]), model, include_price)
+                              for model in listing["models"]]
+            return view
+
+        updated = [listing["updated_at"] for listing in listings.values() if listing["updated_at"]]
+        return {"groups": [catalog_group(group) for group in groups],
+                "catalog": has_catalog, "prices": include_price,
+                "updated_at": max(updated) if updated else None}
 
     async def check_compatibility():
         checks = []
@@ -1229,7 +1301,7 @@ def create_app(config=None, upstream=None, store=None, mailer=None, background=T
         return await check_compatibility()
 
     install_native_api(app, store, upstream, mailer, engine, lambda: config, native_admin, limit)
-    install_gallery_api(admin_api, portal_api, gallery, upstream, lambda: config, admin, portal, enabled, limit)
+    install_gallery_api(admin_api, portal_api, gallery, upstream, lambda: config, admin, portal, module_access, limit, named_groups)
     app.include_router(admin_api, prefix="/_helper/api/admin")
     app.include_router(portal_api, prefix="/_helper/api/portal")
     app.mount("/_helper/static", StaticFiles(directory=STATIC), name="static")

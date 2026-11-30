@@ -2,13 +2,15 @@
 // Tokens supplied by sub2api's custom-page URL are removed before any API call.
 const params = new URLSearchParams(location.search);
 const requestedTheme = params.get('theme');
+// sub2api names a group in the viewer's interface language; ask for the same one it sends here.
+const requestedLocale = params.get('lang') || '';
 if (requestedTheme === 'dark' || requestedTheme === 'light') { document.documentElement.dataset.theme = requestedTheme; document.documentElement.classList.toggle('dark', requestedTheme === 'dark'); }
 let loginToken = params.get('token') || '';
 history.replaceState(null, '', location.pathname);
 let portalSession = '';
 const featureMain = document.querySelector('#feature-main');
 const feature = location.pathname.split('/').filter(Boolean).pop();
-const titles = { benchmark: '智商检测', pricing: '模型价格统计', ranking: '用户用量排名' };
+const titles = { benchmark: '智商检测', pricing: '模型价格统计', ranking: '用户用量排名', catalog: '可用模型' };
 function node(tag, attrs = {}, ...children) {
   const result = document.createElement(tag);
   for (const [key, value] of Object.entries(attrs)) {
@@ -22,7 +24,7 @@ function node(tag, attrs = {}, ...children) {
   return result;
 }
 async function request(endpoint, method = 'GET', data) {
-  const response = await fetch(`/_helper/api/portal${endpoint}`, { method, credentials: 'omit', redirect: 'error', headers: { ...(portalSession ? { 'X-Portal-Session': portalSession } : {}), ...(data !== undefined ? { 'Content-Type': 'application/json' } : {}) }, ...(data !== undefined ? { body: JSON.stringify(data) } : {}) });
+  const response = await fetch(`/_helper/api/portal${endpoint}`, { method, credentials: 'omit', redirect: 'error', headers: { ...(portalSession ? { 'X-Portal-Session': portalSession } : {}), ...(requestedLocale ? { 'X-Locale': requestedLocale } : {}), ...(data !== undefined ? { 'Content-Type': 'application/json' } : {}) }, ...(data !== undefined ? { body: JSON.stringify(data) } : {}) });
   let body; try { body = await response.json(); } catch (_) { body = null; }
   if (!response.ok) {
     const detail = body?.detail || body?.message || `请求失败 (${response.status})`;
@@ -218,6 +220,160 @@ async function ranking() {
   featureMain.replaceChildren(rankingTable(null));
   featureMain.replaceChildren(rankingTable(await request('/ranking')));
 }
+// 可用模型 is display only. Names are the gateway's own listing for each group; capabilities and
+// reference prices are what the public model catalog states. Nothing here is this site's pricing.
+const EFFORT_LABELS = { none: '关闭', minimal: '最低', low: '低', medium: '中', high: '高', xhigh: '很高', max: '最高' };
+const MODALITY_LABELS = { text: '文本', image: '图片', audio: '音频', video: '视频' };
+const MODE_LABELS = { image_generation: '图像生成', video_generation: '视频生成', embedding: '向量', realtime: '实时', audio_speech: '语音合成', audio_transcription: '语音转写', completion: '文本补全' };
+// Same geometry and stroke as upstream Icon.vue (see helper/static/icons.js for the licence).
+const CATALOG_ICONS = { copy: 'M8 16H6a2 2 0 01-2-2V6a2 2 0 012-2h8a2 2 0 012 2v2m-6 12h8a2 2 0 002-2v-8a2 2 0 00-2-2h-8a2 2 0 00-2 2v8a2 2 0 002 2z', check: 'M4.5 12.75l6 6 9-13.5' };
+function catalogIcon(name) {
+  const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+  for (const [key, value] of Object.entries({ viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor', 'stroke-width': '1.5', 'aria-hidden': 'true', class: 'fv-copy-icon' })) svg.setAttribute(key, value);
+  const path = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+  for (const [key, value] of Object.entries({ 'stroke-linecap': 'round', 'stroke-linejoin': 'round', d: CATALOG_ICONS[name] })) path.setAttribute(key, value);
+  svg.append(path); return svg;
+}
+// sub2api embeds custom pages in an iframe without a clipboard permission, so the Clipboard API is
+// only the first choice; selecting a hidden textarea works in any frame while the click is active.
+async function copyText(text) {
+  const allowed = !document.permissionsPolicy || document.permissionsPolicy.allows('clipboard-write');
+  if (window.isSecureContext && allowed && navigator.clipboard?.writeText) {
+    try { await navigator.clipboard.writeText(text); return true; } catch (_) { /* try the selection below */ }
+  }
+  const area = node('textarea', { class: 'fv-copy-source', readonly: true, tabindex: '-1' }); area.value = text;
+  document.body.append(area); area.select();
+  let copied = false;
+  try { copied = document.execCommand('copy'); } catch (_) { copied = false; }
+  area.remove(); return copied;
+}
+function announce(live, message) {
+  live.textContent = '';
+  setTimeout(() => { live.textContent = message; }, 30);
+}
+function copyButton(text, live, label = text, name) {
+  const button = node('button', { type: 'button', class: 'fv-copy', title: '复制模型名', 'aria-label': `复制 ${label}` }, catalogIcon('copy'));
+  button.addEventListener('click', async () => {
+    if (await copyText(text)) {
+      announce(live, `已复制 ${label}`);
+      button.classList.add('is-copied'); button.replaceChildren(catalogIcon('check'));
+      clearTimeout(button._reset); button._reset = setTimeout(() => { button.classList.remove('is-copied'); button.replaceChildren(catalogIcon('copy')); }, 1600);
+    } else {
+      // Nothing copied: select the name so Ctrl/⌘+C still works.
+      announce(live, `复制失败，请手动复制 ${label}`);
+      if (name) { const range = document.createRange(); range.selectNodeContents(name); const selection = window.getSelection(); selection.removeAllRanges(); selection.addRange(range); }
+    }
+  });
+  return button;
+}
+function modalities(labels) { return labels.map(kind => MODALITY_LABELS[kind] || kind).join(' '); }
+function catalogCells(model, data) {
+  const known = model.known === true;
+  const name = node('code', {}, model.name);
+  const mode = MODE_LABELS[model.mode] ? node('span', { class: 'badge badge-gray fv-cat-mode' }, MODE_LABELS[model.mode]) : null;
+  const inputs = model.input_modalities?.length ? modalities(model.input_modalities) : null;
+  const outputs = model.output_modalities?.length ? modalities(model.output_modalities) : null;
+  const reasoning = model.reasoning;
+  const efforts = reasoning?.efforts || [];
+  const cells = {
+    model: node('td', { class: 'fv-cat-model' }, node('div', { class: 'fv-cat-model-cell' },
+      node('div', { class: 'fv-cat-name' }, name, mode), copyButton(model.name, data.live, model.name, name))),
+    modalities: node('td', { class: 'fv-cat-modal', 'data-label': '输入 → 输出' },
+      inputs || outputs ? [node('span', { class: known ? '' : 'fv-muted' }, inputs || '—'), node('span', { 'aria-hidden': 'true' }, ' → '),
+        node('span', { class: known ? '' : 'fv-muted' }, outputs || '—')] : null),
+    reasoning: node('td', { class: 'fv-cat-reasoning', 'data-label': '思考强度' },
+      efforts.length ? [node('span', { class: 'fv-cat-efforts' },
+        efforts.map(level => node('span', { class: `fv-cat-effort${level === reasoning.default ? ' is-default' : ''}`,
+          title: `${level === reasoning.default ? '模型默认 · ' : ''}${EFFORT_LABELS[level] || level}` }, level))),
+        reasoning.default ? node('span', { class: 'fv-muted' }, '默认') : null]
+        : reasoning?.supported ? node('span', { class: 'fv-cat-thinking', title: '公开模型库未公布具体档位' }, '支持思考') : null),
+    tokens: node('td', { class: 'fv-cat-tokens', 'data-label': '上下文 / 最大输出' },
+      model.context_tokens || model.max_output_tokens
+        ? [model.context_tokens ? compact(model.context_tokens) : '—', node('span', { class: 'fv-cat-sep' }, ' / '), model.max_output_tokens ? compact(model.max_output_tokens) : '—'] : null),
+    price: node('td', { class: 'fv-cat-price', 'data-label': '公开参考价' }, priceCell(model, data)),
+  };
+  // A missing fact reads as "not stated", never as a blank or an invented value.
+  for (const cell of Object.values(cells)) if (!cell.firstChild) cell.append('—');
+  return cells;
+}
+function priceCell(model, data) {
+  const price = model.price;
+  if (!price) return data.catalog ? node('span', { class: 'fv-muted' }, '未收录公开价') : null;
+  const cache = [['cache_read', '缓存读'], ['cache_write', '缓存写']].filter(([key]) => price[key] !== null && price[key] !== undefined);
+  return node('span', { class: 'fv-cat-prices' },
+    node('span', {}, node('span', { class: 'fv-muted' }, '输入 '), unitPrice(price.input), node('span', { class: 'fv-cat-sep' }, ' · '),
+      node('span', { class: 'fv-muted' }, '输出 '), unitPrice(price.output)),
+    cache.length ? node('span', { class: 'fv-cat-cache' }, cache.flatMap(([key, label], index) =>
+      [index ? node('span', { class: 'fv-cat-sep' }, ' · ') : null, node('span', { class: 'fv-muted' }, `${label} `), unitPrice(price[key])])) : null);
+}
+// Column, header, and a header tooltip saying where the fact comes from.
+const CATALOG_COLUMNS = [['model', '模型'], ['modalities', '输入 → 输出', '公开模型库给出的输入与输出模态'],
+  ['reasoning', '思考强度', 'reasoning_effort 的取值：网关另有说明时以网关为准，否则为公开模型库公布的档位'], ['tokens', '上下文 / 最大输出', '公开模型库给出的 Token 上限'],
+  ['price', '公开参考价', '公开模型库的厂商公开价（USD / 百万 Token），不是本站售价', 'right']];
+function catalogGroup(item, data) {
+  // Facts and prices need the public catalog; prices also need the administrator's switch.
+  const columns = CATALOG_COLUMNS.filter(([key]) => key === 'model' || (key === 'price' ? data.prices && data.catalog : data.catalog));
+  const rows = item.models.map(model => {
+    const cells = catalogCells(model, data);
+    return { name: model.name, key: model.name.toLowerCase(), element: node('tr', { class: 'fv-cat-row' }, columns.map(([key]) => cells[key])) };
+  });
+  const copyAll = node('button', { type: 'button', class: 'btn btn-sm btn-secondary fv-cat-copy-all' }, '复制全部');
+  copyAll.addEventListener('click', async () => {
+    const listed = rows.filter(row => !row.element.hidden).map(row => row.name);
+    if (!listed.length) return;
+    copyAll.disabled = true;
+    const copied = await copyText(listed.join('\n'));
+    announce(data.live, copied ? `已复制 ${listed.length} 个模型名` : '复制失败，请逐个复制模型名');
+    copyAll.disabled = false;
+  });
+  const listed = item.status === 'ok' || item.status === 'empty';
+  // An unreadable listing has no count: "0 个模型" would read as an empty group.
+  const count = node('span', { class: 'fv-muted fv-cat-count' }, !listed ? '' : item.status === 'empty' ? '当前未公布可用模型' : `${rows.length} 个模型`);
+  // Why a listing is stale or missing is sent to administrators only.
+  const card = node('article', { class: 'card fv-cat-group' },
+    node('header', { class: 'fv-cat-head' }, groupBadge(item), count, listed && rows.length ? copyAll : null),
+    item.stale ? node('p', { class: 'fv-muted fv-cat-stale' }, '暂时无法更新，以下为上次读取的清单', item.note ? `：${item.note}` : null) : null,
+    listed ? null : node('p', { class: 'fv-muted fv-cat-state' }, '暂时无法读取该分组的模型清单，请稍后再试', item.note ? node('span', { class: 'fv-cat-note' }, item.note) : null),
+    rows.length ? node('div', { class: 'table-wrap' }, node('table', { class: 'table fv-table fv-cat-table' },
+      node('thead', {}, node('tr', {}, columns.map(([key, label, hint, align]) => node('th', { class: `fv-cat-th${align === 'right' ? ' fv-num' : ''}`, scope: 'col', title: hint }, label)))),
+      node('tbody', {}, rows.map(row => row.element)))) : null);
+  return { name: String(item.name || '').toLowerCase(), element: card, rows, count, total: rows.length };
+}
+const localTime = value => { try { return new Intl.DateTimeFormat('zh-CN', { hour: '2-digit', minute: '2-digit', hour12: false }).format(new Date(value)); } catch (_) { return ''; } };
+async function catalog() {
+  const live = node('p', { class: 'fv-sr-only', role: 'status', 'aria-live': 'polite' });
+  const search = node('input', { type: 'search', class: 'fv-input fv-cat-search', placeholder: '搜索模型或分组', 'aria-label': '搜索模型或分组', autocomplete: 'off' });
+  const summary = node('span', { class: 'fv-muted' });
+  const groups = node('div', { class: 'fv-cat-groups' });
+  const none = node('div', { class: 'fv-muted fv-cat-none' }, '没有匹配的模型或分组');
+  featureMain.replaceChildren(node('section', { class: 'fv fv-cat' }, node('div', { class: 'fv-toolbar fv-cat-toolbar' }, search, summary), live, groups, none));
+  let cards = [];
+  const filter = () => {
+    const query = search.value.trim().toLowerCase();
+    let visible = 0;
+    for (const card of cards) {
+      // A group matched by its name keeps every model; otherwise only its matching models stay.
+      const whole = card.name.includes(query);
+      let shown = 0;
+      for (const row of card.rows) { row.element.hidden = !whole && !row.key.includes(query); shown += row.element.hidden ? 0 : 1; }
+      card.element.hidden = shown === 0 && Boolean(query);
+      if (card.total) card.count.textContent = !query || shown === card.total ? `${card.total} 个模型` : `${shown} / ${card.total} 个模型`;
+      visible += card.element.hidden ? 0 : shown;
+    }
+    none.hidden = !(query && visible === 0);
+  };
+  search.addEventListener('input', filter);
+  const data = await request('/catalog');
+  data.live = live;
+  cards = data.groups.map(item => catalogGroup(item, data));
+  const total = cards.reduce((sum, card) => sum + card.total, 0);
+  summary.textContent = `${cards.length} 个分组 · ${total} 个模型` + (data.updated_at ? ` · 更新于 ${localTime(data.updated_at)}` : '');
+  const notes = ['清单为各分组网关当前公布的模型，不保证每个模型此刻都可调用。',
+    data.catalog ? '输入/输出模态与思考强度来自公开模型库，仅供参考。' : '公开模型库暂不可用，暂无法展示模型能力与参考价。'];
+  if (data.prices) notes.push('参考价为公开模型库的厂商公开价（USD / 百万 Token），不是本站售价。');
+  groups.replaceChildren(...cards.map(card => card.element), node('p', { class: 'fv-muted fv-foot fv-cat-foot' }, notes.join(' ')));
+  filter();
+}
 async function benchmark(role) {
   const gallery = node('div'); featureMain.append(gallery);
   const controller = helperGallery(gallery, { request, settingsUrl: role === 'admin' ? '/_helper/setup#analytics' : undefined });
@@ -235,7 +391,7 @@ async function initialize() {
     const modules = await request('/modules');
     if (!modules[feature]) throw new Error('此功能尚未上线，或已被管理员关闭。');
     if (feature === 'benchmark') { featureMain.replaceChildren(); await benchmark(session.role); return; }
-    if (feature === 'pricing') await pricing(); else await ranking();
+    if (feature === 'pricing') await pricing(); else if (feature === 'catalog') await catalog(); else await ranking();
   } catch (err) {
     loginToken = '';
     featureMain.replaceChildren(node('div', { class: 'feature-context', role: 'alert' }, node('p', {}, err.message)));

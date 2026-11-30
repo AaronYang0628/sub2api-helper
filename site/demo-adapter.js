@@ -142,7 +142,7 @@
       { id: 1, name: '临期订阅个人倍率', type: 'subscription_multiplier', enabled: true, timezone: 'Asia/Shanghai', group_id: 1, expires_within_days: 2, remaining_fraction_gt: .5, quota_period: 'month', multiplier: .5, scope: 'user_group', restore_on_exit: true },
       { id: 2, name: '上月用量前三名奖励', type: 'monthly_rewards', enabled: true, timezone: 'Asia/Shanghai', mode: 'approval', rewards: [{ rank: 1, amount: 30 }, { rank: 2, amount: 20 }, { rank: 3, amount: 10 }] },
     ],
-    modules: { benchmark: true, pricing: true, ranking: false },
+    modules: { benchmark: true, pricing: true, ranking: false, catalog: false, catalog_prices: true, visibility: { benchmark: 'user', pricing: 'user', ranking: 'user', catalog: 'user' } },
     audit: [
       { at: '2026-11-17T09:00:00+08:00', action: 'account.schedule', target: '1, 2', status: 'ok', detail: '示例：夜间窗口结束，已关闭调度。' },
       { at: '2026-11-16T23:00:00+08:00', action: 'account.schedule', target: '1, 2', status: 'ok', detail: '示例：免费时段开始，已开启调度。' },
@@ -295,6 +295,8 @@
         models: metrics.models.map(row => ({ ...row, cache_read_tokens: 0, cache_write_tokens: 0, multiplier: row.cost ? row.actual_cost / row.cost : null,
           official: { input: 1.25, output: 10, cache_read: 0.125, cache_write: null }, actual: row.cost ? { input: 1.25 * row.actual_cost / row.cost, output: 10 * row.actual_cost / row.cost, cache_read: null, cache_write: null } : null })) };
       if (endpoint === 'ranking' && method === 'GET') return portalRanking();
+      // Like the real portal: module switches only; a page placed on the admin side reads as offline.
+      if (endpoint === 'modules' && method === 'GET') return Object.fromEntries(['benchmark', 'pricing', 'ranking', 'catalog'].map(key => [key, Boolean(state.modules[key]) && state.modules.visibility?.[key] !== 'admin']));
       return route('/api/' + endpoint, method, data);
     }
     if (path === '/_helper/api/session/revoke' && method === 'POST') return { ok: true };
@@ -453,7 +455,9 @@
         ...(method === 'POST' ? { sync_status: 'verified', changed } : {}) };
     }
     if (path === '/api/modules') {
-      if (method === 'PUT') { state.modules = { benchmark: !!data.benchmark, pricing: !!data.pricing, ranking: !!data.ranking }; syncedMenuOrigin = menuOrigin; log('modules.sync', '示例菜单'); }
+      // Like the real API: the original switches are replaced as a set; newer settings change only when sent.
+      if (method === 'PUT') { state.modules = { benchmark: !!data.benchmark, pricing: !!data.pricing, ranking: !!data.ranking, catalog: data.catalog ?? state.modules.catalog ?? false,
+        catalog_prices: data.catalog_prices ?? state.modules.catalog_prices ?? true, visibility: { ...(state.modules.visibility || {}), ...(data.visibility || {}) } }; syncedMenuOrigin = menuOrigin; log('modules.sync', '示例菜单'); }
       return state.modules;
     }
     if (path === '/api/analytics/models') return { models: metrics.models };

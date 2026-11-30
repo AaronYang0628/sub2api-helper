@@ -69,7 +69,7 @@ class GalleryUpstream(FakeUpstream):
             raise result
         return list(result)
 
-    async def available_group_rows(self, token):
+    async def available_group_rows(self, token, accept_language=None):
         return [{"id": gid, "name": f"Group {gid}", "platform": "openai", "status": "active"}
                 for gid in await self.available_groups(token)]
 

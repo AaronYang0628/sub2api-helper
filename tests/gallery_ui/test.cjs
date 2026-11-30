@@ -38,11 +38,27 @@ class FixtureUpstream(FakeUpstream):
     async def available_groups(self, token):
         return {3} if token == 'real-feature-user-jwt' else set()
 
-    async def available_group_rows(self, token):
-        return [{'id': gid, 'name': 'OpenAI 主力', 'platform': 'openai', 'status': 'active'} for gid in await self.available_groups(token)]
+    async def available_group_rows(self, token, accept_language=None):
+        self.group_language = accept_language
+        # Like sub2api's user API: names come back in the interface language that was asked for.
+        name = 'OpenAI 主力' + (f'（{accept_language}）' if accept_language else '')
+        return [{'id': gid, 'name': name, 'platform': 'openai', 'status': 'active'} for gid in await self.available_groups(token)]
 
     async def benchmark_key(self, key_id, group_id):
         return 'fixture-model-key-never-rendered'
+
+    async def list_groups(self):
+        # Group four has no administrator model key: only an administrator's catalog says why.
+        rows = await super().list_groups()
+        rows[0] = {**rows[0], 'i18n': {'zh-CN': {'name': '中文主力分组'}}}  # a translated name the admin API returns unlocalised
+        return rows + [{'id': 4, 'name': '禁止泄露分组', 'platform': 'anthropic', 'status': 'active'}]
+
+    async def admin_model_keys(self):
+        return [{'id': 3, 'group_id': 3, 'key': 'fixture-model-key-never-rendered'}]
+
+    async def list_models(self, api_key):
+        assert api_key == 'fixture-model-key-never-rendered'
+        return [{'name': 'fixture-loopback-model'}, {'name': 'gpt-sample', 'efforts': ['low', 'high'], 'default': 'high'}]
 
     async def list_users(self):
         # Extra ordinary users keep the ranking fixture independent of the data in tests/test_app.py.
@@ -81,12 +97,13 @@ config = Config(sub2api_url='http://127.0.0.1:9', sub2api_public_url=sys.argv[2]
                 sub2api_admin_key='fixture-bound-admin-key', admin_token='fixture-helper-admin-token',
                 native_ui=False, db_path=str(Path(__file__).with_name('real-feature.db')))
 from helper.pricing_catalog import PriceCatalog
-catalog = PriceCatalog('')
+# A loaded catalog with a URL: ensure() reports it available without fetching anything.
+catalog = PriceCatalog('https://prices.example.test/models.json')
 catalog.models = {'gpt-sample': {'input_cost_per_token': 1e-06, 'output_cost_per_token': 4e-06, 'cache_read_input_token_cost': 1e-07}}
 catalog.loaded_at = 0.0
 catalog.ttl = float('inf')
 app = app_module.create_app(config, store=store, upstream=FixtureUpstream(), mailer=FakeMailer(), background=False, price_catalog=catalog)
-store.set_setting('modules', {'benchmark': True, 'pricing': True, 'ranking': True})
+store.set_setting('modules', {'benchmark': True, 'pricing': True, 'ranking': True, 'catalog': True})
 # An enabled reward rule gives the portal ranking its 预计奖励 column and statistics cutoff.
 store.create('automations', {'name': 'Fixture monthly rewards', 'type': 'monthly_rewards', 'enabled': True, 'timezone': 'Asia/Shanghai', 'mode': 'automatic',
                              'rewards': [{'rank': 1, 'amount': 30}, {'rank': 2, 'amount': 20}, {'rank': 3, 'amount': 10}]})
@@ -139,7 +156,7 @@ uvicorn.Server(uvicorn.Config(app, host='127.0.0.1', log_level='error', access_l
   const compiled = spawnSync(process.execPath, [path.join(root, 'ui/node_modules/tailwindcss/lib/cli.js'), '-i', cssInput, '-c', path.join(root, 'ui/tailwind.config.js'), '-o', cssFile, '--minify'], { encoding: 'utf8' });
   assert.equal(compiled.status, 0, compiled.stderr);
   let empty = false, noWorks = false, fail = false, onlyFirst = false, truncated = false, leaks = 0;
-  const calls = [];
+  const calls = [], portalLocales = [];
   let realBackendOrigin = '', liveIngress = false, realBackend;
   const fixtureCreatedAt = Date.now();
   const groups = [{ group_id: 1, name: '白鹭单车分组', model: 'fixture-html', reasoning_effort: 'high' }, { group_id: 2, name: '月夜纸船分组', model: 'fixture-svg', reasoning_effort: 'low' }, { group_id: 3, name: '失败示例分组', model: 'fixture-failed', reasoning_effort: 'default' }, { group_id: 4, name: '等待参与分组', model: 'fixture-queued', reasoning_effort: 'medium' }];
@@ -181,6 +198,21 @@ uvicorn.Server(uvicorn.Config(app, host='127.0.0.1', log_level='error', access_l
       rewards: mode ? { rewards: [{ rank: 1, amount: '30.00' }, { rank: 2, amount: '20.00' }, { rank: 3, amount: '10.00' }], timezone: 'Asia/Shanghai', mode,
         settlement_at: `${year}-${month}-${String(last).padStart(2, '0')}T23:59:59+08:00` } : null };
   }
+  // The 可用模型 contract: per-group gateway listings plus what the public catalog states. Never a site price.
+  const catalogContract = (changes = {}) => ({ catalog: true, prices: true, updated_at: new Date().toISOString(), groups: [
+    { id: 3, name: 'OpenAI 主力', platform: 'openai', status: 'ok', stale: false, models: [
+      { name: 'gpt-5.2', known: true, mode: 'responses', input_modalities: ['text', 'image'], output_modalities: ['text'],
+        reasoning: { supported: true, efforts: ['none', 'low', 'medium', 'high', 'xhigh'], default: 'none' }, context_tokens: 400000, max_output_tokens: 128000,
+        price: { input: 1.25, output: 10, cache_read: 0.125, cache_write: null } },
+      { name: 'claude-opus-4-5', known: true, mode: 'chat', input_modalities: ['text', 'image'], output_modalities: [],
+        reasoning: { supported: true, efforts: null, default: null }, context_tokens: 200000, max_output_tokens: 64000,
+        price: { input: 5, output: 25, cache_read: 0.5, cache_write: 3.75 } },
+      { name: 'private-finetune', known: false, mode: null, input_modalities: [], output_modalities: [], reasoning: null, context_tokens: null, max_output_tokens: null, price: null },
+    ] },
+    { id: 5, name: 'Gemini 备用', platform: 'gemini', status: 'empty', stale: false, models: [] },
+    { id: 4, name: 'Claude 专线', platform: 'anthropic', status: 'unavailable', stale: false, models: [] },
+  ], ...changes });
+  let catalogBody = catalogContract();
   const rankingRows = scope => scope.locator('tbody tr').evaluateAll(rows => rows.map(row => {
     const cells = [...row.querySelectorAll('td')].map(cell => cell.textContent.trim());
     return { rank: cells[0], user: cells[1], numbers: cells.slice(2, 8), reward: cells[8] };
@@ -193,6 +225,7 @@ uvicorn.Server(uvicorn.Config(app, host='127.0.0.1', log_level='error', access_l
       const source = new URL('/_helper/features/' + (url.searchParams.get('feature') || 'benchmark'), childOrigin);
       if (token) source.searchParams.set('token', token);
       source.searchParams.set('user_id', '99');
+      if (url.searchParams.get('lang')) source.searchParams.set('lang', url.searchParams.get('lang'));
       const escaped = source.href.replaceAll('&', '&amp;').replaceAll('"', '&quot;');
       res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Content-Security-Policy': `default-src 'none'; frame-src 'self' ${realBackendOrigin}; style-src 'unsafe-inline'; img-src data:` });
       res.end(`<!doctype html><html><head><meta charset="UTF-8"><link rel="icon" href="data:,"></head><body><iframe id="feature-menu" title="真实菜单功能" src="${escaped}" style="width:100%;height:1000px;border:0"></iframe></body></html>`);
@@ -208,10 +241,12 @@ uvicorn.Server(uvicorn.Config(app, host='127.0.0.1', log_level='error', access_l
     if (url.pathname === '/favicon.ico') { res.writeHead(204); res.end(); return; }
     if (url.pathname.startsWith('/_helper/api/portal/')) {
       calls.push(url.pathname);
+      portalLocales.push([url.pathname, req.headers['x-locale']]);
       let body = ''; for await (const chunk of req) body += chunk; const input = body ? JSON.parse(body) : {};
       let value;
       if (url.pathname.endsWith('/session')) value = { session: 'fixture-session', role: input.token === 'fixture-admin-jwt' ? 'admin' : 'user' };
-      else if (url.pathname.endsWith('/modules')) value = { benchmark: true, ranking: true };
+      else if (url.pathname.endsWith('/modules')) value = { benchmark: true, ranking: true, catalog: true };
+      else if (url.pathname === '/_helper/api/portal/catalog') value = catalogBody;
       else if (url.pathname === '/_helper/api/portal/ranking') {
         if (fail) { res.writeHead(503, { 'Content-Type': 'application/json' }); res.end(JSON.stringify({ detail: '示例服务暂时不可用' })); return; }
         // empty: no usage and no reward rule; noWorks: usage table still empty under a rule.
@@ -380,6 +415,103 @@ uvicorn.Server(uvicorn.Config(app, host='127.0.0.1', log_level='error', access_l
     assert.equal(leaks, 0); assert.equal(await page.evaluate(() => localStorage.length + sessionStorage.length), 0); assert.deepEqual(errors, []);
     await page.close();
 
+    // 可用模型 is display only and copy-first: names as the gateway lists them, the facts the public
+    // catalog states, reference prices that are never this site's, and no admin or picker chrome.
+    const models = await browser.newPage({ viewport: { width: 1280, height: 1000 }, locale: 'zh-CN' });
+    models.on('pageerror', error => errors.push(error.message));
+    const text = async locator => (await locator.textContent()).replace(/\s+/g, ' ').trim();
+    const openCatalog = async (body, theme = 'light', width = 1280) => {
+      catalogBody = body;
+      await models.setViewportSize({ width, height: 900 });
+      await models.goto(origin + `/_helper/features/catalog?token=fixture-jwt&theme=${theme}`);
+      await models.locator(body.groups.some(group => group.models.length) ? '.fv-cat-row' : '.fv-cat-group').first().waitFor();
+    };
+    await openCatalog(catalogContract());
+    assert.equal(new URL(models.url()).search, '');
+    assert((await models.title()).includes('可用模型'));
+    assert.equal(await models.locator('#feature-main h1,.page-head,select,[role="tablist"],#feature-main a').count(), 0, 'no duplicate title, picker or links');
+    assert.deepEqual(await models.locator('.fv-cat-table th').evaluateAll(nodes => nodes.map(node => node.textContent.trim())), ['模型', '输入 → 输出', '思考强度', '上下文 / 最大输出', '公开参考价']);
+    assert.deepEqual(await models.locator('.fv-cat-group .helper-group-badge').evaluateAll(nodes => nodes.map(node => node.textContent.trim())), ['OpenAI 主力', 'Gemini 备用', 'Claude 专线']);
+    assert.match(await text(models.locator('.fv-cat-toolbar')), /^3 个分组 · 3 个模型 · 更新于 \d{2}:\d{2}$/);
+    const rows = models.locator('.fv-cat-row'), row = rows.nth(0);
+    const cells = async locator => locator.locator('td').evaluateAll(nodes => nodes.map(node => node.textContent.replace(/\s+/g, ' ').trim()));
+    assert.deepEqual(await cells(row), ['gpt-5.2', '文本 图片 → 文本', 'nonelowmediumhighxhigh默认', '400.0K / 128.0K', '输入 $1.25 · 输出 $10缓存读 $0.125']);
+    assert.deepEqual(await row.locator('.fv-cat-effort').evaluateAll(nodes => nodes.map(node => [node.textContent, node.classList.contains('is-default')])),
+      [['none', true], ['low', false], ['medium', false], ['high', false], ['xhigh', false]], 'the default level is marked, in the order the catalog advertises');
+    assert.equal(await row.locator('th').count(), 0);
+    assert.deepEqual(await cells(rows.nth(1)), ['claude-opus-4-5', '文本 图片 → —', '支持思考', '200.0K / 64.0K', '输入 $5 · 输出 $25缓存读 $0.5 · 缓存写 $3.75'], 'a missing output list or unpublished levels states nothing instead of guessing');
+    assert.deepEqual(await cells(rows.nth(2)), ['private-finetune', '—', '—', '—', '未收录公开价'], 'an unknown model keeps its name and copy button only');
+    assert.equal(await rows.nth(2).getByRole('button', { name: '复制 private-finetune', exact: true }).count(), 1);
+    assert((await text(models.locator('.fv-cat-group').nth(1))).includes('当前未公布可用模型'), 'an empty listing and an unreadable one read differently');
+    assert((await text(models.locator('.fv-cat-group').nth(2))).includes('暂时无法读取该分组的模型清单'));
+    assert.equal(await models.locator('.fv-cat-group').nth(2).locator('button').count(), 0);
+    assert.equal(await text(models.locator('.fv-cat-group').nth(2).locator('.fv-cat-count')), '', 'an unreadable listing is never announced as a group with no models');
+    assert.match(await text(models.locator('.fv-cat-foot')), /公开模型库，仅供参考。 参考价为公开模型库的厂商公开价（USD \/ 百万 Token），不是本站售价。/);
+    assert.equal(await models.locator('.fv-cat-note').count(), 0, 'why a listing is missing is administrator detail');
+    // Copy: the Clipboard API first, the hidden selection in a frame that is not allowed to use it, a selected name if both fail.
+    const copy = row.getByRole('button', { name: '复制 gpt-5.2', exact: true }), status = models.locator('#feature-main [role="status"]');
+    await models.evaluate(() => { window.__copied = []; navigator.clipboard.writeText = async value => { window.__copied.push(value); }; });
+    await copy.click(); await models.waitForFunction(() => document.querySelector('#feature-main [role="status"]').textContent === '已复制 gpt-5.2');
+    assert.deepEqual(await models.evaluate(() => window.__copied), ['gpt-5.2']);
+    assert.equal(await copy.evaluate(node => node.classList.contains('is-copied')), true);
+    await models.waitForFunction(() => !document.querySelector('.fv-cat-row .fv-copy').classList.contains('is-copied'));
+    assert.equal(await models.locator('.fv-copy-source').count(), 0);
+    await models.evaluate(() => { window.__selections = []; navigator.clipboard.writeText = async () => { throw new DOMException('Denied', 'NotAllowedError'); };
+      document.execCommand = command => { window.__selections.push([command, document.activeElement.value]); return true; }; });
+    await copy.click(); await models.waitForFunction(() => window.__selections.length === 1);
+    assert.deepEqual(await models.evaluate(() => window.__selections[0]), ['copy', 'gpt-5.2'], 'a denied Clipboard API falls back to a selection copy');
+    assert.equal(await models.locator('.fv-copy-source').count(), 0, 'the helper textarea does not linger');
+    await models.evaluate(() => { document.execCommand = () => false; });
+    await copy.click(); await models.waitForFunction(() => document.querySelector('#feature-main [role="status"]').textContent === '复制失败，请手动复制 gpt-5.2');
+    assert.equal(await models.evaluate(() => window.getSelection().toString()), 'gpt-5.2', 'when nothing can be copied the name is selected for Ctrl/⌘+C');
+    // Search filters models, or keeps a whole group matched by its name.
+    const search = models.getByRole('searchbox', { name: '搜索模型或分组' });
+    await search.fill('CLAUDE');
+    assert.equal(await models.locator('.fv-cat-row:not([hidden])').count(), 1);
+    assert.equal(await text(models.locator('.fv-cat-group').first().locator('.fv-cat-count')), '1 / 3 个模型');
+    assert.equal(await models.locator('.fv-cat-group:not([hidden])').count(), 1);
+    await search.fill('主力');
+    assert.equal(await models.locator('.fv-cat-row:not([hidden])').count(), 3, 'a group matched by its name keeps every model');
+    assert.equal(await text(models.locator('.fv-cat-group').first().locator('.fv-cat-count')), '3 个模型');
+    await search.fill('zzz'); await models.locator('.fv-cat-none').waitFor(); assert.equal(await models.locator('.fv-cat-group:not([hidden])').count(), 0);
+    await search.fill('claude');
+    await models.evaluate(() => { window.__selections = []; document.execCommand = command => { window.__selections.push([command, document.activeElement.value]); return true; }; });
+    await models.locator('.fv-cat-group').first().getByRole('button', { name: '复制全部', exact: true }).click();
+    await models.waitForFunction(() => window.__selections.length === 1);
+    assert.deepEqual(await models.evaluate(() => window.__selections[0]), ['copy', 'claude-opus-4-5'], '复制全部 copies what the filter still lists');
+    await search.fill('');
+    await models.locator('.fv-cat-group').first().getByRole('button', { name: '复制全部', exact: true }).click();
+    await models.waitForFunction(() => window.__selections.length === 2);
+    assert.deepEqual(await models.evaluate(() => window.__selections[1]), ['copy', 'gpt-5.2\nclaude-opus-4-5\nprivate-finetune'], '复制全部 gives one model name per line');
+    await models.screenshot({ path: path.join(directory, 'catalog.png'), fullPage: true });
+    // sub2api names groups in the viewer's interface language and passes it to embedded pages as lang.
+    await openCatalog(catalogContract(), 'light', 390);
+    await models.goto(origin + `/_helper/features/catalog?token=fixture-jwt&theme=light&lang=zh-CN`);
+    await rows.first().waitFor();
+    assert.deepEqual(portalLocales.filter(([path]) => /session|catalog$/.test(path)).slice(-2), [['/_helper/api/portal/session', 'zh-CN'], ['/_helper/api/portal/catalog', 'zh-CN']], 'every portal request carries the interface language');
+    assert(portalLocales.slice(0, 2).every(([, locale]) => locale === undefined), 'and none is invented without one');
+    await models.setViewportSize({ width: 1280, height: 900 });
+    // The administrator's switches: no reference prices, then no public catalog at all.
+    await openCatalog(catalogContract({ prices: false }));
+    assert.equal(await models.locator('.fv-cat-table th').count(), 4); assert.equal(await models.locator('.fv-cat-price').count(), 0);
+    assert.equal((await text(models.locator('#feature-main'))).includes('$'), false, 'a switched-off price setting shows no price at all');
+    assert.equal(await models.locator('.fv-cat-effort').count(), 5, 'model facts remain');
+    await openCatalog({ catalog: false, prices: true, updated_at: null, groups: [catalogContract().groups[0]] });
+    assert.deepEqual(await models.locator('.fv-cat-table th').evaluateAll(nodes => nodes.map(node => node.textContent.trim())), ['模型'], 'without the public catalog only names and copy buttons remain');
+    assert((await text(models.locator('.fv-cat-foot'))).includes('公开模型库暂不可用'));
+    assert.match(await text(models.locator('.fv-cat-toolbar')), /^1 个分组 · 3 个模型$/);
+    const stale = catalogContract(); stale.groups[0] = { ...stale.groups[0], stale: true, note: '读取模型清单超时，请稍后重试' };
+    await openCatalog(stale);
+    assert.equal(await text(models.locator('.fv-cat-stale')), '暂时无法更新，以下为上次读取的清单：读取模型清单超时，请稍后重试', 'a stale listing says so, and why to an administrator');
+    await openCatalog(catalogContract(), 'dark', 390);
+    assert.equal(await rows.first().evaluate(node => getComputedStyle(node).display), 'grid', 'narrow pages show one grid per model instead of a wide table');
+    assert.equal(await models.locator('.fv-cat-table thead').isVisible(), false);
+    assert.equal(await rows.first().locator('.fv-cat-reasoning').evaluate(node => getComputedStyle(node, '::before').content), '"思考强度"');
+    assert(await models.evaluate(() => document.documentElement.scrollWidth <= innerWidth), 'the catalog fits a narrow embedded page');
+    await models.screenshot({ path: path.join(directory, 'catalog-mobile-dark.png'), fullPage: true });
+    assert.deepEqual(errors, []);
+    await models.close();
+
     // Verify the actual helper HTML, CSP, JWT handshake and assets in a menu
     // iframe. Only the upstream data/model are fake; portal and storage are real.
     const parentOrigin = `http://localhost:${server.address().port}`;
@@ -482,6 +614,41 @@ uvicorn.Server(uvicorn.Config(app, host='127.0.0.1', log_level='error', access_l
     assert.deepEqual(named.map(row => [row.rank, row.reward, ...row.numbers]), official.map(row => [row.rank, row.reward, ...row.numbers]), 'both viewers see the same ranks, rewards and numbers');
     assert.equal(await menu().locator('tbody td:nth-child(2)').first().getAttribute('title'), named[0].user.slice(0, named[0].user.lastIndexOf('#')), 'a truncated label stays available as the cell title');
     assert.equal(await menu().getByText('我', { exact: true }).count(), 0, 'an administrator is not a reward candidate');
+    // The catalog through the real portal API: only the viewer's active groups, names from the gateway,
+    // facts from the public catalog, and never the ordinary key that read a listing.
+    const openCatalogLive = async (auth, query = '') => {
+      const pending = livePage.waitForResponse(response => new URL(response.url()).pathname === '/_helper/api/portal/catalog').catch(() => null);
+      await livePage.goto(parentOrigin + `/real-menu?mode=cross&auth=${auth}&feature=catalog${query}`);
+      await menu().locator('.fv-cat-row').first().waitFor();
+      const response = await pending;
+      assert(response && response.ok(), 'the catalog API answers 200');
+      return response.text();
+    };
+    const userCatalog = await openCatalogLive('user');
+    const userGroups = JSON.parse(userCatalog).groups;
+    assert.deepEqual(userGroups.map(group => [group.id, group.name, group.status]), [[3, 'OpenAI 主力', 'ok']], 'an ordinary viewer sees only the groups they may use');
+    assert(!/fixture-model-key|never-rendered|note/.test(userCatalog), 'no key material and no administrator notes leave the server');
+    assert.deepEqual(userGroups[0].models.map(model => [model.name, model.known, model.reasoning?.efforts ?? null, model.price?.input ?? null]),
+      [['fixture-loopback-model', false, null, null], ['gpt-sample', true, ['low', 'high'], 1]], 'the gateway states the names and its own effort levels; the public catalog states the rest');
+    assert.equal(await menu().locator('#feature-main h1,.page-head').count(), 0, 'catalog iframe must not duplicate the host title or intro');
+    assert.equal(await menu().getByText('可用模型', { exact: true }).count(), 0);
+    assert((await frameTitle()).includes('可用模型'), 'feature identity remains accessible through document title');
+    assert((await menu().locator('#feature-main').textContent()).includes('禁止泄露分组') === false);
+    assert.deepEqual(await menu().locator('.fv-cat-table th').evaluateAll(nodes => nodes.map(node => node.textContent.trim())), ['模型', '输入 → 输出', '思考强度', '上下文 / 最大输出', '公开参考价']);
+    // Copying inside the real menu frame, which upstream embeds without a clipboard permission.
+    await menu().getByRole('button', { name: '复制 fixture-loopback-model', exact: true }).click();
+    await menu().getByRole('status').filter({ hasText: '已复制 fixture-loopback-model' }).waitFor();
+    const adminCatalog = JSON.parse(await openCatalogLive('admin'));
+    assert.deepEqual(adminCatalog.groups.map(group => [group.id, group.status]), [[3, 'ok'], [4, 'unavailable']], 'an administrator sees every active group');
+    assert.match(adminCatalog.groups[1].note, /管理员模型 Key/, 'and why a listing is missing');
+    assert.equal(JSON.parse(userCatalog).prices, true);
+    // The page sends the interface language upstream gave it (lang), and names follow it exactly as in sub2api.
+    const localizedUser = JSON.parse(await openCatalogLive('user', '&lang=zh-CN'));
+    assert.equal(localizedUser.groups[0].name, 'OpenAI 主力（zh-CN）', 'a user gets the name sub2api localises for their JWT');
+    assert.equal(traffic.filter(request => new URL(request.url).pathname === '/_helper/api/portal/catalog').at(-1).headers['x-locale'], 'zh-CN');
+    const localizedAdmin = JSON.parse(await openCatalogLive('admin', '&lang=zh-CN'));
+    assert.equal(localizedAdmin.groups[0].name, '中文主力分组', 'an administrator gets the translation the admin API returns unlocalised');
+    assert.equal(JSON.parse(await openCatalogLive('admin')).groups[0].name, 'OpenAI 主力', 'without a language the group keeps its own name');
     const beforeInvalid = traffic.length;
     await livePage.goto(parentOrigin + '/real-menu?mode=cross&auth=invalid');
     await menu().getByRole('alert').waitFor();
@@ -501,7 +668,7 @@ uvicorn.Server(uvicorn.Config(app, host='127.0.0.1', log_level='error', access_l
     assert.equal(await menu().locator('#feature-main').count(), 0);
     assert.deepEqual(liveErrors, []);
     await livePage.close();
-    console.log(JSON.stringify({ passed: true, screenshots: directory, checks: ['single aggregate flat feed without selectors/tabs', 'latest participants ahead of bounded recent history', 'source/model/thought on each card', 'actual queued participant placeholders', 'executed prompt plaintext in on-demand detail', 'HTML CSS renders/animates in sandbox', 'legacy broken images become notes without requests; valid inline GIF remains', 'raw SVG visible', 'scripts/network blocked', 'no detail prefetch or group fanout', 'one aggregate poll with immediate ACL revocation cleanup', 'compact empty state without invented participants', 'gallery/pricing/ranking frames have no duplicate titles or intro', 'real pricing data', 'upstream-style ranking table with official ranks and reward badges (empty, error, Top N, sort, capped)', 'anonymous and admin ranking through the real portal API', 'empty user/admin configuration entry', 'actual same-origin and loopback cross-origin menu iframe', 'real JWT rejection and current group ACL', 'real CSP rejects unauthorized ancestor', 'all real feature assets load without JWT referrer', 'detached cleanup', 'mobile/dark/no key storage'] }, null, 2));
+    console.log(JSON.stringify({ passed: true, screenshots: directory, checks: ['single aggregate flat feed without selectors/tabs', 'latest participants ahead of bounded recent history', 'source/model/thought on each card', 'actual queued participant placeholders', 'executed prompt plaintext in on-demand detail', 'HTML CSS renders/animates in sandbox', 'legacy broken images become notes without requests; valid inline GIF remains', 'raw SVG visible', 'scripts/network blocked', 'no detail prefetch or group fanout', 'one aggregate poll with immediate ACL revocation cleanup', 'compact empty state without invented participants', 'gallery/pricing/ranking frames have no duplicate titles or intro', 'real pricing data', 'upstream-style ranking table with official ranks and reward badges (empty, error, Top N, sort, capped)', 'anonymous and admin ranking through the real portal API', 'display-only catalog: names, catalog facts, reference prices, copy (Clipboard API, selection fallback, manual)', 'catalog search and 复制全部', 'catalog price and catalog switches, stale state, narrow grid', 'real catalog through the portal API with group ACL and no key material', 'copy inside the real menu frame', 'group names in the viewer\'s interface language (page header, admin translation, user localisation)', 'empty user/admin configuration entry', 'actual same-origin and loopback cross-origin menu iframe', 'real JWT rejection and current group ACL', 'real CSP rejects unauthorized ancestor', 'all real feature assets load without JWT referrer', 'detached cleanup', 'mobile/dark/no key storage'] }, null, 2));
   } finally {
     if (realBackend) {
       realBackend.child.kill('SIGTERM');

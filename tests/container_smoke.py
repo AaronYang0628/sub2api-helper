@@ -89,8 +89,10 @@ def main():
         token = request("/_helper/api/admin/connection", "POST", {"url": "http://upstream:8000", "admin_key": "fixture-admin-key"})["session"]
         assert request("/_helper/api/admin/schedules")[0]["id"] == schedule["id"], "SQLite did not survive restart"
         assert request("/_helper/api/admin/accounts")[0]["schedulable"] is True, "Schedule did not reconcile on restart"
-        flags = {"benchmark": True, "pricing": True, "ranking": True}
-        assert request("/_helper/api/admin/modules", "PUT", flags) == flags
+        flags = {"benchmark": True, "pricing": True, "ranking": True, "catalog": True}
+        saved = request("/_helper/api/admin/modules", "PUT", flags)
+        assert saved == {**flags, "catalog_prices": True, "visibility": {key: "user" for key in flags}}
+        assert b"feature.js" in request("/_helper/features/catalog")
         assert b"feature.js" in request("/_helper/features/ranking?token=fixture-user-jwt")
         assert b"gallery-view.js" in request("/_helper/features/benchmark")
         opts = request("/_helper/api/admin/benchmark/options")
@@ -100,6 +102,29 @@ def main():
         session = request("/_helper/api/portal/session", "POST", {"token": "fixture-user-jwt"})["session"]
         headers = {"Authorization": "", "X-Portal-Session": session}
         ranking = request("/_helper/api/portal/ranking", headers=headers)
+        # The catalog lists the groups this user may use, read through the administrator's ordinary keys.
+        catalog = request("/_helper/api/portal/catalog", headers=headers)
+        assert [group["id"] for group in catalog["groups"]] == [3, 4] and all(group["status"] == "ok" for group in catalog["groups"])
+        assert [model["name"] for model in catalog["groups"][0]["models"]] == ["fixture-model"], "listing keeps gateway order without duplicates"
+        assert catalog["groups"][1]["models"][0]["reasoning"] == {"supported": True, "efforts": ["low", "high"], "default": "high"}
+        assert "fixture-model-key" not in json.dumps(catalog) and "fixture-other-model-key" not in json.dumps(catalog)
+        assert "note" not in json.dumps(catalog), "why a listing is missing is administrator detail"
+        # Group titles are the group's own name in the viewer's interface language, as in sub2api itself.
+        english = request("/_helper/api/portal/catalog", headers={**headers, "X-Locale": "en"})
+        assert [group["name"] for group in english["groups"]] == ["Subscription group", "Second group"], "a user's names are localised by sub2api"
+        assert "fixture-model-key" not in json.dumps(english)
+        administrator = {"Authorization": "", "X-Portal-Session": request("/_helper/api/portal/session", "POST", {"token": "fixture-admin-jwt"})["session"], "X-Locale": "zh-CN"}
+        localized = request("/_helper/api/portal/catalog", headers=administrator)["groups"]
+        assert [group["name"] for group in localized] == ["订阅分组（中文）"] and "i18n" not in json.dumps(localized), "an administrator's names come from the translation table"
+        assert request("/_helper/api/portal/catalog", headers={**administrator, "X-Locale": "zh-CN,zh;q=0.9"})["groups"][0]["name"] == "订阅分组", "only one plain language tag is honoured"
+        request("/_helper/api/admin/modules", "PUT", {**saved, "catalog_prices": False, "visibility": {"ranking": "admin"}})
+        assert '"price"' not in json.dumps(request("/_helper/api/portal/catalog", headers=headers)), "hidden reference prices leave the response"
+        try:
+            request("/_helper/api/portal/ranking", headers=headers)
+            raise AssertionError("An admin-side page answered an ordinary user")
+        except urllib.error.HTTPError as exc:
+            assert exc.code == 403
+        request("/_helper/api/admin/modules", "PUT", saved)
         assert "private-user" not in json.dumps(ranking) and "private@example" not in json.dumps(ranking)
         opts = request("/_helper/api/portal/benchmark/options", headers=headers)
         assert opts["keys"][0]["id"] == 2

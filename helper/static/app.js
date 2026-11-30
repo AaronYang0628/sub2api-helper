@@ -594,14 +594,51 @@ async function modulesPage() {
   }
   function dirty() { return origin.value.trim().replace(/\/+$/, '') !== savedOrigin.replace(/\/+$/, ''); }
   function accept(data) { settings = data; savedOrigin = data.public_origin || ''; origin.value = savedOrigin; state.status.public_url = savedOrigin; settingsError = ''; syncUncertain = false; }
+  // Upstream lists a custom menu item either for users (and an admin's personal section) or for admins only.
+  const placementOf = key => state.modules.visibility?.[key] === 'admin' ? 'admin' : 'user';
+  const placements = [], priceSwitches = [];
+  async function saveModules(changes, message) {
+    busy = true; paint(); setFeedback('正在更新功能并核对上游菜单…');
+    try { state.modules = await api('/modules', 'PUT', { ...state.modules, ...changes }); toast(message); await render(); }
+    catch (error) { syncUncertain = true; paint(); throw error; }
+    finally { busy = false; paint(); }
+  }
+  function placement(key, title) {
+    const name = `module-placement-${key}`;
+    // One control is one statement of the page's whole placement; a cancelled or failed save restores it.
+    const sync = () => { for (const input of placements) if (input.name === name) input.checked = input.value === placementOf(key); };
+    return el('div', { class: 'module-placement' },
+      el('span', { class: 'module-placement-label', id: `${name}-label` }, '显示位置'),
+      el('div', { class: 'segmented', role: 'radiogroup', 'aria-labelledby': `${name}-label` }, [['user', '用户端'], ['admin', '管理员端']].map(([value, label]) => {
+        const input = el('input', { type: 'radio', name, value, checked: placementOf(key) === value, onchange: async event => {
+          const target = event.target.value;
+          if (target === placementOf(key)) return;
+          const wording = target === 'admin' ? '移到管理员端？普通用户将无法再打开该页面' : '移回用户端';
+          if (!confirm(`确认将「${title}」${wording}，并同步上游菜单？`)) { sync(); return; }
+          try { await saveModules({ visibility: { ...(state.modules.visibility || {}), [key]: target } }, `「${title}」已${target === 'admin' ? '移到管理员端' : '移回用户端'}，菜单已同步`); }
+          catch (error) { sync(); toast(errorText(error), true); }
+        } });
+        placements.push(input);
+        return el('label', { class: 'segment' }, input, el('span', {}, label));
+      })));
+  }
+  function referencePrices() {
+    // Public list prices from the model catalog; switching them off removes them from the page's data.
+    const toggle = switcher(state.modules.catalog_prices !== false, value => saveModules({ catalog_prices: value }, value ? '已显示官方参考价' : '已隐藏官方参考价'));
+    toggle.querySelector('input').setAttribute('aria-label', '显示官方参考价');
+    priceSwitches.push(toggle.querySelector('input'));
+    return el('div', { class: 'module-option' }, el('span', {}, '显示官方参考价'), toggle);
+  }
   function paint() {
     const changed = dirty(), previewOrigin = draftOrigin();
     origin.disabled = busy; save.disabled = busy || (!changed && Boolean(settings)); detect.disabled = busy || !detectedOrigin(); detect.textContent = settings?.sub2api_public_origin ? '使用 sub2api 地址' : '使用当前域名';
     sync.disabled = busy || changed || !settings?.ready;
     for (const { control, key } of switches) control.disabled = busy || changed || (!settings?.ready && !state.modules[key]);
+    for (const input of placements) input.disabled = busy || changed || (!settings?.ready && !state.modules[input.name.replace('module-placement-', '')]);
+    for (const input of priceSwitches) input.disabled = busy || changed || (!settings?.ready && !state.modules.catalog);
     status.replaceChildren(syncUncertain ? notice('上次同步未得到确认。当前菜单状态未知，请刷新页面核对。', 'warning') : settingsError ? notice(`菜单状态读取失败：${settingsError}`, 'warning') : settings?.in_sync ? notice('上游菜单与已保存的配置一致。', 'success') : notice('菜单尚未同步到已保存的配置。', 'warning'), ...(settings?.problems || []).map(problem => notice(String(problem), 'warning')));
     previewLabel.textContent = changed ? '以下为未保存的菜单地址预览。先保存域名，再同步菜单。' : '以下为已保存配置的菜单地址预览；同步结果以上方核对状态为准。';
-    for (const [key, target] of previews) target.textContent = previewOrigin ? `${previewOrigin}/_helper/features/${key}` : '填写有效访问域名后显示预览地址';
+    for (const [key, target] of previews) target.textContent = previewOrigin ? `${previewOrigin}/_helper/features/${key}${placementOf(key) === 'admin' ? '（仅管理员侧栏）' : ''}` : '填写有效访问域名后显示预览地址';
   }
   origin.addEventListener('input', () => { setFeedback(''); paint(); });
   form.addEventListener('submit', async event => {
@@ -614,18 +651,17 @@ async function modulesPage() {
     finally { busy = false; paint(); }
   });
   form.append(field('用户访问域名', origin, '填写用户浏览器访问 sub2api 的域名与协议，不含 /_helper 路径。'), el('div', { class: 'button-group' }, detect, save, sync), feedback, status);
-  const definitions = [ ['benchmark', 'sparkles', '智商检测'], ['pricing', 'chartBar', '模型价格统计'], ['ranking', 'trophy', '用户用量排名'] ];
+  const definitions = [ ['benchmark', 'sparkles', '智商检测'], ['pricing', 'chartBar', '模型价格统计'], ['ranking', 'trophy', '用户用量排名'], ['catalog', 'cube', '可用模型'] ];
   const cards = el('div', { class: 'module-grid' }, definitions.map(([key, icon, title]) => {
     const toggle = switcher(state.modules[key], async value => {
         if (!confirm(`确认${value ? '上线' : '下线'}「${title}」并同步上游菜单？`)) throw new Error('已取消操作');
-        busy = true; paint(); setFeedback('正在更新功能并核对上游菜单…');
-        try { state.modules = await api('/modules', 'PUT', { ...state.modules, [key]: value }); toast('功能状态与上游菜单已确认同步'); await render(); }
-        catch (error) { syncUncertain = true; paint(); throw error; }
-        finally { busy = false; paint(); }
+        await saveModules({ [key]: value }, '功能状态与上游菜单已确认同步');
       }, state.modules[key] ? '已启用' : '启用');
     switches.push({ control: toggle.querySelector('input'), key });
     const url = el('div', { class: 'module-url' }); previews.set(key, url);
-    return el('section', { class: 'card module-card' }, el('div', { class: 'module-icon' }, helperIcon(icon)), el('h2', {}, title), el('div', { class: 'module-bottom' }, pill(state.modules[key] ? '功能已启用' : '功能已关闭', state.modules[key] ? 'green' : ''), toggle), url);
+    return el('section', { class: 'card module-card' }, el('div', { class: 'module-icon' }, helperIcon(icon)), el('h2', {}, title),
+      key === 'catalog' ? referencePrices() : null,
+      el('div', { class: 'module-bottom' }, pill(state.modules[key] ? '功能已启用' : '功能已关闭', state.modules[key] ? 'green' : ''), toggle), placement(key, title), url);
   }));
   paint();
   return [card('菜单访问地址', '', el('div', { class: 'card-body' }, form)), previewLabel, cards];

@@ -19,7 +19,7 @@
 | 读取设置 | `GET /api/v1/admin/settings` | `custom_menu_items,session_binding_enabled` |
 | 更新菜单 | `PUT /api/v1/admin/settings` | 仅 `custom_menu_items` |
 | 用户身份 | `GET /api/v1/user/profile` | 使用用户 JWT，验证真实 `id` 和 `role` |
-| 作品画廊分组可见性 | `GET /api/v1/groups/available` | 使用当前用户 JWT，取有效分组 `id`，详情也重新验证 |
+| 作品画廊分组可见性 | `GET /api/v1/groups/available` | 使用当前用户 JWT，取有效分组 `id`，详情也重新验证；可用模型页与价格页同样以它限定普通用户可见的分组。带 `Accept-Language: <界面语言>`，上游据此返回该语言的分组名称并清空 `i18n` |
 | 管理模型统计 | `GET /api/v1/admin/dashboard/models` | `data.models` |
 | 本人模型统计 | `GET /api/v1/usage/dashboard/models` | 使用用户 JWT，仅本人数据 |
 | 用量排名 | `GET /api/v1/admin/dashboard/users-ranking` | `data.ranking`、总成本、请求数与 token 数；最多 50 行，没有 token 拆分，只供管理端分析接口 `/_helper/api/admin/analytics/ranking` 读取 |
@@ -29,9 +29,10 @@
 | 默认模型单价 | `GET /api/v1/admin/channels/model-pricing?model=...` | `found,input_price,output_price,cache_write_price,cache_read_price` |
 | 版本 | `GET /api/v1/admin/system/version` | `data.version` |
 | 模型检测 | `POST /v1/chat/completions` | 使用普通用户 API Key，OpenAI 兼容协议 |
+| 分组模型清单 | `GET /v1/models` | 使用该分组下管理员名下的普通 API Key；`{data:[{id}]}`，Grok 条目带 `reasoningEfforts`，固定的 Codex 清单为 `{models:[{slug,supported_reasoning_levels}]}`。Helper 只取模型名与网关自述的思考档位；响应包络不是 `code/data` |
 | 管理员归属 | `GET /api/v1/admin/compliance` | `acknowledgement.admin_user_id` 是当前管理凭证对应身份 |
 | 管理员模型密钥 | `GET /api/v1/admin/users/:id/api-keys` | 分页，包含原始 `key`、`user_id`、`group_id`、状态与额度，只在服务端使用 |
-| 分组列表/详情 | `GET /api/v1/admin/groups`、`GET /api/v1/admin/groups/:id` | 完整分页；`rate_multiplier` 和日/周/月额度上限 |
+| 分组列表/详情 | `GET /api/v1/admin/groups`、`GET /api/v1/admin/groups/:id` | 完整分页；`rate_multiplier` 和日/周/月额度上限；可用模型页取 active 分组的 `id,name,platform` |
 | 有效订阅列表/详情 | `GET /api/v1/admin/subscriptions?status=active&group_id=...`、`GET /api/v1/admin/subscriptions/:id` | `user_id,group_id,starts_at,expires_at,status` 和窗口用量 |
 | 订阅窗口进度 | `GET /api/v1/admin/subscriptions/:id/progress` | `daily/weekly/monthly`，含 `limit_usd,remaining_usd,resets_at` |
 | 用户专属分组倍率 | `PUT /api/v1/admin/users/:id` | `{"group_rates":{"<group_id>":0.5}}`；单项 `null` 清除 |
@@ -49,8 +50,13 @@
 - 上游没有发送自定义主题和正文的管理邮件接口。`/admin/settings/send-test-email` 使用写死的测试内容；读取 SMTP 设置只返回密码是否已配置。助手需要独立 SMTP 配置，不能凭管理 Key 取得上游 SMTP 密码。
 - 智商检测作品画廊通过管理员凭证查找其所属账号已有的普通模型密钥，调用配置绑定的确切分组。每轮生成前重新验证密钥有效性，用量和费用记在所选模型 Key 上。浏览器只接收密钥名称和 ID，原始密钥只用于服务端请求。普通用户的画廊列表和作品详情均以当前 JWT 的可用分组为准。固定题检测后端保留原有调用方式与历史摘要，但「智商检测」管理页不再提供固定题自检入口。
 - 内嵌普通用户通过本人 JWT 读取 `/api/v1/keys`，只能选择自己已有有效密钥绑定的分组，不能借用管理员密钥消费。
+- **分组名称有基础名与多语言译文**（`groups.name` 与 `groups.i18n`）。上游前端用界面语言发出每一项请求（`Accept-Language`），嵌入页 URL 也带同一个 `lang`。用户侧接口按该语言返回译文名并清空 `i18n`；管理端接口不翻译，返回基础名和译文表（`dto/group_localize.go`）。Helper 的用户门户（可用模型、价格页的分组、画廊）因此以嵌入页的 `lang` 为界面语言，经 `X-Locale` 传给接口：普通用户的请求带 `Accept-Language`，管理员则在本地按上游 `GroupI18n.Lookup` 的同一规则取名（先完整语言再主语言、不区分大小写、空译文保留基础名）。语言参数只接受单个语言代码，其余一律忽略；译文表不透出。否则配置了译名的分组在 Helper 页面上会显示成基础名，与用户在 sub2api 里看到的名称不一致。
+- **可用模型页不使用 `GET /api/v1/channels/available`**（上游原生「可用渠道」，`available_channel_handler.go`）。该接口向用户返回渠道名与描述、每个模型的渠道单价/缓存价/分区间价、分组倍率与高峰规则，等于公开站点自己的定价结构。Helper 不开启该功能（默认关闭，opt-in），不读取也不写入渠道或定价设置，不发推理请求；页面与接口不出现本站价格、倍率、渠道名或 Key。
+- `GET /v1/models` 经过网关常规的 API Key 鉴权（`api_key_auth.go`）：订阅分组要求该 Key 的用户持有有效订阅（否则 `SUBSCRIPTION_NOT_FOUND`），标准分组要求余额高于阈值，Key 停用或额度耗尽同样被拒。因此清单用管理员名下的普通 Key 读取；**401/403 是网关当前的答复，不回落旧清单，也不借用其他用户的 Key**；超时、网络或 5xx 可沿用同一 Key 的上次清单并标记 `stale`。该鉴权会刷新 Key 的最后使用时间，订阅分组还可能维护用量窗口，所以不能声称“对上游零写入”。管理端的 `groups/:id/model-allowlist-candidates` 是配置白名单用的候选集（含平台默认模型），不等于网关实际公布的清单，不能用来补数。
+- 公开价格库同时提供模型能力：`supported_modalities`/`supported_output_modalities`（缺失时由 `supports_vision`、`supports_audio_input`、`supports_video_input` 说明输入模态，缺失不等于不支持）、`max_input_tokens`、`max_output_tokens`、`mode`。思考档位先取网关自述，否则沿用 LiteLLM `resolve_supported_reasoning_efforts` 的推导（非 Azure 规则）：`reasoning_effort_levels` 显式列表优先；有条目级档位字段时为 `medium`/`high`，加上未显式关闭的 `none`/`minimal`/`low` 与显式开启的 `xhigh`/`max`；只有 `supports_reasoning` 的条目不公布档位。参考价是该库的公开单价（即 sub2api 计费基准价，不含倍率），不是本站售价。
+- 授权不进缓存：每次请求先以当前 JWT 计算访客可见的 active 分组，只读取或刷新这些分组的清单；清单按分组惰性缓存 5 分钟并与产生它的管理员 Key 绑定，Key 失效、分组停用或重新绑定上游后不再沿用。
 - 当前设置更新实现有 `omittedSettingKeys(sentFields)`：省略字段保持原值，因此菜单提交只写 `custom_menu_items`。更旧版本可能是整文档替换，助手不得声称任意旧版安全兼容。
-- 菜单列表最多 20 项，ID 最多 32 字符（字母、数字、`-`、`_`），`visibility` 为 `user` 或 `admin`。助手只管理固定前缀的菜单 ID，保留其他菜单。上游没有 ETag 条件写入，两个管理员同时修改菜单存在最后写入覆盖的竞争窗口。
+- 菜单列表最多 20 项，ID 最多 32 字符（字母、数字、`-`、`_`），`visibility` 为 `user` 或 `admin`（单值：`user` 项出现在普通用户侧栏和管理员「我的账户」区，`admin` 项只出现在管理员侧栏）。助手只管理固定前缀的菜单 ID，保留其他菜单；每个功能页的显示位置写入对应项的 `visibility`，菜单 ID 不变，切换位置后需重新同步菜单。服务端对全部 portal 数据路由按当前会话强制该位置，不只依赖菜单隐藏。上游没有 ETag 条件写入，两个管理员同时修改菜单存在最后写入覆盖的竞争窗口。
 - 上游 iframe URL 会自动附带 `token`（用户 JWT）、`user_id`、主题和语言等参数。助手必须通过用户 profile 验证，不能信任 URL 中的用户 ID。立即移除 URL 敏感参数，不在日志、页面外链或 Referer 中传播它们；反向代理也应对查询参数脱敏。
 - 上游启用 `session_binding_enabled` 后，服务器代理校验用户 JWT 若改变 IP 或 User-Agent，可能撤销原会话。未配置可信代理转发前应阻止这种校验并给出提示，不能随意信任客户端传来的 X-Forwarded-For。
 - 管理员 Key 不应发送给浏览器、用户接口、模型接口或重定向目的地。适配器关闭重定向并去除注入 HTTP 客户端的默认认证头和 Cookie。
@@ -96,6 +102,9 @@
 - `backend/internal/server/routes/admin.go`、`routes/user.go`
 - `backend/internal/server/middleware/admin_auth.go`、`jwt_auth.go`、`session_binding.go`
 - `backend/internal/handler/admin/account_handler.go`、`user_handler.go`、`setting_handler_update.go`、`setting_handler_email.go`
+- `backend/internal/domain/group_i18n.go`、`backend/internal/handler/dto/group_localize.go`（分组名称的多语言取法）、`frontend/src/api/client.ts`（`Accept-Language` 的来源）
+- `backend/internal/handler/gateway_handler.go`（`/v1/models` 的清单与包络）、`backend/internal/server/middleware/api_key_auth.go`、`backend/internal/handler/available_channel_handler.go`（仅用于确认不使用）
+- `frontend/src/components/layout/AppSidebar.vue`、`frontend/src/views/user/CustomPageView.vue`（菜单 `visibility` 的呈现与 iframe 的 `allow` 属性）
 - `backend/internal/handler/dto/settings.go`、`types.go`
 - `backend/internal/pkg/usagestats/usage_log_types.go`
 - `frontend/src/utils/embedded-url.ts`
