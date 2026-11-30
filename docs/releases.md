@@ -3,7 +3,7 @@
 Helper 的发布版本使用官方 `Wei-Shaw/sub2api` 正式 Release 的版本号，不再独立递增。
 例如官方 `v0.2.23` 对应 Helper `helper/VERSION=0.2.23`、Git tag `v0.2.23`、
 镜像 `ghcr.io/<owner>/sub2api-helper:0.2.23` 和 `:v0.2.23`。没有额外 `latest` 浮动别名，
-部署时固定版本。上游源码中的 VERSION 可能滞后于正式 tag，以正式 Release tag 为准。
+部署时固定版本，也可以固定到 `sha-<提交 SHA>` 逐提交镜像。上游源码中的 VERSION 可能滞后于正式 tag，以正式 Release tag 为准。
 
 ## 自动流程
 
@@ -20,9 +20,14 @@ Helper 的发布版本使用官方 `Wei-Shaw/sub2api` 正式 Release 的版本�
    CI 验证统一版本、接口及规则测试、UI 构建、容器流程，以及固定上游 SHA 的兼容证据。
 6. 人工合并 PR、默认分支的 push CI 成功后，`image.yaml` 通过 `workflow_run` 接续发布。
    它重新验证确切测试 SHA、同仓库已合并同步 PR、官方 Release 身份、批准指纹及不可变 tag。
-   普通代码提交、PR CI、分支 dispatch 和 fork 的运行不会触发发布。
+   普通代码提交、PR CI、分支 dispatch 和 fork 的运行不会触发这一发版流程。
 7. 同一发布流程先保留不可变 Git tag 作为发布意图，再构建 amd64/arm64 镜像，最后创建 GitHub Release。
    不依赖机器人创建 tag 后触发另一个工作流，避免事件被 GitHub 抑制而中断。
+
+逐提交镜像与发版是两件事。代码推送到默认分支且 CI 通过后，`ci.yaml` 的 `publish` 作业把测试过的
+amd64 镜像推到 `ghcr.io/<owner>/sub2api-helper:sha-<完整提交 SHA>`，供尚未随版本发布的改动部署。
+它不改版本标签，也不创建 Git tag 或 GitHub Release；版本标签仍只由上面的发版流程写入。
+同步 PR 合并的那次推送会同时产生 `sha-<提交>` 与版本两套镜像，内容同源，版本镜像多一个 arm64 平台。
 
 版本源只有 `helper/VERSION`；运行时通过包资源读取，Docker 也复制同一资源。
 `scripts/version.py` 同步 Compose、UI 包自身元数据和 README 当前示例，保留依赖版本与历史记录。

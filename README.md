@@ -40,7 +40,7 @@ docker compose up -d --build
 2. 打开原公网域名下的 `/_helper/setup`，绑定管理员 API Key。到「功能与菜单」确认浏览器访问地址，再同步菜单。已有部署也可用此操作修正旧地址和补齐图标。
 3. 需要开启页内增强（账号列表「定时」、用户列表「邮件」按钮）时，设置 `HELPER_NATIVE_UI=true` 并启用部署指南中的网页入口分流。该配置只选择 SPA 文档请求，Helper 不可用时由入口回到 sub2api。
 
-默认接入与试点回切、SMTP、备份和升级步骤见[部署文档](docs/deployment.md)。已发布的 `v0.2.23` Release 镜像对应当时的发布基线；若包含当前工作树中的未发布改动，请直接从当前源码 checkout 构建镜像，或在对应提交的 CI 制品中下载通过测试的 `linux/amd64` 镜像归档。[镜像构建记录](https://github.com/AaronYang0628/sub2api-helper/actions/workflows/ci.yaml)
+默认接入与试点回切、SMTP、备份和升级步骤见[部署文档](docs/deployment.md)。Release 镜像只包含该版本发布时的内容；每次推送 `main` 另会发布 `ghcr.io/aaronyang0628/sub2api-helper:sha-<提交 SHA>` 逐提交镜像（amd64），用于尚未随版本发布的改动。生产上线（Kubernetes `extraDeploy`、Helper 故障影响与验收顺序）见部署文档第 6 节。[镜像构建记录](https://github.com/AaronYang0628/sub2api-helper/actions/workflows/ci.yaml)
 
 ## 页内增强及回切
 

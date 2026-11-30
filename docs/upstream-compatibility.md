@@ -8,7 +8,7 @@
 
 原生列表增强依赖 `frontend/src/components/common/DataTable.vue` 的 `tr[data-row-id]`，以及 `views/admin/UsersView.vue`、`AccountsView.vue` 的 `row-key="id"` 和操作单元格。脚本只在 `/admin/users` 与 `/admin/accounts` 插入按钮，点击时重新读取当前行的数字 ID，兼容虚拟列表复用行节点。移动端没有可靠 ID 时不添加操作，不按姓名或顺序推断。上游目前没有可用的全局自定义脚本或行扩展接口，所以通过同源网页代理注入外部脚本与样式，保留上游 CSP，不修改官方镜像。
 
-默认接入只将 `/_helper/` 交给 Helper。原站 API、模型网关、SSE、WebSocket 及静态文件继续由入口直接转发到 sub2api。试点开启注入后，Helper 只接收网页导航 GET，核实返回内容是 SPA 入口后才注入脚本。网页代理独立于管理 API 客户端，使用配置的公网地址重写同源重定向，管理 Key 仅用于 Helper 自身的管理请求。原生身份验证要求 `session_binding_enabled` 明确为 `false`，并逐次核实启用中的管理员身份。
+默认接入只将 `/_helper/` 交给 Helper。原站 API、模型网关、SSE、WebSocket 及静态文件继续由入口直接转发到 sub2api。试点开启注入后，Helper 只接收网页导航 GET，核实返回内容是 SPA 入口后才注入脚本。网页代理独立于管理 API 客户端，使用配置的公网地址重写同源重定向，管理 Key 仅用于 Helper 自身的管理请求。原生身份验证要求 `session_binding_enabled` 明确为 `false`，并逐次核实启用中的管理员身份。入口排除清单已对照 v0.2.24 的 `backend/internal/server/routes/gateway.go` 复核（2026-11-30）：其全部 GET 路由均被排除。
 
 | 功能 | 方法及路径 | 关键字段 |
 | --- | --- | --- |

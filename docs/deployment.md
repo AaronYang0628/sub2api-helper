@@ -1,6 +1,6 @@
 # Docker 部署与可回退接入
 
-默认部署不代理原站。原 sub2api 的页面、登录、管理 API、静态文件、模型请求、SSE 和 WebSocket 继续直达原服务；只有 `/_helper/` 交给 Helper。Helper 停止时，原站继续工作。定时、邮件、倍率规则和画廊先通过 `/_helper/setup`、`/_helper/console` 管理，原生行按钮属于可选 Beta。
+默认部署不代理原站。原 sub2api 的页面、登录、管理 API、静态文件、模型请求、SSE 和 WebSocket 继续直达原服务；只有 `/_helper/` 交给 Helper。Helper 停止时，原站继续工作。定时、邮件、倍率规则和画廊都在 `/_helper/setup` 管理台配置，原生行按钮属于可选 Beta。
 
 ```text
 浏览器 → 原有 HTTPS / Nginx ┬─ /_helper/* → Helper:8080 → 原管理 API
@@ -8,7 +8,15 @@
                                            Helper /data 持久化规则与凭据
 ```
 
-以下说明适用于当前 `v0.2.23` 基线源码与镜像。历史 `v0.2.22` 早期镜像是此前的完整代理实现；已发布的 `v0.2.23` Release 镜像仅包含该标签发布时的内容，若需验证或部署当前工作树中的未发布改动，请从当前审阅 checkout 本地构建镜像，并记录源码提交与镜像 ID。
+以下说明适用于路由隔离版源码与镜像，版本号以 [helper/VERSION](../helper/VERSION) 为准，与上游 sub2api 的正式 Release 同号。历史 `v0.2.22` 早期镜像属于此前的完整代理实现，不适用本文的隔离保证。
+
+镜像有三个来源，内容范围不同，上线前先确认用的是哪一个：
+
+- **Release 镜像**：同步 PR 合并后发布到 `ghcr.io/aaronyang0628/sub2api-helper`，公开可拉取，同时带 `v<版本>` 与 `<版本>` 两个标签，例如 `v0.2.24` 和 `0.2.24`。它只包含该版本发布时的内容。
+- **`main` 逐提交镜像**：每次推送 `main`，CI 在全部测试通过后，把测试过的同一个镜像推到 `ghcr.io/aaronyang0628/sub2api-helper:sha-<完整提交 SHA>`，只有 linux/amd64。已合并但尚未随新版本发布的改动用这一类。同一次运行还会生成保留 14 天的归档 `sub2api-helper-<版本>-<提交 SHA>-linux-amd64`，见 [CI 构建记录](https://github.com/AaronYang0628/sub2api-helper/actions/workflows/ci.yaml)。
+- **本地构建**：从已审阅的提交执行 `docker build`。
+
+无论哪一种，都记录源码提交与镜像 ID 或 digest。
 
 ## 1. 构建与配置
 
@@ -97,7 +105,7 @@ sudo systemctl reload nginx
 
 以上由部署者确认实际配置后执行；仓库测试不会修改现有 Nginx。
 
-访问 `https://sub2api.example.com/_helper/setup` 绑定 Key，再打开 `/_helper/console`。先对测试账号保存计划、向受控邮箱发测试邮件，再启用规则。管理 Key 权限决定可用操作，当前适配推荐 FullAccess 或原有全权限 Key；上游运营确认在原站完成。
+访问 `https://sub2api.example.com/_helper/setup` 绑定 Key，之后在同一个管理台的各标签页里操作。先对测试账号保存计划、向受控邮箱发测试邮件，再启用规则。管理 Key 权限决定可用操作，当前适配推荐 FullAccess 或原有全权限 Key；上游运营确认在原站完成。
 
 在「功能与菜单」确认或填写浏览器访问原 sub2api 的地址，例如 `https://sub2api.example.com`。先保存地址，再同步已启用菜单，旧地址与图标会一并更新。宿主机的 `127.0.0.1:18080` 用于 Nginx 转发，浏览器应通过原站的 `/_helper/` 路由访问。同步后刷新 sub2api，分别用普通用户和管理员打开菜单，确认登录与分组权限。
 
@@ -111,7 +119,7 @@ sub2api 使用 History SPA。从 `/`、`/login` 或其他页面首次加载后�
 
 样例仅分流 GET、Accept 含 `text/html` 或 `application/xhtml+xml`、且不属于 API/网关/静态文件的请求。`Sec-Fetch-Dest` 必须为空、`document` 或 `iframe`；有 Upgrade 或 WebSocket Key 的请求直连原站。HTML 的 `q=0` 保守地禁用本次注入，即使另一个 HTML 类型权重非零。只有符合条件的文档 GET 的 `404/502/503/504` 会回原站；关闭 Helper 注入的 404 也回退。连接超时 1 秒、读取超时 10 秒。没有 HTML Accept 的老客户端直接获得原页面，不保证显示按钮。
 
-`/api/v1/`、模型 POST、SSE、WebSocket、上传与静态文件仍直连原站，不因 Helper 失败自动重试。原站认证和登出保持原路由。网关不只有 `/v1/`：样例也排除 `/v1beta/`、`/backend-api/`、`/antigravity/`、`/responses`、`/chat/completions`、`/images/*`、`/videos/*`、语音、搜索和视频任务根别名，按已审阅 v0.2.23 维护。上游增加路由时重新核对；保留流式、Upgrade 和 `proxy_next_upstream off`。
+`/api/v1/`、模型 POST、SSE、WebSocket、上传与静态文件仍直连原站，不因 Helper 失败自动重试。原站认证和登出保持原路由。网关不只有 `/v1/`：样例也排除 `/v1beta/`、`/backend-api/`、`/antigravity/`、`/responses`、`/chat/completions`、`/images/*`、`/videos/*`、语音、搜索和视频任务根别名，按已审阅的 v0.2.24 `routes/gateway.go` 维护。上游增加路由时重新核对；保留流式、Upgrade 和 `proxy_next_upstream off`。
 
 原生按钮在浏览器里给原站账号和用户表格操作列追加「定时」「邮件」按钮，沿用原表格的数据和现有操作。按钮以可确认的行 ID 为准，随切页和表格重绘更新，并验证当前原站管理员。当前要求 `session_binding_enabled` 明确关闭；启用或读不到时停止增强操作，不修改此设置、不强行验证可能撤销会话的 JWT。可继续用独立管理页面。注入保留上游 CSP 和 nonce；没有可靠行 ID 时不猜测目标。上游调整表格结构后，新增按钮可能暂时不显示，需要重新适配和验证。
 
@@ -159,3 +167,169 @@ SMTP_TLS=starttls
 `/data` 保存计划、规则、审计、结算去重、画廊与加密凭据。主密钥在数据库旁 `.key` 文件中，备份整个卷和权限，并保护 `.env`。停 Helper 后可复制卷再启动，原站不受影响。恢复数据库与对应密钥，确保 UID/GID `10001:10001` 可读写、密钥 `0600`。密钥丢失不能通过重新生成恢复。
 
 升级前记录源码 SHA、镜像 ID 并备份数据，使用同一网络、环境和卷重建单实例。切旧镜像前也备份，不假定旧版理解新版数据。发布与上游审阅见 [发布说明](releases.md)。
+
+## 6. 生产上线
+
+下面以 Kubernetes 为例。Helper 是旁路服务，与 sub2api 并列运行，不在模型转发链路上。上线顺序和验收标准同样适用于 Docker 部署。
+
+### Helper 故障时的影响
+
+入口只把 `/_helper/` 交给 Helper；开启网页注入后，再增加一类页面导航的 HTML 请求。其余流量始终直达 sub2api。
+
+| 场景 | Helper 不可用期间 |
+| --- | --- |
+| 模型请求、管理 API、SSE、WebSocket、上传、静态文件 | 不经过 Helper，停止或卡死都不受影响 |
+| 自定义菜单的三个页面、`/_helper/setup` | 打不开，恢复后即正常 |
+| 原生行按钮 | 按钮消失，原站页面照常使用 |
+| 账号时段规则 | 暂停核对，参与调度状态停留在最后一次设置：窗口结束不会自动关闭，窗口开始也不会自动开启。靠时段开启的账号在这段时间保持关闭，所属分组可能没有可用账号；靠时段关闭的账号则持续参与调度。恢复后约 30 秒内按当前时间纠正 |
+| 闲置提醒 | 暂停，恢复后继续检查 |
+| 订阅倍率 | 暂停，已写入的倍率保持不变，恢复后按当前条件决定是否恢复基线 |
+| 月度奖励 | 暂停。自动模式在结算月的次月内恢复时，首次核对即补结；审核模式需要手动执行。发放记录带幂等保护，不会重复入账；结果不确定的发放保留待人工核对，不会自动重发 |
+| 开启网页注入，且 Helper 无响应 | 首次加载页面外壳要等到 nginx 的读取超时（样例为 10 秒）才回到原站；连接不上时约为连接超时 1 秒。健康检查也失败时，存活探针约 30 秒内重启容器 |
+
+依赖账号时段、倍率或奖励规则的部署，应给 `/_helper/healthz` 配置告警。生产环境不需要原生行按钮时保持 `$helper_injection_enabled 0`，Helper 的任何故障都不会触及原站的页面加载。镜像更新采用 `Recreate`，期间有数秒不可用，影响同上表。
+
+### 作为 extraDeploy 部署
+
+sub2api Helm chart 的 `extraDeploy` 接受一组 manifest。Helper 需要一个 Deployment、一个 Service 和一个数据卷。`extraDeploy` 是一个列表，Helm 不会合并列表：下面的两项要追加到已有列表里，并保留其中已有的对象，否则它们会在升级时被删除。数据卷单独创建一次，不放进 `extraDeploy`。
+
+```sh
+kubectl -n SUB2API_NAMESPACE apply -f - <<'EOF'
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: sub2api-helper-data
+spec:
+  accessModes: [ReadWriteOnce]
+  resources:
+    requests:
+      storage: 1Gi
+EOF
+```
+
+把下面两项追加到 sub2api values 的 `extraDeploy` 列表，替换镜像、sub2api 的 Service 地址和公网域名：
+
+```yaml
+extraDeploy:
+  - apiVersion: v1
+    kind: Service
+    metadata:
+      name: sub2api-helper
+    spec:
+      selector:
+        app: sub2api-helper
+      ports:
+        - name: http
+          port: 8080
+          targetPort: http
+  - apiVersion: apps/v1
+    kind: Deployment
+    metadata:
+      name: sub2api-helper
+    spec:
+      replicas: 1
+      strategy:
+        type: Recreate
+      selector:
+        matchLabels:
+          app: sub2api-helper
+      template:
+        metadata:
+          labels:
+            app: sub2api-helper
+        spec:
+          automountServiceAccountToken: false
+          securityContext:
+            runAsUser: 10001
+            runAsGroup: 10001
+            fsGroup: 10001
+            fsGroupChangePolicy: OnRootMismatch
+            seccompProfile:
+              type: RuntimeDefault
+          containers:
+            - name: helper
+              image: ghcr.io/aaronyang0628/sub2api-helper:<标签> # 例如 v0.2.24，或 sha-<完整提交 SHA>
+              ports:
+                - name: http
+                  containerPort: 8080
+              env:
+                - name: SUB2API_URL
+                  value: http://sub2api.SUB2API_NAMESPACE.svc.cluster.local:8080
+                - name: SUB2API_PUBLIC_URL
+                  value: https://sub2api.example.com
+                - name: HELPER_PUBLIC_URL
+                  value: https://sub2api.example.com
+                - name: HELPER_NATIVE_UI
+                  value: "false"
+                - name: HELPER_LEGACY_ROUTES
+                  value: "false"
+                - name: TZ
+                  value: Asia/Shanghai
+              resources:
+                requests:
+                  cpu: 50m
+                  memory: 96Mi
+                limits:
+                  cpu: 500m
+                  memory: 384Mi
+              readinessProbe:
+                httpGet:
+                  path: /_helper/healthz
+                  port: http
+                periodSeconds: 10
+                timeoutSeconds: 1
+              livenessProbe:
+                httpGet:
+                  path: /_helper/healthz
+                  port: http
+                initialDelaySeconds: 10
+                periodSeconds: 10
+                timeoutSeconds: 1
+              securityContext:
+                runAsNonRoot: true
+                allowPrivilegeEscalation: false
+                capabilities:
+                  drop: [ALL]
+              volumeMounts:
+                - name: data
+                  mountPath: /data
+          volumes:
+            - name: data
+              persistentVolumeClaim:
+                claimName: sub2api-helper-data
+```
+
+- 镜像标签只是占位。Release 镜像只包含发布该版本时的内容；要上线的改动如果还没有随新版本发布，就用对应提交的 `sha-<提交 SHA>` 镜像，把标签或 digest 写进 values。导入到某个节点的本地镜像（例如 `localhost/sub2api-helper:*`）只能在那个节点上使用。
+- `SUB2API_URL` 填 sub2api Service 的集群内地址（`<Service 名>.<命名空间>.svc.cluster.local:8080`），不带 `/api/v1`。两个公网地址填浏览器访问 sub2api 的域名。
+- 保持 `replicas: 1` 和 `Recreate`。SQLite 与后台任务只支持一个实例，滚动更新会让新旧 Pod 同时挂载数据卷。
+- 管理 Key 建议部署后在 `/_helper/setup` 绑定，加密保存在数据卷里。也可以用 `valueFrom.secretKeyRef` 注入 `SUB2API_ADMIN_KEY`；SMTP 的账号和密码同理，放进 Secret，不要写进 values。
+- 镜像写进 values 后执行 `helm upgrade`。`kubectl set image` 能临时生效，但下一次 `helm upgrade` 会改回 values 里的值。
+- `HELPER_NATIVE_UI=true` 只在同时开启入口注入时才有意义，见第 4 节。
+
+### 入口分流
+
+沿用第 3 节的 nginx 样例，改三处：
+
+- 两个 origin 改为集群内的 Service 地址，例如 `http://sub2api.SUB2API_NAMESPACE.svc.cluster.local:8080` 和 `http://sub2api-helper.SUB2API_NAMESPACE.svc.cluster.local:8080`。
+- 在 `http` 层加上 `resolver <集群 DNS 地址> valid=30s ipv6=off;`。配合变量形式的 `proxy_pass`，nginx 在 Helper Service 没有 endpoint 时也能启动和重载。
+- 其余保持不变：`location ^~ /_helper/` 指向 Helper，`proxy_next_upstream off`，`/_helper/` 不记录带 query 的访问日志，因为菜单链接里带有用户的 JWT。Helper 容器自身已关闭 access log。
+
+使用 Kubernetes Ingress 时，为同一个主机增加一条 `/_helper` 前缀路由到 Helper Service，其余路径保持原样。仓库的隔离冒烟只覆盖自带的 nginx 样例。
+
+### 上线顺序
+
+隔离验收安排在启用任何规则之前。有条件时先在预发环境完整走一遍。
+
+1. 按第 1 节确认镜像来源，记录提交和镜像 ID。
+2. 创建数据卷，把对象追加到 `extraDeploy` 并更新 values。执行 `helm template` 或 `helm diff upgrade`，确认只新增了上述对象、既有资源没有变化，再 `helm upgrade`。等 `/_helper/healthz` 返回 200；健康检查只说明进程在运行。
+3. 配置入口的 `/_helper/` 分流并重载。此时原站应与接入前完全一致。
+4. 验收隔离：此时还没有启用的规则。把 Helper 缩到 0 个副本，确认登录、用户管理、模型请求、SSE 和 WebSocket 仍可用，菜单页打不开属于预期；然后恢复副本。
+5. 打开 `https://sub2api.example.com/_helper/setup` 绑定管理 Key。
+6. 在「功能与菜单」确认访问域名并同步菜单。刷新 sub2api，分别用普通用户和管理员打开三个菜单页。
+7. 保存规则并保持停用，先用「预览 / 执行」核对命中的对象，再启用。月度奖励的自动结算要求规则在月初之前已启用，审核模式需要手动执行。
+
+### 升级与回滚
+
+升级前记录当前镜像 ID 并备份数据卷。先把 Helper 缩到 0 个副本，再用临时 Pod 挂载该卷，打包整个 `/data`（`helper.db` 及其 `-wal`、`-shm` 文件和 `helper.db.key`），完成后恢复副本。
+
+回滚是把镜像改回上一个标签或 digest，再执行 `helm upgrade`。回滚镜像不回滚数据，也不撤销已经发出的邮件、倍率调整或余额奖励。

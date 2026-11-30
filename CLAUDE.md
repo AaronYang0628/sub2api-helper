@@ -65,7 +65,7 @@ python3 tests/ingress_smoke.py sub2api-helper:test
 
 默认部署不代理原站：nginx（deploy/nginx/sub2api-helper.conf）只把 `/_helper/` 交给 Helper，sub2api 的页面、管理 API、模型网关、SSE、WebSocket 全部直达原服务，Helper 停机不影响原站。原生行按钮需要两个开关同时开启：Helper 端 `HELPER_NATIVE_UI=true` 与 nginx 端 `set $helper_injection_enabled 1;`。
 
-native_proxy.py 只代理“SPA 文档导航 GET”：`is_document_request` 要求 GET、Accept 含 text/html 或 xhtml、Sec-Fetch-Dest 为 document/iframe（或缺失）、且路径不属于 API/网关/静态资源根（NON_DOCUMENT_ROOTS）。非文档流量根本不会到达 Helper——nginx 直接送 sub2api；已进入文档路径的请求若返回内容不是可识别的 SPA shell（含 `id="app"` 挂载点与 `/assets/` 模块脚本），原样返回、不做注入。确认是 shell 后才复用上游 CSP nonce 注入 `/_helper/native.css` 与 `/_helper/native.js`；只有试点文档路径上的 404/502/503/504 由 nginx `error_page` 回退原站。nginx 的路由排除 map 与 native_proxy 的排除清单需同步维护（对照上游 gateway.go，见 docs/upstream-compatibility.md）。`HELPER_LEGACY_ROUTES=true` 仅用于旧独立域名迁移，临时暴露旧 `/api/*` 与 `/features/*` 别名。
+native_proxy.py 只代理“SPA 文档导航 GET”：`is_document_request` 要求 GET、Accept 含 text/html 或 xhtml、Sec-Fetch-Dest 为 document/iframe（或缺失）、且路径不属于 API/网关/静态资源根（NON_DOCUMENT_ROOTS）。非文档流量根本不会到达 Helper——nginx 直接送 sub2api；已进入文档路径的请求若返回内容不是可识别的 SPA shell（含 `id="app"` 挂载点与 `/assets/` 模块脚本），原样返回、不做注入。确认是 shell 后才复用上游 CSP nonce 注入 `/_helper/native.css` 与 `/_helper/native.js`；只有试点文档路径上的 404/502/503/504 由 nginx `error_page` 回退原站。nginx 的路由排除 map 与 native_proxy 的排除清单需同步维护（对照上游 gateway.go，见 docs/upstream-compatibility.md）。`HELPER_LEGACY_ROUTES=true` 仅用于旧独立域名迁移，临时暴露旧 `/api/*` 与 `/features/*` 别名。原生「定时」「邮件」面板只包含自身操作，不再内嵌管理台；`/_helper/console` 路由保留但没有界面入口（仅测试夹具使用）。
 
 ### 上游契约与安全边界（`helper/upstream.py`、`helper/schemas.py`）
 
@@ -81,8 +81,8 @@ Upstream 集中适配 sub2api 的管理与用户 API（含分页读取与菜单�
 ### 前端资源与 Pages 演示构建（`ui/build.mjs`、`site/build.mjs`）
 
 - `helper/static/` 下除 `style.css` 外均为手写源码（直接编辑并提交）。`helper/static/style.css` 是唯一生成文件：由 `ui/build.mjs` 拼接 `ui/upstream.css`（vendored 自上游 `frontend/src/style.css`）与 `ui/adapters.css`，经 Tailwind CLI 编译产出。修改 `ui/` 或静态页面中的 Tailwind 类名后必须运行 `npm --prefix ui run build` 并提交更新后的 `helper/static/style.css`。
-- `site/build.mjs` 从生产 `helper/static/*` 构建静态演示站 `_site/`，注入 `site/demo-adapter.js`（拦截 `window.fetch` 返回纯内存示例数据，配合 CSP `connect-src 'none'`）。构建脚本对 `helper/static/index.html`、`app.js`、`native.js`、`gallery-admin.js` 的关键锚点字符串有硬性断言，重构这些前端文件时需同步验证 `node site/build.mjs`。
+- `site/build.mjs` 从生产 `helper/static/*` 构建静态演示站 `_site/`（原生列表、画廊、固定题结果三个页面），组件脚本与样式原样拷贝；注入 `site/demo-adapter.js`（拦截 `window.fetch` 返回纯内存示例数据，配合 CSP `connect-src 'none'`）。演示站不包含管理台页面。重构这些前端文件时需同步验证 `node site/build.mjs`。
 
 ### 发布与跟版（`scripts/sync_upstream_release.py`、`scripts/version.py`）
 
-`.github/workflows/upstream.yaml` 每小时运行 `watch_upstream.py` 检查上游正式 Release，按序为最早未同步版本准备同步分支并由 `open_sync_pr.py` 维护唯一同步 PR。`scripts/sync_upstream_release.py`（`prepare` / `check` / `approve`，完整流程见 `docs/releases.md`）负责校验上游源码指纹（`docs/upstream-baseline.json`）、发布清单（`docs/upstream-release.json`）、审阅批准记录（`docs/upstream-release-approval.json`）以及 vendored 样式文件哈希（`ui/upstream.css`、`ui/upstream.tailwind.config.js`）。PR 合并并通过 CI 后由 `image.yaml` 调用 `publish_release.py` 发布同版本双架构镜像与 GitHub Release（无 `latest` 浮动 tag）。`scripts/version.py` 统一校验或设置 `helper/VERSION`、`compose.yaml`、`README.md` 与 `ui/package*.json` 中的版本号。
+`.github/workflows/upstream.yaml` 每小时运行 `watch_upstream.py` 检查上游正式 Release，按序为最早未同步版本准备同步分支并由 `open_sync_pr.py` 维护唯一同步 PR。`scripts/sync_upstream_release.py`（`prepare` / `check` / `approve`，完整流程见 `docs/releases.md`）负责校验上游源码指纹（`docs/upstream-baseline.json`）、发布清单（`docs/upstream-release.json`）、审阅批准记录（`docs/upstream-release-approval.json`）以及 vendored 样式文件哈希（`ui/upstream.css`、`ui/upstream.tailwind.config.js`）。PR 合并并通过 CI 后由 `image.yaml` 调用 `publish_release.py` 发布同版本双架构镜像与 GitHub Release（无 `latest` 浮动 tag）。普通提交推送 `main` 时，`ci.yaml` 的 `publish` 作业另把通过测试的 amd64 镜像推到 GHCR 的 `sha-<完整提交 SHA>` 标签——只是逐提交镜像，不改版本标签、不建 Git tag 或 Release。`scripts/version.py` 统一校验或设置 `helper/VERSION`、`compose.yaml`、`README.md` 与 `ui/package*.json` 中的版本号。
