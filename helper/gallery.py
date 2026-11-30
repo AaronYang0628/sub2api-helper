@@ -7,7 +7,7 @@ from datetime import datetime, timedelta, timezone
 import json
 import time
 
-from .gallery_generation import REASONING_EFFORTS, public_generation_error
+from .gallery_generation import REASONING_EFFORTS, public_generation_detail, public_generation_error
 
 
 MAX_GROUPS = 32
@@ -20,7 +20,8 @@ FAILED = "生成失败，请检查模型、Key 权限或服务连接"
 INTERRUPTED = "生成已中断，结果未确认，本次请求不会自动重试"
 DEFAULT_PROMPT = "请生成一个精美、有创意、可交互的独立 HTML 或 SVG 作品。只输出完整代码，不使用外部资源。"
 FIELDS = {"name", "model", "key_id", "api_format", "reasoning_effort", "prompt", "enabled", "interval_minutes", "timeout_seconds"}
-METADATA_COLUMNS = "id,group_id,round_id,title,model,reasoning_effort,created_at,finished_at,latency_ms,status,kind,mime,error,storage_bytes-length(CAST(prompt AS BLOB)) AS content_bytes"
+# ``diagnostic`` is management-only: the portal projects works through PUBLIC_WORK.
+METADATA_COLUMNS = "id,group_id,round_id,title,model,reasoning_effort,created_at,finished_at,latency_ms,status,kind,mime,error,diagnostic,storage_bytes-length(CAST(prompt AS BLOB)) AS content_bytes"
 PREVIEW_COLUMNS = METADATA_COLUMNS + ",CASE WHEN storage_bytes-length(CAST(prompt AS BLOB))<=131072 THEN content ELSE NULL END AS content"
 
 
@@ -56,7 +57,7 @@ class Gallery:
                   title TEXT NOT NULL, model TEXT NOT NULL, prompt TEXT NOT NULL,
                   created_at TEXT NOT NULL, finished_at TEXT, latency_ms INTEGER NOT NULL DEFAULT 0,
                   status TEXT NOT NULL, kind TEXT, mime TEXT, content TEXT,
-                  error TEXT, storage_bytes INTEGER NOT NULL DEFAULT 0);
+                  error TEXT, diagnostic TEXT, storage_bytes INTEGER NOT NULL DEFAULT 0);
                 CREATE INDEX IF NOT EXISTS gallery_group_history ON gallery_runs(group_id,id DESC);
                 CREATE UNIQUE INDEX IF NOT EXISTS gallery_single_running ON gallery_runs((1)) WHERE status='running';
                 CREATE TABLE IF NOT EXISTS gallery_stats (
@@ -72,6 +73,8 @@ class Gallery:
                 self._db.execute("ALTER TABLE gallery_runs ADD COLUMN round_id INTEGER")
             if "reasoning_effort" not in {row["name"] for row in self._db.execute("PRAGMA table_info(gallery_runs)")}:
                 self._db.execute("ALTER TABLE gallery_runs ADD COLUMN reasoning_effort TEXT NOT NULL DEFAULT 'default'")
+            if "diagnostic" not in {row["name"] for row in self._db.execute("PRAGMA table_info(gallery_runs)")}:
+                self._db.execute("ALTER TABLE gallery_runs ADD COLUMN diagnostic TEXT")
             now = self._now()
             interrupted = self._db.execute("SELECT * FROM gallery_runs WHERE status='running'").fetchall()
             for run in interrupted:
@@ -152,7 +155,7 @@ class Gallery:
 
     def _metadata(self, row):
         content_bytes = row["content_bytes"] if "content_bytes" in row.keys() else len((row["content"] or "").encode("utf-8"))
-        return {key: row[key] for key in ("id", "group_id", "round_id", "title", "model", "reasoning_effort", "created_at", "finished_at", "latency_ms", "status", "kind", "mime", "error")} | {"content_bytes": content_bytes}
+        return {key: row[key] for key in ("id", "group_id", "round_id", "title", "model", "reasoning_effort", "created_at", "finished_at", "latency_ms", "status", "kind", "mime", "error", "diagnostic")} | {"content_bytes": content_bytes}
 
     def _stats(self, group_id, now):
         cutoff = int(now.timestamp()) - 24 * 3600
@@ -328,15 +331,15 @@ class Gallery:
                 if used <= MAX_HISTORY_BYTES:
                     break
 
-    def _finish(self, group_id, work_id, now, *, status, result=None, error=None, latency_ms=0):
+    def _finish(self, group_id, work_id, now, *, status, result=None, error=None, diagnostic=None, latency_ms=0):
         row = self._db.execute("SELECT * FROM gallery_runs WHERE id=? AND group_id=? AND status='running'", (work_id, group_id)).fetchone()
         if row is None:
             return
         result = result or {}
         content = result.get("content")
         size = len(row["prompt"].encode("utf-8")) + (len(content.encode("utf-8")) if content else 0)
-        self._db.execute("UPDATE gallery_runs SET status=?,kind=?,mime=?,content=?,error=?,finished_at=?,latency_ms=?,storage_bytes=?,title=? WHERE id=? AND status='running'",
-                         (status, result.get("kind"), result.get("mime"), content, error, now.isoformat(), latency_ms, size, result.get("title") or row["title"], work_id))
+        self._db.execute("UPDATE gallery_runs SET status=?,kind=?,mime=?,content=?,error=?,diagnostic=?,finished_at=?,latency_ms=?,storage_bytes=?,title=? WHERE id=? AND status='running'",
+                         (status, result.get("kind"), result.get("mime"), content, error, diagnostic if status == "failed" else None, now.isoformat(), latency_ms, size, result.get("title") or row["title"], work_id))
         self._record_stat(group_id, now, status)
         job = self._job(group_id)
         cfg = json.loads(job["config"])
@@ -401,7 +404,7 @@ class Gallery:
         except Exception as exc:
             with self._lock, self._db:
                 error = public_generation_error(exc) or FAILED
-                self._finish(group_id, work_id, self._now(), status="failed", error=error, latency_ms=max(0, round((time.monotonic() - started) * 1000)))
+                self._finish(group_id, work_id, self._now(), status="failed", error=error, diagnostic=public_generation_detail(exc), latency_ms=max(0, round((time.monotonic() - started) * 1000)))
         finally:
             self._tasks.pop(group_id, None)
 

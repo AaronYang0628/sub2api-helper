@@ -7,7 +7,7 @@ import unittest
 from unittest.mock import patch
 
 from helper.config import Config
-from helper.engine import Engine, eligible_user, in_window
+from helper.engine import Engine, eligible_user, in_window, render
 from helper.mailer import MailDeliveryError
 from helper.store import Store
 
@@ -25,6 +25,7 @@ class Upstream:
         self.account_failures = set()
         self.fresh_usage = None
         self.after_mail_usage = None
+        self.fresh_fields = {}  # user id -> fields that differ on the fresh per-user read
         self.reads = 0
 
     async def list_accounts(self):
@@ -46,6 +47,7 @@ class Upstream:
             user["last_used_at"] = self.fresh_usage
         if self.after_mail_usage and self.reads >= 2:
             user["last_used_at"] = self.after_mail_usage
+        user.update(self.fresh_fields.get(user_id, {}))
         return user
 
     async def set_user_status(self, user_id, status):
@@ -103,6 +105,16 @@ class WindowTests(unittest.TestCase):
         self.assertIsNone(eligible_user(user, {"days": 30}, NOW))
         user["last_used_at"] = "invalid"
         self.assertIsNone(eligible_user(user, {"days": 30}, NOW))
+
+
+class RenderTests(unittest.TestCase):
+    def test_render_substitutes_wallet_balance_and_never_invents_one(self):
+        # Upstream sends a float64 that arrives as int for whole amounts; a broken or absent value stays empty.
+        for value, expected in ((12.5, "12.50"), ("7", "7.00"), (0, "0.00"), (-0.0, "0.00"), (-2, "-2.00"), (None, ""),
+                               ("n/a", ""), ([], ""), (True, ""), ("nan", ""), (float("inf"), ""), ("", "")):
+            with self.subTest(value=value):
+                self.assertEqual(render("余额 {balance}。", {"balance": value}, {}), "余额 " + expected + "。")
+        self.assertEqual(render("{balance}", {}, {}), "")
 
 
 class ConfigTests(unittest.TestCase):
@@ -277,6 +289,23 @@ class EngineTests(unittest.IsolatedAsyncioTestCase):
         await self.engine.tick(NOW)
         self.assertEqual(self.upstream.writes, [])
         self.assertEqual(self.mailer.sent, [])
+
+    async def test_idle_mail_uses_the_fresh_balance_and_survives_a_garbage_balance(self):
+        base = self.upstream.users[0]
+        # The list snapshot carries a stale balance; the fresh read before sending carries the real one.
+        base["balance"] = 12.5
+        self.upstream.users.append(base | {"id": 8, "email": "broken@example.test", "balance": "n/a"})
+        self.upstream.fresh_fields[7] = {"balance": 3.25}
+        rule = self.rule(body="Balance {balance}; last used {last_used_at}")
+        await self.engine.tick(NOW)
+        self.assertEqual({to: body for to, _, body in self.mailer.sent}, {
+            "user@example.test": "Balance 3.25; last used 2026-10-01T00:00:00Z",
+            # An unusable balance leaves the variable empty; the reminder is still sent and the rule not failed.
+            "broken@example.test": "Balance ; last used 2026-10-01T00:00:00Z",
+        })
+        self.assertEqual(self.upstream.writes, [("user", 7, "disabled"), ("user", 8, "disabled")])
+        self.assertIsNone(self.store.get("rules", rule["id"])["last_error"])
+        self.assertIsNone(self.engine.status["last_error"])
 
     async def test_run_stop(self):
         task = asyncio.create_task(self.engine.run())

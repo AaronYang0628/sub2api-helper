@@ -204,7 +204,8 @@
       controls.status.replaceChildren(
         el('span', { class: `pill ${state.saved?.running || member ? 'blue' : state.saved?.enabled ? 'green' : ''}` }, state.saved?.running ? '正在生成' : member ? '参与同题对比' : state.saved?.enabled ? '定时已开启' : '已暂停'),
         el('span', { class: 'caption' }, member ? '使用上方的统一提示词与定时设置，不再单独生成。' : state.saved?.enabled ? `下次生成：${formatDate(state.saved.next_at)} · ${state.timezone}` : '关闭定时后仍可手动生成一轮。'));
-      controls.lastError.textContent = state.saved?.last_error ? `最近生成失败：${String(state.saved.last_error)}` : '';
+      const latestFailed = state.detail?.works?.[0]?.status === 'failed' && String(state.detail.works[0].error || '') === String(state.saved?.last_error || '') ? state.detail.works[0] : null;
+      controls.lastError.textContent = state.saved?.last_error ? `最近生成失败：${String(state.saved.last_error)}${latestFailed?.diagnostic ? `（诊断：${String(latestFailed.diagnostic)}）` : ''}` : '';
       controls.keyHint.textContent = state.keyError ? 'API Key 目录暂不可用。请刷新后保存；已有定时任务仍可直接暂停。' : !liveKey(controls.key.value)
         ? '此分组尚无可用 API Key。请到 sub2api 管理员普通用户的 API 密钥页创建或启用对应分组 Key，再刷新。已有定时任务仍可暂停。'
         : state.dirty ? '有未保存的设置。保存后即可使用新配置生成。' : '密钥内容仅由服务端读取，不会发送到浏览器。';

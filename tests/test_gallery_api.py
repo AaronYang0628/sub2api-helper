@@ -10,7 +10,7 @@ from fastapi.testclient import TestClient
 
 from helper.app import create_app
 from helper.config import Config
-from helper.gallery_generation import FAILURE_MESSAGES
+from helper.gallery_generation import FAILURE_MESSAGES, GenerationFailure
 from helper.store import Store
 from helper.upstream import UpstreamError
 try:
@@ -146,6 +146,19 @@ class GalleryApiTests(unittest.TestCase):
                     self.fail("The mocked gallery generation failed: " + str(latest.get("error")))
             time.sleep(.01)
         self.fail("The mocked background generation did not persist a work within three seconds")
+
+    def settle_one(self, group_id=3):
+        """Run once and wait for the work to settle, whatever its status."""
+        previous = len(self.admin_view(group_id)["works"])
+        response = self.client.post(f"/_helper/api/admin/gallery/{group_id}/run", headers=self.auth)
+        self.assertEqual(response.status_code, 202, response.text)
+        deadline = time.monotonic() + 3
+        while time.monotonic() < deadline:
+            works = self.admin_view(group_id)["works"]
+            if len(works) > previous and works[0]["status"] != "running":
+                return works[0]
+            time.sleep(.01)
+        self.fail("The mocked background generation did not settle within three seconds")
 
     @staticmethod
     def comparison(**changes):
@@ -285,9 +298,72 @@ class GalleryApiTests(unittest.TestCase):
             time.sleep(.01)
         self.assertEqual(latest["status"], "failed")
         self.assertEqual(latest["error"], FAILURE_MESSAGES["key_lookup"])
+        self.assertIsNone(latest["diagnostic"], "a local key lookup has no model response to describe")
         self.assertNotIn("Selected model key", str(latest))
         self.assertNotIn(MODEL_KEY, str(latest))
         self.generator.assert_not_awaited()
+
+    def test_generation_diagnostics_reach_management_but_never_portal_responses(self):
+        self.configure()
+        diagnostic = "chat items=message parts=text thought=2 status=length reason=-"
+
+        async def fail(config, selection):
+            self.generated.append({"model": selection.model, "prompt": selection.prompt, "api_key": selection.api_key})
+            raise GenerationFailure("output_truncated", diagnostic)
+
+        self.generator.side_effect = fail
+        failed = self.settle_one()
+        self.assertEqual(self.generator.await_count, 1)
+        self.assertEqual((failed["status"], failed["error"], failed["diagnostic"]), ("failed", FAILURE_MESSAGES["output_truncated"], diagnostic))
+        # Management reads the diagnostic beside the public error, from every management view.
+        self.assertEqual(self.admin_view()["works"][0]["diagnostic"], diagnostic)
+        self.assertEqual(self.admin_view()["group"]["last_error"], FAILURE_MESSAGES["output_truncated"])
+        self.assertEqual(self.client.get("/_helper/api/admin/gallery", headers=self.auth).json()["groups"][0]["latest_work"]["diagnostic"], diagnostic)
+        detail = self.client.get(f"/_helper/api/admin/gallery/3/works/{failed['id']}", headers=self.auth)
+        self.assertEqual((detail.status_code, detail.json()["diagnostic"], detail.json()["error"]), (200, diagnostic, FAILURE_MESSAGES["output_truncated"]))
+        # Ordinary users get the public error only: no diagnostic key and none of its tokens.
+        ordinary = self.portal()
+        for path in ("/_helper/api/portal/gallery", "/_helper/api/portal/gallery/3", f"/_helper/api/portal/gallery/3/works/{failed['id']}",
+                     "/_helper/api/portal/gallery/feed", "/_helper/api/portal/gallery/comparison"):
+            with self.subTest(path=path):
+                response = self.client.get(path, headers=ordinary)
+                self.assertEqual(response.status_code, 200, response.text)
+                for hidden in ("diagnostic", "thought=2", "status=length", "reason=-"):
+                    self.assertNotIn(hidden, response.text)
+                self.assertNotIn(MODEL_KEY, response.text)
+        self.assertIn(FAILURE_MESSAGES["output_truncated"], self.client.get("/_helper/api/portal/gallery/3", headers=ordinary).text)
+
+    def test_comparison_diagnostics_reach_management_but_never_portal_responses(self):
+        self.configure_comparison()
+        diagnostic = "responses items=reasoning,message parts=output_text thought=0 status=incomplete reason=max_output_tokens"
+
+        async def fail(config, selection):
+            self.generated.append({"api_format": selection.api_format})
+            raise GenerationFailure("artwork_incomplete", diagnostic)
+
+        self.generator.side_effect = fail
+        response = self.client.post("/_helper/api/admin/gallery/comparison/run", headers=self.auth)
+        self.assertEqual(response.status_code, 202, response.text)
+        deadline = time.monotonic() + 3
+        while time.monotonic() < deadline:
+            current = self.client.get("/_helper/api/admin/gallery/comparison", headers=self.auth).json()["round"]
+            if current["status"] != "running":
+                break
+            time.sleep(.01)
+        self.assertEqual(current["status"], "failed", current)
+        self.assertEqual([item["work"]["error"] for item in current["items"]], [FAILURE_MESSAGES["artwork_incomplete"]] * 2)
+        self.assertEqual([item["work"]["diagnostic"] for item in current["items"]], [diagnostic] * 2)
+        ordinary = self.portal()
+        response = self.client.get("/_helper/api/portal/gallery/comparison", headers=ordinary)
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertNotIn("diagnostic", response.text)
+        self.assertNotIn("max_output_tokens", response.text)
+        visible = response.json()["round"]["items"]
+        self.assertEqual([item["group_id"] for item in visible], [3])
+        work = self.client.get(f"/_helper/api/portal/gallery/3/works/{visible[0]['work']['id']}", headers=ordinary)
+        self.assertEqual(work.status_code, 200, work.text)
+        self.assertEqual(work.json()["error"], FAILURE_MESSAGES["artwork_incomplete"])
+        self.assertNotIn("diagnostic", work.text)
 
     def test_pause_stops_future_generation_even_if_the_selected_key_was_revoked(self):
         self.configure(enabled=True)

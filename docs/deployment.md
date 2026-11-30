@@ -164,6 +164,8 @@ SMTP_TLS=starttls
 
 仅支持 `starttls` 或 `ssl` 并验证证书；配置 host 必须提供 from。先向测试邮箱验证，SMTP 接受不等于最终送达。
 
+sub2api 管理 API 不会导出它自己的 `smtp_password`，Helper 因此无法复用 sub2api 后台保存的 SMTP，发信只使用 Helper 容器自己的 `SMTP_HOST`、`SMTP_FROM`、`SMTP_USER`、`SMTP_PASSWORD`。环境变量只在容器启动时由 `Config.from_env()` 读取一次，之后不再重读：修改 Kubernetes ConfigMap/Secret 或 Docker Compose 的环境变量后，必须重新创建 Helper 容器才会生效，例如 `kubectl rollout restart deployment/sub2api-helper`；compose 部署执行 `docker compose up -d --force-recreate --no-deps helper`（`helper` 是 [compose.yaml](../compose.yaml) 中的服务名，带上服务名与 `--no-deps` 以免连带重建同一 compose 项目里的原站）；按第 2 节用 `docker run --env-file .env` 启动的容器不会读取 `.env` 的后续修改，需先 `docker rm -f sub2api-helper` 再重新运行。管理台「运行与系统」页的「邮件服务」只显示已配置或未配置，并指出缺少的是 `SMTP_HOST` 还是 `SMTP_FROM`，不显示主机、发件人或凭据。
+
 `/data` 保存计划、规则、审计、结算去重、画廊与加密凭据。主密钥在数据库旁 `.key` 文件中，备份整个卷和权限，并保护 `.env`。停 Helper 后可复制卷再启动，原站不受影响。恢复数据库与对应密钥，确保 UID/GID `10001:10001` 可读写、密钥 `0600`。密钥丢失不能通过重新生成恢复。
 
 升级前记录源码 SHA、镜像 ID 并备份数据，使用同一网络、环境和卷重建单实例。切旧镜像前也备份，不假定旧版理解新版数据。发布与上游审阅见 [发布说明](releases.md)。
@@ -265,6 +267,27 @@ extraDeploy:
                   value: "false"
                 - name: TZ
                   value: Asia/Shanghai
+                # 邮件（可选）：sub2api 不会导出它自己的 SMTP 密码，Helper 只读取下面这些环境变量。
+                # SMTP_USER 与 SMTP_PASSWORD 用 valueFrom.secretKeyRef 注入，不要写进 values。
+                # 环境变量仅在容器启动时读取，修改 Secret 或 values 后需重新创建 Pod（kubectl rollout restart deployment/sub2api-helper）。
+                # - name: SMTP_HOST
+                #   value: smtp.example.com
+                # - name: SMTP_PORT
+                #   value: "587"
+                # - name: SMTP_TLS
+                #   value: starttls
+                # - name: SMTP_FROM
+                #   value: helper@sub2api.example.com
+                # - name: SMTP_USER
+                #   valueFrom:
+                #     secretKeyRef:
+                #       name: sub2api-helper-smtp
+                #       key: username
+                # - name: SMTP_PASSWORD
+                #   valueFrom:
+                #     secretKeyRef:
+                #       name: sub2api-helper-smtp
+                #       key: password
               resources:
                 requests:
                   cpu: 50m

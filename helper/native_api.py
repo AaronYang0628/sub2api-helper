@@ -5,6 +5,7 @@ Only the server's bound management credential reaches the upstream admin API.
 """
 
 from datetime import datetime, timezone
+import math
 from typing import Literal
 
 from fastapi import Depends, HTTPException, Path, Request
@@ -30,6 +31,17 @@ BUILTIN_EMAIL_TEMPLATES = (
         "builtin": True,
     },
 )
+
+
+def _wallet_balance(value):
+    """Upstream ``balance`` only when it is a plain finite number (bools are not amounts), else None."""
+    if type(value) not in (int, float):
+        return None
+    try:
+        return value if math.isfinite(value) else None
+    except OverflowError:
+        # An integer too large for a float is not a usable amount either.
+        return None
 
 
 class NativeSchedule(Input):
@@ -295,6 +307,11 @@ def install_native_api(app, store, upstream, mailer, engine, config_provider, na
             for item in store.list("email_templates")
         ]
         result = {key: row.get(key) for key in ("id", "username", "email", "status", "role", "last_used_at")}
+        # The wallet balance feeds the {balance} template variable in the mail dialog. Anything that is
+        # not a plain finite number is omitted, so the preview shows an empty value rather than a guess.
+        balance = _wallet_balance(row.get("balance"))
+        if balance is not None:
+            result["balance"] = balance
         result["templates"] = saved + list(BUILTIN_EMAIL_TEMPLATES)
         return result
 

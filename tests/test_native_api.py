@@ -260,6 +260,8 @@ class NativeApiTests(unittest.TestCase):
     def test_user_data_filtered_and_mail_recipient_read_again_on_send(self):
         user = self.client.get("/_helper/api/users/7").json()
         self.assertNotIn("password_hash", user)
+        # Upstream returned no balance, so none is projected: the dialog previews {balance} as empty.
+        self.assertEqual(set(user), {"id", "username", "email", "status", "role", "last_used_at", "templates"})
         self.upstream.users[7]["email"] = "new@example.test"
         response = self.client.post("/_helper/api/users/7/email", json={"subject": "Notice", "body": "Hello"})
         self.assertEqual(response.status_code, 200)
@@ -353,6 +355,20 @@ class NativeApiTests(unittest.TestCase):
         self.assertGreaterEqual(len(builtin), 1)
         self.assertEqual(custom[0]["id"], str(tpl["id"]))
         self.assertEqual(custom[0]["name"], "维护预告")
+
+    def test_user_detail_returns_the_wallet_balance_only_as_a_finite_number(self):
+        # Go marshals whole float64 amounts without decimals, so integers are the common shape upstream.
+        for value in (12.5, 7, 0, -2):
+            with self.subTest(value=value):
+                self.upstream.users[7]["balance"] = value
+                self.assertEqual(self.client.get("/_helper/api/users/7").json()["balance"], value)
+        for value in (None, "n/a", "12.5", True, float("nan"), float("inf"), [1], 10 ** 400):
+            with self.subTest(value=value):
+                self.upstream.users[7]["balance"] = value
+                response = self.client.get("/_helper/api/users/7")
+                self.assertEqual(response.status_code, 200)
+                self.assertNotIn("balance", response.json())
+        self.assertEqual(self.upstream.writes, [])
 
 
 if __name__ == "__main__":

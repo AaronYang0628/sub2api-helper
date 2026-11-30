@@ -3,6 +3,7 @@
 import asyncio
 from datetime import datetime, timedelta, timezone
 import hashlib
+import math
 from zoneinfo import ZoneInfo
 
 
@@ -55,12 +56,31 @@ def eligible_user(user, rule, now):
     return used.isoformat()
 
 
+def _balance_text(value):
+    """Wallet balance as a two-decimal string, or empty when upstream gave no usable number.
+
+    Upstream reports ``balance`` as a float64 in USD, separate from subscription quota.
+    A missing, non-numeric or non-finite value never becomes a placeholder such as
+    ``0.00``: a mail must not announce a balance nobody confirmed.
+    """
+    if isinstance(value, bool):
+        return ""
+    try:
+        amount = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return ""
+    if not math.isfinite(amount):
+        return ""
+    return "0.00" if amount == 0 else f"{amount:.2f}"  # also covers a negative zero
+
+
 def render(template, user, rule):
     values = {
         "username": user.get("username") or user.get("email", ""),
         "email": user.get("email", ""),
         "days": str(rule.get("days", rule.get("inactivity_days", 30))),
         "last_used_at": user.get("last_used_at", ""),
+        "balance": _balance_text(user.get("balance")),
     }
     for key, value in values.items():
         template = template.replace("{" + key + "}", str(value))

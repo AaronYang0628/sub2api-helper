@@ -311,7 +311,7 @@ async function editSchedule(item = {}) {
   });
 }
 function sendEmail(user) {
-  if (!state.status.mail_configured) { toast('请先在服务端配置 SMTP，配置完成后重启 Helper。', true); return; }
+  if (!state.status.mail_configured) { toast('请先在 Helper 容器配置 SMTP（SMTP_HOST、SMTP_FROM），配置后需重新创建容器。', true); return; }
   modal(`发送邮件 · ${user.email}`, [field('邮件主题', input('subject', '', 'text', { required: true, maxlength: 200 })), field('邮件正文', textArea('body', '', { required: true, rows: 7 }), '以纯文本邮件发送。')], async form => {
     if (!confirm(`确认向 ${user.email} 发送此邮件？`)) throw new Error('已取消发送。'); const data = new FormData(form);
     await api(`/users/${user.id}/email`, 'POST', { subject: data.get('subject'), body: data.get('body') }); toast('邮件已发送');
@@ -331,14 +331,14 @@ async function usersPage() {
   let query = ''; let active = true;
   const search = input('search', '', 'search', { placeholder: '搜索邮箱、用户名或 ID', oninput: e => { query = e.target.value; paint(query, active); } });
   paint();
-  return [!state.status.mail_configured ? notice('邮件功能尚未启用：请在服务端配置 SMTP_HOST、SMTP_FROM 等参数。未配置时不会执行邮件提醒及后续自动禁用。', 'warning') : null,
+  return [!state.status.mail_configured ? notice('邮件功能尚未启用：请在 Helper 容器环境变量中配置 SMTP_HOST、SMTP_FROM 等参数。未配置时不会执行邮件提醒及后续自动禁用。sub2api 后台的 SMTP 设置不会自动同步到 Helper，修改环境变量后需重新创建 Helper 容器才会生效。', 'warning') : null,
     card('', '', [el('div', { class: 'toolbar' }, el('div', { class: 'search' }, search), switcher(true, async value => { active = value; paint(query, active); }, '仅启用用户'), el('span', { class: 'count' }, `共 ${state.users.length} 位用户`)), target])];
 }
 function editEmailTemplate(item = {}) {
   modal(item.id ? '编辑邮件模板' : '新建邮件模板', [
     field('模板名称', input('name', item.name || '', 'text', { required: true, maxlength: 80, placeholder: '例如 额度续费提醒' })),
     field('默认邮件主题', input('subject', item.subject || '', 'text', { required: true, maxlength: 200, placeholder: '例如 账户提醒通知' })),
-    field('默认邮件正文', textArea('body', item.body || '', { required: true, rows: 6, maxlength: 5000, placeholder: '您好 {username}，...' }), '支持模板变量：{username}、{email}、{last_used_at}。')
+    field('默认邮件正文', textArea('body', item.body || '', { required: true, rows: 6, maxlength: 5000, placeholder: '您好 {username}，...' }), '支持模板变量：{username}、{email}、{last_used_at}、{balance}（钱包余额，USD，不含订阅额度）。')
   ], async form => {
     const data = new FormData(form);
     const payload = { name: String(data.get('name') || '').trim(), subject: String(data.get('subject') || '').trim(), body: String(data.get('body') || '').trim() };
@@ -354,7 +354,7 @@ function editRule(item = {}) {
   modal(item.id ? '编辑自动化规则' : '新建自动化规则', [
     field('连续未使用天数', input('days', item.days || 30, 'number', { required: true, min: 1, max: 3650 }), '按最后模型调用时间判断，管理员不参与。'),
     field('提醒邮件主题', input('subject', item.subject || '账户长期未使用提醒', 'text', { required: true, maxlength: 200 })),
-    field('提醒邮件正文', textArea('body', item.body || '您好，您的账户已超过 {days} 天未使用，请及时登录查看。如有疑问请联系管理员。', { required: true, rows: 5 }), '支持模板变量：{email}、{username}、{days}、{last_used_at}。'),
+    field('提醒邮件正文', textArea('body', item.body || '您好，您的账户已超过 {days} 天未使用，请及时登录查看。如有疑问请联系管理员。', { required: true, rows: 5 }), '支持模板变量：{email}、{username}、{days}、{last_used_at}、{balance}（钱包余额，USD，不含订阅额度）。'),
     el('div', { class: 'field' }, el('label', { class: 'check-row' }, input('disable_after_email', 'yes', 'checkbox', { checked: item.disable_after_email ?? false }), '提醒邮件发送成功后禁用用户')),
     moreSettings,
     el('label', { class: 'check-row' }, input('enabled', 'yes', 'checkbox', { checked: item.enabled ?? false }), '启用此规则'),
@@ -743,7 +743,7 @@ async function rulesHubPage() {
       el('div', { class: 'button-group' },
         button('＋  新建提醒规则', () => editRule()),
         button('＋  新建邮件模板', () => editEmailTemplate(), 'primary'))),
-    !state.status.mail_configured ? notice('SMTP 尚未配置。可以先保存提醒规则与模板，配置邮件服务后再启用或发送。', 'warning') : null,
+    !state.status.mail_configured ? notice('SMTP 尚未配置。可以先保存提醒规则与模板，配置邮件服务后再启用或发送。sub2api 管理后台中的 SMTP 密码不会通过接口导出，请在 Helper 容器环境变量中单独设置 SMTP_HOST 与 SMTP_FROM；环境变量仅在容器启动时读取，修改 ConfigMap/Secret 或 compose 配置后需重新创建 Helper 容器。', 'warning') : null,
     ruleErr ? notice(`闲置提醒读取失败：${ruleErr}`, 'error') : card('闲置用户提醒规则', `共 ${ruleRows.length} 条规则`, ruleRows.length
       ? table(['规则', '触发条件', '执行动作', '启用状态', '操作'], ruleRows)
       : empty('还没有闲置提醒规则')),
@@ -786,6 +786,7 @@ async function analyticsPage() {
   helperGalleryAdmin(gallery, { request: api });
   return [gallery];
 }
+function smtpMissing(status) { return status.smtp_host_set === false && status.smtp_from_set ? '已设置 SMTP_FROM，但未设置 SMTP_HOST' : '未设置 SMTP_HOST 与 SMTP_FROM'; }
 async function systemPage() {
   const results = await Promise.allSettled(['/accounts', '/schedules', '/rules', '/modules', '/automations', '/audit', '/compatibility'].map(path => api(path)));
   if (results[0].status === 'fulfilled') state.accounts = results[0].value;
@@ -806,7 +807,7 @@ async function systemPage() {
   const details = [
     ['服务地址', state.status.upstream_url || '—'],
     ['默认时区', state.status.timezone || 'Asia/Shanghai'],
-    ['邮件服务', state.status.mail_configured ? pill('已配置', 'green') : pill('未配置', 'amber')],
+    ['邮件服务', state.status.mail_configured ? pill('已配置', 'green') : el('span', { class: 'wrap' }, pill('未配置', 'amber'), ' ' + smtpMissing(state.status) + '。sub2api 后台的 SMTP 密码不会通过接口导出，需在 Helper 容器环境变量中配置并在修改后重新创建容器。')],
     ['外链域名', state.status.public_url || '尚未配置（请到功能与菜单填写）'],
     ['版本', state.status.version || '—'],
     ['调度引擎', state.status.engine?.running ? pill('运行中', 'green') : pill('等待启动', 'amber')]

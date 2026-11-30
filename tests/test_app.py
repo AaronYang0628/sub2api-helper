@@ -2,6 +2,7 @@
 
 from copy import deepcopy
 import asyncio
+from dataclasses import replace
 from datetime import date, datetime, timedelta, timezone
 import tempfile
 import unittest
@@ -267,6 +268,31 @@ class AppTests(unittest.TestCase):
         self.assertEqual(response.status_code, 502)
         self.assertNotIn("sensitive-smtp-password", response.text)
         self.assertNotIn("sensitive-smtp-password", str(self.store.audits()))
+
+    def test_status_names_the_missing_smtp_variables_without_exposing_them(self):
+        keys = ("mail_configured", "smtp_host_set", "smtp_from_set")
+
+        def status(**smtp):
+            # The real Mailer derives `configured` from the config, unlike the FakeMailer used elsewhere.
+            app = create_app(replace(self.config, **smtp), upstream=FakeUpstream(), store=Store(":memory:"), background=False)
+            with TestClient(app, raise_server_exceptions=False) as client:
+                return client.get("/_helper/api/admin/status", headers=self.auth)
+
+        self.assertEqual({key: status().json()[key] for key in keys},
+                         {"mail_configured": False, "smtp_host_set": False, "smtp_from_set": False})
+        # SMTP_FROM alone is allowed at startup and must be reported as the host being the missing piece.
+        sender_only = status(smtp_from_addr="sender@example.test").json()
+        self.assertEqual({key: sender_only[key] for key in keys},
+                         {"mail_configured": False, "smtp_host_set": False, "smtp_from_set": True})
+        smtp = {"smtp_host": "smtp.example.test", "smtp_from_addr": "sender@example.test",
+                "smtp_user": "mailer-login", "smtp_password": "unit-test-only-value"}
+        complete = status(**smtp)
+        self.assertEqual(complete.status_code, 200, complete.text)
+        self.assertEqual({key: complete.json()[key] for key in keys},
+                         {"mail_configured": True, "smtp_host_set": True, "smtp_from_set": True})
+        # The console learns which variable is missing, never the host, sender or credentials.
+        for value in smtp.values():
+            self.assertNotIn(value, complete.text)
 
     def test_portal_token_does_not_authorize_admin_endpoints(self):
         portal = self.portal()

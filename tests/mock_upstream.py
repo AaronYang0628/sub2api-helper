@@ -161,7 +161,12 @@ class Handler(BaseHTTPRequestHandler):
             if self.headers.get("Authorization") != f"Bearer {expected_key}":
                 return self.reply(401, {})
             if "画廊验证" in json.dumps(body, ensure_ascii=False):
-                artwork = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 60 40"><title>湖畔</title><rect width="60" height="40" fill="#1b766e"/><script>alert(1)</script></svg>'
+                # Like models that ignore "no Markdown": a preamble, a tagged fence and an XML prolog.
+                artwork = ('好的，这是您要的湖畔作品：\n\n```svg\n<?xml version="1.0" encoding="UTF-8"?>\n'
+                           '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 60 40"><title>湖畔</title>'
+                           '<rect width="60" height="40" fill="#1b766e"/><script>alert(1)</script></svg>\n```')
+                if path.endswith("responses"):
+                    return self.reply(200, {"status": "completed", "output": [{"type": "message", "content": [{"type": "output_text", "text": artwork}]}]})
                 return self.reply(200, {"choices": [{"message": {"content": artwork}}]})
             prompt = body["messages"][0]["content"] if "messages" in body else body["input"]
             answers = {"计算": "391", "字符串": "6", "所有": "YES", "将列表": "[-1,2,9,11]", "有 3": "7"}

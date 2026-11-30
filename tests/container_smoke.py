@@ -144,7 +144,7 @@ def main():
             if artwork["status"] != "running":
                 break
             time.sleep(.1)
-        assert artwork["status"] == "success" and "<svg" in artwork["content"] and "<script" not in artwork["content"]
+        assert artwork["status"] == "success" and artwork["kind"] == "html" and "<svg" in artwork["content"] and "<script" not in artwork["content"]
         assert artwork["prompt"] == gallery_job["prompt"] and "fixture-model-key" not in json.dumps(artwork)
         gallery = request("/_helper/api/portal/gallery/3", headers=headers)
         assert gallery["stats"]["total"] == 1 and "key_id" not in gallery["group"]

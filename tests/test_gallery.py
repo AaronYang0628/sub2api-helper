@@ -5,11 +5,14 @@ from datetime import datetime, timedelta, timezone
 import json
 from pathlib import Path
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
+import httpx
+
 from helper.gallery import FAILED, INTERRUPTED, Gallery, GalleryError
-from helper.gallery_generation import FAILURE_MESSAGES, GenerationFailure, GalleryGenerationError, UnsupportedReasoningEffort
+from helper.gallery_generation import FAILURE_MESSAGES, GenerationFailure, GalleryGenerationError, UnsupportedReasoningEffort, generate_artwork
 from helper.store import Store
 
 
@@ -190,6 +193,124 @@ class GalleryTests(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn("ordinary-secret-key", json.dumps(self.gallery.view(1)))
         await self.gallery.tick()
         self.assertEqual(len(self.calls), len(FAILURE_MESSAGES))
+
+    async def test_failure_diagnostics_are_persisted_for_management_and_cleared_by_success(self):
+        self.configure()
+        detail = "http=502 effort=high format=chat"
+
+        async def fail(job):
+            self.calls.append(job)
+            raise GenerationFailure("gateway", detail)
+
+        self.gallery.generate = fail
+        work = await self.complete()
+        self.assertEqual((work["status"], work["error"], work["diagnostic"]), ("failed", FAILURE_MESSAGES["gateway"], detail))
+        self.assertEqual(self.gallery.view(1)["works"][0]["diagnostic"], detail)
+        self.assertEqual(self.gallery.groups()[0]["latest_work"]["diagnostic"], detail)
+        self.assertEqual(self.gallery.feed()["items"][0]["work"]["diagnostic"], detail)
+        self.assertEqual(self.store._db.execute("SELECT diagnostic FROM gallery_runs WHERE id=?", (work["id"],)).fetchone()[0], detail)
+
+        async def reject(job):
+            raise UnsupportedReasoningEffort(422)
+
+        self.gallery.generate = reject
+        rejected = await self.complete()
+        self.assertEqual((rejected["error"], rejected["diagnostic"]), (str(UnsupportedReasoningEffort()), "http=422"))
+
+        class Foreign(RuntimeError):
+            detail = "ordinary-secret-key upstream-body"
+
+        async def crash(job):
+            raise Foreign("ordinary-secret-key")
+
+        # Another exception leaves no diagnostic even when it carries one; a success stores none.
+        for generate, status in ((crash, "failed"), (self.generate, "success")):
+            self.gallery.generate = generate
+            settled = await self.complete()
+            self.assertEqual((settled["status"], settled["diagnostic"]), (status, None))
+        for invalid in ("", "x" * 201, 5, "http=502\nsecret", "http://ordinary-secret-key/?x=1"):
+
+            async def fail_invalid(job, invalid=invalid):
+                raise GenerationFailure("gateway", invalid)
+
+            self.gallery.generate = fail_invalid
+            self.assertIsNone((await self.complete())["diagnostic"])
+        # Newest first: five rejected details, the crash, the success, then the two recorded diagnostics.
+        self.assertEqual([item["diagnostic"] for item in self.gallery.view(1)["works"]], [None] * 7 + ["http=422", detail])
+        for snapshot in (self.gallery.view(1), self.gallery.groups(), self.gallery.feed(), self.gallery.comparison()):
+            self.assertNotIn("ordinary-secret-key", json.dumps(snapshot))
+
+    async def test_comparison_items_carry_diagnostics_for_management(self):
+        self.configure()
+        self.configure(2, api_format="responses")
+        self.gallery.configure_comparison({"group_ids": [1, 2]})
+        detail = "responses items=reasoning,message parts=output_text thought=0 status=incomplete reason=max_output_tokens"
+
+        async def generate(job):
+            self.calls.append(job)
+            if job["group_id"] == 1:
+                raise UnsupportedReasoningEffort(400)
+            raise GenerationFailure("artwork_incomplete", detail)
+
+        self.gallery.generate = generate
+        await self.gallery.start_comparison()
+        await asyncio.gather(*list(self.gallery._tasks.values()))
+        first, second = self.gallery.comparison()["round"]["items"]
+        self.assertEqual([item["status"] for item in (first, second)], ["failed", "failed"])
+        self.assertEqual((first["work"]["diagnostic"], second["work"]["diagnostic"]), ("http=400", detail))
+        self.assertEqual(second["work"]["error"], FAILURE_MESSAGES["artwork_incomplete"])
+        self.assertEqual(self.gallery.view(2)["works"][0]["diagnostic"], detail)
+
+    async def test_real_upstream_markers_never_reach_the_durable_diagnostic(self):
+        self.configure()
+        marker = "private-marker"
+        # A real generation against a gateway that echoes a private marker wherever it can.
+        client = httpx.AsyncClient(transport=httpx.MockTransport(lambda request: httpx.Response(200, json={
+            "error": {"message": marker, "code": marker}, "choices": [{"message": {"content": None, "reasoning_content": marker},
+                                                                        "finish_reason": marker, "vendor": marker}]})))
+        config = SimpleNamespace(sub2api_url="https://sub2api.example.test")
+
+        async def generate(job):
+            return await generate_artwork(config, SimpleNamespace(**(job | {"api_key": "ordinary-secret-key"})), client)
+
+        self.gallery.generate = generate
+        try:
+            work = await self.complete()
+        finally:
+            await client.aclose()
+        self.assertEqual(work["status"], "failed")
+        self.assertEqual((work["error"], work["diagnostic"]), (FAILURE_MESSAGES["empty_output"], "chat items=message parts=- thought=0 status=other reason=-"))
+        row = self.store._db.execute("SELECT error,diagnostic FROM gallery_runs WHERE id=?", (work["id"],)).fetchone()
+        for stored in (row["error"], row["diagnostic"], json.dumps(self.gallery.view(1)), json.dumps(self.gallery.groups()), json.dumps(self.gallery.feed())):
+            for forbidden in (marker, "ordinary-secret-key", "sub2api.example.test"):
+                self.assertNotIn(forbidden, stored)
+
+    async def test_old_database_without_diagnostic_column_is_migrated_without_replay(self):
+        self.configure(enabled=True)
+        work = await self.complete()
+        deadline = self.store._db.execute("SELECT next_at FROM gallery_jobs").fetchone()[0]
+        await self.gallery.close()
+        with self.store._lock, self.store._db:
+            self.store._db.execute("ALTER TABLE gallery_runs DROP COLUMN diagnostic")
+        self.gallery = Gallery(self.store, self.generate, clock=self.clock)
+        self.assertIn("diagnostic", {row["name"] for row in self.store._db.execute("PRAGMA table_info(gallery_runs)")})
+        self.assertIsNone(self.gallery.work(1, work["id"])["diagnostic"])
+        self.assertEqual(self.gallery.view(1)["works"][0]["diagnostic"], None)
+        self.assertEqual(self.gallery.groups()[0]["latest_work"]["diagnostic"], None)
+        self.assertEqual(self.store._db.execute("SELECT next_at FROM gallery_jobs").fetchone()[0], deadline)
+        self.assertEqual(len(self.calls), 1)
+
+        async def fail(job):
+            raise GenerationFailure("unavailable", "http=503 effort=default format=chat")
+
+        # The migrated column is writable, and reopening again needs no second migration.
+        self.gallery.generate = fail
+        failed = await self.complete()
+        self.assertEqual(failed["diagnostic"], "http=503 effort=default format=chat")
+        await self.gallery.close()
+        self.gallery = Gallery(self.store, self.generate, clock=self.clock)
+        self.assertEqual(self.gallery.work(1, failed["id"])["diagnostic"], "http=503 effort=default format=chat")
+        self.assertEqual(len(self.calls), 1)
 
     async def test_invalid_and_oversized_artifacts_fail_without_retaining_payload(self):
         self.configure()

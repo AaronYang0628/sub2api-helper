@@ -620,8 +620,11 @@ def create_app(config=None, upstream=None, store=None, mailer=None, background=T
 
     @admin_api.get("/status", dependencies=[Depends(admin)])
     async def status():
+        # Only which SMTP variables are set is reported; hosts, senders and credentials never are.
         return {"upstream_url": config.sub2api_url, "timezone": config.timezone,
-                "mail_configured": mailer.configured, "public_url": config.public_url,
+                "mail_configured": mailer.configured,
+                "smtp_host_set": bool(config.smtp_host), "smtp_from_set": bool(config.smtp_from_addr),
+                "public_url": config.public_url,
                 "version": __version__, "engine": engine.status}
 
     @admin_api.get("/connection")

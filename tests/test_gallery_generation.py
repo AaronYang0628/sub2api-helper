@@ -3,22 +3,51 @@
 import asyncio
 import base64
 from dataclasses import replace
+from http.server import ThreadingHTTPServer
 import json
+import threading
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
 import httpx
 
+from helper.benchmark import extract_content
 from helper.config import Config
 from helper.gallery_generation import (
-    ARTWORK_CSP, GenerationFailure, GalleryGenerationError, MAX_HTML_BYTES, MAX_RESPONSE_BYTES,
-    MAX_TEXT_BYTES, REASONING_EFFORTS, UnsupportedReasoningEffort, generate_artwork, sanitize_artwork,
+    _artwork_source,
+    ARTWORK_CSP, FAILURE_MESSAGES, GenerationFailure, GalleryGenerationError, IncompleteArtwork, MAX_HTML_BYTES,
+    MAX_RESPONSE_BYTES, MAX_TEXT_BYTES, REASONING_EFFORTS, SHAPE_TYPES, UnsupportedReasoningEffort, _response_shape,
+    generate_artwork, public_generation_detail, sanitize_artwork,
 )
+try:
+    from tests.mock_upstream import Handler as MockUpstreamHandler
+except ModuleNotFoundError:
+    from mock_upstream import Handler as MockUpstreamHandler
 
 
 GIF = base64.b64decode("R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7")
 GIF_URI = "data:image/gif;base64," + base64.b64encode(GIF).decode()
+
+
+class FenceParsingTests(unittest.TestCase):
+    def test_pathological_inputs_stay_linear(self):
+        import time
+        for text in ("`" * 200000, "```html" * 50000, "```x\n" * 50000, "```\n" * 50000):
+            start = time.perf_counter()
+            _artwork_source(text)
+            self.assertLess(time.perf_counter() - start, 2)
+
+    def test_inline_backticks_do_not_truncate_or_pair(self):
+        svg = '<svg><title>a</title><text data-tip="```">x</text><!-- ``` --></svg>'
+        got, complete = _artwork_source("use ``` in prose\n```svg\n" + svg + "\n```")
+        self.assertEqual((got, complete), (svg, True))
+
+    def test_unrelated_fence_before_svg_and_truncated_tail(self):
+        got, complete = _artwork_source("```text\nhi\n```\n```svg\n<svg><g>\n```")
+        self.assertEqual((got, complete), ("<svg><g>", True))
+        got, complete = _artwork_source("```svg\n<svg><g>")
+        self.assertEqual((got, complete), ("<svg><g>", False))
 
 
 class SanitizerTests(unittest.TestCase):
@@ -114,6 +143,44 @@ class SanitizerTests(unittest.TestCase):
     def test_plain_text_is_not_changed_or_rendered_as_markup(self):
         self.assertIsNone(sanitize_artwork("A < B and nothing else."))
         self.assertIsNone(sanitize_artwork("```python\nprint('hello')\n```"))
+
+    def test_svg_with_xml_prolog_doctype_and_comments_is_recognized_and_stripped(self):
+        artwork = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><rect width="10" height="10" fill="teal"/></svg>'
+        prolog = '<?xml version="1.0" encoding="UTF-8"?>\n'
+        doctype = '<!DOCTYPE svg PUBLIC "-//W3C//DTD SVG 1.1//EN" "http://www.w3.org/Graphics/SVG/1.1/DTD/svg11.dtd">\n'
+        expected = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><rect width="10" height="10" fill="teal"></rect></svg>'
+        for source in (prolog + artwork, doctype + artwork, "  <!-- 湖畔 -->\n" + prolog + doctype + artwork,
+                       "好的，这是您要的作品：\n\n```svg\n" + prolog + artwork + "\n```",
+                       "```XML\n" + doctype + artwork + "\n```\n", "```svg+xml\n" + artwork + "\n```",
+                       "﻿\n```svg\r\n" + artwork + "\r\n```"):
+            with self.subTest(source=source[:24]):
+                content = sanitize_artwork(source)
+                self.assertEqual(content, expected)
+                for forbidden in ("<?xml", "DOCTYPE", "w3.org/Graphics", "好的", "<!--"):
+                    self.assertNotIn(forbidden, content)
+
+    def test_any_fence_tag_is_unwrapped_and_earlier_non_artwork_fences_are_skipped(self):
+        for tag in ("html", "svg", "xml", "HTML", "plaintext", "text", 'html title="x"', "", "  "):
+            with self.subTest(tag=tag):
+                self.assertEqual(sanitize_artwork(f"```{tag}\n<div>作品</div>\n```"), "<div>作品</div>")
+        source = ("先看说明：\n```python\nprint('<div>不是作品</div>')\n```\n"
+                  "```json\n{\"html\": \"<div>也不是</div>\"}\n```\n\n```html\n<div>作品</div>\n```\n完毕。")
+        self.assertEqual(sanitize_artwork(source), "<div>作品</div>")
+        # The first artwork fence wins; a fence without markup is never artwork.
+        self.assertEqual(sanitize_artwork("```html\n<div>第一幅</div>\n```\n```html\n<p>第二幅</p>\n```"), "<div>第一幅</div>")
+        self.assertIsNone(sanitize_artwork("```python\nprint(1)\n```"))
+
+    def test_unclosed_fence_keeps_balanced_artwork_but_rejects_open_tags(self):
+        self.assertTrue(issubclass(IncompleteArtwork, ValueError))
+        self.assertEqual(sanitize_artwork("```html\n<div>完整</div>"), "<div>完整</div>")
+        self.assertEqual(sanitize_artwork("```python\nprint(1)\n```\n```html\n<p>完整</p>"), "<p>完整</p>")
+        for source in ("```html\n<div><span>未闭合", "```svg\n<?xml version=\"1.0\"?><svg><rect width=\"1\"",
+                       "```python\nprint(1)\n```\n```html\n<div>之后被截断"):
+            with self.subTest(source=source), self.assertRaises(IncompleteArtwork):
+                sanitize_artwork(source)
+        # An unclosed fence alone proves nothing: text without markup stays plain text.
+        self.assertIsNone(sanitize_artwork("```html\n只有文字没有标签"))
+        self.assertIsNone(sanitize_artwork("```python\nprint('<div>'"))
 
     def test_html_bound_and_deep_nesting_fail_closed(self):
         with self.assertRaises(ValueError):
@@ -251,6 +318,14 @@ class GenerationTests(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn("secret", str(rejected.exception))
             self.assertEqual(stream.consumed, 0)
             self.assertTrue(stream.closed)
+            # Administrators learn only the status; the public message stays fixed.
+            self.assertEqual(rejected.exception.detail, f"http={status}")
+            self.assertEqual(public_generation_detail(rejected.exception), f"http={status}")
+            self.assertNotIn("http=", str(rejected.exception))
+            self.assertNotIn("secret", rejected.exception.detail)
+        for status in (None, True, "400", 400.0):
+            with self.subTest(status=status):
+                self.assertIsNone(UnsupportedReasoningEffort(status).detail)
 
     async def test_default_rejection_and_permission_failure_do_not_claim_effort_error(self):
         for effort, status in (("default", 400), ("high", 403), ("high", 500)):
@@ -271,7 +346,7 @@ class GenerationTests(unittest.IsolatedAsyncioTestCase):
             (httpx.Response(200, text="ordinary-key secret invalid JSON"), "response_format"),
             (httpx.Response(200, json={"output": []}), "response_format"),
             (httpx.Response(200, json={"choices": [{"message": {}}]}), "response_format"),
-            (httpx.Response(200, json={"choices": [{"message": {"content": None, "reasoning_content": "secret thinking"}, "finish_reason": "length"}]}), "empty_output"),
+            (httpx.Response(200, json={"choices": [{"message": {"content": None, "reasoning_content": "secret thinking"}, "finish_reason": "length"}]}), "output_truncated"),
             (httpx.Response(200, json={"choices": [{"message": {"content": "<div>" + "x" * MAX_HTML_BYTES + "</div>"}}]}), "artwork_invalid"),
             (httpx.Response(200, content=b"x" * (MAX_RESPONSE_BYTES + 1)), "response_too_large"),
         ]
@@ -287,8 +362,159 @@ class GenerationTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(failed.exception.code, code)
             self.assertEqual(len(calls), 1)
             for forbidden in ("ordinary-key", "secret", "sub2api.test", self.request.prompt):
-                self.assertNotIn(forbidden, str(failed.exception))
+                self.assertNotIn(forbidden, str(failed.exception) + (failed.exception.detail or ""))
             self.assertTrue(response.is_closed)
+
+    async def test_truncated_refused_and_incomplete_outputs_get_specific_safe_codes(self):
+        def chat(content, finish_reason="stop", **extra):
+            # finish_reason belongs to the choice; reasoning_content and refusal to the message.
+            return ("chat", {"choices": [{"message": {"content": content, **extra}, "finish_reason": finish_reason}]})
+
+        def responses(status, output, reason=None):
+            return ("responses", {"status": status, "incomplete_details": None if reason is None else {"reason": reason}, "output": output})
+
+        def message(*content):
+            return [{"type": "message", "content": list(content)}]
+
+        cases = [
+            (*chat(None, "length", reasoning_content="secret thinking"), "output_truncated"),
+            (*chat([{"type": "text", "text": "secret draft", "thought": True}], "length"), "output_truncated"),
+            (*chat("```html\n<div><span>secret truncated", "length"), "artwork_incomplete"),
+            (*chat([{"type": "refusal", "refusal": "secret refusal"}]), "refused"),
+            (*chat(None, refusal="secret refusal"), "refused"),
+            (*chat([{"type": "text", "text": " \n "}]), "empty_output"),
+            (*responses("incomplete", [{"type": "reasoning", "summary": []}], "max_output_tokens"), "output_truncated"),
+            (*responses("incomplete", message({"type": "output_text", "text": ""})), "output_truncated"),
+            (*responses("incomplete", message({"type": "output_text", "text": "```svg\n<svg><rect"}), "max_output_tokens"), "artwork_incomplete"),
+            (*responses("completed", message({"type": "refusal", "refusal": "secret refusal"})), "refused"),
+            (*responses("completed", message({"type": "output_text", "text": "   "})), "empty_output"),
+        ]
+        for api_format, payload, code in cases:
+            calls = []
+            self.request.api_format = api_format
+
+            def handler(request):
+                calls.append(request)
+                return httpx.Response(200, json=payload)
+
+            with self.subTest(api_format=api_format, code=code), self.assertRaises(GenerationFailure) as failed:
+                await self.run_with(handler)
+            self.assertEqual(failed.exception.code, code)
+            self.assertEqual(str(failed.exception), FAILURE_MESSAGES[code])
+            self.assertIn("不会自动重试", str(failed.exception))
+            self.assertEqual(len(calls), 1)
+            for forbidden in ("secret", self.request.prompt):
+                self.assertNotIn(forbidden, str(failed.exception) + (failed.exception.detail or ""))
+
+    async def test_thought_parts_are_not_artwork_in_chat_and_responses(self):
+        for api_format, payload in (
+            ("chat", {"choices": [{"message": {"content": [
+                {"type": "text", "text": "先构思：需要一片海", "thought": True},
+                {"type": "output_text", "text": "<div>正式作答</div>", "thought": False}]}}]}),
+            # A thought part without text is reasoning, not a malformed response.
+            ("chat", {"choices": [{"message": {"content": [{"type": "text", "thought": True}, {"type": "text", "text": "<div>正式作答</div>"}]}}]}),
+            ("responses", {"status": "completed", "output": [
+                {"type": "reasoning", "summary": [{"type": "summary_text", "text": "secret summary"}]},
+                {"type": "message", "content": [{"type": "output_text", "text": "内部草稿", "thought": True}, {"type": "output_text", "text": "<div>正式作答</div>"}]}]}),
+        ):
+            with self.subTest(api_format=api_format):
+                self.request.api_format = api_format
+                result = await self.run_with(lambda request: httpx.Response(200, json=payload))
+                self.assertEqual((result["kind"], result["content"]), ("html", "<div>正式作答</div>"))
+
+    async def test_thought_only_output_is_empty_and_counts_thoughts_in_the_diagnostic(self):
+        payload = {"choices": [{"message": {"content": [{"type": "text", "text": "secret thinking", "thought": True}, {"type": "text", "thought": True}]}, "finish_reason": "stop"}]}
+        with self.assertRaises(GenerationFailure) as failed:
+            await self.run_with(lambda request: httpx.Response(200, json=payload))
+        self.assertEqual(failed.exception.code, "empty_output")
+        self.assertEqual(failed.exception.detail, "chat items=message parts=text thought=2 status=stop reason=-")
+
+    async def test_failure_diagnostic_names_allowlisted_structure_and_never_content(self):
+        self.request.api_format = "responses"
+        payload = {"status": "failed", "error": {"code": "server_error", "message": "ordinary-key secret"}, "output": [
+            {"type": "future_vendor_item", "input": "secret input"},
+            {"type": "message", "content": [{"type": "summary_text", "text": "secret summary"}, {"type": "output_text", "text": ""}]}]}
+        with self.assertRaises(GenerationFailure) as failed:
+            await self.run_with(lambda request: httpx.Response(200, json=payload))
+        self.assertEqual(failed.exception.code, "empty_output")
+        self.assertEqual(failed.exception.detail, "responses items=other,message parts=other,output_text thought=0 status=failed reason=-")
+        for forbidden in ("secret", "ordinary-key", "future_vendor_item", "summary_text", "server_error", "http"):
+            self.assertNotIn(forbidden, failed.exception.detail)
+        # An unknown finish reason is upstream text as well: it never becomes a durable diagnostic.
+        self.request.api_format = "chat"
+        with self.assertRaises(GenerationFailure) as marked:
+            await self.run_with(lambda request: httpx.Response(200, json={"choices": [{"message": {"content": None}, "finish_reason": "private-marker"}]}))
+        self.assertEqual((marked.exception.code, marked.exception.detail), ("empty_output", "chat items=message parts=- thought=0 status=other reason=-"))
+
+    def test_response_shape_is_bounded_and_reads_structure_only(self):
+        self.assertEqual(_response_shape(None, "chat"), "chat shape=unreadable")
+        self.assertEqual(_response_shape([], "chat"), "chat shape=unreadable")
+        self.assertEqual(_response_shape({"choices": []}, "chat"), "chat shape=unreadable")
+        self.assertEqual(_response_shape({"choices": [{"message": {"content": {"html": "<b>x</b>"}}}]}, "chat"), "chat shape=unreadable")
+        self.assertEqual(_response_shape({"output": {}}, "responses"), "responses shape=unreadable")
+        self.assertEqual(_response_shape({"choices": [{"message": {"content": None}, "finish_reason": "length"}]}, "chat"), "chat items=message parts=- thought=0 status=length reason=-")
+        self.assertEqual(_response_shape({"choices": [{"message": {"content": [{"type": "text", "thought": True}, {"type": "vendor_part", "text": "x"}]},
+                                                         "finish_reason": "stop; ordinary-key secret"}]}, "chat"),
+                         "chat items=message parts=text,other thought=1 status=other reason=-")
+        self.assertEqual(_response_shape({"status": "completed", "output": [{"type": "web_search_call", "status": "completed"}]}, "responses"),
+                         "responses items=web_search_call parts=- thought=0 status=completed reason=-")
+        # Statuses and reasons are a known vocabulary too: an identifier-like upstream string is not recorded.
+        self.assertEqual(_response_shape({"choices": [{"message": {"content": None}, "finish_reason": "private-marker"}]}, "chat"),
+                         "chat items=message parts=- thought=0 status=other reason=-")
+        self.assertEqual(_response_shape({"status": "incomplete", "incomplete_details": {"reason": "private-reason"}, "output": []}, "responses"),
+                         "responses items=- parts=- thought=0 status=incomplete reason=other")
+        for finish, reason in (("stop", None), ("length", None), ("content_filter", None), ("end_turn", None), ("max_tokens", None),
+                               ("incomplete", "max_output_tokens"), ("incomplete", "content_filter"), ("failed", None), ("cancelled", None)):
+            payload = {"status": finish, "incomplete_details": None if reason is None else {"reason": reason}, "output": []}
+            self.assertEqual(_response_shape(payload, "responses"), f"responses items=- parts=- thought=0 status={finish} reason={reason or '-'}")
+        for payload in ({"status": "incomplete", "incomplete_details": {"reason": "r" * 500}, "output": [{"type": kind} for kind in sorted(SHAPE_TYPES)]},
+                        {"status": "x" * 500, "output": []}):
+            shape = _response_shape(payload, "responses")
+            self.assertLessEqual(len(shape), 200)
+            self.assertEqual(public_generation_detail(GenerationFailure("gateway", shape)), shape)
+            self.assertNotIn("xxxx", shape)
+            self.assertNotIn("rrrr", shape)
+
+    async def test_http_failures_carry_only_status_effort_and_format_never_the_body(self):
+        for effort, api_format, status, code in (("default", "chat", 502, "gateway"), ("default", "responses", 400, "request_rejected"),
+                                                 ("low", "chat", 429, "rate_limited"), ("max", "responses", 503, "unavailable")):
+            with self.subTest(status=status, effort=effort, api_format=api_format):
+                self.request.reasoning_effort, self.request.api_format = effort, api_format
+                stream = Stream([b'{"error":"ordinary-key secret upstream details"}'])
+                with self.assertRaises(GenerationFailure) as failed:
+                    await self.run_with(lambda request: httpx.Response(status, stream=stream, headers={"Content-Type": "application/json"}))
+                detail = f"http={status} effort={effort} format={api_format}"
+                self.assertEqual((failed.exception.code, failed.exception.detail), (code, detail))
+                self.assertEqual(public_generation_detail(failed.exception), detail)
+                self.assertEqual(str(failed.exception), FAILURE_MESSAGES[code])
+                self.assertEqual(stream.consumed, 0, "the error body must stay unread")
+                for forbidden in ("secret", "ordinary-key", "http="):
+                    self.assertNotIn(forbidden, str(failed.exception))
+
+    def test_public_detail_is_bounded_and_never_taken_from_foreign_exceptions(self):
+        self.assertEqual(public_generation_detail(GenerationFailure("gateway", "http=502")), "http=502")
+        self.assertEqual(public_generation_detail(GenerationFailure("unknown-code", "http=502")), "http=502")
+        exact = GenerationFailure("gateway", "x" * 200)
+        self.assertEqual((exact.detail, public_generation_detail(exact)), ("x" * 200, "x" * 200))
+        for detail in ("", "x" * 201, 5, None, ["http=502"], "http=502\n", "http://sub2api.test/v1", "模型输出", "effort=high;secret", "a\tb"):
+            with self.subTest(detail=detail):
+                failure = GenerationFailure("gateway", detail)
+                self.assertIsNone(failure.detail)
+                self.assertIsNone(public_generation_detail(failure))
+                self.assertIsNone(UnsupportedReasoningEffort().detail)
+        self.assertIsNone(public_generation_detail(None))
+
+        class Foreign(RuntimeError):
+            detail = "http=502"
+
+        # Only our own failure types are consulted, never whatever else carries a ``detail``.
+        self.assertIsNone(public_generation_detail(Foreign()))
+        self.assertIsNone(public_generation_detail(RuntimeError("ordinary-secret-key")))
+        # Whatever a detail says, the public message stays the fixed text of the code.
+        forged = GenerationFailure("gateway")
+        forged.detail = "http=502 effort=secret format=chat"
+        self.assertEqual(str(forged), FAILURE_MESSAGES["gateway"])
+        self.assertNotIn("secret", str(forged))
 
     async def test_invalid_request_configuration_never_claims_a_gateway_response(self):
         self.request.api_key = "模型密钥"
@@ -454,6 +680,43 @@ class GenerationTests(unittest.IsolatedAsyncioTestCase):
             with self.subTest(payload_type=type(payload)):
                 with self.assertRaises(GalleryGenerationError):
                     await self.run_with(lambda request: httpx.Response(200, json=payload))
+
+
+class ThoughtPartTests(unittest.TestCase):
+    def test_benchmark_answers_ignore_thought_parts_in_both_formats(self):
+        chat = {"choices": [{"message": {"content": [
+            {"type": "text", "text": "Let me compute 17 × 23 first", "thought": True}, {"type": "output_text", "text": "391"}]}}]}
+        self.assertEqual(extract_content(chat, "chat"), ("391", [], 0))
+        responses = {"output": [{"type": "reasoning", "summary": []}, {"type": "message", "content": [
+            {"type": "output_text", "text": "thinking it through", "thought": True}, {"type": "output_text", "text": "391"}]}]}
+        self.assertEqual(extract_content(responses, "responses"), ("391", [], 0))
+        # A thought without text is reasoning, not a malformed response; a real answer part without text still is.
+        bare = {"choices": [{"message": {"content": [{"type": "text", "thought": True}, {"type": "text", "text": "391"}]}}]}
+        self.assertEqual(extract_content(bare, "chat"), ("391", [], 0))
+        with self.assertRaises(ValueError):
+            extract_content({"choices": [{"message": {"content": [{"type": "text"}]}}]}, "chat")
+
+
+class MockUpstreamTests(unittest.IsolatedAsyncioTestCase):
+    async def test_fenced_fixture_artwork_is_unwrapped_in_both_formats(self):
+        # The container fixture answers gallery prompts like models that ignore "no Markdown".
+        server = ThreadingHTTPServer(("127.0.0.1", 0), MockUpstreamHandler)
+        threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True).start()
+        try:
+            config = SimpleNamespace(sub2api_url=f"http://127.0.0.1:{server.server_address[1]}")
+            for api_format in ("chat", "responses"):
+                with self.subTest(api_format=api_format):
+                    request = SimpleNamespace(model="fixture-model", api_format=api_format, api_key="fixture-model-key", prompt="画廊验证：用 SVG 画湖畔。")
+                    # Loopback must not be routed through a developer's environment proxy.
+                    async with httpx.AsyncClient(trust_env=False) as client:
+                        result = await generate_artwork(config, request, client)
+                    self.assertEqual((result["kind"], result["title"]), ("html", "湖畔"))
+                    self.assertIn('<rect width="60" height="40" fill="#1b766e">', result["content"])
+                    for forbidden in ("<script", "alert", "好的", "<?xml", "```"):
+                        self.assertNotIn(forbidden, result["content"])
+        finally:
+            server.shutdown()
+            server.server_close()
 
 
 if __name__ == "__main__":
