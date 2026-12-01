@@ -34,7 +34,7 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
     })) }
     : { ranking: Array.from({ length: metricRows }, (_, index) => {
       const name = index ? `fixture-user-${index + 1}` : 'fixture-user';
-      return { user_id: 7 + index, username: name, email: index === 1 ? '' : `${name}@example.test`, rank: index + 1, requests: 9 + index, input_tokens: 60 + index, output_tokens: 40 + index, tokens: 100 + index, actual_cost: 1.25 + index };
+      return { user_id: 7 + index, username: name, email: index === 1 ? '' : `${name}@example.test`, requests: 9 + index, input_tokens: 60 + index, output_tokens: 40 + index, tokens: 100 + index, actual_cost: 1.25 + index };
     }) };
   const settlements = [
     { month: '2026-10', start_date: '2026-10-01', end_date: '2026-10-31', timezone: 'Europe/London', rule_id: '2', actions: [
@@ -425,6 +425,7 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
     await rankingCard.getByRole('button', { name: '下一页', exact: true }).click();
     await rankingCard.getByText('显示第 11 到 12 条，共 12 条', { exact: true }).waitFor();
     assert.equal(await rankingCard.locator('tbody tr').count(), 2);
+    assert.deepEqual(await rankingCard.locator('tbody tr td:nth-child(2)').allTextContents(), ['11', '12'], 'an ordered admin list without explicit ranks continues the numbering on page two');
     assert.equal(await modelsCard.locator('tbody tr').count(), 2);
     assert.equal(await rankingCard.locator('tbody td.sticky-col').last().getAttribute('title'), 'fixture-user-12@example.test');
     for (const card of [modelsCard, rankingCard]) {

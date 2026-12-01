@@ -701,8 +701,11 @@ function metricCell(item, key, pinned) {
   return el('td', pinned ? { class: 'sticky-col', title: text } : {}, text);
 }
 function metricsTable(data, kind) {
-  const rows = extractRows(data, kind === 'ranking' ? ['ranking', 'users', 'items'] : ['models', 'items', 'stats']);
-  if (!rows.length) return empty('暂无统计数据');
+  const source = extractRows(data, kind === 'ranking' ? ['ranking', 'users', 'items'] : ['models', 'items', 'stats']);
+  if (!source.length) return empty('暂无统计数据');
+  // The admin dashboard may return an ordered list without rank. Keep its order across pages;
+  // this is a usage list, not the monthly reward ranking whose ranks are assigned by the portal API.
+  const rows = kind === 'ranking' ? source.map((item, index) => ({ ...item, rank: item.rank ?? index + 1 })) : source;
   const columns = metricColumns(rows, kind).map(key => [key, METRIC_LABELS[key] || key]);
   const view = { page: 1, size: PAGE_SIZES[0] };
   const tbody = el('tbody'), summary = el('p', { class: 'table-pagination-summary' }), numbers = el('span', { class: 'table-page-numbers' });
