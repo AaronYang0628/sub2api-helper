@@ -24,19 +24,20 @@ import httpx
 from pydantic import BaseModel, ConfigDict, Field
 
 from . import __version__
+from .automation import reward_amount_text
 from .benchmark import run_benchmark
 from .config import Config
-from .credentials import CredentialVault
+from .credentials import CredentialVault, SMTP_SETTING
 from .engine import Engine
 from .gallery import Gallery, GalleryError
 from .gallery_api import install_gallery_api
 from .gallery_generation import GenerationFailure, generate_artwork
-from .mailer import Mailer
+from .mailer import MailConfigurationError, Mailer, PROBLEM_TEXT, SEND_FAILED
 from .model_catalog import ModelCatalog, model_profile
 from .native_proxy import NativeProxy, is_document_request
 from .native_api import install_native_api
 from .pricing_catalog import PriceCatalog, model_row
-from .schemas import Automation, Benchmark, BenchmarkSelection, Connection, Email, EmailTemplate, Modules, Rule, Schedule, Session, Toggle, UserStatus
+from .schemas import Automation, Benchmark, BenchmarkSelection, Connection, Email, EmailTemplate, Modules, Rule, Schedule, Session, SmtpPassword, Toggle, UserStatus
 from .store import Store
 from .upstream import Upstream, UpstreamError, USER_BREAKDOWN_LIMIT, localized_group_name, safe_locale
 
@@ -46,7 +47,7 @@ MODULE_NAMES = {"benchmark": "智商检测", "pricing": "模型价格统计", "r
 ACCOUNT_FIELDS = {"id", "name", "platform", "type", "status", "schedulable", "group_ids"}
 USER_FIELDS = {"id", "username", "email", "role", "status", "last_used_at", "last_active_at", "created_at"}
 HELPER_API_ROOTS = {"status", "connection", "accounts", "schedules", "users", "rules", "email-templates", "modules", "audit", "groups",
-                    "automations", "settlements", "analytics", "benchmark", "gallery", "portal", "compatibility", "menu-settings"}
+                    "automations", "settlements", "analytics", "benchmark", "gallery", "portal", "compatibility", "menu-settings", "smtp-settings"}
 ADMIN_SESSION_COOKIE = "helper_admin_session"
 ADMIN_SESSION_TTL = 7 * 24 * 3600
 _REAL_WALL_TIME = time.time
@@ -171,7 +172,8 @@ def create_app(config=None, upstream=None, store=None, mailer=None, background=T
     upstream = upstream or Upstream(config)
     price_catalog = price_catalog or PriceCatalog(config.price_catalog_url)
     model_catalog = model_catalog or ModelCatalog(upstream)
-    mailer = mailer or Mailer(config)
+    if mailer is None:
+        mailer = Mailer(config, upstream, vault)
     engine = Engine(store, upstream, mailer)
     native_proxy = native_proxy or NativeProxy(lambda: config.sub2api_url,
                                               public_url_provider=lambda: config.sub2api_public_url or config.public_url)
@@ -234,6 +236,9 @@ def create_app(config=None, upstream=None, store=None, mailer=None, background=T
 
     @app.exception_handler(RequestValidationError)
     async def validation_error(request, exc):
+        # Even a validation location can contain a user-supplied field name.
+        if request.url.path.rstrip("/").endswith("/smtp-settings"):
+            return JSONResponse(status_code=422, content={"detail": "SMTP 密码格式无效"})
         # Pydantic errors can echo the original input, including admin keys/JWTs.
         return JSONResponse(status_code=422, content={"detail": [
             {"loc": list(error["loc"]), "msg": error["msg"], "type": error["type"]}
@@ -461,17 +466,28 @@ def create_app(config=None, upstream=None, store=None, mailer=None, background=T
     def menu_previews(flags, origin):
         return [{"key": key, "id": "sub2api-helper-" + key, "label": label, "icon_svg": MENU_ICONS[key],
                  "url": origin + "/_helper/features/" + key if origin else "", "enabled": bool(flags[key]),
-                 "visibility": flags["visibility"][key], "sort_order": 100 + index, "hide_open_button": True}
-                for index, (key, label) in enumerate(MODULE_NAMES.items())]
+                 "visibility": flags["visibility"][key], "hide_open_button": True}
+                for key, label in MODULE_NAMES.items()]
 
     def menu_plan(flags, origin, settings):
         current = settings.get("custom_menu_items")
         if not isinstance(current, list) or not all(isinstance(item, dict) for item in current):
             raise HTTPException(502, "上游菜单格式不兼容")
         owned = {"sub2api-helper-" + key for key in MODULE_NAMES}
-        merged = [item for item in current if item.get("id") not in owned]
-        merged.extend({key: value for key, value in item.items() if key not in {"key", "enabled"}}
-                      for item in menu_previews(flags, origin) if item["enabled"])
+        managed_fields = ("label", "icon_svg", "url", "visibility", "hide_open_button")
+        pending = {item["id"]: {key: item[key] for key in managed_fields}
+                   for item in menu_previews(flags, origin) if item["enabled"]}
+        merged = []
+        for item in current:
+            menu_id = item.get("id")
+            if not isinstance(menu_id, str) or menu_id not in owned:
+                merged.append(item)
+            elif menu_id in pending:
+                merged.append(item | pending.pop(menu_id))  # Only the first enabled row survives.
+        next_order = 1 + max((item["sort_order"] if type(item.get("sort_order")) is int else index
+                              for index, item in enumerate(current)), default=-1)
+        for offset, (menu_id, fields) in enumerate(pending.items()):
+            merged.append({"id": menu_id, **fields, "sort_order": next_order + offset})
         if len(merged) > 20:
             raise HTTPException(409, "上游最多支持 20 个菜单，请先移除部分菜单")
         return current, merged
@@ -490,14 +506,19 @@ def create_app(config=None, upstream=None, store=None, mailer=None, background=T
                 origin = ""
         if settings.get("session_binding_enabled") is not False:
             problems.append("上游会话绑定已启用或状态未知，Helper 无法安全验证菜单用户；请先在 sub2api 设置中处理")
+        previews = menu_previews(flags, origin)
         try:
             current, merged = menu_plan(flags, origin, settings)
+            orders = {row['id']: row['sort_order'] for row in merged if isinstance(row.get('id'), str) and 'sort_order' in row}
+            for preview in previews:
+                if preview['id'] in orders:
+                    preview['sort_order'] = orders[preview['id']]
             in_sync = current == merged
         except HTTPException as exc:
             problems.append(str(exc.detail)); in_sync = False
         return {"public_origin": config.public_url, "origin_source": "saved" if store.get_setting("public_url", "") else "environment" if environment_public_origin else "sub2api" if config.public_url else "unset",
                 "sub2api_public_origin": menu_parent_origin(), "modules": flags,
-                "menus": menu_previews(flags, origin), "ready": not problems, "problems": problems, "in_sync": in_sync}
+                "menus": previews, "ready": not problems, "problems": problems, "in_sync": in_sync}
 
     async def sync_menu_modules(value, request):
         flags = value.model_dump()
@@ -621,12 +642,55 @@ def create_app(config=None, upstream=None, store=None, mailer=None, background=T
 
     @admin_api.get("/status", dependencies=[Depends(admin)])
     async def status():
-        # Only which SMTP variables are set is reported; hosts, senders and credentials never are.
+        mail = await engine.mail_status()
         return {"upstream_url": config.sub2api_url, "timezone": config.timezone,
-                "mail_configured": mailer.configured,
-                "smtp_host_set": bool(config.smtp_host), "smtp_from_set": bool(config.smtp_from_addr),
+                "mail_configured": mail["configured"], "mail_source": mail["source"],
+                "mail_problem": mail["problem"], "mail_problem_text": mail["problem_text"],
                 "public_url": config.public_url,
                 "version": __version__, "engine": engine.status}
+
+    @admin_api.get("/smtp-settings", dependencies=[Depends(admin)])
+    async def smtp_settings():
+        mail = await engine.mail_status()
+        # Presence does not imply the sealed record can be opened or matches today's account.
+        return {**mail, "password_saved": store.get_setting(SMTP_SETTING) is not None}
+
+    @admin_api.put("/smtp-settings", dependencies=[Depends(admin)])
+    async def save_smtp_secret(value: SmtpPassword, request: Request):
+        limit(request, "smtp.settings", 20)
+        async with mutations:
+            try:
+                live = await mailer.upstream_smtp()
+            except MailConfigurationError as exc:
+                raise HTTPException(409, exc.problem_text) from None
+            if not live["username"]:
+                raise HTTPException(409, "sub2api 的 SMTP 未启用账号登录，无需填写密码")
+            try:
+                vault.write_smtp(live["host"], live["port"], live["username"], value.password)
+            except RuntimeError:
+                raise HTTPException(409, PROBLEM_TEXT["vault_unavailable"]) from None
+            engine.invalidate_mail_status()
+            store.audit("smtp.save", "smtp")
+            return await smtp_settings()
+
+    @admin_api.delete("/smtp-settings", dependencies=[Depends(admin)])
+    async def delete_smtp_secret(request: Request):
+        limit(request, "smtp.settings", 20)
+        async with mutations:
+            vault.clear_smtp()
+            engine.invalidate_mail_status()
+            store.audit("smtp.clear", "smtp")
+            return {"ok": True}
+
+    @admin_api.post("/smtp-settings/test", dependencies=[Depends(admin)])
+    async def test_smtp_connection(request: Request):
+        limit(request, "smtp.test", 10)
+        # test() resolves once, independently of both preflight caches. Classify the
+        # configuration actually tested, not a previous (possibly stale) status read.
+        result = await mailer.test()
+        if not result["ok"] and result["problem"] not in {"auth_failed", "connection_failed"}:
+            raise HTTPException(409, result["problem_text"])
+        return result
 
     @admin_api.get("/connection")
     async def connection_info():
@@ -686,6 +750,7 @@ def create_app(config=None, upstream=None, store=None, mailer=None, background=T
                 upstream.admin_key = value.admin_key
                 # Listings belong to the previous instance and administrator; never reuse them.
                 model_catalog.clear()
+                engine.invalidate_mail_status()
                 config = newconfig
                 now_wall = _wall_time()
                 token = secrets.token_urlsafe(32)
@@ -781,14 +846,15 @@ def create_app(config=None, upstream=None, store=None, mailer=None, background=T
     @admin_api.post("/users/{user_id}/email", dependencies=[Depends(admin)])
     async def user_email(value: Email, request: Request, user_id: int = ApiPath(gt=0)):
         limit(request, "email", 10)
-        if not mailer.configured:
-            raise HTTPException(409, "请先配置 SMTP 环境变量")
+        mail = await engine.mail_status()
+        if not mail["configured"]:
+            raise HTTPException(409, mail["problem_text"])
         user = await upstream.get_user(user_id)
         try:
             await mailer.send(user.get("email", ""), value.subject, value.body)
         except Exception:
             store.audit("user.email", str(user_id), status="error", detail="SMTP 发送失败，请检查配置；响应中不包含凭据")
-            raise HTTPException(502, "SMTP 发送失败，请检查配置；未更改用户状态")
+            raise HTTPException(502, SEND_FAILED) from None
         store.audit("user.email", str(user_id))
         return {"ok": True}
 
@@ -802,10 +868,13 @@ def create_app(config=None, upstream=None, store=None, mailer=None, background=T
             store.audit("user.status", str(user_id), detail=value.status)
             return {"ok": True}
 
-    def check_rule(value, exclude=None):
-        if value.enabled and not mailer.configured:
-            raise HTTPException(409, "启用自动提醒规则前必须配置 SMTP")
-        if value.enabled and any(r.get("enabled") and str(r["id"]) != str(exclude) for r in store.list("rules")):
+    async def check_rule(value, exclude=None):
+        if not value.enabled:
+            return
+        mail = await engine.mail_status()
+        if not mail["configured"]:
+            raise HTTPException(409, "启用自动提醒规则前必须先就绪邮件服务：" + mail["problem_text"])
+        if any(r.get("enabled") and str(r["id"]) != str(exclude) for r in store.list("rules")):
             raise HTTPException(409, "当前版本仅允许一个自动闲置规则启用，避免重复发信")
 
     @admin_api.get("/rules", dependencies=[Depends(admin)])
@@ -815,7 +884,7 @@ def create_app(config=None, upstream=None, store=None, mailer=None, background=T
     @admin_api.post("/rules", dependencies=[Depends(admin)])
     async def rule_create(value: Rule):
         async with mutations:
-            check_rule(value)
+            await check_rule(value)
             result = store.create("rules", value.model_dump())
             store.audit("rule.create", str(result["id"]), detail=value.name)
             return result
@@ -824,7 +893,7 @@ def create_app(config=None, upstream=None, store=None, mailer=None, background=T
     async def rule_update(item_id: str, value: Rule):
         async with mutations:
             existing("rules", item_id)
-            check_rule(value, item_id)
+            await check_rule(value, item_id)
             result = store.update("rules", item_id, value.model_dump())
             store.audit("rule.update", item_id, detail=value.name)
             return result
@@ -965,7 +1034,7 @@ def create_app(config=None, upstream=None, store=None, mailer=None, background=T
             return []
         instance = hashlib.sha256(config.sub2api_url.rstrip("/").encode()).hexdigest()[:24]
         prefix = f"automation:monthly_rewards:{instance}:"
-        fields = {"user_id", "rank", "amount", "actual_cost", "month", "status", "reason", "error", "attempted_at", "completed_at"}
+        fields = {"user_id", "rank", "amount", "actual_cost", "month", "note", "status", "reason", "error", "attempted_at", "completed_at"}
         rows = []
         for snapshot in store.ledger_list(prefix).values():
             rows.append({**{k: snapshot.get(k) for k in ("month", "start_date", "end_date", "timezone", "rule_id")},
@@ -1102,12 +1171,6 @@ def create_app(config=None, upstream=None, store=None, mailer=None, background=T
         today = (now or datetime.now(timezone.utc)).astimezone(ZoneInfo(timezone_name)).date()
         return today.replace(day=1), today
 
-    def reward_text(amount):
-        # The rule allows six decimals and the engine credits the exact amount, so nothing is rounded away:
-        # 30 -> "30.00", 0.5 -> "0.50", 0.004 -> "0.004".
-        whole, _, fraction = format(amount.normalize(), "f").partition(".")
-        return f"{whole}.{fraction.ljust(2, '0')}"
-
     def rewards_summary(now=None):
         rule = next((item for item in store.list("automations") if item.get("enabled") and item.get("type") == "monthly_rewards"), None)
         if not rule:
@@ -1187,7 +1250,7 @@ def create_app(config=None, upstream=None, store=None, mailer=None, background=T
             # candidates (the engine skips a zero-amount rank instead of crediting it).
             amount = Decimal(str(amounts.get(rank, 0)))
             determined = not truncated or item["actual_cost"] != cut_cost
-            row["reward"] = reward_text(amount) if item["actual_cost"] > 0 and amount > 0 and determined else None
+            row["reward"] = reward_amount_text(amount) if item["actual_cost"] > 0 and amount > 0 and determined else None
             if not determined:
                 # The page shows these ranks as provisional: no medal, reward 暂定.
                 row["tentative"] = True

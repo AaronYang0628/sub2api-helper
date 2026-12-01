@@ -13,6 +13,11 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
   let publicOrigin = 'https://api.example.test', syncedOrigin = publicOrigin;
   let modules = { benchmark: true, pricing: false, ranking: true, catalog: true, catalog_prices: true, visibility: { benchmark: 'user', pricing: 'user', ranking: 'user', catalog: 'user' } };
   let rejectSave = false, rejectSync = false, unverified = false, rejectModules = false;
+  let legacyMail = true, smtpSaved = false, rejectSmtpSave = false, failSmtpTest = false, noLogin = false;
+  const missingSecret = '尚未在 Helper 填写 SMTP 密码';
+  // Helper environment settings or a sub2api account without login are ready without a saved secret.
+  const mailReady = () => legacyMail || smtpSaved || noLogin;
+  const smtpSettings = () => ({ configured: mailReady(), source: legacyMail ? 'legacy' : 'upstream', problem: mailReady() ? null : 'password_missing', problem_text: mailReady() ? null : missingSecret, password_saved: smtpSaved });
   let schedules = [];
   let rules = [{ id: '1', name: '旧闲置提醒规则', days: 30, subject: '账户长期未使用提醒', body: '您好 {username}', disable_after_email: false, enabled: false }];
   let emailTemplates = [];
@@ -38,7 +43,7 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
     }) };
   const settlements = [
     { month: '2026-10', start_date: '2026-10-01', end_date: '2026-10-31', timezone: 'Europe/London', rule_id: '2', actions: [
-      { user_id: 101, rank: 1, amount: '80', actual_cost: '245.80', month: '2026-10', status: 'done', completed_at: '2026-11-01T00:02:00Z' },
+      { user_id: 101, rank: 1, amount: '80', actual_cost: '245.80', month: '2026-10', status: 'done', completed_at: '2026-11-01T00:02:00Z', note: '已核对余额记录' },
       { user_id: 102, rank: 2, amount: '30', actual_cost: '180.24', month: '2026-10', status: 'done', completed_at: '2026-11-01T00:02:00Z' },
       { user_id: 103, rank: 3, amount: '10', actual_cost: '128.60', month: '2026-10', status: 'needs_review', attempted_at: '2026-11-01T00:01:00Z', reason: 'fixture：发放结果未知，等待人工核对' }] },
     { month: '2026-09', start_date: '2026-09-01', end_date: '2026-09-30', timezone: 'Europe/London', rule_id: 'removed-rule', actions: [
@@ -64,8 +69,15 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
       if (route === '/connection') result = { configured: true, upstream_url: 'https://api.example.test', public_url: publicOrigin };
       else if (route === '/status') {
         if (unverified) { code = 401; result = { detail: '未授权' }; }
-        else result = { upstream_url: 'https://api.example.test', public_url: publicOrigin, timezone: 'America/New_York', mail_configured: true, version: 'fixture', engine: { running: true } };
+        else { const smtp = smtpSettings(); result = { upstream_url: 'https://api.example.test', public_url: publicOrigin, timezone: 'America/New_York', mail_configured: smtp.configured, mail_source: smtp.source, mail_problem: smtp.problem, mail_problem_text: smtp.problem_text, version: 'fixture', engine: { running: true } }; }
       }
+      else if (route === '/smtp-settings') {
+        if (req.method === 'DELETE') { smtpSaved = false; result = { ok: true }; }
+        else if (req.method === 'PUT' && !body.password) { code = 422; result = { detail: 'SMTP 密码格式无效' }; }
+        else if (req.method === 'PUT' && rejectSmtpSave) { code = 409; result = { detail: '暂时无法读取 sub2api 的设置，邮件暂不可用' }; }
+        else { if (req.method === 'PUT') smtpSaved = true; result = smtpSettings(); }
+      }
+      else if (route === '/smtp-settings/test' && req.method === 'POST') result = failSmtpTest ? { ok: false, problem: 'auth_failed', problem_text: 'SMTP 账号或密码不正确' } : { ok: true, problem: null, problem_text: null };
       else if (route === '/modules') { if (req.method === 'PUT') { if (rejectModules) { code = 502; result = { detail: '上游菜单回读不一致' }; } else { modules = body; syncedOrigin = publicOrigin; } } if (code === 200) result = modules; }
       else if (route === '/menu-settings') { if (req.method === 'PUT') { if (rejectSave) { code = 422; result = { detail: '此地址不能供用户访问' }; } else publicOrigin = body.public_origin; } if (code === 200) result = settings(); }
       else if (route === '/menu-settings/sync') { if (rejectSync) { code = 502; result = { detail: '上游菜单回读不一致' }; } else { const changed = syncedOrigin !== publicOrigin; syncedOrigin = publicOrigin; result = { ...settings(), sync_status: 'verified', changed }; } }
@@ -216,7 +228,7 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
     }
     const facts = page.locator('.detail-grid');
     assert.deepEqual(await facts.locator('dt').allTextContents(), ['服务地址', '默认时区', '邮件服务', '外链域名', '版本', '调度引擎']);
-    assert.deepEqual(await facts.locator('dd').allTextContents(), ['https://api.example.test', 'America/New_York', '已配置', publicOrigin, 'fixture', '运行中']);
+    assert.deepEqual(await facts.locator('dd').allTextContents(), ['https://api.example.test', 'America/New_York', '已配置 使用 Helper 环境变量', publicOrigin, 'fixture', '运行中']);
     const viewport = page.viewportSize(), measure = () => facts.evaluate(node => ({ columns: getComputedStyle(node).gridTemplateColumns.split(' ').length, height: node.getBoundingClientRect().height }));
     await page.setViewportSize({ width: 1280, height: 1000 });
     const compact = await measure();
@@ -227,6 +239,56 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
     assert(narrow.columns === 2 && narrow.height < 260, `runtime facts reflow to two columns on a phone: ${JSON.stringify(narrow)}`);
     assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), 'compact facts never widen the page');
     await page.setViewportSize(viewport);
+    const mail = page.locator('#system-mail');
+    const secret = mail.getByLabel('SMTP 密码', { exact: true });
+    const saveMail = mail.getByRole('button', { name: '保存并测试连接' });
+    const clearMail = mail.getByRole('button', { name: '清除', exact: true });
+    const feedback = mail.getByRole('status');
+    assert.equal(await mail.locator('.pill.green').textContent(), '已配置');
+    await mail.getByText('使用 Helper 环境变量', { exact: true }).waitFor();
+    assert.equal(await clearMail.isVisible(), false, 'legacy settings do not imply a saved secret');
+    const smtpWrites = () => writes.filter(w => w.path.includes('/smtp-settings')).map(w => [w.method, w.path.slice('/_helper/api/admin'.length), w.body]);
+    const testOnly = ['POST', '/smtp-settings/test', undefined];
+    await saveMail.click(); await feedback.getByText('连接成功', { exact: true }).waitFor();
+    assert.deepEqual(smtpWrites(), [testOnly], 'an empty input only tests the configuration in effect, even without a saved secret');
+    legacyMail = false;
+    for (const hash of ['rules', 'users']) {
+      await page.goto(`${origin}/_helper/setup#${hash}`);
+      const warning = page.locator('.notice.warning').filter({ hasText: `邮件服务尚未就绪：${missingSecret}` });
+      const link = warning.getByRole('link', { name: '去处理', exact: true });
+      await link.waitFor(); assert.equal(await link.getAttribute('href'), '#system');
+      await link.click(); await mail.locator('.pill.amber').waitFor();
+    }
+    assert.equal(await mail.locator('.pill.amber').textContent(), '未配置');
+    await mail.getByText(missingSecret, { exact: true }).waitFor();
+    await facts.getByText(missingSecret, { exact: true }).waitFor();
+    assert.deepEqual(await secret.evaluate(node => [node.type, node.autocomplete, node.spellcheck, node.placeholder]), ['password', 'new-password', false, '输入 sub2api 后台使用的 SMTP 密码']);
+    const fixtureSecret = 'fixture-only mail value';
+    rejectSmtpSave = true; await secret.fill(fixtureSecret); await saveMail.click();
+    await feedback.getByText('暂时无法读取 sub2api 的设置，邮件暂不可用', { exact: true }).waitFor();
+    const putSecret = ['PUT', '/smtp-settings', { password: fixtureSecret }];
+    assert.deepEqual(smtpWrites(), [testOnly, putSecret], 'a rejected save never tests');
+    assert(!(await page.locator('body').textContent()).includes(fixtureSecret));
+    rejectSmtpSave = false; await saveMail.click(); await feedback.getByText('连接成功', { exact: true }).waitFor();
+    assert.deepEqual(smtpWrites(), [testOnly, putSecret, putSecret, testOnly]);
+    assert.equal(await secret.inputValue(), ''); assert.equal(await secret.getAttribute('placeholder'), '已保存，留空保持不变');
+    await facts.getByText('跟随 sub2api 的 SMTP 设置', { exact: true }).waitFor();
+    assert.equal(await mail.locator('.pill.green').textContent(), '已配置');
+    await clearMail.waitFor();
+    failSmtpTest = true; await saveMail.click(); await feedback.getByText('SMTP 账号或密码不正确', { exact: true }).waitFor();
+    assert.deepEqual(smtpWrites(), [testOnly, putSecret, putSecret, testOnly, testOnly], 'an empty input only tests the saved secret');
+    assert(!(await page.locator('body').textContent()).includes(fixtureSecret));
+    await clearMail.click(); await mail.locator('.pill.amber').waitFor();
+    assert.deepEqual(smtpWrites().at(-1), ['DELETE', '/smtp-settings', undefined]);
+    assert.equal(await clearMail.isVisible(), false); await mail.getByText(missingSecret, { exact: true }).waitFor();
+    // A no-login account reports ready without a saved secret.
+    noLogin = true; failSmtpTest = false;
+    await page.reload(); await mail.locator('.pill.green').waitFor();
+    assert.equal(await secret.getAttribute('placeholder'), '输入 sub2api 后台使用的 SMTP 密码');
+    assert.equal(await clearMail.isVisible(), false);
+    await saveMail.click(); await feedback.getByText('连接成功', { exact: true }).waitFor();
+    assert.equal(smtpWrites().at(-1)[0], 'POST', 'a server that needs no login is tested without saving anything');
+    noLogin = false;
     // A page that finishes after the user moved on must neither replace nor rename the page on screen.
     await page.goto(origin + '/_helper/setup#rules'); await page.locator('#rules-schedules').waitFor();
     holdCompatibility = true;
@@ -363,7 +425,10 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
     assert.equal(await page.locator('#main .benchmark-form, #main .secondary-analytics').count(), 0, 'fixed-question self-test and statistics sections removed from 智商检测');
     assert.equal(await page.locator('#main').getByText('固定题', { exact: false }).count(), 0, 'no self-test wording remains');
     assert.deepEqual(statisticsRequests(), [], '智商检测 requests no statistics or self-test endpoints');
-    assert.equal(await page.locator('[data-gallery-group-id="1"] [data-gallery-config-id]').count(), 2, 'both model configs appear in the same upstream group');
+    // Rows render after the catalog requests settle; a same-document navigation may leave networkidle already fired.
+    const galleryConfigs = page.locator('[data-gallery-group-id="1"] [data-gallery-config-id]');
+    await galleryConfigs.nth(1).waitFor();
+    assert.equal(await galleryConfigs.count(), 2, 'both model configs appear in the same upstream group');
     await page.screenshot({ path: path.join(directory, 'analytics-gallery-only.png'), fullPage: true });
 
     // 排名与奖励: settlement records, model costs and user ranking each load and fail on their own.
@@ -377,6 +442,7 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
     assert.equal(await records.locator('tbody tr').count(), 4, 'settlement history moved out of rules');
     assert.deepEqual([...new Set(requests.map(r => r.path).filter(path => !['/status', '/gallery'].includes(path)))].sort(), ['/analytics/models', '/analytics/ranking', '/automations', '/settlements'], 'rewards loads records plus both metrics');
     assert((await rowText(0)).startsWith('2026-102026-10-01 — 2026-10-311#101$80$245.80已发放旧月度奖励规则'), 'latest month ranks first and resolves the originating rule');
+    assert.equal(await records.locator('tbody tr').first().locator('td').last().textContent(), '已核对余额记录');
     assert((await rowText(2)).includes('3#103$10$128.60待人工核对旧月度奖励规则') && (await rowText(2)).includes('fixture：发放结果未知，等待人工核对'), 'uncertain payout keeps its manual-review status and reason');
     assert((await rowText(3)).includes('已跳过') && (await rowText(3)).includes('规则 #removed-rule'), 'records of deleted rules keep the rule ID fallback');
     await records.getByText('存在待核对的发放记录，这些记录不会自动重试。请先在 sub2api 核查余额变更记录，确认结果后再处理，避免重复奖励。', { exact: true }).waitFor();

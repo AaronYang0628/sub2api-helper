@@ -310,8 +310,10 @@ async function editSchedule(item = {}) {
     await api(`/schedules${item.id ? `/${item.id}` : ''}`, item.id ? 'PUT' : 'POST', { name, start, end, timezone, account_ids: ids, weekdays: days, enabled: data.has('enabled') }); toast('定时调度已保存');
   });
 }
+function mailNotReady() { return `邮件服务尚未就绪：${state.status.mail_problem_text || '请先到「运行与系统 → 邮件服务」确认'}`; }
+function mailNotice() { return state.status.mail_configured ? null : notice([mailNotReady(), ' ', el('a', { href: '#system', class: 'button link' }, '去处理')], 'warning'); }
 function sendEmail(user) {
-  if (!state.status.mail_configured) { toast('请先在 Helper 容器配置 SMTP（SMTP_HOST、SMTP_FROM），配置后需重新创建容器。', true); return; }
+  if (!state.status.mail_configured) { toast(mailNotReady(), true); return; }
   modal(`发送邮件 · ${user.email}`, [field('邮件主题', input('subject', '', 'text', { required: true, maxlength: 200 })), field('邮件正文', textArea('body', '', { required: true, rows: 7 }), '以纯文本邮件发送。')], async form => {
     if (!confirm(`确认向 ${user.email} 发送此邮件？`)) throw new Error('已取消发送。'); const data = new FormData(form);
     await api(`/users/${user.id}/email`, 'POST', { subject: data.get('subject'), body: data.get('body') }); toast('邮件已发送');
@@ -331,7 +333,7 @@ async function usersPage() {
   let query = ''; let active = true;
   const search = input('search', '', 'search', { placeholder: '搜索邮箱、用户名或 ID', oninput: e => { query = e.target.value; paint(query, active); } });
   paint();
-  return [!state.status.mail_configured ? notice('邮件功能尚未启用：请在 Helper 容器环境变量中配置 SMTP_HOST、SMTP_FROM 等参数。未配置时不会执行邮件提醒及后续自动禁用。sub2api 后台的 SMTP 设置不会自动同步到 Helper，修改环境变量后需重新创建 Helper 容器才会生效。', 'warning') : null,
+  return [mailNotice(),
     card('', '', [el('div', { class: 'toolbar' }, el('div', { class: 'search' }, search), switcher(true, async value => { active = value; paint(query, active); }, '仅启用用户'), el('span', { class: 'count' }, `共 ${state.users.length} 位用户`)), target])];
 }
 function editEmailTemplate(item = {}) {
@@ -538,7 +540,7 @@ function settlementContent(settlements, automations, error) {
   const rows = history.map(action => {
     const status = statuses[action.status] || [action.status || '未知', ''];
     const rule = automations.find(value => String(value.id) === String(action.rule_id));
-    return row([nameCell(action.month, `${action.start_date || ''} — ${action.end_date || ''}`), action.rank || '—', `#${action.user_id}`, `$${action.amount}`, action.actual_cost === undefined ? '—' : `$${action.actual_cost}`, pill(status[0], status[1]), nameCell(rule?.name || `规则 #${action.rule_id}`, action.timezone), fmtTime(action.completed_at || action.attempted_at), el('div', { class: 'wrap' }, action.error || action.reason || '—')]);
+    return row([nameCell(action.month, `${action.start_date || ''} — ${action.end_date || ''}`), action.rank || '—', `#${action.user_id}`, `$${action.amount}`, action.actual_cost === undefined ? '—' : `$${action.actual_cost}`, pill(status[0], status[1]), nameCell(rule?.name || `规则 #${action.rule_id}`, action.timezone), fmtTime(action.completed_at || action.attempted_at), el('div', { class: 'wrap' }, action.error || action.reason || action.note || '—')]);
   });
   return error ? el('div', { class: 'card-body' }, notice(`结算记录读取失败：${error}`, 'error')) : history.length ? [hasUncertain ? el('div', { class: 'card-body' }, notice('存在待核对的发放记录，这些记录不会自动重试。请先在 sub2api 核查余额变更记录，确认结果后再处理，避免重复奖励。', 'warning')) : null, table(['结算月份', '名次', '用户 ID', '奖励（USD）', '实际费用（USD）', '发放状态', '来源规则 / 时区', '最近处理时间', '备注'], rows)] : empty('暂无月度结算记录');
 }
@@ -802,7 +804,7 @@ async function rulesHubPage() {
       el('div', { class: 'button-group' },
         button('＋  新建提醒规则', () => editRule()),
         button('＋  新建邮件模板', () => editEmailTemplate(), 'primary'))),
-    !state.status.mail_configured ? notice('SMTP 尚未配置。可以先保存提醒规则与模板，配置邮件服务后再启用或发送。sub2api 管理后台中的 SMTP 密码不会通过接口导出，请在 Helper 容器环境变量中单独设置 SMTP_HOST 与 SMTP_FROM；环境变量仅在容器启动时读取，修改 ConfigMap/Secret 或 compose 配置后需重新创建 Helper 容器。', 'warning') : null,
+    mailNotice(),
     ruleErr ? notice(`闲置提醒读取失败：${ruleErr}`, 'error') : card('闲置用户提醒规则', `共 ${ruleRows.length} 条规则`, ruleRows.length
       ? table(['规则', '触发条件', '执行动作', '启用状态', '操作'], ruleRows)
       : empty('还没有闲置提醒规则')),
@@ -845,9 +847,55 @@ async function analyticsPage() {
   helperGalleryAdmin(gallery, { request: api });
   return [gallery];
 }
-function smtpMissing(status) { return status.smtp_host_set === false && status.smtp_from_set ? '已设置 SMTP_FROM，但未设置 SMTP_HOST' : '未设置 SMTP_HOST 与 SMTP_FROM'; }
+function mailStatusLine(configured, source, problemText) {
+  const caption = problemText || ({ upstream: '跟随 sub2api 的 SMTP 设置', legacy: '使用 Helper 环境变量' }[source] || '请确认邮件设置');
+  return el('span', { class: 'wrap' }, configured ? pill('已配置', 'green') : pill('未配置', 'amber'), ' ', el('span', { class: 'tiny muted' }, caption));
+}
+function smtpForm(settings, runtimeMail) {
+  const summary = el('div');
+  const secret = input('password', '', 'password', { autocomplete: 'new-password', spellcheck: 'false' });
+  const submit = el('button', { type: 'submit', class: 'button primary' }, '保存并测试连接');
+  const feedback = el('p', { class: 'tiny muted', role: 'status' });
+  const clear = button('清除', () => perform(true));
+  const form = el('form', { method: 'post', class: 'mt-4 max-w-md' }, field('SMTP 密码', secret), el('div', { class: 'button-group' }, submit, clear));
+  function update(value) {
+    settings = value;
+    const line = mailStatusLine(value.configured, value.source, value.problem_text);
+    summary.replaceChildren(line);
+    runtimeMail.replaceChildren(line.cloneNode(true));
+    clear.hidden = !value.password_saved;
+    secret.placeholder = value.password_saved ? '已保存，留空保持不变' : '输入 sub2api 后台使用的 SMTP 密码';
+  }
+  async function perform(remove) {
+    if (submit.disabled) return;
+    submit.disabled = clear.disabled = secret.disabled = true;
+    feedback.textContent = '';
+    try {
+      if (remove) {
+        await api('/smtp-settings', 'DELETE');
+        secret.value = '';
+        if (form.isConnected) await render(); // Re-read the effective source (legacy settings may still apply).
+        return;
+      }
+      // A typed password is saved first; an empty one only tests what is configured now
+      // (a saved secret, the legacy variables or a server that needs no login).
+      if (secret.value) {
+        const saved = await api('/smtp-settings', 'PUT', { password: secret.value });
+        secret.value = '';
+        update(saved);
+      }
+      if (!form.isConnected) return;
+      const result = await api('/smtp-settings/test', 'POST');
+      feedback.textContent = result.ok ? '连接成功' : result.problem_text || result.detail || '连接失败';
+    } catch (error) { feedback.textContent = errorText(error); }
+    finally { submit.disabled = clear.disabled = secret.disabled = false; }
+  }
+  form.addEventListener('submit', event => { event.preventDefault(); perform(false); });
+  update(settings);
+  return [summary, form, feedback];
+}
 async function systemPage() {
-  const results = await Promise.allSettled(['/accounts', '/schedules', '/rules', '/modules', '/automations', '/audit', '/compatibility'].map(path => api(path)));
+  const results = await Promise.allSettled(['/accounts', '/schedules', '/rules', '/modules', '/automations', '/audit', '/compatibility', '/smtp-settings'].map(path => api(path)));
   if (results[0].status === 'fulfilled') state.accounts = results[0].value;
   if (results[1].status === 'fulfilled') state.schedules = results[1].value;
   if (results[2].status === 'fulfilled') state.rules = results[2].value;
@@ -863,10 +911,12 @@ async function systemPage() {
     ['时段规则', state.schedules.filter(s => s.enabled).length, 'clock'],
     ['自动化与提醒', state.rules.filter(r => r.enabled).length + state.automations.filter(r => r.enabled).length, 'cog']
   ];
+  const runtimeMail = el('span', {}, mailStatusLine(state.status.mail_configured, state.status.mail_source, state.status.mail_problem_text));
+  const smtp = results[7];
   const details = [
     ['服务地址', state.status.upstream_url || '—'],
     ['默认时区', state.status.timezone || 'Asia/Shanghai'],
-    ['邮件服务', state.status.mail_configured ? pill('已配置', 'green') : el('span', { class: 'wrap' }, pill('未配置', 'amber'), ' ' + smtpMissing(state.status) + '。sub2api 后台的 SMTP 密码不会通过接口导出，需在 Helper 容器环境变量中配置并在修改后重新创建容器。')],
+    ['邮件服务', runtimeMail],
     ['外链域名', state.status.public_url || '尚未配置（请到功能与菜单填写）'],
     ['版本', state.status.version || '—'],
     ['调度引擎', state.status.engine?.running ? pill('运行中', 'green') : pill('等待启动', 'amber')]
@@ -876,6 +926,7 @@ async function systemPage() {
   return [
     el('section', { class: 'stats-grid' }, stats.map(([label, value, icon]) => el('div', { class: 'stat-card' }, el('div', { class: 'stat-icon' }, helperIcon(icon)), el('div', {}, el('div', { class: 'stat-label' }, label), el('div', { class: 'stat-value' }, String(value)))))),
     card('运行状态', '', el('div', { class: 'card-body' }, el('dl', { class: 'detail-grid' }, details.map(([k, v]) => el('div', { class: 'detail-item' }, el('dt', {}, k), el('dd', {}, v)))))),
+    el('section', { id: 'system-mail', class: 'rules-section' }, card('邮件服务', '', el('div', { class: 'card-body' }, smtp.status === 'fulfilled' ? smtpForm(smtp.value, runtimeMail) : notice(errorText(smtp.reason), 'error')))),
     el('section', { id: 'system-audit', class: 'rules-section' },
       card('执行记录', `展示最近 ${auditRows.length} 条记录`, auditErr ? el('div', { class: 'card-body' }, notice(`执行记录读取失败：${auditErr}`, 'error')) : auditRows.length ? table(['时间', '动作', '对象', '结果', '详情'], auditRows.map(a => row([
         fmtTime(a.created_at || a.time || a.timestamp || a.at),

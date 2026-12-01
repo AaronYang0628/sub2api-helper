@@ -315,7 +315,7 @@
       const form = element('form', { id: formId, class: 'helper-native-form' },
         element('div', { class: 'helper-native-recipient' }, element('strong', {}, user.email), element('span', {}, `用户 #${id}${user.username ? ` · ${user.username}` : ''}`)),
         message('仅向当前选中的用户发信，不批量发送、不自动修改用户状态。'),
-        !state.status.mail_configured ? message('邮件服务尚未配置，请在 Helper 容器环境变量中配置 SMTP_HOST 与 SMTP_FROM（sub2api 后台的 SMTP 密码不会自动导出，修改环境变量后需重新创建 Helper 容器）。', 'warning') : null,
+        !state.status.mail_configured ? message('邮件服务尚未就绪：请在 Helper 管理台「运行与系统 → 邮件服务」确认 sub2api 的 SMTP 设置并填写 SMTP 密码' + (state.status.mail_problem_text ? `。${state.status.mail_problem_text}` : ''), 'warning') : null,
         field('邮件模板', template, '可在 Helper 管理台（/_helper/setup）的「规则」页新增或编辑可复用模板。'),
         field('主题', subject),
         field('正文', body, '以纯文本邮件发送。'),

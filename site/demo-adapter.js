@@ -388,7 +388,7 @@
         }
       }
     }
-    if (path === '/_helper/api/status') return { timezone: 'Asia/Shanghai', mail_configured: true };
+    if (path === '/_helper/api/status') return { timezone: 'Asia/Shanghai', mail_configured: true, mail_problem_text: null };
     if (path === '/_helper/api/session' && method === 'POST') return { session: 'demo-session' };
     let native = path.match(/^\/_helper\/api\/users\/(\d+)(\/email)?$/);
     if (native) {
@@ -460,7 +460,7 @@
       return { account_id: id, account_name: account.name, schedulable: account.schedulable, mode: shared_schedule ? 'rule' : plan ? 'window' : 'all_day', managed: !!(plan || shared_schedule), read_only: !!conflict, conflict: conflict ? `此账号当前由规则「${conflict.name}」管理（共 ${conflict.account_ids.length} 个账号）。` : null, schedule_id: shared_schedule?.id ?? null, shared_schedule, available_schedules, name: plan?.name || (account.name + ' · 运行时段'), start: plan?.start || '23:00', end: plan?.end || '09:00', timezone: plan?.timezone || 'Asia/Shanghai', weekdays: plan?.weekdays || [0, 1, 2, 3, 4, 5, 6], last_error: null };
     }
     if (path === '/api/connection') return { upstream_url: fixtureUrl, configured: true, public_url: base, timezone: 'Asia/Shanghai', session: 'demo-session' };
-    if (path === '/api/status') return { upstream_url: fixtureUrl, timezone: 'Asia/Shanghai', mail_configured: true, public_url: base, version: '演示', engine: { running: true, last_tick_at: '2026-11-17T09:20:00+08:00', last_error: null } };
+    if (path === '/api/status') return { upstream_url: fixtureUrl, timezone: 'Asia/Shanghai', mail_configured: true, mail_source: 'upstream', mail_problem: null, mail_problem_text: null, public_url: base, version: '演示', engine: { running: true, last_tick_at: '2026-11-17T09:20:00+08:00', last_error: null } };
     if (path === '/api/accounts' && method === 'GET') return accounts;
     if (path === '/api/users' && method === 'GET') return users;
     if (path === '/api/groups') return groups;

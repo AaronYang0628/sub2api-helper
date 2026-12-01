@@ -12,6 +12,7 @@ from fastapi import Depends, HTTPException, Path, Request
 from pydantic import Field, field_validator, model_validator
 
 from .engine import in_window
+from .mailer import SEND_FAILED
 from .schemas import Email, Input, Schedule
 
 
@@ -195,7 +196,9 @@ def install_native_api(app, store, upstream, mailer, engine, config_provider, na
 
     @app.get(prefix + "/status")
     async def native_status(actor=Depends(native_admin)):
-        return {"timezone": config_provider().timezone, "mail_configured": mailer.configured}
+        mail = await engine.mail_status()
+        return {"timezone": config_provider().timezone, "mail_configured": mail["configured"],
+                "mail_problem_text": mail["problem_text"]}
 
     @app.get(prefix + "/accounts/{account_id}/schedule")
     async def get_schedule(account_id: int = Path(gt=0), actor=Depends(native_admin)):
@@ -318,8 +321,9 @@ def install_native_api(app, store, upstream, mailer, engine, config_provider, na
     @app.post(prefix + "/users/{user_id}/email")
     async def send_email(value: Email, request: Request, user_id: int = Path(gt=0), actor=Depends(native_admin)):
         limit(request, "native.email", 10)
-        if not mailer.configured:
-            raise HTTPException(409, "请先配置 SMTP 环境变量")
+        mail = await engine.mail_status()
+        if not mail["configured"]:
+            raise HTTPException(409, mail["problem_text"])
         row = await user(user_id)
         if not isinstance(row.get("email"), str) or not row["email"]:
             raise HTTPException(409, "该用户尚未设置邮箱")
@@ -327,6 +331,6 @@ def install_native_api(app, store, upstream, mailer, engine, config_provider, na
             await mailer.send(row["email"], value.subject, value.body)
         except Exception:
             store.audit("native.user.email", user_id, "error", f"actor={actor['id']} SMTP delivery failed")
-            raise HTTPException(502, "SMTP 发送失败，请检查配置；未更改用户状态") from None
+            raise HTTPException(502, SEND_FAILED) from None
         store.audit("native.user.email", user_id, detail=f"actor={actor['id']}")
         return {"ok": True}

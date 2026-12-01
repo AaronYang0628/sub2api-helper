@@ -170,7 +170,16 @@ location = /features/ranking   { proxy_pass $helper_origin$request_uri; }
 
 ## SMTP、数据与升级
 
-邮件使用独立 SMTP，管理 Key 不能替代凭据：
+邮件默认跟随 sub2api 后台的 SMTP 设置，Helper 自己的环境变量只在 sub2api 未配置 SMTP 时作为回退。管理 Key 不能替代凭据：sub2api 管理 API 不导出它保存的 SMTP 密码，需要账号登录的 SMTP 要由管理员在 Helper 再填一次密码。
+
+**跟随 sub2api（默认）**。每次发信前用管理 Key 读取 `smtp_host`、`smtp_port`、`smtp_username`、`smtp_from_email`、`smtp_from_name` 与 `smtp_use_tls`：
+
+- `smtp_username` 为空（无需登录）时直接可用，什么都不用填。
+- `smtp_username` 非空时，在管理台「运行与系统 → 邮件服务」填写 sub2api 后台使用的同一个 SMTP 密码。密码用数据卷中的主密钥加密保存，并与当前的主机和账号绑定；sub2api 后来改了主机或账号会提示「SMTP 密码与 sub2api 当前的 SMTP 账号不匹配」，需要重新填写。「清除」只删除 Helper 保存的这份密码。
+- 「保存并测试连接」先保存密码，再测试连接和登录，不发送邮件。输入框留空时只测试当前生效的配置（已保存的密码、遗留变量或无需登录的服务器）；仅端口改变不需要重新填写。
+- 读取上游设置失败，或设置不完整时，邮件暂停，**不会**改用 Helper 环境变量。
+
+**遗留回退变量**：仅当读到的 sub2api SMTP 主机与发件人都为空时（旧版 sub2api 不返回这些字段也算），整组使用以下配置，不与上游字段混用：
 
 ```dotenv
 SMTP_HOST=smtp.example.com
@@ -181,11 +190,15 @@ SMTP_FROM=
 SMTP_TLS=starttls
 ```
 
-仅支持 `starttls` 或 `ssl` 并验证证书；配置 host 必须提供 from。先向测试邮箱验证，SMTP 接受不等于最终送达。
+仅支持 `starttls` 或 `ssl` 并验证证书；配置 host 必须提供 from。环境变量只在容器启动时由 `Config.from_env()` 读取一次，之后不再重读：修改 Kubernetes ConfigMap/Secret 或 Docker Compose 的环境变量后，必须重新创建 Helper 容器才会生效，例如 `kubectl rollout restart deployment/sub2api-helper`；compose 部署执行 `docker compose up -d --force-recreate --no-deps helper`（`helper` 是 [compose.yaml](../compose.yaml) 中的服务名，带上服务名与 `--no-deps` 以免连带重建同一 compose 项目里的原站）；按第 2 节用 `docker run --env-file .env` 启动的容器不会读取 `.env` 的后续修改，需先 `docker rm -f sub2api-helper` 再重新运行。此回退沿用环境变量里的密码，管理台不能改写或绑定它；发件人名称为空。
 
-sub2api 管理 API 不会导出它自己的 `smtp_password`，Helper 因此无法复用 sub2api 后台保存的 SMTP，发信只使用 Helper 容器自己的 `SMTP_HOST`、`SMTP_FROM`、`SMTP_USER`、`SMTP_PASSWORD`。环境变量只在容器启动时由 `Config.from_env()` 读取一次，之后不再重读：修改 Kubernetes ConfigMap/Secret 或 Docker Compose 的环境变量后，必须重新创建 Helper 容器才会生效，例如 `kubectl rollout restart deployment/sub2api-helper`；compose 部署执行 `docker compose up -d --force-recreate --no-deps helper`（`helper` 是 [compose.yaml](../compose.yaml) 中的服务名，带上服务名与 `--no-deps` 以免连带重建同一 compose 项目里的原站）；按第 2 节用 `docker run --env-file .env` 启动的容器不会读取 `.env` 的后续修改，需先 `docker rm -f sub2api-helper` 再重新运行。管理台「运行与系统」页的「邮件服务」只显示已配置或未配置，并指出缺少的是 `SMTP_HOST` 还是 `SMTP_FROM`，不显示主机、发件人或凭据。
+**TLS 与投递结果**。使用上游设置时，仅 `smtp_use_tls=true` 且端口为 465 时使用隐式 TLS，其余组合均强制 STARTTLS。两种模式都校验证书，握手失败不会登录或发信。连接测试不投递邮件；要验证送达，请向测试邮箱发信。闲置提醒的规则预检失败不写用户台账；投递前确定失败时退避 15 分钟。邮件正文可能已被服务器接收而结果不确定时，保留待人工核对记录，不自动重发或禁用。
 
-`/data` 保存计划、规则、审计、结算去重、画廊与加密凭据。主密钥在数据库旁 `.key` 文件中，备份整个卷和权限，并保护 `.env`。停 Helper 后可复制卷再启动，原站不受影响。恢复数据库与对应密钥，确保 UID/GID `10001:10001` 可读写、密钥 `0600`。密钥丢失不能通过重新生成恢复。
+**升级提示**。旧版本只读 Helper 环境变量。升级后，只要 sub2api 后台配置了带账号登录的 SMTP，发信就改为跟随 sub2api，旧的环境变量不再生效，邮件服务会显示「尚未在 Helper 填写 SMTP 密码」直到填好；期间闲置提醒只记录原因、不发信也不禁用。
+
+管理台「运行与系统」页的「邮件服务」显示当前来源（跟随 sub2api 或使用 Helper 环境变量）与固定的原因文案，不显示主机、发件人或凭据。
+
+`/data` 保存计划、规则、审计、结算去重、画廊，以及分别加密的管理 Key 和 SMTP 密码。主密钥在数据库旁 `.key` 文件中，备份整个卷和权限，并保护 `.env`。停 Helper 后可复制卷再启动，原站不受影响。恢复数据库与对应密钥，确保 UID/GID `10001:10001` 可读写、密钥 `0600`。密钥丢失不能通过重新生成恢复。
 
 升级前记录源码 SHA、镜像 ID 并备份数据，使用同一网络、环境和卷重建单实例。切旧镜像前也备份，不假定旧版理解新版数据。发布与上游审阅见 [发布说明](releases.md)。
 
@@ -286,7 +299,8 @@ extraDeploy:
                   value: "false"
                 - name: TZ
                   value: Asia/Shanghai
-                # 邮件（可选）：sub2api 不会导出它自己的 SMTP 密码，Helper 只读取下面这些环境变量。
+                # 邮件默认跟随 sub2api；需要登录时在 Helper 管理台「运行与系统 → 邮件服务」填写密码。
+                # 以下是遗留回退变量，仅在成功读到上游主机和发件人都为空时整组使用。
                 # SMTP_USER 与 SMTP_PASSWORD 用 valueFrom.secretKeyRef 注入，不要写进 values。
                 # 环境变量仅在容器启动时读取，修改 Secret 或 values 后需重新创建 Pod（kubectl rollout restart deployment/sub2api-helper）。
                 # - name: SMTP_HOST

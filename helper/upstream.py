@@ -297,7 +297,7 @@ class Upstream:
                 raise outcome
         return [row for row in outcomes if row["actual_cost"] > 0]
 
-    async def add_balance(self, user_id: int, amount: float, idempotency_key: str) -> Any:
+    async def add_balance(self, user_id: int, amount: float, idempotency_key: str, note: str | None = None) -> Any:
         """Issue one credit attempt. Callers must persist an intent BEFORE use.
 
         sub2api's idempotency record and credit are separate transactions. This
@@ -305,7 +305,11 @@ class Upstream:
         """
         value = self._positive_number(amount, "奖励金额")
         key = self._idempotency_key(idempotency_key)
-        return await self.request("POST", f"/api/v1/admin/users/{self._id(user_id)}/balance", json={"balance": value, "operation": "add", "notes": "Helper monthly reward " + key}, headers={"Idempotency-Key": key})
+        if note is None:
+            note = "Helper monthly reward " + key  # Preserve the request fingerprint of legacy settlements.
+        elif not isinstance(note, str) or not 1 <= len(note) <= 200 or re.search(r"[\x00-\x1f\x7f-\x9f]", note):
+            raise ValueError("奖励备注必须为 1 至 200 个字符，且不含控制字符")
+        return await self.request("POST", f"/api/v1/admin/users/{self._id(user_id)}/balance", json={"balance": value, "operation": "add", "notes": note}, headers={"Idempotency-Key": key})
 
     @staticmethod
     def _idempotency_key(value: str) -> str:

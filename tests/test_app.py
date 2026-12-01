@@ -4,15 +4,18 @@ from copy import deepcopy
 import asyncio
 from dataclasses import replace
 from datetime import date, datetime, timedelta, timezone
+import logging
 import tempfile
 import unittest
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 
 from fastapi.testclient import TestClient
 import httpx
 
 from helper.app import create_app
 from helper.config import Config
+from helper.credentials import SMTP_SETTING
+from helper.mailer import MailDeliveryError, MailNotSent, PROBLEM_TEXT
 from helper.pricing_catalog import PriceCatalog
 from helper.store import Store
 from helper.upstream import UpstreamError
@@ -125,6 +128,11 @@ class FakeMailer:
         self.sent = []
         self.error = None
 
+    async def status(self):
+        problem = None if self.configured else "not_configured"
+        return {"configured": self.configured, "source": "legacy" if self.configured else None,
+                "problem": problem, "problem_text": PROBLEM_TEXT.get(problem)}
+
     async def send(self, to, subject, body):
         if self.error:
             raise self.error
@@ -234,7 +242,9 @@ class AppTests(unittest.TestCase):
     def test_enabled_rule_requires_smtp_and_only_one_enabled_rule(self):
         self.mailer.configured = False
         rule = {"name": "Inactive users", "enabled": True, "days": 30, "disable_after_email": True}
-        self.assertEqual(self.client.post("/_helper/api/admin/rules", json=rule, headers=self.auth).status_code, 409)
+        rejected = self.client.post("/_helper/api/admin/rules", json=rule, headers=self.auth)
+        self.assertEqual(rejected.status_code, 409)
+        self.assertEqual(rejected.json(), {"detail": "启用自动提醒规则前必须先就绪邮件服务：" + PROBLEM_TEXT["not_configured"]})
         self.assertEqual(self.store.list("rules"), [])
         self.assertEqual(self.client.post("/_helper/api/admin/rules", json=rule | {"enabled": False}, headers=self.auth).status_code, 200)
         self.mailer.configured = True
@@ -269,30 +279,162 @@ class AppTests(unittest.TestCase):
         self.assertNotIn("sensitive-smtp-password", response.text)
         self.assertNotIn("sensitive-smtp-password", str(self.store.audits()))
 
-    def test_status_names_the_missing_smtp_variables_without_exposing_them(self):
-        keys = ("mail_configured", "smtp_host_set", "smtp_from_set")
+    def smtp_client(self, *, host="smtp.example.test", sender="sender@example.test", username="smtp-account", **legacy):
+        self.upstream.settings_data.update(smtp_host=host, smtp_from_email=sender, smtp_username=username,
+                                           smtp_from_name="", smtp_use_tls=True, smtp_port=587)
+        app = create_app(replace(self.config, **legacy), upstream=self.upstream, store=Store(":memory:"), background=False)
+        return TestClient(app, headers=self.auth)
 
-        def status(**smtp):
-            # The real Mailer derives `configured` from the config, unlike the FakeMailer used elsewhere.
-            app = create_app(replace(self.config, **smtp), upstream=FakeUpstream(), store=Store(":memory:"), background=False)
-            with TestClient(app, raise_server_exceptions=False) as client:
-                return client.get("/_helper/api/admin/status", headers=self.auth)
+    def test_status_reports_mail_source_and_problem_without_exposing_settings(self):
+        keys = ("mail_configured", "mail_source", "mail_problem", "mail_problem_text")
+        legacy = {"smtp_host": "legacy.example.test", "smtp_from_addr": "legacy@example.test",
+                  "smtp_user": "legacy-login", "smtp_password": "unit-test-only-value"}
+        for config, source, problem in [
+            ({"host": "", "sender": ""}, None, "not_configured"),
+            ({"host": "", "sender": "", "smtp_from_addr": "legacy@example.test"}, None, "not_configured"),
+            ({"host": "", "sender": "", **legacy}, "legacy", None),
+            ({"username": ""}, "upstream", None),
+        ]:
+            with self.subTest(source=source, problem=problem), self.smtp_client(**config) as client:
+                response = client.get("/_helper/api/admin/status")
+                self.assertEqual(response.status_code, 200)
+                data = response.json()
+                self.assertEqual(tuple(data[k] for k in keys), (problem is None, source, problem, PROBLEM_TEXT.get(problem)))
+                self.assertNotIn("smtp_host_set", data)
+                self.assertNotIn("smtp_from_set", data)
+                for value in (*legacy.values(), "smtp.example.test", "sender@example.test", "smtp-account"):
+                    self.assertNotIn(value, response.text)
 
-        self.assertEqual({key: status().json()[key] for key in keys},
-                         {"mail_configured": False, "smtp_host_set": False, "smtp_from_set": False})
-        # SMTP_FROM alone is allowed at startup and must be reported as the host being the missing piece.
-        sender_only = status(smtp_from_addr="sender@example.test").json()
-        self.assertEqual({key: sender_only[key] for key in keys},
-                         {"mail_configured": False, "smtp_host_set": False, "smtp_from_set": True})
-        smtp = {"smtp_host": "smtp.example.test", "smtp_from_addr": "sender@example.test",
-                "smtp_user": "mailer-login", "smtp_password": "unit-test-only-value"}
-        complete = status(**smtp)
-        self.assertEqual(complete.status_code, 200, complete.text)
-        self.assertEqual({key: complete.json()[key] for key in keys},
-                         {"mail_configured": True, "smtp_host_set": True, "smtp_from_set": True})
-        # The console learns which variable is missing, never the host, sender or credentials.
-        for value in smtp.values():
-            self.assertNotIn(value, complete.text)
+    def test_status_survives_settings_or_vault_failure(self):
+        path = "/_helper/api/admin/status"
+        with self.smtp_client() as client:
+            client.app.state.store.set_setting(SMTP_SETTING, "unreadable")
+            response = client.get(path)
+            self.assertEqual(response.status_code, 200)
+            self.assertFalse(response.json()["mail_configured"])
+            self.assertEqual(response.json()["mail_problem"], "vault_unavailable")
+            self.assertTrue(client.get("/_helper/api/admin/smtp-settings").json()["password_saved"])
+        with self.smtp_client() as client:
+            self.upstream.settings = AsyncMock(side_effect=RuntimeError("private configuration"))
+            response = client.get(path)
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(response.json()["mail_problem"], "settings_unavailable")
+            self.assertNotIn("private configuration", response.text)
+        self.mailer.status = AsyncMock(side_effect=RuntimeError("unexpected private detail"))
+        response = self.client.get(path, headers=self.auth)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["mail_problem_text"], PROBLEM_TEXT["settings_unavailable"])
+        self.assertNotIn("unexpected private detail", response.text)
+
+    def test_smtp_status_never_forwards_extra_or_malformed_adapter_fields(self):
+        leak = 'private-adapter-diagnostic'
+        for status, problem in (({'configured': False, 'source': 'upstream', 'problem': 'secret_mismatch',
+                                  'problem_text': leak, 'account': leak}, 'secret_mismatch'),
+                                ({'configured': False, 'source': leak, 'problem': leak}, 'settings_unavailable'),
+                                (None, 'settings_unavailable')):
+            with self.subTest(problem=problem):
+                self.mailer.status = AsyncMock(return_value=status)
+                for route, prefix in [('smtp-settings', ''), ('status', 'mail_')]:
+                    response = self.client.get('/_helper/api/admin/' + route, headers=self.auth)
+                    self.assertEqual(response.status_code, 200)
+                    self.assertEqual(response.json()[prefix + 'problem_text'], PROBLEM_TEXT[problem])
+                    self.assertNotIn(leak, response.text)
+
+    def test_smtp_routes_require_admin_and_redact_invalid_input(self):
+        path = "/_helper/api/admin/smtp-settings"
+        body = {"password": "invalid-private\nvalue"}
+        for method, url in [("GET", path), ("PUT", path), ("DELETE", path), ("POST", path + "/test")]:
+            with self.subTest(method=method):
+                response = self.client.request(method, url, json=body if method == "PUT" else None)
+                self.assertEqual(response.status_code, 401)
+        response = self.client.put(path, headers=self.auth, json=body)
+        self.assertEqual(response.status_code, 422)
+        self.assertNotIn("invalid-private", response.text)
+        response = self.client.put(path, headers=self.auth, json={"invalid-private-field-name": "bad"})
+        self.assertEqual(response.status_code, 422)
+        self.assertNotIn("invalid-private", response.text)
+        self.assertNotIn("invalid-private", str(self.store.audits()))
+        self.assertIsNone(self.store.get_setting(SMTP_SETTING))
+
+    def test_smtp_settings_save_test_and_delete(self):
+        path = "/_helper/api/admin/smtp-settings"
+        missing = {"configured": False, "source": "upstream", "problem": "password_missing",
+                   "problem_text": PROBLEM_TEXT["password_missing"], "password_saved": False}
+        ready = {"configured": True, "source": "upstream", "problem": None, "problem_text": None, "password_saved": True}
+        with self.smtp_client() as client, patch("helper.mailer.smtplib.SMTP") as smtp, \
+                patch("helper.mailer.smtplib.SMTP_SSL") as implicit, self.assertLogs(level=logging.DEBUG) as logs:
+            self.assertEqual(client.get(path).json(), missing)
+            rejected = client.post(path + "/test")
+            self.assertEqual(rejected.status_code, 409)
+            self.assertEqual(rejected.json(), {"detail": missing["problem_text"]})
+            smtp.assert_not_called()
+            saved = client.put(path, json={"password": "private-test-value"})
+            self.assertEqual(saved.status_code, 200)
+            self.assertEqual(saved.json(), ready)
+            self.assertEqual(client.get(path).json(), ready)
+            tested = client.post(path + "/test")
+            self.assertEqual(tested.status_code, 200)
+            self.assertEqual(tested.json(), {"ok": True, "problem": None, "problem_text": None})
+            implicit.assert_not_called()
+            connection = smtp.return_value.__enter__.return_value
+            connection.login.assert_called_once_with("smtp-account", "private-test-value")
+            connection.send_message.assert_not_called()
+            smtp.side_effect = OSError("private-test-value")
+            tested = client.post(path + "/test")
+            self.assertEqual(tested.status_code, 200)
+            self.assertEqual(tested.json(), {"ok": False, "problem": "connection_failed",
+                                             "problem_text": PROBLEM_TEXT["connection_failed"]})
+            self.upstream.settings_data["smtp_username"] = "different-account"
+            # Observe the next status refresh without actually waiting for the Mailer's 30s TTL.
+            with patch("helper.mailer.monotonic", return_value=float("inf")):
+                changed = client.get(path).json()
+            self.assertTrue(changed["password_saved"])
+            self.assertEqual(changed["problem"], "secret_mismatch")
+            # The test must resolve once, afresh, even if the status cache is stale.
+            with patch.object(self.upstream, 'settings', wraps=self.upstream.settings) as read:
+                refused = client.post(path + '/test')
+                self.assertEqual(refused.status_code, 409)
+                self.assertEqual(refused.json(), {'detail': PROBLEM_TEXT['secret_mismatch']})
+                read.assert_awaited_once()
+            deleted = client.delete(path)
+            self.assertEqual(deleted.status_code, 200)
+            self.assertEqual(deleted.json(), {"ok": True})
+            self.assertEqual(client.get(path).json(), missing)
+            history = client.app.state.store.audits()
+            self.assertEqual([a["detail"] for a in history], ["", ""])
+            for private in ("smtp.example.test", "smtp-account", "private-test-value", "different-account"):
+                self.assertNotIn(private, str(history))
+                self.assertNotIn(private, str(changed))
+                self.assertNotIn(private, '\n'.join(logs.output))
+
+    def test_smtp_save_refuses_unsigned_or_unavailable_configuration(self):
+        path = "/_helper/api/admin/smtp-settings"
+        with self.smtp_client(username="") as client:
+            response = client.put(path, json={"password": "unused-value"})
+            self.assertEqual(response.status_code, 409)
+            self.assertEqual(response.json(), {"detail": "sub2api 的 SMTP 未启用账号登录，无需填写密码"})
+            self.upstream.settings = AsyncMock(side_effect=RuntimeError("private upstream error"))
+            response = client.put(path, json={"password": "unused-value"})
+            self.assertEqual(response.status_code, 409)
+            self.assertEqual(response.json(), {"detail": PROBLEM_TEXT["settings_unavailable"]})
+            self.assertIsNone(client.app.state.store.get_setting(SMTP_SETTING))
+            self.assertEqual(client.app.state.store.audits(), [])
+
+    def test_manual_mail_failure_distinguishes_preflight_from_delivery(self):
+        path = "/_helper/api/admin/users/7/email"
+        message = {"subject": "Hi", "body": "Hello"}
+        self.mailer.configured = False
+        response = self.client.post(path, json=message, headers=self.auth)
+        self.assertEqual(response.status_code, 409)
+        self.assertEqual(response.json(), {"detail": PROBLEM_TEXT["not_configured"]})
+        self.mailer.configured = True
+        for failure in (MailNotSent("settings_unavailable"), MailDeliveryError(retryable=True), MailDeliveryError()):
+            self.mailer.error = failure
+            response = self.client.post(path, json=message, headers=self.auth)
+            self.assertEqual(response.status_code, 502)
+            self.assertEqual(response.json(), {"detail": "SMTP 发送失败，请检查配置；未更改用户状态"})
+        self.assertEqual(self.mailer.sent, [])
+        self.assertEqual(self.upstream.writes, [])
 
     def test_portal_token_does_not_authorize_admin_endpoints(self):
         portal = self.portal()
@@ -577,6 +719,7 @@ class AppTests(unittest.TestCase):
         menus = self.upstream.settings_data["custom_menu_items"]
         self.assertEqual(menus[0], original)
         self.assertEqual(menus[1]["id"], "sub2api-helper-pricing")
+        self.assertEqual(menus[1]["sort_order"], 1)
         self.assertEqual(menus[1]["url"], "https://helper.example.test/_helper/features/pricing")
         self.assertEqual({key: self.store.get_setting("modules")[key] for key in ("benchmark", "pricing", "ranking", "catalog")},
                          {"benchmark": False, "pricing": True, "ranking": False, "catalog": False})

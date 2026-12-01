@@ -80,8 +80,8 @@ class FakeAutomationUpstream:
         self.spending_calls.append((start, end, timezone_name))
         return deepcopy(self.spending)
 
-    async def add_balance(self, user_id, amount, idempotency_key):
-        self.credit_writes.append((user_id, amount, idempotency_key))
+    async def add_balance(self, user_id, amount, idempotency_key, note=None):
+        self.credit_writes.append((user_id, amount, idempotency_key, note))
         self.balances[user_id] = self.balances.get(user_id, 0) + amount
         if self.credit_error:
             raise self.credit_error
@@ -318,7 +318,7 @@ class AutomationTests(unittest.IsolatedAsyncioTestCase):
         report = await self.engine.run(self.rewards(), NOW)
         self.assertEqual(report["executed"], 3)
         self.assertEqual(self.upstream.spending_calls, [("2026-10-01", "2026-10-31", "Asia/Shanghai")])
-        self.assertEqual([(uid, amount) for uid, amount, _ in self.upstream.credit_writes], [(1, 30.5), (2, 20), (3, 10)])
+        self.assertEqual([(uid, amount) for uid, amount, _, _ in self.upstream.credit_writes], [(1, 30.5), (2, 20), (3, 10)])
         self.assertNotIn(99, self.upstream.balances)
 
     async def test_monthly_activation_after_boundary_and_missing_enabled_at_do_not_backfill(self):
@@ -345,6 +345,36 @@ class AutomationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.upstream.credit_writes), 3)
         self.assertEqual([a["amount"] for a in report["actions"]], ["30.50", "20", "10"])
         self.assertEqual(len(self.upstream.spending_calls), 1)
+
+    async def test_reward_notes_match_the_preview_frozen_snapshot_and_credit(self):
+        now = datetime(2026, 12, 1, tzinfo=timezone.utc)
+        rule = self.rewards(rewards=[{"rank": rank, "amount": amount} for rank, amount in
+                                     enumerate(("30.50", "12.345", "0.004"), 1)])
+        expected = ["2026年11月 月度消耗第 1 名，奖励 $30.50", "2026年11月 月度消耗第 2 名，奖励 $12.345",
+                    "2026年11月 月度消耗第 3 名，奖励 $0.004"]
+        plan = await self.engine.preview(rule, now)
+        self.assertEqual([a["note"] for a in plan["actions"]], expected)
+        # Interrupt the first credit: even the untouched winners already have their final notes.
+        self.upstream.credit_error = asyncio.CancelledError()
+        with self.assertRaises(asyncio.CancelledError):
+            await self.engine.run(rule, now)
+        frozen = self.store.ledger_get(plan["ledger_key"])
+        self.assertEqual([a["note"] for a in frozen["actions"]], expected)
+        self.upstream.credit_error = None
+        await self.engine.run(self.rewards(), now)
+        self.assertEqual([row[3] for row in self.upstream.credit_writes], expected)
+
+    async def test_legacy_reward_snapshot_preserves_original_credit_payload(self):
+        plan = await self.engine.preview(self.rewards(), NOW)
+        snapshot = plan["snapshot"]
+        for award in snapshot["actions"]:
+            del award["note"]
+        self.store.ledger_set(plan["ledger_key"], snapshot)
+        report = await self.engine.run(self.rewards(), NOW)
+        self.assertEqual(report["executed"], 3)
+        self.assertEqual(self.upstream.credit_writes, [(a["user_id"], float(a["amount"]), a["idempotency_key"], None)
+                                                      for a in snapshot["actions"]])
+        self.assertTrue(all("note" not in a for a in report["actions"]))
 
     async def test_next_calendar_month_has_a_separate_settlement_and_idempotency_keys(self):
         await self.engine.run(self.rewards(), NOW)
@@ -385,7 +415,7 @@ class AutomationTests(unittest.IsolatedAsyncioTestCase):
                 self.upstream.users[1]["status"] = "disabled"
         self.upstream.before_user_read = disable
         report = await self.engine.run(self.rewards(), NOW)
-        self.assertEqual([(uid, amount) for uid, amount, _ in self.upstream.credit_writes], [(2, 20), (3, 10)])
+        self.assertEqual([(uid, amount) for uid, amount, _, _ in self.upstream.credit_writes], [(2, 20), (3, 10)])
         self.assertEqual(report["actions"][0]["status"], "skipped")
         self.assertNotIn(4, self.upstream.balances)
 
@@ -415,7 +445,7 @@ class AutomationTests(unittest.IsolatedAsyncioTestCase):
         rule = self.rewards(rewards=[{"rank": 1, "amount": 0}, {"rank": 2, "amount": 20}, {"rank": 3, "amount": 10}])
         report = await self.engine.run(rule, NOW)
         self.assertEqual(report["executed"], 2)
-        self.assertEqual([(uid, amount) for uid, amount, _ in self.upstream.credit_writes], [(2, 20), (3, 10)])
+        self.assertEqual([(uid, amount) for uid, amount, _, _ in self.upstream.credit_writes], [(2, 20), (3, 10)])
 
     async def test_ties_follow_actual_cost_then_tokens_then_user_id(self):
         self.upstream.spending = [{"user_id": uid, "actual_cost": 10, "tokens": tokens} for uid, tokens in ((3, 90), (2, 100), (1, 100))]

@@ -41,7 +41,7 @@
     const parts = [result === '生成失败' ? '失败' : result];
     if (summary?.status != null) parts.push(`HTTP ${summary.status}`);
     for (const key of ['type', 'code', 'request_id']) if (summary?.[key]) parts.push(`${key}=${summary[key]}`);
-    return [`[${row.created_at}] 配置「${row.config_name || '未知'}」#${row.config_id}（分组 ${row.group_id}） 模型 ${row.model} · 思考强度 ${effortLabel(row.reasoning_effort)} · 接口 ${row.api_format || '未知'} · 耗时 ${row.latency_ms == null ? '—' : `${row.latency_ms}ms`}`,
+    return [`[${row.created_at}] 配置「${row.config_name || '未知'}」#${row.config_id}（分组 ${row.group_id}） 模型 ${row.model} · 思考强度 ${effortLabel(row.reasoning_effort)} · 当前接口 ${row.api_format || '未知'} · 耗时 ${row.latency_ms == null ? '—' : `${row.latency_ms}ms`}`,
       `结果：${parts.join(' · ')}`, `原因：${row.error || '—'}`, `摘要：${summary?.message || '—'}`, ...(row.diagnostic ? [`诊断：${row.diagnostic}`] : [])].join('\n');
   }
   async function copyLogText(text) {
@@ -142,7 +142,7 @@
       const note = text => el('div', { class: 'caption' }, text);
       return el('tr', { class: 'transition-colors hover:bg-gray-50 dark:hover:bg-dark-700/40' },
         cell(el('time', { datetime: row.created_at, title: logs.timezone }, formatDate(row.created_at, logs.timezone))),
-        cell(row.config_name || '未知', note(`${row.model} · ${effortLabel(row.reasoning_effort)} · ${api}`)),
+        cell(row.config_name || '未知', note(`${row.model} · ${effortLabel(row.reasoning_effort)} · 当前接口 ${api}`)),
         el('td', { class: 'whitespace-nowrap px-4 py-3 text-right text-sm tabular-nums text-gray-500 dark:text-gray-400' }, row.latency_ms == null ? '—' : `${row.latency_ms}ms`),
         cell(el('span', { class: pill }, label), s?.status != null ? note(`HTTP ${s.status}`) : null),
         // The diagnostic is rendered so a manual selection covers what the copy button would copy.

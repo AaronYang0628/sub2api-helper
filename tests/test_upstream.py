@@ -509,6 +509,21 @@ class UpstreamTests(unittest.IsolatedAsyncioTestCase):
         await adapter.add_balance(9, 5.25, "helper-2026-10-user9")
         self.assertEqual(len(captured), 1)
 
+    async def test_balance_credit_sends_custom_note_and_rejects_invalid_notes_before_request(self):
+        payloads = []
+
+        def handler(request):
+            payloads.append(json.loads(request.content))
+            return success({"id": 9})
+
+        adapter = await self.use_adapter(handler)
+        note = "2026年11月 月度消耗第 1 名，奖励 $30.00"
+        await adapter.add_balance(9, 30, "award", note=note)
+        for invalid in ("", "first\nsecond", "a\x7fb", "a\x85b", "a" * 201, 123):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                await adapter.add_balance(9, 30, "award", note=invalid)
+        self.assertEqual(payloads, [{"balance": 30, "operation": "add", "notes": note}])
+
     async def test_balance_credit_never_retries_after_ambiguous_network_failure(self):
         calls = []
 

@@ -19,7 +19,9 @@ NOW = datetime.now(timezone.utc)
 SUBSCRIPTION = {"id": 11, "user_id": 2, "group_id": 3, "status": "active", "starts_at": (NOW-timedelta(days=10)).isoformat(),
                 "expires_at": (NOW+timedelta(hours=12)).isoformat(), "group": GROUP}
 BALANCES = {1: 0, 2: 0, 4: 0, 5: 0}
-SETTINGS = {"session_binding_enabled": False, "custom_menu_items": [
+BALANCE_NOTES = {}
+SETTINGS = {"smtp_host": "", "smtp_port": 587, "smtp_username": "", "smtp_from_email": "", "smtp_from_name": "",
+            "smtp_use_tls": True, "session_binding_enabled": False, "custom_menu_items": [
     {"id": "existing-docs", "label": "原有文档", "url": "https://example.invalid", "visibility": "user", "sort_order": 0, "icon_svg": ""}
 ]}
 GIF_RESPONSE = "data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7"
@@ -72,6 +74,7 @@ class Handler(BaseHTTPRequestHandler):
         elif re.fullmatch(r"/api/v1/admin/users/\d+/balance", path):
             uid = int(path.split("/")[-2])
             assert self.headers.get("Idempotency-Key") and body["operation"] == "add"
+            BALANCE_NOTES[self.headers["Idempotency-Key"]] = body.get("notes")
             BALANCES[uid] += body["balance"]
             data = {"id": uid, "balance": BALANCES[uid]}
         elif re.fullmatch(r"/api/v1/admin/users/\d+", path):

@@ -55,6 +55,17 @@ def _ordinary(user, active=True, user_id=None):
             and user.get("status") in ({"active"} if active else {"active", "disabled"}))
 
 
+def reward_amount_text(amount):
+    # Keep the rule's full precision (up to six decimals) but always show cents.
+    whole, _, fraction = format(_number(amount).normalize(), "f").partition(".")
+    return f"{whole}.{fraction.ljust(2, '0')}"
+
+
+def reward_note(month, rank, amount):
+    year, number = month.split("-")
+    return f"{year}年{int(number)}月 月度消耗第 {rank} 名，奖励 ${reward_amount_text(amount)}"
+
+
 def settlement_period(now, timezone_name="Asia/Shanghai"):
     local = _now(now).astimezone(ZoneInfo(timezone_name))
     boundary = local.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
@@ -367,6 +378,7 @@ class AutomationEngine:
             winners = []
             for rank, (spending, _, user_id) in enumerate(eligible[:3], 1):
                 winners.append({"action": "credit_balance", "user_id": user_id, "rank": rank, "amount": str(amounts[rank]),
+                                "note": reward_note(month, rank, amounts[rank]),
                                 "actual_cost": str(spending), "month": month, "status": "ready" if amounts[rank] else "skipped",
                                 "idempotency_key": "helper-monthly-" + hashlib.sha256(f"{key}:{user_id}".encode()).hexdigest()})
             snapshot = {"month": month, "start_date": start, "end_date": end, "timezone": rule.get("timezone", "Asia/Shanghai"),
@@ -406,7 +418,8 @@ class AutomationEngine:
             award.update(status="pending", attempted_at=now.isoformat())
             self.store.ledger_set(plan["ledger_key"], snapshot)
             try:
-                await self.upstream.add_balance(award["user_id"], float(_number(award["amount"], positive=True)), award["idempotency_key"])
+                await self.upstream.add_balance(award["user_id"], float(_number(award["amount"], positive=True)),
+                                                award["idempotency_key"], note=award.get("note"))
             except Exception as exc:
                 # Even an HTTP error may follow a committed upstream increment.
                 award.update(status="needs_review", error=type(exc).__name__)

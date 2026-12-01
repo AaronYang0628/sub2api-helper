@@ -142,7 +142,7 @@ window.controller=helperGalleryAdmin(document.getElementById('admin'),{request})
     assert.equal(logRequests.at(-1).failures, 'true');
     assert.equal(await filter.locator('option[value="2"]').textContent(), '#2 · 已撤销 Key 的分组 · kept-model');
     assert.deepEqual(await logs.locator('th').allTextContents(), ['时间', '配置', '耗时', '结果', '类型 / 代码', '摘要', 'Request ID']);
-    assert.match(await failedRow.innerText(), /kept-model · 高 · Responses/);
+    assert.match(await failedRow.innerText(), /kept-model · 高 · 当前接口 Responses/);
     assert.equal(await failedRow.locator('.pill.red').innerText(), '生成失败');
     assert.match(await failedRow.innerText(), /HTTP 503/); assert.match(await failedRow.innerText(), /server_error \/ busy/);
     assert.equal(await failedRow.getByText(failedLog.summary.message).getAttribute('title'), failedLog.summary.message);
@@ -150,7 +150,7 @@ window.controller=helperGalleryAdmin(document.getElementById('admin'),{request})
     assert.equal(await logs.locator('.pill.amber').innerText(), '已中断');
     assert.equal(await logs.getByTitle('网关未返回可识别的错误体').innerText(), '—');
     await failedRow.getByRole('button', { name: '复制该条诊断' }).click();
-    const copiedFailure = '[2026-11-19T05:00:00Z] 配置「保留配置」#2（分组 2） 模型 kept-model · 思考强度 高 · 接口 responses · 耗时 1000ms\n结果：失败 · HTTP 503 · type=server_error · code=busy · request_id=req-log-4\n原因：模型服务暂不可用\n摘要：服务繁忙，请稍后再试。\n诊断：http=503';
+    const copiedFailure = '[2026-11-19T05:00:00Z] 配置「保留配置」#2（分组 2） 模型 kept-model · 思考强度 高 · 当前接口 responses · 耗时 1000ms\n结果：失败 · HTTP 503 · type=server_error · code=busy · request_id=req-log-4\n原因：模型服务暂不可用\n摘要：服务繁忙，请稍后再试。\n诊断：http=503';
     assert.equal(await page.evaluate(() => window.COPIED), copiedFailure);
     // When both copy paths are denied, the row itself carries the whole diagnosis for manual selection.
     await page.evaluate(() => { window.COPY_FAILS = true; });
@@ -168,11 +168,11 @@ window.controller=helperGalleryAdmin(document.getElementById('admin'),{request})
     assert.equal(logRequests.at(-1).before_id, '3'); assert.equal(await logs.locator('tbody tr').count(), 4);
     await earlier.click(); const legacyRow = logs.getByRole('row').filter({ hasText: 'lookup status=403' }); await legacyRow.waitFor();
     assert.equal(await earlier.isVisible(), false); assert.equal(await logs.locator('tbody tr').count(), 5);
-    assert.match(await legacyRow.innerText(), /未知[\s\S]*old-model · 默认 · 未知/, 'unknown name and interface are not borrowed from the current configuration');
+    assert.match(await legacyRow.innerText(), /未知[\s\S]*old-model · 默认 · 当前接口 未知/, 'unknown name and interface are not borrowed from the current configuration');
     await logs.getByRole('button', { name: '复制全部失败' }).click();
     const blocks = (await page.evaluate(() => window.COPIED)).split('\n\n');
     assert.equal(blocks.length, 3); assert.equal(blocks[0], copiedFailure); assert.match(blocks[1], /结果：已中断\n/);
-    assert.match(blocks[2], /配置「未知」#1[\s\S]*接口 未知[\s\S]*诊断：lookup status=403$/);
+    assert.match(blocks[2], /配置「未知」#1[\s\S]*当前接口 未知[\s\S]*诊断：lookup status=403$/);
     await filter.selectOption('2'); await logs.getByText('最近 1 条 · 失败 1 条').waitFor();
     assert.equal(logRequests.at(-1).config_id, '2'); assert.equal(logRequests.at(-1).before_id, undefined);
     failLogs = true; await failures.check(); await logs.getByText('生成日志读取失败：记录暂时不可用。').waitFor();

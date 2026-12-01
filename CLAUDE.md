@@ -47,12 +47,12 @@ python3 tests/ingress_smoke.py sub2api-helper:test
 
 ### 应用组装与调度引擎（`helper/app.py`、`helper/engine.py`、`helper/automation.py`）
 
-单进程、单 worker（`uvicorn` `workers=1`，`python -m helper`）：SQLite（WAL、`synchronous=FULL`）与后台任务都不支持多实例。`lifespan` 启动三个后台循环：`engine.run()`（约每 30 秒在 `_tick_lock` 下核对调度与规则，API 写操作与引擎 tick 共享该锁串行化）、`compatibility_loop()`（每 6 小时对照 `docs/upstream-baseline.json` 探测上游接口并存入 `settings`）、`gallery.run()`（画廊定时生成，tick 默认 15 秒）。核心协作对象：`Store`（`objects`/`settings`/`audit`/`ledger` 四张 SQLite 表，`helper/store.py`）、`CredentialVault`（管理 Key 以 Fernet 加密落盘，主密钥在数据库旁 `<db_path>.key`，权限 `0600`，丢失不可恢复，`helper/credentials.py`）、`Upstream`（上游 API 唯一适配器）、`Engine` + `AutomationEngine`、`Gallery`。
+单进程、单 worker（`uvicorn` `workers=1`，`python -m helper`）：SQLite（WAL、`synchronous=FULL`）与后台任务都不支持多实例。`lifespan` 启动三个后台循环：`engine.run()`（约每 30 秒在 `_tick_lock` 下核对调度与规则，API 写操作与引擎 tick 共享该锁串行化）、`compatibility_loop()`（每 6 小时对照 `docs/upstream-baseline.json` 探测上游接口并存入 `settings`）、`gallery.run()`（画廊定时生成，tick 默认 15 秒）。核心协作对象：`Store`（`objects`/`settings`/`audit`/`ledger` 四张 SQLite 表，`helper/store.py`）、`CredentialVault`（管理 Key 与 SMTP 密码分别以 Fernet 加密落盘，主密钥在数据库旁 `<db_path>.key`，权限 `0600`，丢失不可恢复，`helper/credentials.py`）、`Upstream`（上游 API 唯一适配器）、`Engine` + `AutomationEngine`、`Gallery`。
 
 调度与三类自动化规则：
 - **账号时段（`_schedules`）**：仅按 `in_window()` 比对并切换上游账号 `schedulable`（一致则跳过写入，不碰账号 `status` 或凭据；跨午夜窗口归属开始日，如周五 23:00–周六 09:00 属周五）；冲突计划 fail-closed，显式保存“全天运行”会开启调度并清理该账号由行按钮创建的计划。
-- **闲置提醒（`_rules`）**：通过 `store.ledger` 追踪状态，仅处理 `status=active`、`role=user` 且 `last_used_at` 明确的用户；SMTP 结果不确定（如 `DATA` 之后连接中断）记为待人工核对，绝不自动重发或禁用；发信前与可选禁用前均重新回读上游用户状态。
-- **订阅倍率与月度奖励（`AutomationEngine`）**：同样依赖 `store.ledger` 保证幂等与所有权。`subscription_multiplier` 对临期且剩余额度高于阈值的订阅应用个人或分组默认倍率，条件失效后仅当当前值仍由本规则写入时才恢复基线；`monthly_rewards` 按规则时区结算上个完整自然月，逐用户汇总 `/api/v1/admin/usage/stats` 的 `actual_cost` 排名前三，首次调用 `add_balance`（带 `Idempotency-Key`）前在 `ledger` 冻结名单与金额快照，结果不确定时保留待核对记录，绝不重放入账。
+- **闲置提醒（`_rules`）**：通过 `store.ledger` 追踪状态，仅处理 `status=active`、`role=user` 且 `last_used_at` 明确的用户；SMTP 结果不确定（如 `DATA` 之后连接中断）记为待人工核对，绝不自动重发或禁用；发信前与可选禁用前均重新回读上游用户状态。发信前按「sub2api 的 SMTP 设置 + Helper 加密保存的密码」实时解析配置：主机、端口、账号、发件人、TLS 每次从上游读取，只有密码由管理员在 Helper 管理台「运行与系统 → 邮件服务」填写一次，加密保存并与主机和账号绑定；上游设置读取失败视为未配置，不回退环境变量；上游未配置（或旧版上游没有这些字段）时才整体回退到 Helper 环境变量；始终校验证书并要求 TLS（`smtp_use_tls=true` 且 465 端口走隐式 TLS，其余强制 STARTTLS）。解析失败属于确定未发送：规则级预检不写用户台账，发信时失败记为 `mail_failed` 并退避 15 分钟，绝不进入待核对。
+- **订阅倍率与月度奖励（`AutomationEngine`）**：同样依赖 `store.ledger` 保证幂等与所有权。`subscription_multiplier` 对临期且剩余额度高于阈值的订阅应用个人或分组默认倍率，条件失效后仅当当前值仍由本规则写入时才恢复基线；`monthly_rewards` 按规则时区结算上个完整自然月，逐用户汇总 `/api/v1/admin/usage/stats` 的 `actual_cost` 排名前三，首次调用 `add_balance`（带 `Idempotency-Key`）前在 `ledger` 冻结名单、金额与备注（年月、名次、奖励金额）快照，结果不确定时保留待核对记录，绝不重放入账。
 
 三种鉴权路径，session 均为内存态：
 - 管理端 `/_helper/api/admin/*`：`HELPER_ADMIN_TOKEN` 或绑定后的管理 Key 换取会话 token。
@@ -61,7 +61,7 @@ python3 tests/ingress_smoke.py sub2api-helper:test
 
 用户门户里的分组名称跟随访客的界面语言，与 sub2api 自己显示的一致：嵌入页 URL 的 `lang`（上游按其界面语言构造）由 `feature.js` 经 `X-Locale` 传给接口，`named_groups()` 对普通用户给上游带 `Accept-Language`，对管理员则用 `upstream.localized_group_name()` 按上游 `GroupI18n.Lookup` 的同一规则从 `i18n` 取名；只接受单个语言代码，译文表不透出。
 
-菜单同步（app.py `sync_menu_modules`）只管理固定前缀 `sub2api-helper-<key>` 的 custom_menu_items 项，保留其他菜单，写后回读确认。每个功能页可独立选择显示在**用户端**还是**管理员端**（`Modules.visibility`，写入菜单项的 `visibility`；上游是单值，用户端项目同时出现在管理员「我的账户」区）。`module_access(module, identity)` 是全部 portal 数据路由（含画廊作品详情与旧路由别名）的唯一闸门：未启用 404，管理员端页面对已登录普通用户 403，切换对现有会话的下一次请求立即生效。`PUT /modules` 对原有三个开关保持整体替换（`{}` 即全部下线），请求未提交的 `catalog`、`catalog_prices`、`visibility` 保持原值，旧控制台不会重置它们。
+菜单同步（app.py `sync_menu_modules`）只管理 ID 为 `sub2api-helper-<key>` 的 custom_menu_items 项，保留其他菜单，写后回读确认；已有项在原位置就地更新（保留数组位置、`sort_order` 与未知字段，不打乱操作者在 sub2api 中排好的顺序），新启用的页面追加到末尾，下线的项删除且不重新编号，只有 Helper 自有字段与上游不一致时才写入。每个功能页可独立选择显示在**用户端**还是**管理员端**（`Modules.visibility`，写入菜单项的 `visibility`；上游是单值，用户端项目同时出现在管理员「我的账户」区）。`module_access(module, identity)` 是全部 portal 数据路由（含画廊作品详情与旧路由别名）的唯一闸门：未启用 404，管理员端页面对已登录普通用户 403，切换对现有会话的下一次请求立即生效。`PUT /modules` 对原有三个开关保持整体替换（`{}` 即全部下线），请求未提交的 `catalog`、`catalog_prices`、`visibility` 保持原值，旧控制台不会重置它们。
 
 ### 可用模型页（纯展示）
 

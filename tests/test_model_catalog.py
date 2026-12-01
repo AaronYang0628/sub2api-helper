@@ -673,7 +673,7 @@ class CatalogApiTests(unittest.TestCase):
         menus = {item["id"]: item for item in self.upstream.settings_data["custom_menu_items"]}
         self.assertEqual(menus["sub2api-helper-ranking"], {
             "id": "sub2api-helper-ranking", "label": "用户用量排名", "url": "https://helper.example.test/_helper/features/ranking",
-            "icon_svg": MENU_ICONS["ranking"], "visibility": "admin", "sort_order": 102, "hide_open_button": True})
+            "icon_svg": MENU_ICONS["ranking"], "visibility": "admin", "sort_order": 3, "hide_open_button": True})
         self.assertEqual((menus["sub2api-helper-catalog"]["visibility"], menus["sub2api-helper-catalog"]["label"]), ("user", "可用模型"))
         self.assertTrue(self.client.get("/_helper/api/admin/menu-settings", headers=self.auth).json()["in_sync"])
         # An administrator moves a page back: the existing item is updated in place, not duplicated.

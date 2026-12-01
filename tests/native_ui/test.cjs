@@ -18,6 +18,7 @@ const { chromium } = requireDependency(process.env.HELPER_PLAYWRIGHT_PATH || 'pl
   assert.equal(compile.status, 0, compile.stderr);
   const calls = [], schedules = new Map();
   let emailRateLimit = false, statusFailure = false, enhancementEnabled = true;
+  let mailProblem = null;
   const observed = new Map([[1, false], [2, true], [33, false]]);
   const server = http.createServer(async (request, response) => {
     try {
@@ -30,7 +31,7 @@ const { chromium } = requireDependency(process.env.HELPER_PLAYWRIGHT_PATH || 'pl
         assert.equal(request.headers['x-admin-ui-request'], '1');
         if (url.pathname === '/_helper/api/session/revoke') return send(200, { ok: true });
         if (!['Bearer fixture-admin-jwt', 'Bearer fixture-admin-two'].includes(request.headers.authorization)) return send(403, { detail: '需要管理员身份' });
-        if (url.pathname.endsWith('/status')) { if (statusFailure) { statusFailure = false; return send(503, { detail: '模拟暂时不可用' }); } return send(200, { timezone: 'America/New_York', mail_configured: true }); }
+        if (url.pathname.endsWith('/status')) { if (statusFailure) { statusFailure = false; return send(503, { detail: '模拟暂时不可用' }); } return send(200, { timezone: 'America/New_York', mail_configured: !mailProblem, mail_problem_text: mailProblem }); }
         const sharedRule ={ id: 10, name: '夜间共享规则', start: '23:00', end: '09:00', timezone: 'America/New_York', weekdays: [0, 1, 2, 3, 4, 5, 6], enabled: true, account_count: 1, in_window_now: true };
         let match = url.pathname.match(/\/accounts\/(\d+)\/schedule$/);
         if (match) {
@@ -215,6 +216,7 @@ const { chromium } = requireDependency(process.env.HELPER_PLAYWRIGHT_PATH || 'pl
     assert.equal(calls.filter(c => c.path.endsWith('/session')).length, 0, 'opening a dialog never requests a console session');
     assert.equal(calls.filter(c => c.path === '/_helper/api/session/revoke').length, 0, 'initial login and unchanged identity must not revoke sessions');
     const revokeFirst = page.waitForResponse(value => new URL(value.url()).pathname === '/_helper/api/session/revoke' && value.request().headers().authorization === 'Bearer fixture-admin-jwt');
+    mailProblem = '尚未在 Helper 填写 SMTP 密码';
     await page.evaluate(() => fixture.identity('fixture-admin-two'));
     assert.equal((await revokeFirst).status(), 200);
     const revoked = calls.find(c => c.path === '/_helper/api/session/revoke');
@@ -222,7 +224,10 @@ const { chromium } = requireDependency(process.env.HELPER_PLAYWRIGHT_PATH || 'pl
     await dialog.waitFor({ state: 'detached' });
     assert.equal(await page.evaluate(() => sessionStorage.getItem('helper_setup_session')), 'keep-standalone-setup', 'native identity change never wipes standalone setup session');
     await actions('users').first().waitFor(); await actions('users').first().click(); await dialog.getByText('fresh7@example.invalid', { exact: true }).waitFor();
+    await dialog.getByText(`邮件服务尚未就绪：请在 Helper 管理台「运行与系统 → 邮件服务」确认 sub2api 的 SMTP 设置并填写 SMTP 密码。${mailProblem}`, { exact: true }).waitFor();
+    assert.equal(await dialog.getByRole('button', { name: '发送邮件', exact: true }).isDisabled(), true);
     assert.equal(calls.at(-1).authorization, 'Bearer fixture-admin-two', 'per-request current native JWT'); await close();
+    mailProblem = null;
     const revokeSecond = page.waitForResponse(value => new URL(value.url()).pathname === '/_helper/api/session/revoke' && value.request().headers().authorization === 'Bearer fixture-admin-two');
     await page.evaluate(() => fixture.identity('fixture-user-jwt'));
     assert.equal((await revokeSecond).status(), 200);

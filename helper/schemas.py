@@ -73,6 +73,12 @@ class Email(Input):
         return Rule.no_header_injection(value)
 
 
+class SmtpPassword(Input):
+    model_config = ConfigDict(str_strip_whitespace=False)
+    password: str = Field(min_length=1, max_length=512, repr=False, strict=True,
+                          pattern=r"^[^\p{Cc}]+$")
+
+
 class EmailTemplate(Input):
     name: str = Field(min_length=1, max_length=100)
     subject: str = Field(min_length=1, max_length=200)

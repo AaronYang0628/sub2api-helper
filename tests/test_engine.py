@@ -1,14 +1,15 @@
 import asyncio
 from copy import deepcopy
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 import tempfile
 import unittest
-from unittest.mock import patch
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, patch
 
 from helper.config import Config
 from helper.engine import Engine, eligible_user, in_window, render
-from helper.mailer import MailDeliveryError
+from helper.mailer import MailDeliveryError, MailNotSent, PROBLEM_TEXT
 from helper.store import Store
 
 
@@ -64,6 +65,11 @@ class Mailer:
     def __init__(self):
         self.sent = []
         self.error = None
+
+    async def status(self):
+        problem = None if self.configured else "not_configured"
+        return {"configured": self.configured, "source": "legacy" if self.configured else None,
+                "problem": problem, "problem_text": PROBLEM_TEXT.get(problem)}
 
     async def send(self, to, subject, body):
         if self.error:
@@ -284,11 +290,83 @@ class EngineTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.upstream.writes, [])
 
     async def test_smtp_missing_never_disables(self):
-        self.rule()
+        rule = self.rule()
         self.mailer.configured = False
         await self.engine.tick(NOW)
         self.assertEqual(self.upstream.writes, [])
         self.assertEqual(self.mailer.sent, [])
+        self.assertEqual(self.store.get("rules", rule["id"])["last_error"], "not_configured")
+        self.assertEqual(self.store.ledger_list("rule:"), {})
+        self.assertEqual(self.upstream.reads, 0)
+
+    async def test_no_eligible_users_skips_mail_preflight_and_marks_run(self):
+        rule = self.rule(days=365)
+        self.mailer.status = AsyncMock()
+        await self.engine.tick(NOW)
+        self.mailer.status.assert_not_awaited()
+        saved = self.store.get("rules", rule["id"])
+        self.assertEqual(saved["last_run_at"], NOW.isoformat())
+        self.assertIsNone(saved["last_error"])
+
+    async def test_unreadable_user_row_does_not_mute_the_rest_of_the_rule(self):
+        class Unreadable(dict):
+            def get(self, *args, **kwargs):
+                raise RuntimeError("unreadable row")
+
+        rule = self.rule()
+        base = self.upstream.users[0]
+        self.upstream.users = [Unreadable(base | {"id": 9}), base | {"id": 8}]
+        await self.engine.tick(NOW)
+        # The readable user is still reminded and disabled; the bad row is reported on the rule.
+        self.assertEqual(len(self.mailer.sent), 1)
+        self.assertEqual(self.upstream.writes, [("user", 8, "disabled")])
+        self.assertEqual(self.store.get("rules", rule["id"])["last_error"], "user 9: RuntimeError")
+        self.assertTrue(any(a["action"] == "rule.user" and a["target"] == "9" for a in self.store.audits()))
+        # A rule with nothing but unreadable rows reports them without a mail preflight.
+        self.upstream.users = [Unreadable(base | {"id": 10})]
+        self.mailer.status = AsyncMock()
+        await self.engine.tick(NOW)
+        self.mailer.status.assert_not_awaited()
+        self.assertEqual(len(self.mailer.sent), 1)
+        self.assertEqual(self.store.get("rules", rule["id"])["last_error"], "user 10: RuntimeError")
+
+    async def test_rule_preflight_cache_expires_after_five_minutes(self):
+        self.rule()
+        self.mailer.configured = False
+        self.mailer.status = AsyncMock(wraps=self.mailer.status)
+        with patch("helper.engine.monotonic", return_value=10) as clock:
+            await self.engine.tick(NOW)
+            self.mailer.configured = True
+            clock.return_value = 309
+            await self.engine.tick(NOW + timedelta(seconds=299))
+            self.mailer.status.assert_awaited_once()
+            self.assertEqual(self.store.ledger_list("rule:"), {})
+            clock.return_value = 310
+            await self.engine.tick(NOW + timedelta(seconds=300))
+        self.assertEqual(self.mailer.status.await_count, 2)
+        self.assertEqual(len(self.mailer.sent), 1)
+
+    async def test_resolution_failure_after_preflight_records_configuration_backoff(self):
+        self.rule()
+        self.mailer.error = MailNotSent("settings_unavailable")
+        await self.engine.tick(NOW)
+        self.assertEqual(list(self.store.ledger_list("rule:").values()), [{
+            "status": "mail_failed", "at": NOW.isoformat(), "reason": "configuration",
+            "next_attempt_at": (NOW + timedelta(minutes=15)).isoformat(),
+        }])
+        self.mailer.error = None
+        await self.engine.tick(NOW + timedelta(minutes=14))
+        self.assertEqual(self.mailer.sent, [])
+        self.assertEqual(self.upstream.writes, [])
+        await self.engine.tick(NOW + timedelta(minutes=15))
+        self.assertEqual(len(self.mailer.sent), 1)
+        self.assertEqual(self.upstream.writes, [("user", 7, "disabled")])
+
+    async def test_mailer_with_only_legacy_configured_attribute(self):
+        self.rule()
+        legacy = SimpleNamespace(configured=True, send=self.mailer.send)
+        await Engine(self.store, self.upstream, legacy).tick(NOW)
+        self.assertEqual(len(self.mailer.sent), 1)
 
     async def test_idle_mail_uses_the_fresh_balance_and_survives_a_garbage_balance(self):
         base = self.upstream.users[0]

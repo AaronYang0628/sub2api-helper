@@ -15,6 +15,8 @@ from cryptography.fernet import Fernet, InvalidToken
 
 
 _SETTING = "connection_sealed"
+SMTP_SETTING = "smtp_sealed"
+_MISSING = object()
 _ERROR = "Saved connection credentials are unavailable; restore the original vault key and database together"
 
 
@@ -79,36 +81,62 @@ class CredentialVault:
             key = self._create_masterfile()
         return Fernet(key)
 
-    def read(self):
+    @staticmethod
+    def _validate(setting, value):
+        fields = {"url", "admin_key"} if setting == _SETTING else {"host", "port", "username", "password"}
+        if not isinstance(value, dict) or set(value) != fields:
+            raise ValueError("Invalid sealed credentials")
+        if setting == SMTP_SETTING and (type(value["port"]) is not int or not 1 <= value["port"] <= 65535):
+            raise ValueError("Invalid SMTP port")
+        for key in fields - {"port"}:
+            if not isinstance(value[key], str) or (not value[key] and key != "username"):
+                raise ValueError("Invalid sealed credentials")
+
+    def _open(self, setting, sealed, cipher):
+        if not isinstance(sealed, str):
+            raise ValueError("Invalid sealed credentials")
+        value = json.loads(cipher.decrypt(sealed.encode("ascii")))
+        self._validate(setting, value)
+        return value
+
+    def _read(self, setting):
         with self._lock:
-            sealed = self.store.get_setting(_SETTING)
-            if sealed is None:
-                return None
             try:
-                if not isinstance(sealed, str):
-                    raise ValueError("Invalid sealed connection")
-                payload = self._cipher().decrypt(sealed.encode("ascii"))
-                value = json.loads(payload)
-                if (not isinstance(value, dict) or set(value) != {"url", "admin_key"}
-                        or not isinstance(value["url"], str) or not value["url"]
-                        or not isinstance(value["admin_key"], str) or not value["admin_key"]):
-                    raise ValueError("Invalid sealed connection")
-                return value
-            except (OSError, ValueError, TypeError, UnicodeError, InvalidToken, RuntimeError):
+                sealed = self.store.get_setting(setting, _MISSING)
+                return None if sealed is _MISSING else self._open(setting, sealed, self._cipher())
+            except (OSError, ValueError, TypeError, InvalidToken, RuntimeError):
                 raise RuntimeError(_ERROR) from None
+
+    def _write(self, setting, value):
+        with self._lock:
+            try:
+                existing = {s: self.store.get_setting(s, _MISSING) for s in (_SETTING, SMTP_SETTING)}
+                cipher = self._cipher(allow_create=all(blob is _MISSING for blob in existing.values()))
+                # Authenticate both bindings with the very key used for this write.
+                for name, blob in existing.items():
+                    if blob is not _MISSING:
+                        self._open(name, blob, cipher)
+                sealed = cipher.encrypt(json.dumps(value, separators=(",", ":")).encode("utf-8"))
+                self.store.set_setting(setting, sealed.decode("ascii"))
+            except (OSError, ValueError, TypeError, InvalidToken, RuntimeError):
+                raise RuntimeError(_ERROR) from None
+
+    def read(self):
+        return self._read(_SETTING)
 
     def write(self, url, admin_key):
         if not isinstance(url, str) or not url or not isinstance(admin_key, str) or not admin_key:
             raise ValueError("Connection URL and administrator key are required")
+        self._write(_SETTING, {"url": url, "admin_key": admin_key})
+
+    def read_smtp(self):
+        return self._read(SMTP_SETTING)
+
+    def write_smtp(self, host, port, username, password):
+        value = {"host": host, "port": port, "username": username, "password": password}
+        self._validate(SMTP_SETTING, value)
+        self._write(SMTP_SETTING, value)
+
+    def clear_smtp(self):
         with self._lock:
-            try:
-                existing = self.store.get_setting(_SETTING)
-                cipher = self._cipher(allow_create=existing is None)
-                if existing is not None:
-                    # Validate the existing binding before replacing it, even if
-                    # its master file was replaced with a different valid key.
-                    self.read()
-                sealed = cipher.encrypt(json.dumps({"url": url, "admin_key": admin_key}, separators=(",", ":")).encode("utf-8"))
-                self.store.set_setting(_SETTING, sealed.decode("ascii"))
-            except (OSError, ValueError, TypeError, UnicodeError, InvalidToken, RuntimeError):
-                raise RuntimeError(_ERROR) from None
+            self.store.delete_setting(SMTP_SETTING)

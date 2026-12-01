@@ -1,8 +1,7 @@
-"""SMTP comes only from the Helper container's own environment, read once at startup.
+"""The legacy SMTP fallback uses the Helper environment as read once at startup.
 
-sub2api never exports the SMTP password saved in its admin panel, so a Helper that
-reads no SMTP_* variables simply has no mail. These tests pin down when mail counts
-as configured and that nothing reloads the environment behind a running process.
+These tests exercise the no-adapter case. With an upstream adapter, only a
+successful read of explicitly unset SMTP settings may select this fallback.
 """
 
 from dataclasses import FrozenInstanceError
@@ -18,17 +17,19 @@ CONFIGURED = {"SMTP_HOST": "smtp.example.test", "SMTP_FROM": "helper@example.tes
 CREDENTIALS = {"SMTP_USER": "mailer", "SMTP_PASSWORD": "unit-test-only-value"}
 
 
-class SmtpEnvironmentTests(unittest.TestCase):
+class SmtpEnvironmentTests(unittest.IsolatedAsyncioTestCase):
     def read(self, **changes):
         with patch.dict("os.environ", ENVIRONMENT | changes, clear=True):
             return Config.from_env()
 
-    def test_mail_is_configured_only_when_both_host_and_from_were_read_at_startup(self):
+    async def test_legacy_mail_requires_both_host_and_from_at_startup(self):
         # Neither variable, or SMTP_FROM alone, starts without error and leaves mail off.
         for changes, expected in (({}, False), ({"SMTP_FROM": "helper@example.test"}, False), (CONFIGURED, True)):
             with self.subTest(changes=changes):
                 config = self.read(**changes)
-                self.assertEqual(Mailer(config).configured, expected)
+                status = await Mailer(config).status()
+                self.assertEqual(status["configured"], expected)
+                self.assertEqual(status["source"], "legacy" if expected else None)
                 self.assertEqual(config.smtp_host, changes.get("SMTP_HOST", ""))
                 self.assertEqual(config.smtp_from_addr, changes.get("SMTP_FROM", ""))
 
@@ -41,20 +42,21 @@ class SmtpEnvironmentTests(unittest.TestCase):
         for value in ("smtp.example.test", *CREDENTIALS.values()):
             self.assertNotIn(value, str(error.exception))
 
-    def test_environment_is_read_once_and_never_reloaded(self):
+    async def test_environment_is_read_once_and_never_reloaded(self):
         with patch.dict("os.environ", ENVIRONMENT, clear=True):
             config = Config.from_env()
             mailer = Mailer(config)
-            self.assertFalse(mailer.configured)
+            self.assertFalse((await mailer.status())["configured"])
             # Editing the environment of an already running process (what changing a ConfigMap/Secret
             # or a compose file amounts to) changes nothing that has started.
             os.environ.update(CONFIGURED)
-            self.assertFalse(mailer.configured)
+            mailer.invalidate_status()
+            self.assertFalse((await mailer.status())["configured"])
             self.assertEqual((config.smtp_host, config.smtp_from_addr), ("", ""))
             with self.assertRaises(FrozenInstanceError):
                 config.smtp_host = CONFIGURED["SMTP_HOST"]
             # Only a fresh startup, i.e. a recreated container, picks the new values up.
-            self.assertTrue(Mailer(Config.from_env()).configured)
+            self.assertTrue((await Mailer(Config.from_env()).status())["configured"])
 
 
 if __name__ == "__main__":

@@ -551,7 +551,9 @@ class GenerationTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_gateway_summary_redacts_credentials_split_by_invisible_code_points(self):
         key = self.request.api_key
-        for mark in ('͏', '️', '‍', ''):  # combining joiner, variation selector, ZWJ, private use
+        # combining joiner, variation selector, ZWJ, private use, then the Hangul jamo fillers and the braille blank,
+        # which Unicode classes as letters and a symbol although nothing is drawn for them.
+        for mark in ('͏', '️', '‍', '', '\u115f', '\u1160', '\u3164', '\uffa0', '\u2800'):
             for secret in (key[:4] + mark + key[4:], 'sk-a' + mark + 'bcdef'):
                 with self.subTest(mark=mark), self.assertRaises(GenerationFailure) as failed:
                     await self.run_with(lambda _: httpx.Response(400, json={'error': {'message': f'key {secret} rejected'}}))

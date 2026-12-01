@@ -143,11 +143,13 @@ KEY_LIKE = re.compile(rf"Bearer\s+{TOKEN_CHARS}+|(?<![A-Za-z0-9])(?:{KEY_PREFIX.
 URL = re.compile(r'''(?:https?://|wss?://|www\.)[^\s"'，。；]+''', re.I)
 EMAIL = re.compile(r"(?<![\w.!#$%&'*+/=?^`{|}~\-])[\w.!#$%&'*+/=?^`{|}~\-]+@[\w.\-]+\.[a-z]+", re.I | re.ASCII)
 SUMMARY_KEYS = {"status", "type", "code", "message", "request_id", "retry_after", "elapsed_ms"}
+# Rendered as nothing, yet classified as letters or symbols rather than marks or private use.
+INVISIBLE = frozenset("ᅟᅠㅤﾠ⠀")
 
 
 def _unrendered(char):
     category = unicodedata.category(char)
-    return category[0] == "M" or category in {"Co", "Cn"}
+    return category[0] == "M" or category in {"Co", "Cn"} or char in INVISIBLE
 
 
 def _redact(text, *, api_key, host):

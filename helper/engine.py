@@ -4,7 +4,10 @@ import asyncio
 from datetime import datetime, timedelta, timezone
 import hashlib
 import math
+from time import monotonic
 from zoneinfo import ZoneInfo
+
+from .mailer import MailNotSent, PROBLEM_TEXT
 
 
 def in_window(schedule, now):
@@ -95,9 +98,33 @@ class Engine:
         self.mailer = mailer
         self.automation = AutomationEngine(store, upstream)
         self.interval = interval
+        self._rule_mail_cache = None
         self._stop = asyncio.Event()
         self._tick_lock = asyncio.Lock()
         self.status = {"running": False, "last_tick_at": None, "last_error": None}
+
+    async def mail_status(self):
+        try:
+            if hasattr(self.mailer, "status"):
+                status = await self.mailer.status()
+                ready, source, problem = status["configured"], status["source"], status["problem"]
+                # Project only the public contract, never forward raw adapter fields or errors.
+                if (type(ready) is not bool or source not in {None, "upstream", "legacy"}
+                        or (ready and (source is None or problem is not None))
+                        or (not ready and problem not in PROBLEM_TEXT)):
+                    raise ValueError
+            else:
+                ready = bool(self.mailer.configured)  # Older injected mailers.
+                problem = None if ready else "not_configured"
+                source = "legacy" if ready else None
+        except Exception:
+            ready, source, problem = False, None, "settings_unavailable"
+        return {"configured": ready, "source": source, "problem": problem, "problem_text": PROBLEM_TEXT.get(problem)}
+
+    def invalidate_mail_status(self):
+        self._rule_mail_cache = None
+        if hasattr(self.mailer, "invalidate_status"):
+            self.mailer.invalidate_status()
 
     def stop(self):
         self._stop.set()
@@ -189,18 +216,46 @@ class Engine:
         rules = [r for r in self.store.list("rules") if r.get("enabled", False)]
         if not rules:
             return
-        if not self.mailer.configured:
-            for rule in rules:
-                self._error("rules", rule, now, "SMTP is not configured; no users were changed")
-            return
         users = await self.upstream.list_users()
+        pending = []
         for rule in rules:
-            errors = []
+            pairs, failures = [], []
             for user in users:
+                # One unreadable row must not mute the rule for every other user.
                 try:
                     activity = eligible_user(user, rule, now)
-                    if activity is None:
-                        continue
+                except Exception as exc:
+                    try:
+                        who = user["id"]
+                    except Exception:
+                        who = "?"
+                    failures.append(f"user {who}: {type(exc).__name__}")
+                    self.store.audit("rule.user", who, "error", f"rule={rule['id']} {type(exc).__name__}")
+                    continue
+                if activity is not None:
+                    pairs.append((user, activity))
+            if pairs:
+                pending.append((rule, pairs, failures))
+            elif failures:
+                self._error("rules", rule, now, "; ".join(failures))
+            else:
+                self.store.update("rules", rule["id"], {"last_run_at": now.isoformat(), "last_error": None})
+        if not pending:
+            return
+        # Only ticks use this longer cache. Delivery always resolves fresh credentials.
+        if self._rule_mail_cache is None or monotonic() >= self._rule_mail_cache[0]:
+            mail = await self.mail_status()
+            self._rule_mail_cache = (monotonic() + 300, mail)
+        else:
+            mail = self._rule_mail_cache[1]
+        if not mail["configured"]:
+            for rule, _, _ in pending:
+                self._error("rules", rule, now, mail["problem"])
+            return
+        for rule, pairs, failures in pending:
+            errors = list(failures)
+            for user, activity in pairs:
+                try:
                     await self._maintain_user(rule, user, activity, now)
                 except Exception as exc:
                     errors.append(f"user {user.get('id', '?')}: {type(exc).__name__}")
@@ -245,6 +300,7 @@ class Engine:
                     "status": "mail_failed" if retryable else "needs_review",
                     "at": now.isoformat(),
                     "next_attempt_at": (now + timedelta(minutes=15)).isoformat() if retryable else None,
+                    **({"reason": "configuration"} if isinstance(exc, MailNotSent) else {}),
                 })
                 raise
             state = {"status": "sent", "email_sent": True, "at": now.isoformat()}

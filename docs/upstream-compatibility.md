@@ -16,7 +16,7 @@
 | 调度开关 | `POST /api/v1/admin/accounts/:id/schedulable` | `{"schedulable":true/false}` |
 | 用户列表/详情 | `GET /api/v1/admin/users`、`GET /api/v1/admin/users/:id` | `id,email,role,status,created_at,last_used_at` |
 | 禁用/恢复用户 | `PUT /api/v1/admin/users/:id` | `{"status":"disabled"}` 或 `active` |
-| 读取设置 | `GET /api/v1/admin/settings` | `custom_menu_items,session_binding_enabled` |
+| 读取设置 | `GET /api/v1/admin/settings` | `custom_menu_items,session_binding_enabled`；`smtp_host,smtp_port,smtp_username,smtp_from_email,smtp_from_name,smtp_use_tls`，不会导出 SMTP 密码 |
 | 更新菜单 | `PUT /api/v1/admin/settings` | 仅 `custom_menu_items` |
 | 用户身份 | `GET /api/v1/user/profile` | 使用用户 JWT，验证真实 `id` 和 `role` |
 | 作品画廊分组可见性 | `GET /api/v1/groups/available` | 使用当前用户 JWT，取有效分组 `id`，详情也重新验证；可用模型页与价格页同样以它限定普通用户可见的分组。带 `Accept-Language: <界面语言>`，上游据此返回该语言的分组名称并清空 `i18n` |
@@ -39,7 +39,7 @@
 | 可靠专属倍率读取 | `GET /api/v1/admin/groups/:id/rate-multipliers` | `user_id,rate_multiplier`，错误不会被吞掉 |
 | 分组默认倍率 | `PUT /api/v1/admin/groups/:id` | 仅 `{"rate_multiplier":0.5}`，影响全组默认计费 |
 | 完整用户月消费 | `GET /api/v1/admin/usage/stats?user_id=...` | 显式月起止日期、时区、`nocache=true`；`total_actual_cost,total_requests,total_tokens` |
-| 余额奖励 | `POST /api/v1/admin/users/:id/balance` | `balance` 为增加额、`operation:add`、固定 `notes` 和 `Idempotency-Key` |
+| 余额奖励 | `POST /api/v1/admin/users/:id/balance` | `balance` 为增加额、`operation:add`、月结快照中的备注 `notes`（年月、名次、奖励金额）和 `Idempotency-Key` |
 
 统计日期为 `start_date`、`end_date`，格式 `YYYY-MM-DD`，结束日期含当天。显式传递 `timezone=Asia/Shanghai`（门户排名页传规则时区，未启用规则时为配置时区）。模型统计的 `cost` 为标准计费，`actual_cost` 为实际扣除，`account_cost` 为管理端成本；普通用户页面不应暴露管理端成本。默认模型定价为每 token，换算每百万 token 需乘以一百万，不能直接将累计消费称为单价。
 
@@ -47,7 +47,7 @@
 
 - 调度只修改账号 `schedulable`，不恢复错误状态、刷新凭证或覆盖账号 `status`。适用于每天跨午夜的免费额度时段。
 - 用户 `last_used_at` 是实际模型使用时间，`last_active_at` 是面板访问活动。上游 `admin_user.go` 在查询最后使用时间失败时可能只写日志、返回空值，因此空值不应自动当作长期未使用。自动禁用应排除管理员并在执行前重新读取用户状态和最后使用时间。
-- 上游没有发送自定义主题和正文的管理邮件接口。`/admin/settings/send-test-email` 使用写死的测试内容；读取 SMTP 设置只返回密码是否已配置。助手需要独立 SMTP 配置，不能凭管理 Key 取得上游 SMTP 密码。
+- 上游没有发送自定义主题和正文的管理邮件接口。`/admin/settings/send-test-email` 使用写死的测试内容；读取 SMTP 设置只返回密码是否已配置。Helper 用管理 Key 读取上游 SMTP 的主机、端口、账号、发件人与 TLS 开关并在每次发信前重新解析，密码由管理员在 Helper 另行填写、加密保存并与主机和账号绑定，不能凭管理 Key 取得；只有成功读到上游主机和发件人均为空时才整体回退到 Helper 环境变量；读取失败不回退。Helper 对上游配置仅在 `smtp_use_tls=true` 且端口为 465 时使用隐式 TLS，其余均强制 STARTTLS，始终验证证书。
 - 智商检测作品画廊通过管理员凭证查找其所属账号已有的普通模型密钥，调用配置绑定的确切分组。每轮生成前重新验证密钥有效性，用量和费用记在所选模型 Key 上。浏览器只接收密钥名称和 ID，原始密钥只用于服务端请求。普通用户的画廊列表和作品详情均以当前 JWT 的可用分组为准。固定题检测后端保留原有调用方式与历史摘要，但「智商检测」管理页不再提供固定题自检入口。
 - 画廊生成不会转发网关错误正文。读取错误体的唯一例外是非 2xx 的画廊生成响应：仅接受完整、未压缩且不超过 16 KiB 的 JSON 对象，从 `error.{type,code,message}` 或顶层 `code`、`message` 提取脱敏摘要；`error.param` 只用于判断是否拒绝了思考力度，不保存。管理员日志另附 HTTP 状态及合法的 `X-Client-Request-ID`，不向门户返回诊断字段，不跟随重定向或重试。
 - 内嵌普通用户通过本人 JWT 读取 `/api/v1/keys`，只能选择自己已有有效密钥绑定的分组，不能借用管理员密钥消费。
@@ -57,7 +57,7 @@
 - 公开价格库同时提供模型能力：`supported_modalities`/`supported_output_modalities`（缺失时由 `supports_vision`、`supports_audio_input`、`supports_video_input` 说明输入模态，缺失不等于不支持）、`max_input_tokens`、`max_output_tokens`、`mode`。思考档位先取网关自述，否则沿用 LiteLLM `resolve_supported_reasoning_efforts` 的推导（非 Azure 规则）：`reasoning_effort_levels` 显式列表优先；有条目级档位字段时为 `medium`/`high`，加上未显式关闭的 `none`/`minimal`/`low` 与显式开启的 `xhigh`/`max`；只有 `supports_reasoning` 的条目不公布档位。参考价是该库的公开单价（即 sub2api 计费基准价，不含倍率），不是本站售价。
 - 授权不进缓存：每次请求先以当前 JWT 计算访客可见的 active 分组，只读取或刷新这些分组的清单；清单按分组惰性缓存 5 分钟并与产生它的管理员 Key 绑定，Key 失效、分组停用或重新绑定上游后不再沿用。
 - 当前设置更新实现有 `omittedSettingKeys(sentFields)`：省略字段保持原值，因此菜单提交只写 `custom_menu_items`。更旧版本可能是整文档替换，助手不得声称任意旧版安全兼容。
-- 菜单列表最多 20 项，ID 最多 32 字符（字母、数字、`-`、`_`），`visibility` 为 `user` 或 `admin`（单值：`user` 项出现在普通用户侧栏和管理员「我的账户」区，`admin` 项只出现在管理员侧栏）。助手只管理固定前缀的菜单 ID，保留其他菜单；每个功能页的显示位置写入对应项的 `visibility`，菜单 ID 不变，切换位置后需重新同步菜单。服务端对全部 portal 数据路由按当前会话强制该位置，不只依赖菜单隐藏。上游没有 ETag 条件写入，两个管理员同时修改菜单存在最后写入覆盖的竞争窗口。
+- 菜单列表最多 20 项，ID 最多 32 字符（字母、数字、`-`、`_`），`visibility` 为 `user` 或 `admin`（单值：`user` 项出现在普通用户侧栏和管理员「我的账户」区，`admin` 项只出现在管理员侧栏）。助手只管理 ID 为 `sub2api-helper-<key>` 的已知模块，保留其他菜单。已有项就地更新，保留数组位置、`sort_order`（包括缺省）与未知字段；新增项排在末尾，下线项与重复项删除，不重新编号。只调整上游菜单顺序不会触发写入。每个功能页的显示位置写入对应项的 `visibility`，菜单 ID 不变，切换位置后需重新同步菜单。服务端对全部 portal 数据路由按当前会话强制该位置，不只依赖菜单隐藏。上游没有 ETag 条件写入，两个管理员同时修改菜单存在最后写入覆盖的竞争窗口。
 - 上游 iframe URL 会自动附带 `token`（用户 JWT）、`user_id`、主题和语言等参数。助手必须通过用户 profile 验证，不能信任 URL 中的用户 ID。立即移除 URL 敏感参数，不在日志、页面外链或 Referer 中传播它们；反向代理也应对查询参数脱敏。
 - 上游启用 `session_binding_enabled` 后，服务器代理校验用户 JWT 若改变 IP 或 User-Agent，可能撤销原会话。未配置可信代理转发前应阻止这种校验并给出提示，不能随意信任客户端传来的 X-Forwarded-For。
 - 管理员 Key 不应发送给浏览器、用户接口、模型接口或重定向目的地。适配器关闭重定向并去除注入 HTTP 客户端的默认认证头和 Cookie。
@@ -86,7 +86,7 @@
 
 月度结算不使用这两个榜单接口。助手完整分页读取当前用户后，对每个有效普通用户调用带月起止日期、时区的 `usage/stats` 汇总，并以实际扣除 `total_actual_cost` 生成完整候选列表，最多四个并发请求；缺失资格字段或任何汇总失败会中止整个快照。该方式每次结算需要约 N 个读取请求；不需要逐条下载可能很大的用量明细。已删除、禁用、管理员和零消费用户不属于当前候选。最终资格仍需在实际发奖前重新检查，最终同消费排序由助手规则统一确定。
 
-奖励使用 `operation:add`，不读取旧余额后使用 `set`，避免覆盖同时发生的真实计费扣款。`balance` 是增加额，`notes` 只由固定奖励标识构造；同一奖励的 payload、用户、金额和幂等 Key 必须保持不变。管理员加余额可能触发上游的 `admin_recharge_rebate_enabled` 邀请返利设置；当前接口没有单次禁止返利的参数。
+奖励使用 `operation:add`，不读取旧余额后使用 `set`，避免覆盖同时发生的真实计费扣款。`balance` 是增加额，`notes` 在首次入账前与名单和金额一起冻结；缺少备注的旧快照沿用旧的固定奖励标识，不重算备注；同一奖励的 payload、用户、金额和幂等 Key 必须保持不变。管理员加余额可能触发上游的 `admin_recharge_rebate_enabled` 邀请返利设置；当前接口没有单次禁止返利的参数。
 
 **上游 Idempotency-Key 不能单独保证跨崩溃永不重复入账。** 默认写入幂等记录只保留 24 小时（可由上游配置改变），且余额原子增加与幂等成功记录是不同事务。余额增加后，获取用户、生成流水、保存幂等响应等步骤仍可能失败或进程崩溃。过期记录可以被重新执行，某些失败状态也允许再次执行；轮换管理身份或受限 Key 权限还可能改变请求指纹。旧 Key 对应 `admin:<id>`，受限 Key 对应 `admin-key:<keyid>:<policyhash>`。
 
