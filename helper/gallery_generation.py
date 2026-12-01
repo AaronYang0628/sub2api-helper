@@ -12,6 +12,8 @@ import json
 import re
 import string
 import time
+import unicodedata
+from urllib.parse import urlsplit
 
 import httpx
 
@@ -21,6 +23,9 @@ from .benchmark import MAX_IMAGE_BYTES, _BodyLimit, _read_body, extract_content
 MAX_HTML_BYTES = 128 * 1024
 MAX_TEXT_BYTES = 16 * 1024
 MAX_RESPONSE_BYTES = 4 * 1024 * 1024
+MAX_ERROR_BYTES = 16 * 1024
+# The status is already known once an error body is being read: this is its own deadline.
+ERROR_BODY_TIMEOUT = 5
 MAX_PROMPT_BYTES = 32_000
 GENERATION_TIMEOUT = 240
 REASONING_EFFORTS = frozenset({"default", "none", "minimal", "low", "medium", "high", "xhigh", "max"})
@@ -129,16 +134,160 @@ def _bounded_detail(detail):
     return None
 
 
-class GenerationFailure(GalleryGenerationError):
-    """Only a fixed code, never upstream exception text, reaches durable history.
+ERROR_TOKEN = re.compile(r"[A-Za-z0-9_.:-]{1,64}")
+REQUEST_ID = re.compile(r"[A-Za-z0-9_-]{8,64}")
+KEY_PREFIX = re.compile(r"sk-|ghp_|gho_|xox|AKIA|AIza|eyJ|pkcs8", re.I | re.ASCII)
+TOKEN_CHARS = r"[A-Za-z0-9+/_=.\-]"
+# A key prefix only counts at a word start, so "task-id" or "risk-based" stay readable.
+KEY_LIKE = re.compile(rf"Bearer\s+{TOKEN_CHARS}+|(?<![A-Za-z0-9])(?:{KEY_PREFIX.pattern}){TOKEN_CHARS}{{4,}}|[a-f0-9]{{32,}}|{TOKEN_CHARS}{{48,}}", re.I | re.ASCII)
+URL = re.compile(r'''(?:https?://|wss?://|www\.)[^\s"'，。；]+''', re.I)
+EMAIL = re.compile(r"(?<![\w.!#$%&'*+/=?^`{|}~\-])[\w.!#$%&'*+/=?^`{|}~\-]+@[\w.\-]+\.[a-z]+", re.I | re.ASCII)
+SUMMARY_KEYS = {"status", "type", "code", "message", "request_id", "retry_after", "elapsed_ms"}
 
-    ``detail`` is an optional management-only diagnostic built from allowlisted
-    tokens. It never becomes part of the public message.
+
+def _unrendered(char):
+    category = unicodedata.category(char)
+    return category[0] == "M" or category in {"Co", "Cn"}
+
+
+def _redact(text, *, api_key, host):
+    # Normalize before matching so controls can't split a credential into seemingly safe parts.
+    chars = [' ' if c.isspace() else c for c in text if c.isspace() or unicodedata.category(c) not in {"Cc", "Cf", "Cs"}]
+    # Combining marks and other unrendered code points are not token characters either, so a
+    # credential split by one would escape every pattern. Match credentials on the text without
+    # them and cut each hit out of the real text, which keeps its marks everywhere else.
+    visible = [i for i, c in enumerate(chars) if not _unrendered(c)]
+    bare = ''.join(chars[i] for i in visible)
+    patterns = [(re.compile(re.escape(api_key)), '<redacted>')] if api_key else []
+    patterns.extend(((URL, '<url>'), (EMAIL, '<email>'), (KEY_LIKE, '<redacted>')))
+    patterns.extend((re.compile(re.escape(name), re.I), '<host>') for name in {host.netloc, host.hostname}
+                    if name and len(name) >= 4)
+    # Mask the union of the sensitive spans: removing a long token first could otherwise
+    # leave a URL's query or an email address's local part behind.
+    spans = [(visible[m.start()], visible[m.end()-1] + 1, label)
+             for pattern, label in patterns for m in pattern.finditer(bare)]
+    kept, last = [], 0
+    for start, end, label in sorted(spans, key=lambda span: (span[0], -span[1])):
+        if start >= last:
+            kept.extend(chars[last:start])
+            kept.append(label)
+        last = max(last, end)
+    kept.extend(chars[last:])
+    return ' '.join(''.join(kept).split())
+
+
+def _safe_token(value):
+    return (isinstance(value, str) and ERROR_TOKEN.fullmatch(value) and not URL.search(value)
+            and not KEY_PREFIX.match(value) and not KEY_LIKE.search(value))
+
+
+def _request_id(value):
+    # Unlike message text, trace IDs are commonly 32 hex digits or 48–64 opaque characters.
+    if isinstance(value, str) and REQUEST_ID.fullmatch(value) and not KEY_PREFIX.match(value):
+        return value
+    return None
+
+
+def _valid_summary(value):
+    if not isinstance(value, dict) or value.keys() != SUMMARY_KEYS:
+        return None
+    status, elapsed, retry = value['status'], value['elapsed_ms'], value['retry_after']
+    if (type(status) is not int or not 100 <= status <= 599 or type(elapsed) is not int or elapsed < 0
+            or (retry is not None and (type(retry) is not int or not 0 <= retry <= 9999999))
+            or value['request_id'] != _request_id(value['request_id'])):
+        return None
+    for token in (value['type'], value['code']):
+        if token is not None and not _safe_token(token):
+            return None
+    message = value['message']
+    if message is not None and (not isinstance(message, str) or len(message) + len(value['type'] or '') + len(value['code'] or '') + 2 > 300
+                                or any(unicodedata.category(c) in {"Cc", "Cf", "Cs"} for c in message)):
+        return None
+    return dict(value)
+
+
+async def _error_fields(response):
+    """Read only a complete, uncompressed error envelope; never parse a prefix."""
+    if response.headers.get('content-encoding', '').strip().lower() not in {'', 'identity'}:
+        return {}
+    try:
+        length = response.headers.get('content-length')
+        if length is not None:
+            if not re.fullmatch(r'[0-9]+', length) or int(length) > MAX_ERROR_BYTES:
+                return {}
+            length = int(length)
+        if response.is_stream_consumed:
+            raw = response.content
+        else:
+            raw = bytearray()
+            async for chunk in response.aiter_raw():
+                if len(raw) + len(chunk) > MAX_ERROR_BYTES:
+                    return {}
+                raw.extend(chunk)
+        if len(raw) > MAX_ERROR_BYTES or (length is not None and len(raw) != length):
+            return {}
+        body = json.loads(raw)
+    except (ValueError, RecursionError, httpx.HTTPError, httpx.StreamError, OSError):
+        return {}
+    if isinstance(body, dict):
+        if isinstance(body.get('error'), dict):
+            return body['error']
+        if type(body.get('code')) in (int, str) and 'message' in body:
+            return {'code': body['code'], 'message': body['message']}
+    return {}
+
+
+def _http_failure(response, fields, key, host, started, effort, api_format):
+    def safe_for_request(value):
+        return value and key not in value and not any(
+            name and len(name) >= 4 and name.lower() in value.lower() for name in (host.netloc, host.hostname))
+
+    def token(name):
+        value = fields.get(name)
+        if name == 'code' and type(value) is int and abs(value) < 10**12:
+            value = str(value)
+        return value if _safe_token(value) and safe_for_request(value) else None
+
+    status = response.status_code
+    kind, code, param = token('type'), token('code'), token('param')
+    room = 300 - len(kind or '') - len(code or '') - 2
+    message = fields.get('message')
+    message = _redact(message, api_key=key, host=host)[:room] if isinstance(message, str) and room >= 20 else None
+    # Even a placeholder can coincide with a literal request key or a short hostname.
+    if not safe_for_request(message):
+        message = None
+    request_id = _request_id(response.headers.get('X-Client-Request-ID'))
+    if not safe_for_request(request_id):
+        request_id = None
+    retry = response.headers.get('Retry-After', '')
+    summary = {'status': status, 'type': kind, 'code': code, 'message': message or None, 'request_id': request_id,
+               'retry_after': int(retry) if re.fullmatch(r'[0-9]{1,7}', retry) else None,
+               'elapsed_ms': round((time.monotonic() - started) * 1000)}
+    if effort != 'default' and status in (400, 422):
+        wording = (message or '').lower()
+        if (param and param.lower() in {'reasoning_effort', 'reasoning.effort'}) or (
+                re.search(r'reasoning|effort|思考|推理', wording) and
+                re.search(r'unsupported|not supported|does not support|invalid|unknown|not allowed|不支持|无效|未知|不允许|不合法', wording)):
+            return UnsupportedReasoningEffort(status, summary)
+    failure = {401: 'authentication', 403: 'authentication', 429: 'rate_limited', 503: 'unavailable'}.get(status)
+    if failure is None:
+        failure = 'request_rejected' if status in {400, 404, 405, 422} else 'gateway'
+    return GenerationFailure(failure, f'http={status} effort={effort} format={api_format}', summary)
+
+
+class GenerationFailure(GalleryGenerationError):
+    """Only a fixed code ever becomes the public message.
+
+    ``detail`` is a management-only diagnostic built from allowlisted tokens.
+    ``summary`` is a management-only, bounded and redacted view of the gateway's
+    error (status, type, code, request ID and a clipped message). Neither is
+    part of the public message, and the portal never receives either.
     """
 
-    def __init__(self, code, detail=None):
+    def __init__(self, code, detail=None, summary=None):
         self.code = code if isinstance(code, str) and code in FAILURE_MESSAGES else "gateway"
         self.detail = _bounded_detail(detail)
+        self.summary = _valid_summary(summary)
         super().__init__(FAILURE_MESSAGES[self.code])
 
 
@@ -161,12 +310,19 @@ def public_generation_detail(error):
     return None
 
 
+def public_generation_summary(error):
+    if isinstance(error, (GenerationFailure, UnsupportedReasoningEffort)):
+        return _valid_summary(error.summary)
+    return None
+
+
 class UnsupportedReasoningEffort(GalleryGenerationError):
     """A fixed error for a rejected explicit effort request, never auto-retried."""
 
-    def __init__(self, status=None):
+    def __init__(self, status=None, summary=None):
         super().__init__("带思考力度设置的请求被模型或网关拒绝，请改用默认或检查接口，本次不会自动重试")
         self.detail = f"http={status}" if type(status) is int else None
+        self.summary = _valid_summary(summary)
 
 
 def _safe_css_value(value):
@@ -577,10 +733,10 @@ def _empty_reason(payload, api_format):
         types = {_type_name(value) for value in [*items, *parts]}
         if api_format == "chat":
             truncated = finish == "length"
-            refused = "refusal" in types or bool(items[0].get("refusal"))
+            refused = finish == "content_filter" or "refusal" in types or bool(items[0].get("refusal"))
         else:
             truncated = finish == "incomplete" and reason in (None, "max_output_tokens")
-            refused = "refusal" in types
+            refused = "refusal" in types or (finish == "incomplete" and reason == "content_filter")
         if truncated:
             return "output_truncated"
         if refused:
@@ -656,19 +812,24 @@ async def generate_artwork(config, request, client=None):
     The provider may map, ignore or reject explicit values. Default omits it.
     Neither the management key nor the helper session is used for model calls.
     """
-    prompt, model, api_format, key = request.prompt, request.model, request.api_format, request.api_key
+    prompt, model, api_format, key = (getattr(request, name, None) for name in ('prompt', 'model', 'api_format', 'api_key'))
     effort = getattr(request, "reasoning_effort", "default")
-    if (not isinstance(prompt, str) or not prompt.strip() or len(prompt.encode("utf-8")) > MAX_PROMPT_BYTES
-            or not isinstance(model, str) or not model.strip() or len(model) > 256
-            or not isinstance(api_format, str) or api_format not in {"chat", "responses"} or not isinstance(key, str) or not key.strip()):
-        raise GalleryGenerationError("作品提示词或模型配置无效")
+    if (not isinstance(prompt, str) or not prompt.strip() or len(prompt) > MAX_PROMPT_BYTES
+            or re.search(r"[\ud800-\udfff]", prompt) or len(prompt.encode("utf-8")) > MAX_PROMPT_BYTES):
+        raise GenerationFailure("request_invalid", "config=prompt")
+    if not isinstance(model, str) or not model.strip() or len(model) > 256 or re.search(r"[\ud800-\udfff]", model):
+        raise GenerationFailure("request_invalid", "config=model")
+    if not isinstance(api_format, str) or api_format not in {"chat", "responses"}:
+        raise GenerationFailure("request_invalid", "config=format")
+    if not isinstance(key, str) or not key.strip() or not key.isascii() or not key.isprintable() or key != key.strip():
+        raise GenerationFailure("request_invalid", "config=key")
     if not isinstance(effort, str) or effort not in REASONING_EFFORTS:
-        raise GalleryGenerationError("思考力度配置无效")
+        raise GenerationFailure("request_invalid", "config=effort")
     timeout = getattr(request, "timeout_seconds", None)
     if timeout is None:
         timeout = getattr(config, "gallery_timeout_seconds", GENERATION_TIMEOUT)
     if type(timeout) is not int or not 30 <= timeout <= 900:
-        raise GalleryGenerationError("作品生成等待时限配置无效")
+        raise GenerationFailure("request_invalid", "config=timeout")
     own = client is None
     client = client or httpx.AsyncClient(timeout=timeout, follow_redirects=False)
     started, response = time.monotonic(), None
@@ -692,9 +853,15 @@ async def generate_artwork(config, request, client=None):
             except (ValueError, httpx.InvalidURL):
                 raise GenerationFailure("request_invalid") from None
             response = await client.send(outgoing, stream=True, auth=None, follow_redirects=False)
-            if effort != "default" and response.status_code in {400, 422}:
-                raise UnsupportedReasoningEffort(response.status_code)
-            response.raise_for_status()
+            if not response.is_success:
+                # A body that never ends must not hold the single generation slot until the
+                # model timeout: keep the classification and give up on the optional message.
+                try:
+                    async with asyncio.timeout(ERROR_BODY_TIMEOUT):
+                        fields = await _error_fields(response)
+                except TimeoutError:
+                    fields = {}
+                raise _http_failure(response, fields, key, urlsplit(config.sub2api_url), started, effort, api_format)
             if response.headers.get("content-encoding", "").strip().lower() not in {"", "identity"}:
                 raise GenerationFailure("response_format")
             mime = response.headers.get("content-type", "").split(";", 1)[0].lower().strip()
@@ -710,14 +877,10 @@ async def generate_artwork(config, request, client=None):
             result["latency_ms"] = round((time.monotonic() - started) * 1000)
             return result
     except (httpx.TimeoutException, TimeoutError):
+        # Total deadline while reading an optional error body: the status is already known.
+        if response is not None and not response.is_success:
+            raise _http_failure(response, {}, key, urlsplit(config.sub2api_url), started, effort, api_format) from None
         raise GenerationFailure("timeout") from None
-    except httpx.HTTPStatusError as error:
-        # Only the status is read; the error body is upstream text and stays unread.
-        status = error.response.status_code
-        code = {401: "authentication", 403: "authentication", 429: "rate_limited", 503: "unavailable"}.get(status)
-        if code is None:
-            code = "request_rejected" if status in {400, 404, 405, 422} else "gateway"
-        raise GenerationFailure(code, f"http={status} effort={effort} format={api_format}") from None
     except httpx.HTTPError:
         raise GenerationFailure("connection") from None
     except _BodyLimit:

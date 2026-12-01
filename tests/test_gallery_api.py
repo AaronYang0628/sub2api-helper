@@ -1,16 +1,19 @@
 """Group gallery configuration, generation and ordinary-user access contracts."""
 
 from copy import deepcopy
+from dataclasses import replace
+import json
 import tempfile
 import time
 import unittest
 from unittest.mock import AsyncMock, patch
 
+import httpx
 from fastapi.testclient import TestClient
 
 from helper.app import create_app
 from helper.config import Config
-from helper.gallery_generation import FAILURE_MESSAGES, GenerationFailure
+from helper.gallery_generation import FAILURE_MESSAGES, GenerationFailure, generate_artwork
 from helper.store import Store
 from helper.upstream import UpstreamError
 try:
@@ -202,6 +205,30 @@ class GalleryApiTests(unittest.TestCase):
                     self.assertEqual(response.status_code, 401, response.text)
         self.generator.assert_not_awaited()
 
+    def test_admin_log_auth_validation_filters_and_cursor(self):
+        path = '/_helper/api/admin/gallery/logs'
+        for headers in ({}, self.portal()):
+            self.assertEqual(self.client.get(path, headers=headers).status_code, 401)
+        for query in ('limit=101', 'limit=0', 'config_id=0', 'config_id=-1', 'before_id=nope', 'failures=nope'):
+            response = self.client.get(path + '?' + query, headers=self.auth)
+            self.assertEqual(response.status_code, 422, response.text)
+        cid = self.configure()['group']['config_id']
+        success = self.generate_one()
+        self.upstream.key_unavailable = True
+        failed = self.settle_one()
+        page = self.client.get(path, headers=self.auth).json()
+        self.assertEqual(set(page), {'items', 'timezone', 'next_before_id'})
+        self.assertEqual(page['timezone'], self.config.timezone)
+        self.assertIsNone(page['next_before_id'])
+        self.assertEqual([w['id'] for w in page['items']], [failed['id']])
+        params = {'config_id': cid, 'failures': 'false', 'limit': 1}
+        page = self.client.get(path, headers=self.auth, params=params).json()
+        self.assertEqual(page['next_before_id'], failed['id'])
+        page = self.client.get(path, headers=self.auth, params=params | {'before_id': page['next_before_id']}).json()
+        self.assertEqual([w['id'] for w in page['items']], [success['id']])
+        self.assertIsNone(page['next_before_id'])
+        self.assertEqual(self.client.get(path, headers=self.auth, params={'config_id': cid + 1}).json()['items'], [])
+
     def test_configuration_checks_owned_key_group_and_defaults_to_paused(self):
         value = self.job()
         del value["enabled"]
@@ -385,7 +412,8 @@ class GalleryApiTests(unittest.TestCase):
             time.sleep(.01)
         self.assertEqual(latest["status"], "failed")
         self.assertEqual(latest["error"], FAILURE_MESSAGES["key_lookup"])
-        self.assertIsNone(latest["diagnostic"], "a local key lookup has no model response to describe")
+        self.assertEqual(latest["diagnostic"], "lookup status=403")
+        self.assertIsNone(latest["summary"], "a local key lookup has no model response to describe")
         self.assertNotIn("Selected model key", str(latest))
         self.assertNotIn(MODEL_KEY, str(latest))
         self.generator.assert_not_awaited()
@@ -451,6 +479,70 @@ class GalleryApiTests(unittest.TestCase):
         self.assertEqual(work.status_code, 200, work.text)
         self.assertEqual(work.json()["error"], FAILURE_MESSAGES["artwork_incomplete"])
         self.assertNotIn("diagnostic", work.text)
+
+    def test_gateway_fields_are_scrubbed_before_storage_and_admin_log_response(self):
+        self.configure()
+        host = 'gallery-gateway'
+        email, url = 'operator@example.test', 'https://fixture.test/private'
+        opaque = 'a1' * 16
+        trace_id = 'b2' * 16
+        cases = [(MODEL_KEY, MODEL_KEY, MODEL_KEY), ('error.' + opaque, 'x' * 48, 'sk-' + opaque),
+                 (host, 'www.private.test', host), ('model', 'unknown', '12345678-1234-4321-abcd-123456789012'),
+                 ('model', 'unknown', trace_id)]
+        portal = self.portal()
+        for kind, code, request_id in cases:
+            async def generate(config, selection):
+                payload = {'error': {'type': kind, 'code': code, 'message': f'错误 {MODEL_KEY} {email} {url} {opaque} {host}'}}
+                transport = httpx.MockTransport(lambda _: httpx.Response(400, json=payload, headers={'X-Client-Request-ID': request_id}))
+                async with httpx.AsyncClient(transport=transport) as client:
+                    return await generate_artwork(replace(config, sub2api_url='https://' + host), selection, client)
+
+            self.generator.side_effect = generate
+            work = self.settle_one()
+            raw = self.store._db.execute('SELECT diagnostic FROM gallery_runs WHERE id=?', (work['id'],)).fetchone()[0]
+            response = self.client.get('/_helper/api/admin/gallery/logs?limit=1', headers=self.auth)
+            self.assertEqual(response.status_code, 200)
+            row = response.json()['items'][0]
+            self.assertEqual(row['id'], work['id'])
+            for field in ('prompt', 'title', 'content', 'preview', 'storage_bytes'):
+                self.assertNotIn(field, row)
+            self.assertEqual(row['summary'], json.loads(raw)['e'])
+            self.assertIn('错误', row['summary']['message'])
+            for private in (MODEL_KEY, email, url, opaque, 'x' * 48, host, 'www.private.test'):
+                self.assertNotIn(private, raw)
+                self.assertNotIn(private, response.text)
+            expected = (kind, code, request_id) if kind == 'model' else (None, None, None)
+            self.assertEqual(tuple(row['summary'][k] for k in ('type', 'code', 'request_id')), expected)
+            if expected[2]:
+                feed = self.client.get('/_helper/api/portal/gallery/feed', headers=portal)
+                self.assertEqual(feed.status_code, 200)
+                self.assertNotIn(request_id, feed.text)
+
+    def test_gateway_summary_is_admin_only_including_failed_round_and_feed_history(self):
+        self.configure_comparison()
+        cid = self.config_ids[3]
+        summary = {'status': 429, 'type': 'quota', 'code': None, 'message': 'gateway quota marker',
+                   'request_id': 'req-marker-123', 'retry_after': 5, 'elapsed_ms': 120}
+        self.generator.side_effect = GenerationFailure('rate_limited', 'http=429 effort=default format=chat', summary)
+        path = '/_helper/api/admin/gallery/comparison'
+        for _ in range(2):
+            self.assertEqual(self.client.post(path + '/run', headers=self.auth).status_code, 202)
+            deadline = time.monotonic() + 3
+            while time.monotonic() < deadline:
+                current = self.client.get(path, headers=self.auth).json()['round']
+                if current['status'] != 'running':
+                    break
+                time.sleep(.01)
+            self.assertEqual(current['status'], 'failed')
+        rows = self.client.get('/_helper/api/admin/gallery/logs', headers=self.auth, params={'config_id': cid}).json()['items']
+        self.assertEqual([row['summary'] for row in rows], [summary, summary])
+        for jwt in ('user-jwt', 'admin-jwt'):
+            auth = self.portal(jwt)
+            for suffix in ('', '/feed', '/comparison', f'/configs/{cid}', f'/configs/{cid}/works/{rows[0]["id"]}'):
+                response = self.client.get('/_helper/api/portal/gallery' + suffix, headers=auth)
+                self.assertEqual(response.status_code, 200, response.text)
+                for hidden in ('diagnostic', 'summary', 'request_id', summary['request_id'], summary['message']):
+                    self.assertNotIn(hidden, response.text)
 
     def test_pause_stops_future_generation_even_if_the_selected_key_was_revoked(self):
         self.configure(enabled=True)

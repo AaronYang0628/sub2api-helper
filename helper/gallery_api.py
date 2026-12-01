@@ -3,7 +3,7 @@
 import asyncio
 from typing import Literal
 
-from fastapi import Depends, Header, HTTPException, Path, Request
+from fastapi import Depends, Header, HTTPException, Path, Query, Request
 from pydantic import Field, field_validator
 
 from .gallery import GalleryError
@@ -154,6 +154,12 @@ def install_gallery_api(admin_api, portal_api, gallery, upstream, config_provide
     async def list_gallery_jobs():
         return {"groups": gallery.groups(), "timezone": config_provider().timezone,
                 "default_timeout_seconds": config_provider().gallery_timeout_seconds}
+
+    @admin_api.get("/gallery/logs", dependencies=[Depends(admin)])
+    async def gallery_logs(config_id: int | None = Query(None, gt=0, lt=2**63), failures: bool = True,
+                           limit: int = Query(50, ge=1, le=100), before_id: int | None = None):
+        return {**gallery.log(config_id, failures=failures, limit=limit, before_id=before_id),
+                "timezone": config_provider().timezone}
 
     @admin_api.get("/gallery/options", dependencies=[Depends(admin)])
     async def gallery_options():

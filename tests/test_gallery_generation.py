@@ -18,7 +18,7 @@ from helper.gallery_generation import (
     _artwork_source,
     ARTWORK_CSP, FAILURE_MESSAGES, GenerationFailure, GalleryGenerationError, IncompleteArtwork, MAX_HTML_BYTES,
     MAX_RESPONSE_BYTES, MAX_TEXT_BYTES, REASONING_EFFORTS, SHAPE_TYPES, UnsupportedReasoningEffort, _response_shape,
-    generate_artwork, public_generation_detail, sanitize_artwork,
+    MAX_ERROR_BYTES, generate_artwork, public_generation_detail, public_generation_summary, sanitize_artwork,
 )
 try:
     from tests.mock_upstream import Handler as MockUpstreamHandler
@@ -303,7 +303,7 @@ class GenerationTests(unittest.IsolatedAsyncioTestCase):
         self.request.reasoning_effort = "xhigh"
         for status in (400, 422):
             calls = []
-            stream = Stream([b'{"error":"ordinary-key upstream secret details"}'])
+            stream = Stream([b'{"error":{"param":"Reasoning.Effort","message":"ordinary-key upstream secret details"}}'])
 
             def handler(request):
                 calls.append(request)
@@ -316,9 +316,10 @@ class GenerationTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("不会自动重试", str(rejected.exception))
             self.assertNotIn("ordinary-key", str(rejected.exception))
             self.assertNotIn("secret", str(rejected.exception))
-            self.assertEqual(stream.consumed, 0)
+            self.assertEqual(stream.consumed, 1)
             self.assertTrue(stream.closed)
-            # Administrators learn only the status; the public message stays fixed.
+            self.assertEqual(public_generation_summary(rejected.exception)['message'], '<redacted> upstream secret details')
+            # The legacy diagnostic and public message stay fixed.
             self.assertEqual(rejected.exception.detail, f"http={status}")
             self.assertEqual(public_generation_detail(rejected.exception), f"http={status}")
             self.assertNotIn("http=", str(rejected.exception))
@@ -382,6 +383,8 @@ class GenerationTests(unittest.IsolatedAsyncioTestCase):
             (*chat("```html\n<div><span>secret truncated", "length"), "artwork_incomplete"),
             (*chat([{"type": "refusal", "refusal": "secret refusal"}]), "refused"),
             (*chat(None, refusal="secret refusal"), "refused"),
+            (*chat(None, "content_filter"), "refused"),
+            (*responses("incomplete", message({"type": "output_text", "text": ""}), "content_filter"), "refused"),
             (*chat([{"type": "text", "text": " \n "}]), "empty_output"),
             (*responses("incomplete", [{"type": "reasoning", "summary": []}], "max_output_tokens"), "output_truncated"),
             (*responses("incomplete", message({"type": "output_text", "text": ""})), "output_truncated"),
@@ -475,7 +478,7 @@ class GenerationTests(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn("xxxx", shape)
             self.assertNotIn("rrrr", shape)
 
-    async def test_http_failures_carry_only_status_effort_and_format_never_the_body(self):
+    async def test_http_failures_preserve_legacy_detail_and_reject_unknown_envelopes(self):
         for effort, api_format, status, code in (("default", "chat", 502, "gateway"), ("default", "responses", 400, "request_rejected"),
                                                  ("low", "chat", 429, "rate_limited"), ("max", "responses", 503, "unavailable")):
             with self.subTest(status=status, effort=effort, api_format=api_format):
@@ -487,9 +490,157 @@ class GenerationTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual((failed.exception.code, failed.exception.detail), (code, detail))
                 self.assertEqual(public_generation_detail(failed.exception), detail)
                 self.assertEqual(str(failed.exception), FAILURE_MESSAGES[code])
-                self.assertEqual(stream.consumed, 0, "the error body must stay unread")
+                self.assertEqual(stream.consumed, 1)
+                summary = public_generation_summary(failed.exception)
+                self.assertEqual(summary['status'], status)
+                self.assertIsNone(summary['message'])
                 for forbidden in ("secret", "ordinary-key", "http="):
                     self.assertNotIn(forbidden, str(failed.exception))
+
+    async def test_gateway_summary_redacts_before_clipping_and_preserves_chinese(self):
+        self.config = replace(self.config, sub2api_url='https://sub2api.test:8443')
+        secrets = [self.request.api_key, 'https://other.test/private?a=1', 'wss://socket.test/key', 'www.other.test',
+                   'person+account@example.test', 'Bearer token123', 'Bearer ' + self.request.api_key + '-private-suffix',
+                   'sk-secret', 'sk-ant-secret', 'ghp_12345',
+                   'gho_1234', 'xoxb-12345', 'AKIA1234', 'AIza1234', 'eyJ1234', 'pkcs81234', 'a1' * 16,
+                   'xyz/' * 12, 'SUB2API.TEST:8443', 'sub2api.test']
+        fields = {'type': 'gateway.error', 'code': -123, 'message': '模型异常\x00\n' + ' '.join(secrets) + ' 完毕'}
+        request_id = 'c2ccbb92-5d01-4b63-bc66-bd77633660c3'
+        with self.assertRaises(GenerationFailure) as failed:
+            await self.run_with(lambda _: httpx.Response(429, json={'error': fields},
+                                headers={'X-Client-Request-ID': request_id, 'Retry-After': '0012'}))
+        summary = public_generation_summary(failed.exception)
+        self.assertEqual(set(summary), {'status', 'type', 'code', 'message', 'request_id', 'retry_after', 'elapsed_ms'})
+        self.assertEqual((summary['status'], summary['type'], summary['code'], summary['request_id'], summary['retry_after']),
+                         (429, 'gateway.error', '-123', request_id, 12))
+        self.assertIs(type(summary['elapsed_ms']), int)
+        self.assertGreaterEqual(summary['elapsed_ms'], 0)
+        self.assertTrue(summary['message'].startswith('模型异常 '))
+        self.assertTrue(summary['message'].endswith(' 完毕'))
+        for secret in secrets + ['private-suffix', 'token123', ':8443', '\x00', '\n']:
+            self.assertNotIn(secret, summary['message'])
+
+        # 10,000 characters, but under 16 KiB on the wire. The key crosses the message budget.
+        message = ('good 例 ' * 41 + self.request.api_key + ' 明' + 'more ' * 2100)[:10000]
+        with self.assertRaises(GenerationFailure) as long:
+            await self.run_with(lambda _: httpx.Response(400, content=json.dumps({'code': 'invalid', 'message': message},
+                                                                                 ensure_ascii=False).encode()))
+        summary = long.exception.summary
+        self.assertEqual((summary['type'], summary['code']), (None, 'invalid'))
+        self.assertEqual(len(summary['message']) + len(summary['code']) + 2, 300)
+        self.assertIn('例', summary['message'])
+        self.assertNotIn('ordinary', summary['message'])
+
+    async def test_redaction_placeholder_cannot_itself_disclose_key_or_hostname(self):
+        self.request.api_key = 'redacted'
+        self.config = replace(self.config, sub2api_url='https://host')
+        for message in ('model key redacted is invalid', 'connection to host failed'):
+            with self.assertRaises(GenerationFailure) as failed:
+                await self.run_with(lambda _: httpx.Response(503, json={'error': {'message': message}}))
+            self.assertIsNone(failed.exception.summary['message'])
+            self.assertEqual(failed.exception.summary['status'], 503)
+
+    async def test_summary_keeps_ordinary_words_that_merely_contain_a_key_prefix(self):
+        message = 'Invalid task-id: risk-based check failed for mask-value and baiza1234'
+        with self.assertRaises(GenerationFailure) as failed:
+            await self.run_with(lambda _: httpx.Response(400, json={'error': {'message': message, 'code': 'task-not-found',
+                                                                             'type': 'invalid_request_error'}}))
+        summary = failed.exception.summary
+        self.assertEqual((summary['type'], summary['code']), ('invalid_request_error', 'task-not-found'))
+        self.assertEqual(summary['message'], message)
+
+    async def test_gateway_summary_redacts_credentials_split_by_invisible_code_points(self):
+        key = self.request.api_key
+        for mark in ('͏', '️', '‍', ''):  # combining joiner, variation selector, ZWJ, private use
+            for secret in (key[:4] + mark + key[4:], 'sk-a' + mark + 'bcdef'):
+                with self.subTest(mark=mark), self.assertRaises(GenerationFailure) as failed:
+                    await self.run_with(lambda _: httpx.Response(400, json={'error': {'message': f'key {secret} rejected'}}))
+                self.assertEqual(failed.exception.summary['message'], 'key <redacted> rejected')
+                self.assertNotIn(key[4:], failed.exception.summary['message'])
+        # Marks outside a credential are ordinary text and stay.
+        with self.assertRaises(GenerationFailure) as accented:
+            await self.run_with(lambda _: httpx.Response(400, json={'error': {'message': 'é ' + key}}))
+        self.assertEqual(accented.exception.summary['message'], 'é <redacted>')
+
+    async def test_error_body_has_its_own_deadline_and_keeps_the_http_classification(self):
+        class Slow(Stream):
+            async def __aiter__(self):
+                self.consumed += 1
+                yield b'{"error":{"message":"slow'
+                await asyncio.sleep(0.4)
+                self.consumed += 1
+                yield b' marker"}}'
+
+        stream, calls = Slow([]), []
+        with patch('helper.gallery_generation.ERROR_BODY_TIMEOUT', 0.05):
+            started = asyncio.get_running_loop().time()
+            with self.assertRaises(GenerationFailure) as failed:
+                await self.run_with(lambda request: (calls.append(request), httpx.Response(429, stream=stream))[1])
+        self.assertLess(asyncio.get_running_loop().time() - started, 0.3)
+        self.assertEqual((failed.exception.code, failed.exception.detail), ('rate_limited', 'http=429 effort=default format=chat'))
+        self.assertEqual((failed.exception.summary['status'], failed.exception.summary['message']), (429, None))
+        self.assertEqual((len(calls), stream.consumed, stream.closed), (1, 1, True))
+
+    async def test_headers_and_error_fields_are_validated_without_clipping(self):
+        # Namespaced codes can occupy all 64 characters without looking like opaque credentials.
+        code = 'provider:failure:' * 3 + 'quota_limited'
+        self.assertEqual(len(code), 64)
+        with self.assertRaises(GenerationFailure) as ident:
+            await self.run_with(lambda _: httpx.Response(400, json={'code': code, 'message': 'bad model'}))
+        self.assertEqual(ident.exception.summary['code'], code)
+        for request_id in ('sk-1234567', 'ghp_123456', 'x' * 100, 'bad space', 'bad\tvalue', 'short'):
+            with self.subTest(request_id=request_id), self.assertRaises(GenerationFailure) as failed:
+                await self.run_with(lambda _: httpx.Response(403, json={'error': {'code': 10**12, 'type': 'has spaces', 'message': 12}},
+                                    headers={'X-Client-Request-ID': request_id, 'Retry-After': 'Tue, 01 Dec 2026 12:00:00 GMT'}))
+            for field in ('type', 'code', 'message', 'request_id', 'retry_after'):
+                self.assertIsNone(failed.exception.summary[field])
+
+    async def test_body_bounds_truncation_and_unreadable_errors_keep_http_classification(self):
+        body = b'{"error":{"message":"gateway marker"}}'
+        class Broken(Stream):
+            async def __aiter__(self):
+                yield body
+                raise httpx.ReadError('interrupted')
+
+        for stream, headers, message, reads in (
+                (Stream([body.ljust(MAX_ERROR_BYTES)]), {}, 'gateway marker', 1),
+                (Stream([body.ljust(MAX_ERROR_BYTES), b' ', b' ']), {}, None, 2),
+                (Stream([body]), {'Content-Length': str(MAX_ERROR_BYTES + 1)}, None, 0),
+                (Stream([body]), {'Content-Length': str(len(body) + 1)}, None, 1),
+                (Stream([body]), {'Content-Encoding': 'gzip'}, None, 0),
+                (Stream([body[:-1]]), {}, None, 1), (Stream([b'[]']), {}, None, 1),
+                (Broken([]), {}, None, 0)):
+            with self.subTest(headers=headers, message=message), self.assertRaises(GenerationFailure) as failed:
+                await self.run_with(lambda _: httpx.Response(429, stream=stream, headers=headers))
+            self.assertEqual(failed.exception.code, 'rate_limited')
+            self.assertEqual((failed.exception.summary['status'], failed.exception.summary['message']), (429, message))
+            self.assertEqual(stream.consumed, reads)
+            self.assertTrue(stream.closed)
+
+    async def test_effort_requires_specific_param_or_unsupported_wording(self):
+        self.request.reasoning_effort = 'high'
+        for fields, specific in (({'param': 'reasoning_effort'}, True), ({'message': 'unsupported reasoning level'}, True),
+                                 ({'message': '该模型不支持推理力度'}, True), ({'message': 'effort is not allowed'}, True),
+                                 ({'message': 'unknown model'}, False), ({'param': 'max_tokens', 'message': 'invalid max_tokens'}, False),
+                                 ({'message': 'reasoning enabled'}, False)):
+            with self.subTest(fields=fields), self.assertRaises(UnsupportedReasoningEffort if specific else GenerationFailure) as failed:
+                await self.run_with(lambda _: httpx.Response(400, json={'error': fields}))
+            self.assertEqual(failed.exception.summary['status'], 400)
+            if not specific:
+                self.assertEqual(failed.exception.code, 'request_rejected')
+
+    def test_summary_validation_rejects_foreign_or_malformed_records(self):
+        valid = {'status': 502, 'type': 'gateway', 'code': 'bad', 'message': '网关故障', 'request_id': None,
+                 'retry_after': None, 'elapsed_ms': 1}
+        foreign = RuntimeError()
+        foreign.summary = valid
+        self.assertIsNone(public_generation_summary(foreign))
+        for ctor in (lambda s: GenerationFailure('gateway', summary=s), lambda s: UnsupportedReasoningEffort(422, s)):
+            self.assertEqual(public_generation_summary(ctor(valid)), valid)
+            for changes in ({'extra': 1}, {'status': True}, {'elapsed_ms': -1}, {'retry_after': '1'}, {'message': 'x' * 299},
+                            {'message': []}, {'code': 1}, {'type': 'wrong type'}, {'request_id': 'sk-123456'}):
+                self.assertIsNone(public_generation_summary(ctor(valid | changes)))
+            self.assertIsNone(public_generation_summary(ctor({'status': 400})))
 
     def test_public_detail_is_bounded_and_never_taken_from_foreign_exceptions(self):
         self.assertEqual(public_generation_detail(GenerationFailure("gateway", "http=502")), "http=502")
@@ -517,13 +668,24 @@ class GenerationTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("secret", str(forged))
 
     async def test_invalid_request_configuration_never_claims_a_gateway_response(self):
-        self.request.api_key = "模型密钥"
+        original = vars(self.request).copy()
         calls = []
-        with self.assertRaises(GenerationFailure) as failed:
-            await self.run_with(lambda request: calls.append(request))
-        self.assertEqual(failed.exception.code, "request_invalid")
-        self.assertIn("本次未调用模型", str(failed.exception))
-        self.assertNotIn(self.request.api_key, str(failed.exception))
+        for attr, value, diagnostic in (("api_key", "模型密钥", "key"), ("api_key", "\r\nbad", "key"),
+                                        ("prompt", " ", "prompt"), ("model", "x" * 257, "model"),
+                                        ("api_format", [], "format"), ("reasoning_effort", None, "effort"),
+                                        ("timeout_seconds", True, "timeout")):
+            self.request = SimpleNamespace(**(original | {attr: value}))
+            with self.subTest(attr=attr), self.assertRaises(GenerationFailure) as failed:
+                await self.run_with(lambda request: calls.append(request))
+            self.assertEqual((failed.exception.code, failed.exception.detail), ("request_invalid", "config=" + diagnostic))
+            self.assertIsNone(failed.exception.summary)
+            self.assertIn("本次未调用模型", str(failed.exception))
+            self.assertNotIn(self.request.api_key, str(failed.exception))
+        for attr, diagnostic in (("prompt", "prompt"), ("model", "model"), ("api_format", "format"), ("api_key", "key")):
+            self.request = SimpleNamespace(**{name: value for name, value in original.items() if name != attr})
+            with self.subTest(missing=attr), self.assertRaises(GenerationFailure) as failed:
+                await self.run_with(lambda request: calls.append(request))
+            self.assertEqual((failed.exception.code, failed.exception.detail), ("request_invalid", "config=" + diagnostic))
         self.assertEqual(calls, [])
 
     async def test_connection_failure_has_distinct_safe_code(self):
@@ -646,6 +808,7 @@ class GenerationTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(GalleryGenerationError) as raised:
             await self.run_with(handler, follow_redirects=True)
         self.assertEqual(len(calls), 1)
+        self.assertEqual((raised.exception.code, raised.exception.summary['status']), ('gateway', 307))
         self.assertNotIn("secret", str(raised.exception))
         self.assertNotIn("ordinary-key", str(raised.exception))
 

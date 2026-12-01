@@ -186,8 +186,9 @@ def create_app(config=None, upstream=None, store=None, mailer=None, background=T
     async def generate_gallery_work(job):
         try:
             api_key = await upstream.benchmark_key(job["key_id"], job["group_id"])
-        except UpstreamError:
-            raise GenerationFailure("key_lookup") from None
+        except UpstreamError as exc:
+            status = exc.status if type(exc.status) is int else 0
+            raise GenerationFailure("key_lookup", f"lookup status={status}") from None
         selection = SimpleNamespace(model=job["model"], api_format=job["api_format"],
                                     prompt=job["prompt"], api_key=api_key,
                                     reasoning_effort=job.get("reasoning_effort", "default"),

@@ -29,6 +29,29 @@
     return Object.fromEntries(fields.map(key => [key, key === 'reasoning_effort' ? group[key] || 'default' : key === 'timeout_seconds' ? group[key] ?? null : group[key]]));
   }
   function errorText(error) { return error?.message || '操作未完成，请稍后重试。'; }
+  function effortLabel(value) { return EFFORTS[value || 'default'] || String(value); }
+  function logResult(row) {
+    if (row.status === 'success') return ['成功', 'pill green'];
+    if (row.status === 'running') return ['进行中', 'pill blue'];
+    // Match gallery.INTERRUPTED exactly; other failed attempts remain ordinary failures.
+    return row.error === '生成已中断，结果未确认，本次请求不会自动重试' ? ['已中断', 'pill amber'] : ['生成失败', 'pill red'];
+  }
+  function logText(row) {
+    const summary = row.summary, result = logResult(row)[0];
+    const parts = [result === '生成失败' ? '失败' : result];
+    if (summary?.status != null) parts.push(`HTTP ${summary.status}`);
+    for (const key of ['type', 'code', 'request_id']) if (summary?.[key]) parts.push(`${key}=${summary[key]}`);
+    return [`[${row.created_at}] 配置「${row.config_name || '未知'}」#${row.config_id}（分组 ${row.group_id}） 模型 ${row.model} · 思考强度 ${effortLabel(row.reasoning_effort)} · 接口 ${row.api_format || '未知'} · 耗时 ${row.latency_ms == null ? '—' : `${row.latency_ms}ms`}`,
+      `结果：${parts.join(' · ')}`, `原因：${row.error || '—'}`, `摘要：${summary?.message || '—'}`, ...(row.diagnostic ? [`诊断：${row.diagnostic}`] : [])].join('\n');
+  }
+  async function copyLogText(text) {
+    try { await navigator.clipboard.writeText(text); return true; } catch (_) { /* unavailable or denied in this frame */ }
+    const previous = document.activeElement;
+    const area = el('textarea', { class: 'helper-gallery-log-copy-source', readonly: true, tabindex: '-1', value: text });
+    document.body.append(area); area.select();
+    try { return document.execCommand('copy'); } catch (_) { return false; }
+    finally { area.remove(); previous?.focus({ preventScroll: true }); }
+  }
 
   window.helperGalleryAdmin = function helperGalleryAdmin(container, { request } = {}) {
     if (!(container instanceof Element) || typeof request !== 'function') throw new TypeError('Gallery administration requires a container and request function');
@@ -65,6 +88,23 @@
     const configuration = el('div', { class: 'helper-gallery-admin-config' });
     const editor = el('section', { class: 'card helper-gallery-admin-editor', hidden: true },
       el('div', { class: 'card-header' }, editorTitle, editorClose), el('div', { class: 'card-body' }, picker, editorFeedback, configuration));
+    const logs = { items: [], before: null, revision: 0, timezone: state.timezone };
+    const logCount = el('span', { class: 'caption' }, '展开查看最近的生成记录');
+    const logConfig = el('select', { class: 'input', 'aria-label': '配置', onchange: invalidateLogs }, el('option', { value: '' }, '全部配置'));
+    const logFailures = el('input', { type: 'checkbox', checked: true, onchange: invalidateLogs });
+    const logOutput = el('div', { class: 'overflow-x-auto' });
+    const logFeedback = el('p', { class: 'helper-gallery-admin-feedback', role: 'status' });
+    const copyFailures = button('复制全部失败', () => copyLogs(logs.items.filter(row => row.status === 'failed')), 'button small', 'clipboard');
+    copyFailures.title = '复制当前已加载的所有失败记录'; copyFailures.disabled = true;
+    const earlier = button('加载更早记录', () => loadLogs(logs.before), 'button small'); earlier.hidden = true;
+    const logPanel = el('details', { class: 'card helper-gallery-logs' },
+      el('summary', { class: 'card-header' }, el('div', {}, el('h2', {}, '生成日志'), logCount), icon('chevronRight')),
+      el('div', { class: 'flex flex-wrap items-center justify-between gap-3 border-b border-gray-100 px-4 py-3 dark:border-dark-700/50 sm:px-6' },
+        el('div', { class: 'helper-gallery-log-filters' }, field('配置', logConfig), el('label', { class: 'check-row' }, logFailures, '仅看失败')), copyFailures),
+      logOutput, logFeedback, earlier);
+    // Every expansion reads the first page again: a scheduled run may have finished while the
+    // panel was closed, without any client-visible running state to invalidate the cache.
+    logPanel.addEventListener('toggle', () => { if (logPanel.open) loadLogs(); });
     const gallery = el('div', { class: 'helper-gallery-admin-gallery' });
     const comparisonSummary = el('span', { class: 'caption' });
     const comparisonPanel = el('details', { class: 'card helper-gallery-comparison' },
@@ -75,24 +115,85 @@
     previewPanel.addEventListener('toggle', () => { if (previewPanel.open) ensureViewer(); });
     container.replaceChildren(el('section', { class: 'card helper-gallery-admin-catalog' },
       el('div', { class: 'card-header' }, el('div', {}, el('h2', {}, '已配置分组'), groupCount), el('div', { class: 'button-group' }, refresh, add)),
-      el('div', { class: 'card-body' }, feedback, optionsFeedback, list)), editor, comparisonPanel, previewPanel);
+      el('div', { class: 'card-body' }, feedback, optionsFeedback, list)), editor, logPanel, comparisonPanel, previewPanel);
     list.append(el('p', { class: 'caption' }, '正在读取已保存分组…'));
 
-    function say(text, kind = '') {
-      const target = state.editorOpen ? editorFeedback : feedback;
+    function say(text, kind = '', target = state.editorOpen ? editorFeedback : feedback) {
       target.textContent = text; target.className = `helper-gallery-admin-feedback ${kind}`;
     }
     function current(epoch) { return !state.destroyed && epoch === state.epoch; }
     function liveKeys(groupID = state.groupID) { return state.keyError ? [] : state.keys.filter(key => id(key.group_id) === groupID); }
     function liveKey(keyID, groupID = state.groupID) { return liveKeys(groupID).some(key => id(key.id) === id(keyID)); }
-    function formatDate(value) {
+    function formatDate(value, timeZone = state.timezone) {
       const date = new Date(value);
       if (!value || Number.isNaN(date.getTime())) return '等待调度';
-      try { return date.toLocaleString('zh-CN', { timeZone: state.timezone, hour12: false }); }
+      try { return date.toLocaleString('zh-CN', { timeZone, hour12: false }); }
       catch (_) { return date.toLocaleString('zh-CN', { hour12: false }); }
     }
     function availableGroups() { return state.optionsGroups.filter(group => !state.groups.some(saved => id(saved.group_id) === id(group.id))); }
-    function effortLabel(value) { return EFFORTS[value || 'default'] || String(value); }
+    async function copyLogs(rows) {
+      const copied = await copyLogText(rows.map(logText).join('\n\n'));
+      if (!state.destroyed) say(copied ? `已复制 ${rows.length} 条诊断。` : '复制失败，请手动选择并复制日志。', copied ? 'success' : 'error', logFeedback);
+    }
+    function logRow(row) {
+      const s = row.summary, [label, pill] = logResult(row);
+      const api = { chat: 'Chat Completions', responses: 'Responses' }[row.api_format] || '未知';
+      const cell = (...children) => el('td', { class: 'px-4 py-3 text-sm' }, ...children);
+      const note = text => el('div', { class: 'caption' }, text);
+      return el('tr', { class: 'transition-colors hover:bg-gray-50 dark:hover:bg-dark-700/40' },
+        cell(el('time', { datetime: row.created_at, title: logs.timezone }, formatDate(row.created_at, logs.timezone))),
+        cell(row.config_name || '未知', note(`${row.model} · ${effortLabel(row.reasoning_effort)} · ${api}`)),
+        el('td', { class: 'whitespace-nowrap px-4 py-3 text-right text-sm tabular-nums text-gray-500 dark:text-gray-400' }, row.latency_ms == null ? '—' : `${row.latency_ms}ms`),
+        cell(el('span', { class: pill }, label), s?.status != null ? note(`HTTP ${s.status}`) : null),
+        // The diagnostic is rendered so a manual selection covers what the copy button would copy.
+        cell([s?.type, s?.code].filter(Boolean).join(' / ') || '—', row.diagnostic ? note(row.diagnostic) : null),
+        cell(row.error ? note(row.error) : null, el('div', { class: 'helper-gallery-log-message', title: s?.message || '网关未返回可识别的错误体' }, s?.message || '—')),
+        cell(el('code', {}, s?.request_id || '—'), el('button', { class: 'button small ghost', type: 'button', title: '复制该条诊断', 'aria-label': '复制该条诊断', onclick: () => copyLogs([row]) }, icon('clipboard'))));
+    }
+    function logTable() {
+      const th = text => el('th', { scope: 'col', class: 'px-4 py-3 text-left text-xs font-medium uppercase tracking-wider text-gray-500 dark:text-dark-400 whitespace-nowrap' }, text);
+      return el('table', { class: 'w-full min-w-max divide-y divide-gray-200 dark:divide-dark-700', 'aria-label': '生成日志' },
+        el('thead', { class: 'bg-gray-50 dark:bg-dark-800' }, el('tr', {}, ['时间', '配置', '耗时', '结果', '类型 / 代码', '摘要', 'Request ID'].map(th))),
+        el('tbody', { class: 'divide-y divide-gray-200 bg-white dark:divide-dark-700 dark:bg-dark-900' }, logs.items.map(logRow)));
+    }
+    function invalidateLogs() {
+      logs.revision++;
+      if (logPanel.open) loadLogs();
+    }
+    function syncLogConfigs(changed = false) {
+      const selected = logConfig.value;
+      logConfig.replaceChildren(el('option', { value: '' }, '全部配置'), ...state.groups.map(g => el('option', { value: g.config_id }, `#${g.config_id} · ${g.name} · ${g.model}`)));
+      if (findConfig(id(selected))) logConfig.value = selected;
+      if (changed || selected !== logConfig.value) invalidateLogs();
+    }
+    async function loadLogs(before = null) {
+      const revision = ++logs.revision;
+      const query = new URLSearchParams({ failures: String(logFailures.checked), limit: '50' });
+      if (logConfig.value) query.set('config_id', logConfig.value);
+      if (before) query.set('before_id', before);
+      else { logOutput.replaceChildren(); logs.items = []; logs.before = null; earlier.hidden = true; logCount.textContent = '正在读取…'; }
+      copyFailures.disabled = true; earlier.disabled = true;
+      say('正在读取生成日志…', '', logFeedback);
+      try {
+        const page = await request(`/gallery/logs?${query}`);
+        if (state.destroyed || revision !== logs.revision) return;
+        if (!Array.isArray(page?.items)) throw new Error('生成日志响应不兼容。');
+        logs.timezone = page.timezone || state.timezone;
+        logs.items = before ? logs.items.concat(page.items) : page.items; logs.before = page.next_before_id;
+        const failed = logs.items.filter(row => row.status === 'failed').length;
+        logCount.textContent = `最近 ${logs.items.length} 条 · 失败 ${failed} 条`;
+        if (logs.items.length) logOutput.replaceChildren(logTable());
+        say(logs.items.length ? '' : '没有符合条件的生成记录。', '', logFeedback);
+        copyFailures.disabled = failed === 0; earlier.hidden = logs.before == null; earlier.disabled = false;
+      } catch (error) {
+        if (state.destroyed || revision !== logs.revision) return;
+        if (before) {
+          // A failed later page keeps the loaded rows and the cursor, so the same click retries it.
+          copyFailures.disabled = !logs.items.some(row => row.status === 'failed'); earlier.hidden = !logs.before; earlier.disabled = false;
+        } else logCount.textContent = '读取失败';
+        say(`生成日志读取失败：${errorText(error)}`, 'error', logFeedback);
+      }
+    }
     const findConfig = configID => state.groups.find(config => id(config.config_id) === configID);
     const configPath = configID => `/gallery/configs/${configID}`;
     const generationActive = () => comparisonRunning() || state.groups.some(config => config.running);
@@ -225,6 +326,7 @@
         await request(configPath(configID), 'DELETE');
         if (state.destroyed) return;
         state.groups = state.groups.filter(item => id(item.config_id) !== configID);
+        syncLogConfigs(true);
         if (state.configID === configID) closeEditor(true); else renderRows();
         comparisonChoices(chosenComparisonConfigs().filter(value => value !== configID));
         try {
@@ -278,14 +380,17 @@
         el('span', { class: `pill ${state.saved?.running || member ? 'blue' : state.saved?.enabled ? 'green' : ''}` }, state.saved?.running ? '正在生成' : member ? '参与同题对比' : state.saved?.enabled ? '定时已开启' : '已暂停'),
         el('span', { class: 'caption' }, member ? '使用上方的统一提示词与定时设置，不再单独生成。' : state.saved?.enabled ? `下次生成：${formatDate(state.saved.next_at)} · ${state.timezone}` : '关闭定时后仍可手动生成一轮。'));
       const latestFailed = state.detail?.works?.[0]?.status === 'failed' && String(state.detail.works[0].error || '') === String(state.saved?.last_error || '') ? state.detail.works[0] : null;
-      controls.lastError.textContent = state.saved?.last_error ? `最近生成失败：${String(state.saved.last_error)}${latestFailed?.diagnostic ? `（诊断：${String(latestFailed.diagnostic)}）` : ''}` : '';
+      controls.lastError.textContent = state.saved?.last_error ? `最近生成失败：${String(state.saved.last_error)}${latestFailed?.diagnostic ? `（诊断：${String(latestFailed.diagnostic)}）` : ''}${latestFailed?.summary?.request_id ? ` · Request ID ${latestFailed.summary.request_id}` : ''}` : '';
       controls.keyHint.textContent = state.keyError ? 'API Key 目录暂不可用。请刷新后保存；已有定时任务仍可直接暂停。' : !liveKey(controls.key.value)
         ? '此分组尚无可用 API Key。请到 sub2api 管理员普通用户的 API 密钥页创建或启用对应分组 Key，再刷新。已有定时任务仍可暂停。'
         : state.dirty ? '有未保存的设置。保存后即可使用新配置生成。' : '密钥内容仅由服务端读取，不会发送到浏览器。';
     }
     function updateCatalogGroup(group) {
       const index = state.groups.findIndex(item => id(item.config_id) === id(group.config_id));
+      const previous = state.groups[index];
       if (index < 0) state.groups.push(group); else state.groups[index] = group;
+      if (!previous || previous.name !== group.name || previous.model !== group.model) syncLogConfigs();
+      if (previous?.running && !group.running) invalidateLogs();
       renderRows();
     }
     function comparisonRunning() { return comparison.data?.config?.running === true || comparison.data?.round?.status === 'running'; }
@@ -424,8 +529,11 @@
             const status = comparison.data?.round?.status;
             comparisonSay('本轮同题对比已结束，可在下方查看各配置的作品。', ['failed', 'interrupted'].includes(status) ? 'error' : status === 'partial' ? '' : 'success');
             // A catalog loaded mid-round may still mark its active participant as running.
+            const logRevision = logs.revision;
             if (state.groups.some(config => config.running && member(id(config.config_id)))) await loadCatalog();
             else await updateMemberDetail();
+            // A round can also finish without its participants ever being read as running.
+            if (!state.destroyed && logs.revision === logRevision) invalidateLogs();
             await refreshGallery();
           }
         } catch (error) { if (!state.destroyed && revision === comparison.revision) comparisonSay(errorText(error), 'error'); }
@@ -618,7 +726,9 @@
       if (state.destroyed) return;
       const [catalog, options, shared] = results;
       if (catalog.status === 'fulfilled' && Array.isArray(catalog.value?.groups)) {
+        const previouslyRunning = new Set(state.groups.filter(g => g.running).map(g => id(g.config_id)));
         state.groups = catalog.value.groups.filter(group => id(group?.config_id) && id(group?.group_id));
+        syncLogConfigs(state.groups.some(g => previouslyRunning.has(id(g.config_id)) && !g.running));
         state.catalogLoaded = true; state.catalogError = null;
         state.timezone = typeof catalog.value.timezone === 'string' ? catalog.value.timezone : 'Asia/Shanghai';
         const defaultTimeout = catalog.value.default_timeout_seconds;

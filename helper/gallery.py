@@ -8,7 +8,10 @@ import json
 import time
 
 from .gallery_migration import prepare_schema
-from .gallery_generation import REASONING_EFFORTS, public_generation_detail, public_generation_error
+from .gallery_generation import (
+    REASONING_EFFORTS, _bounded_detail, _valid_summary, public_generation_detail, public_generation_error,
+    public_generation_summary,
+)
 
 
 MAX_CONFIGS = 32
@@ -21,9 +24,32 @@ FAILED = "生成失败，请检查模型、Key 权限或服务连接"
 INTERRUPTED = "生成已中断，结果未确认，本次请求不会自动重试"
 DEFAULT_PROMPT = "请生成一个精美、有创意、可交互的独立 HTML 或 SVG 作品。只输出完整代码，不使用外部资源。"
 FIELDS = {"name", "model", "key_id", "api_format", "reasoning_effort", "prompt", "enabled", "interval_minutes", "timeout_seconds"}
-# ``diagnostic`` is management-only: the portal projects works through PUBLIC_WORK.
+# ``diagnostic`` and ``summary`` are management-only: the portal projects works through PUBLIC_WORK.
 METADATA_COLUMNS = "id,config_id,group_id,round_id,title,model,reasoning_effort,created_at,finished_at,latency_ms,status,kind,mime,error,diagnostic,storage_bytes-length(CAST(prompt AS BLOB)) AS content_bytes"
 PREVIEW_COLUMNS = METADATA_COLUMNS + ",CASE WHEN storage_bytes-length(CAST(prompt AS BLOB))<=131072 THEN content ELSE NULL END AS content"
+
+
+def _encode_diagnostic(diagnostic, summary):
+    return json.dumps({"v": 1, "d": _bounded_detail(diagnostic), "e": _valid_summary(summary)}, separators=(",", ":"))
+
+
+def _decode_diagnostic(raw):
+    if not isinstance(raw, str):
+        return None, None
+    if not raw.lstrip().startswith("{"):
+        return _bounded_detail(raw), None  # Legacy allowlisted string.
+    try:
+        record = json.loads(raw)
+    except (ValueError, RecursionError):
+        return None, None
+    if type(record.get("v")) is not int or record["v"] != 1:
+        return None, None
+    return _bounded_detail(record.get("d")), _valid_summary(record.get("e"))
+
+
+def _diagnostics(row):
+    detail, summary = _decode_diagnostic(row["diagnostic"])
+    return {"diagnostic": detail, "summary": summary}
 
 
 class GalleryError(RuntimeError):
@@ -177,7 +203,30 @@ class Gallery:
 
     def _metadata(self, row):
         content_bytes = row["content_bytes"] if "content_bytes" in row.keys() else len((row["content"] or "").encode("utf-8"))
-        return {key: row[key] for key in ("id", "config_id", "group_id", "round_id", "title", "model", "reasoning_effort", "created_at", "finished_at", "latency_ms", "status", "kind", "mime", "error", "diagnostic")} | {"content_bytes": content_bytes}
+        return {key: row[key] for key in ("id", "config_id", "group_id", "round_id", "title", "model", "reasoning_effort", "created_at", "finished_at", "latency_ms", "status", "kind", "mime", "error")} | {"content_bytes": content_bytes} | _diagnostics(row)
+
+    def log(self, config_id=None, *, failures=True, limit=50, before_id=None):
+        """Management-only run history; never load artwork or prompts to list diagnostics."""
+        if type(limit) is not int or not 1 <= limit <= 100:
+            raise GalleryError("日志条数应为 1 至 100")
+        conditions, args = [], []
+        if failures:
+            conditions.append("r.status='failed'")
+        if config_id is not None:
+            conditions.append("r.config_id=?")
+            args.append(_id(config_id))
+        if before_id is not None and before_id < 2**63:
+            conditions.append("r.id<?")
+            args.append(max(0, before_id))
+        where = "WHERE " + " AND ".join(conditions) if conditions else ""
+        with self._lock:
+            rows = self._db.execute(f"""SELECT r.id,r.config_id,r.group_id,r.round_id,r.model,r.reasoning_effort,
+                r.created_at,r.finished_at,r.latency_ms,r.status,r.error,r.diagnostic,
+                json_extract(j.config,'$.name') AS config_name,json_extract(j.config,'$.api_format') AS api_format
+                FROM gallery_runs r JOIN gallery_jobs j ON j.config_id=r.config_id
+                {where} ORDER BY r.id DESC LIMIT ?""", (*args, limit + 1)).fetchall()
+        items = [dict(row) | _diagnostics(row) for row in rows[:limit]]
+        return {"items": items, "next_before_id": items[-1]["id"] if len(rows) > limit else None}
 
     def _stats(self, config_id, now):
         cutoff = int(now.timestamp()) - 24 * 3600
@@ -354,15 +403,16 @@ class Gallery:
                 if used <= MAX_HISTORY_BYTES:
                     break
 
-    def _finish(self, config_id, work_id, now, *, status, result=None, error=None, diagnostic=None, latency_ms=0):
+    def _finish(self, config_id, work_id, now, *, status, result=None, error=None, diagnostic=None, summary=None, latency_ms=0):
         row = self._db.execute("SELECT * FROM gallery_runs WHERE id=? AND config_id=? AND status='running'", (work_id, config_id)).fetchone()
         if row is None:
             return
         result = result or {}
         content = result.get("content")
         size = len(row["prompt"].encode("utf-8")) + (len(content.encode("utf-8")) if content else 0)
+        record = _encode_diagnostic(diagnostic, summary) if status == "failed" else None
         self._db.execute("UPDATE gallery_runs SET status=?,kind=?,mime=?,content=?,error=?,diagnostic=?,finished_at=?,latency_ms=?,storage_bytes=?,title=? WHERE id=? AND status='running'",
-                         (status, result.get("kind"), result.get("mime"), content, error, diagnostic if status == "failed" else None, now.isoformat(), latency_ms, size, result.get("title") or row["title"], work_id))
+                         (status, result.get("kind"), result.get("mime"), content, error, record, now.isoformat(), latency_ms, size, result.get("title") or row["title"], work_id))
         self._record_stat(config_id, now, status)
         job = self._job(config_id)
         cfg = json.loads(job["config"])
@@ -427,7 +477,8 @@ class Gallery:
         except Exception as exc:
             with self._lock, self._db:
                 error = public_generation_error(exc) or FAILED
-                self._finish(config_id, work_id, self._now(), status="failed", error=error, diagnostic=public_generation_detail(exc), latency_ms=max(0, round((time.monotonic() - started) * 1000)))
+                self._finish(config_id, work_id, self._now(), status="failed", error=error, diagnostic=public_generation_detail(exc),
+                             summary=public_generation_summary(exc), latency_ms=max(0, round((time.monotonic() - started) * 1000)))
         finally:
             self._tasks.pop(config_id, None)
 

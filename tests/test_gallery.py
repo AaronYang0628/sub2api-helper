@@ -11,7 +11,7 @@ from unittest.mock import patch
 
 import httpx
 
-from helper.gallery import FAILED, INTERRUPTED, Gallery, GalleryError
+from helper.gallery import FAILED, INTERRUPTED, Gallery, GalleryError, _decode_diagnostic
 from helper.gallery_generation import FAILURE_MESSAGES, GenerationFailure, GalleryGenerationError, UnsupportedReasoningEffort, generate_artwork
 from helper.store import Store
 
@@ -184,7 +184,10 @@ class GalleryTests(unittest.IsolatedAsyncioTestCase):
     async def test_only_whitelisted_generation_diagnostics_are_persisted(self):
         self.configure()
         for code, message in FAILURE_MESSAGES.items():
-            failure = GenerationFailure(code)
+            summary = {'status': 502, 'type': None, 'code': None, 'message': '仅管理端可见',
+                       'request_id': 'req-test-123', 'retry_after': None, 'elapsed_ms': 1}
+            failure = GenerationFailure(code, 'http=502', summary)
+            self.assertEqual(str(failure), message)
             failure.args = ("ordinary-secret-key upstream-body",)
 
             async def fail(job):
@@ -203,10 +206,12 @@ class GalleryTests(unittest.IsolatedAsyncioTestCase):
     async def test_failure_diagnostics_are_persisted_for_management_and_cleared_by_success(self):
         self.configure()
         detail = "http=502 effort=high format=chat"
+        summary = {"status": 502, "type": "gateway", "code": None, "message": "暂不可用", "request_id": "req-12345",
+                   "retry_after": None, "elapsed_ms": 80}
 
         async def fail(job):
             self.calls.append(job)
-            raise GenerationFailure("gateway", detail)
+            raise GenerationFailure("gateway", detail, summary)
 
         self.gallery.generate = fail
         work = await self.complete()
@@ -214,7 +219,10 @@ class GalleryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.gallery.view(1)["works"][0]["diagnostic"], detail)
         self.assertEqual(self.gallery.groups()[0]["latest_work"]["diagnostic"], detail)
         self.assertEqual(self.gallery.feed()["items"][0]["work"]["diagnostic"], detail)
-        self.assertEqual(self.store._db.execute("SELECT diagnostic FROM gallery_runs WHERE id=?", (work["id"],)).fetchone()[0], detail)
+        self.assertEqual(work["summary"], summary)
+        raw = self.store._db.execute("SELECT diagnostic FROM gallery_runs WHERE id=?", (work["id"],)).fetchone()[0]
+        self.assertEqual(json.loads(raw), {"v": 1, "d": detail, "e": summary})
+        self.assertEqual(self.gallery.log()["items"][0]["summary"], summary)
 
         async def reject(job):
             raise UnsupportedReasoningEffort(422)
@@ -245,6 +253,62 @@ class GalleryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([item["diagnostic"] for item in self.gallery.view(1)["works"]], [None] * 7 + ["http=422", detail])
         for snapshot in (self.gallery.view(1), self.gallery.groups(), self.gallery.feed(), self.gallery.comparison()):
             self.assertNotIn("ordinary-secret-key", json.dumps(snapshot))
+
+    def test_decode_legacy_unknown_version_and_malformed_diagnostics(self):
+        self.assertEqual(_decode_diagnostic('http=503'), ('http=503', None))
+        for raw in (None, '{"v":', '{"v":2,"d":"http=503"}', '{"v":true,"d":"http=503"}',
+                    '{"v":1,"d":"https://private.test","e":{"message":"private"}}', '["private"]'):
+            self.assertEqual(_decode_diagnostic(raw), (None, None))
+
+    async def test_log_filters_before_paging_and_reads_only_metadata(self):
+        self.configure()
+        self.configure(2, name='second', api_format='responses')
+        async def fail(job):
+            raise GenerationFailure('unavailable', 'http=503')
+        ids = []
+        for cid, generate in ((1, fail), (2, fail), (1, self.generate), (1, fail), (2, self.generate)):
+            self.gallery.generate = generate
+            ids.append((await self.complete(cid))['id'])
+        running = await self.gallery.start(2)
+        self.assertEqual(self.gallery.log(failures=False, limit=1)['items'][0]['status'], 'running')
+        await self.gallery.close()
+        interrupted = self.gallery.log(limit=1)['items'][0]
+        self.assertEqual((interrupted['id'], interrupted['status'], interrupted['error']), (running['id'], 'failed', INTERRUPTED))
+        before = interrupted['id']
+        queries = []
+        self.store._db.set_trace_callback(queries.append)
+        try:
+            page = self.gallery.log(limit=2, before_id=before)
+            last = self.gallery.log(before_id=page['next_before_id'], limit=1)
+            scoped = self.gallery.log(1, limit=2)
+        finally:
+            self.store._db.set_trace_callback(None)
+        self.assertEqual([w['id'] for w in page['items']], [ids[3], ids[1]])
+        self.assertEqual(page['next_before_id'], ids[1])
+        self.assertEqual([w['id'] for w in last['items']], [ids[0]])
+        self.assertIsNone(last['next_before_id'])
+        self.assertEqual([w['id'] for w in scoped['items']], [ids[3], ids[0]])
+        self.assertIsNone(scoped['next_before_id'])
+        self.assertEqual([(w['config_name'], w['api_format']) for w in page['items']], [('示例分组', 'chat'), ('second', 'responses')])
+        for w in page['items']:
+            self.assertEqual(set(w), {'id', 'config_id', 'group_id', 'round_id', 'config_name', 'model', 'api_format',
+                                      'reasoning_effort', 'created_at', 'finished_at', 'latency_ms', 'status', 'error', 'diagnostic', 'summary'})
+        for query in queries:
+            for forbidden in ('SELECT *', 'prompt', 'content', 'preview', 'title', 'storage_bytes'):
+                self.assertNotIn(forbidden.lower(), query.lower())
+
+    async def test_log_reads_name_and_interface_from_matching_config_after_edit(self):
+        self.configure(1, name='before', api_format='chat')
+
+        async def fail(job):
+            raise GenerationFailure('unavailable', 'http=503')
+
+        self.gallery.generate = fail
+        old = await self.complete(1)
+        self.gallery.configure(self.fixture_configs[1], {'name': 'after', 'api_format': 'responses'})
+        new = await self.complete(1)
+        rows = {row['id']: (row['config_name'], row['api_format']) for row in self.gallery.log()['items']}
+        self.assertEqual((rows[old['id']], rows[new['id']]), (('after', 'responses'), ('after', 'responses')))
 
     async def test_comparison_items_carry_diagnostics_for_management(self):
         self.configure()

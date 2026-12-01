@@ -81,13 +81,14 @@ native_proxy.py 只代理“SPA 文档导航 GET”：`is_document_request` 要�
 
 ### 上游契约与安全边界（`helper/upstream.py`、`helper/schemas.py`）
 
-Upstream 集中适配 sub2api 的管理与用户 API（含分页读取与菜单读写），便于对照 `docs/upstream-baseline.json` 审阅；模型调用由 `benchmark.py` 与 `gallery_generation.py` 直接发起，SPA 文档代理由 `native_proxy.py` 处理。管理请求用 `x-api-key`，用户请求用 `Authorization: Bearer <JWT>`。管理 Key 绝不附加到用户或模型网关请求；模型调用（benchmark、画廊）一律使用所选分组已有的普通 API Key，由服务端解析，浏览器只接收 Key 名称与 ID。输入模型（`schemas.py` `Input`）统一设置 `extra="forbid"`；对外错误与 Pydantic 校验响应不得回显原始输入、上游 URL、响应体或凭据（`app.py` 定制了 `validation_error` 处理）。
+Upstream 集中适配 sub2api 的管理与用户 API（含分页读取与菜单读写），便于对照 `docs/upstream-baseline.json` 审阅；模型调用由 `benchmark.py` 与 `gallery_generation.py` 直接发起，SPA 文档代理由 `native_proxy.py` 处理。管理请求用 `x-api-key`，用户请求用 `Authorization: Bearer <JWT>`。管理 Key 绝不附加到用户或模型网关请求；模型调用（benchmark、画廊）一律使用所选分组已有的普通 API Key，由服务端解析，浏览器只接收 Key 名称与 ID。输入模型（`schemas.py` `Input`）统一设置 `extra="forbid"`；对外错误与 Pydantic 校验响应不得回显原始输入、上游 URL、响应体或凭据（`app.py` 定制了 `validation_error` 处理）。唯一例外是画廊生成的失败诊断：网关返回非 2xx 时读取至多 16 KiB 错误体，只从两种已核实的 JSON 包络提取标量 type/code/message，脱敏后合计不超过 300 字符，与 HTTP 状态、网关返回的 X-Client-Request-ID 一起以版本化 JSON 存入 `gallery_runs.diagnostic`，仅经管理接口返回，绝不进入对外错误响应或门户投影。
 
 ### 画廊与智商检测
 
 - `benchmark.py`：固定 5 题文字题的确定性冒烟（“固定题自检”），走 `/v1/chat/completions` 或 `/v1/responses`。
-- `gallery.py`：分组配置（模型 + 该分组的管理员模型 Key + 提示词 + 间隔，默认 30 分钟）持久化在 SQLite 中。重启把进行中任务标记为中断、过期时段直接跳过不补跑（避免付费重试）。“同题对比”（`gallery_comparison`）让多个分组收到完全相同的提示词、各自用本组模型与 Key 生成同一轮（round）作品；全局同时只允许一个生成任务。
+- `gallery.py`：模型配置（分组 + 模型 + 该分组的管理员普通 Key + 接口格式 + 思考强度 + 提示词 + 间隔，默认 30 分钟）持久化在 SQLite 中，同一分组可保存多条配置，以 `config_id` 标识并各自保留作品与统计；`group_id` 不可变，决定可用 Key 与门户访问权限，权限判断绝不使用 `config_id`。重启把进行中任务标记为中断、过期时段直接跳过不补跑（避免付费重试）。“同题对比”（`gallery_comparison`）让多个配置收到完全相同的提示词、各自用本配置的模型与 Key 生成同一轮（round）作品；全局同时只允许一个生成任务。
 - `gallery_generation.py`：模型输出经白名单净化（允许的 HTML/SVG 标签、CSS 属性与函数、本地引用），产物只有 html/text/image 三种；前端在空 `sandbox` iframe + 严格 CSP（`ARTWORK_CSP`）中渲染，绝不插入应用 DOM。
+- 生成日志：管理台「智商检测」页的「生成日志」面板读取 `GET /_helper/api/admin/gallery/logs`（仅元数据，不含提示词、作品与预览；`failures` 过滤先于条数上限，`before_id` 向前翻页），每条含公开错误文案、HTTP 状态、上游错误类型/代码、脱敏摘要与 Request ID，供管理员复制后转交开发人员。
 - 数据都在 `/data`（`helper.db` 与 `.key`），容器以 UID 10001 运行。
 
 ### 前端资源与 Pages 演示构建（`ui/build.mjs`、`site/build.mjs`）
