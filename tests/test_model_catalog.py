@@ -616,7 +616,7 @@ class CatalogApiTests(unittest.TestCase):
         self.assertEqual(response.status_code, 200, response.text)
         # The very next request of the already signed-in ordinary user is refused, artwork details included.
         for path in ("/models", "/ranking", "/benchmark/options", "/catalog", "/gallery", "/gallery/feed", "/gallery/comparison",
-                     "/gallery/3", "/gallery/3/works/1"):
+                     "/gallery/configs/3", "/gallery/configs/3/works/1"):
             with self.subTest(path=path):
                 response = self.client.get("/_helper/api/portal" + path, headers=session)
                 self.assertEqual(response.status_code, 403, response.text)

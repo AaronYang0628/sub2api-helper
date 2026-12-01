@@ -5,7 +5,9 @@
 .helper-gallery-admin .card-header h2, .helper-gallery-admin .card-header h3 { margin: 0; font-size: 1rem; font-weight: 600; }
 .helper-gallery-admin .field { min-width: 0; }
 .helper-gallery-admin .input { width: 100%; min-width: 0; }
-.helper-gallery-admin-list { min-width: 0; }
+.helper-gallery-admin-list { display: grid; gap: 1rem; min-width: 0; }
+.helper-gallery-admin-group { min-width: 0; }
+.helper-gallery-admin-group > .card-header > div { min-width: 0; overflow-wrap: anywhere; }
 .helper-gallery-admin-list-head, .helper-gallery-admin-row { display: grid; grid-template-columns: minmax(9rem,1.2fr) minmax(8rem,1fr) minmax(8rem,1fr) 4.5rem minmax(5.5rem,.8fr) 15rem; gap: 1rem; align-items: center; }
 .helper-gallery-admin-list-head { padding: 0 .75rem .75rem; font-size: .75rem; color: #64748b; }
 .helper-gallery-admin-row { padding: 1rem .75rem; border-top: 1px solid #f1f5f9; }

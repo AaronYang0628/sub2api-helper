@@ -136,9 +136,11 @@ def main():
         assert first["media"][0]["src"].startswith("data:image/gif;base64,")
         gallery_job = {"name": "湖畔作品", "model": "fixture-model", "key_id": 1,
                        "prompt": "画廊验证：用 SVG 画湖畔。", "api_format": "chat"}
-        assert request("/_helper/api/admin/gallery/3", "PUT", gallery_job)["group"]["enabled"] is False
-        gallery_run = request("/_helper/api/admin/gallery/3/run", "POST", {})
-        work_path = f"/_helper/api/portal/gallery/3/works/{gallery_run['id']}"
+        first_config = request("/_helper/api/admin/gallery/configs", "POST", {**gallery_job, "group_id": 3})["group"]
+        assert first_config["enabled"] is False and first_config["group_id"] == 3
+        first_id = first_config["config_id"]
+        gallery_run = request(f"/_helper/api/admin/gallery/configs/{first_id}/run", "POST", {})
+        work_path = f"/_helper/api/portal/gallery/configs/{first_id}/works/{gallery_run['id']}"
         for _ in range(30):
             artwork = request(work_path, headers=headers)
             if artwork["status"] != "running":
@@ -146,12 +148,12 @@ def main():
             time.sleep(.1)
         assert artwork["status"] == "success" and artwork["kind"] == "html" and "<svg" in artwork["content"] and "<script" not in artwork["content"]
         assert artwork["prompt"] == gallery_job["prompt"] and "fixture-model-key" not in json.dumps(artwork)
-        gallery = request("/_helper/api/portal/gallery/3", headers=headers)
+        gallery = request(f"/_helper/api/portal/gallery/configs/{first_id}", headers=headers)
         assert gallery["stats"]["total"] == 1 and "key_id" not in gallery["group"]
-        second_job = {**gallery_job, "name": "第二分组作品", "model": "fixture-other-model", "key_id": 9}
-        request("/_helper/api/admin/gallery/4", "PUT", second_job)
+        second_job = {**gallery_job, "name": "第二分组作品", "model": "fixture-other-model", "key_id": 9, "group_id": 4}
+        second_id = request("/_helper/api/admin/gallery/configs", "POST", second_job)["group"]["config_id"]
         shared_prompt = "画廊验证：同一份提示词，用 SVG 画湖畔。"
-        comparison = request("/_helper/api/admin/gallery/comparison", "PUT", {"group_ids": [3, 4], "prompt": shared_prompt})
+        comparison = request("/_helper/api/admin/gallery/comparison", "PUT", {"config_ids": [first_id, second_id], "prompt": shared_prompt})
         assert comparison["config"]["enabled"] is False
         round_id = request("/_helper/api/admin/gallery/comparison/run", "POST", {})["round"]["id"]
         for _ in range(50):
@@ -162,7 +164,7 @@ def main():
         assert result["id"] == round_id and result["status"] == "success"
         assert {item["model"] for item in result["items"]} == {"fixture-model", "fixture-other-model"}
         for item in result["items"]:
-            detail = request(f"/_helper/api/portal/gallery/{item['group_id']}/works/{item['work']['id']}", headers=headers)
+            detail = request(f"/_helper/api/portal/gallery/configs/{item['config_id']}/works/{item['work']['id']}", headers=headers)
             assert detail["prompt"] == shared_prompt and detail["round_id"] == round_id
         assert request("/_helper/api/portal/models", headers=headers)["models"][0]["requests"] == 10
         assert request("/_helper/api/admin/groups")[0]["id"] == 3

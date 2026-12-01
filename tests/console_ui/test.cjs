@@ -77,7 +77,9 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
         { id: 1, name: '主力订阅分组', status: 'active', subscription_type: 'subscription', rate_multiplier: 1 },
         { id: 2, name: '超长名称测试订阅分组_' + 'G'.repeat(95), status: 'active', subscription_type: 'subscription', rate_multiplier: 1 }
       ];
-      else if (route === '/gallery') result = { groups: [], timezone: 'Asia/Shanghai' };
+      else if (route === '/gallery') result = { groups: [71, 72].map(config_id => ({ config_id, group_id: 1, name: '主力订阅分组', model: `model-${config_id}`, key_id: 14, enabled: false, running: false, api_format: 'chat' })), timezone: 'Asia/Shanghai' };
+      else if (route === '/gallery/options') result = { groups: [{ id: 1, name: '主力订阅分组' }], keys: [{ id: 14, group_id: 1, name: '画廊测试 Key' }], group_error: null, key_error: null };
+      else if (route === '/gallery/comparison') result = { config: null, round: null };
       else if (route === '/settlements') { if (failSettlements) { code = 503; result = { detail: '结算记录暂不可用' }; } else result = settlements; }
       else if (route === '/email-templates' || route.startsWith('/email-templates/')) {
         if (req.method === 'GET') result = emailTemplates;
@@ -361,6 +363,7 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
     assert.equal(await page.locator('#main .benchmark-form, #main .secondary-analytics').count(), 0, 'fixed-question self-test and statistics sections removed from 智商检测');
     assert.equal(await page.locator('#main').getByText('固定题', { exact: false }).count(), 0, 'no self-test wording remains');
     assert.deepEqual(statisticsRequests(), [], '智商检测 requests no statistics or self-test endpoints');
+    assert.equal(await page.locator('[data-gallery-group-id="1"] [data-gallery-config-id]').count(), 2, 'both model configs appear in the same upstream group');
     await page.screenshot({ path: path.join(directory, 'analytics-gallery-only.png'), fullPage: true });
 
     // 排名与奖励: settlement records, model costs and user ranking each load and fail on their own.

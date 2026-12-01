@@ -6,6 +6,7 @@ from typing import Literal
 from fastapi import Depends, Header, HTTPException, Path, Request
 from pydantic import Field, field_validator
 
+from .gallery import GalleryError
 from .schemas import Input
 from .upstream import UpstreamError
 
@@ -22,23 +23,27 @@ class GalleryJob(Input):
     enabled: bool = False
 
 
+class GalleryJobCreate(GalleryJob):
+    group_id: int = Field(gt=0, lt=2**63)
+
+
 class GalleryComparison(Input):
-    group_ids: list[int] = Field(min_length=2, max_length=32)
+    config_ids: list[int] = Field(min_length=2, max_length=32)
     prompt: str = Field(min_length=1, max_length=8000)
     interval_minutes: int = Field(default=30, ge=5, le=1440)
     enabled: bool = False
 
-    @field_validator("group_ids")
+    @field_validator("config_ids")
     @classmethod
-    def valid_groups(cls, values):
+    def valid_configs(cls, values):
         if any(not 0 < value < 2**63 for value in values) or len(set(values)) != len(values):
-            raise ValueError("请选择不同的有效分组")
+            raise ValueError("请选择不同的有效配置")
         return values
 
 
-PUBLIC_GROUP = ("group_id", "name", "model", "reasoning_effort", "enabled", "interval_minutes", "next_at", "running",
+PUBLIC_GROUP = ("config_id", "group_id", "name", "model", "reasoning_effort", "enabled", "interval_minutes", "next_at", "running",
                 "comparison_member", "comparison_enabled", "comparison_next_at")
-PUBLIC_WORK = ("id", "group_id", "round_id", "title", "model", "reasoning_effort", "created_at", "finished_at", "latency_ms",
+PUBLIC_WORK = ("id", "config_id", "group_id", "round_id", "title", "model", "reasoning_effort", "created_at", "finished_at", "latency_ms",
                "status", "kind", "preview", "content", "mime", "error")
 
 
@@ -51,8 +56,13 @@ def project_work(work, detail=False):
     return {key: work[key] for key in fields if key in work}
 
 
+def belongs_to(work, item):
+    return (isinstance(work, dict) and work.get("config_id") == item["config_id"]
+            and work.get("group_id") == item["group_id"])
+
+
 def project_feed(data, allowed=None, directory=None):
-    fields = ("group_id", "name", "model", "reasoning_effort", "status", "created_at", "round_id")
+    fields = ("config_id", "group_id", "name", "model", "reasoning_effort", "status", "created_at", "round_id")
     items = []
     for item in data["items"]:
         gid = item.get("group_id")
@@ -62,11 +72,11 @@ def project_feed(data, allowed=None, directory=None):
         group = (directory or {}).get(gid) or {}
         safe["group_name"] = group.get("name") or item.get("name")
         safe["platform"] = group.get("platform")
-        if isinstance(item.get("work"), dict):
+        if belongs_to(item.get("work"), item):
             safe["work"] = project_work(item["work"])
         history = []
         for entry in item.get("history") or ():
-            if isinstance(entry, dict) and entry.get("group_id") in (None, gid):
+            if belongs_to(entry, item):
                 history.append(project_work(entry))
                 if len(history) >= 4:
                     break
@@ -75,23 +85,23 @@ def project_feed(data, allowed=None, directory=None):
     return {"items": items, "next_at": data.get("next_at")}
 
 
-def project_comparison(data, allowed):
+def project_comparison(data, allowed, visible_ids):
     config = data.get("config")
     visible_config = None
     if config:
-        group_ids = [group_id for group_id in config["group_ids"] if allowed is None or group_id in allowed]
-        if group_ids:
+        config_ids = [cid for cid in config["config_ids"] if visible_ids is None or cid in visible_ids]
+        if config_ids:
             visible_config = {key: config.get(key) for key in ("enabled", "interval_minutes", "next_at", "running")}
-            visible_config["group_ids"] = group_ids
+            visible_config["config_ids"] = config_ids
     source = data.get("round")
     visible_round = None
     if source:
         items = []
         for item in source["items"]:
-            if allowed is not None and item["group_id"] not in allowed:
+            if allowed is not None and (item["group_id"] not in allowed or item["config_id"] not in visible_ids):
                 continue
-            safe = {key: item.get(key) for key in ("group_id", "name", "model", "reasoning_effort", "status")}
-            if isinstance(item.get("work"), dict):
+            safe = {key: item.get(key) for key in ("config_id", "group_id", "name", "model", "reasoning_effort", "status")}
+            if belongs_to(item.get("work"), item):
                 safe["work"] = project_work(item["work"])
             items.append(safe)
         if items:
@@ -105,6 +115,10 @@ def project_comparison(data, allowed):
             else:
                 status = "partial"
             visible_round = {key: source.get(key) for key in ("id", "prompt", "created_at", "finished_at")}
+            if len(items) != len(source["items"]):
+                # The global finish time can belong to a hidden participant.
+                finishes = [item.get("work", {}).get("finished_at") for item in items]
+                visible_round["finished_at"] = max(finishes) if status != "running" and all(finishes) else None
             visible_round.update(status=status, items=items)
     if visible_config:
         visible_config["running"] = bool(visible_round and visible_round["status"] == "running")
@@ -125,9 +139,15 @@ def install_gallery_api(admin_api, portal_api, gallery, upstream, config_provide
     async def visible_groups(identity, locale=None):
         return (await visible(identity, locale))[0]
 
-    async def check_access(identity, group_id, locale=None):
+    async def check_access(identity, config_id, locale=None):
         allowed = await visible_groups(identity, locale)
-        if allowed is not None and group_id not in allowed:
+        try:
+            owner = gallery.group_id_for(config_id)
+        except GalleryError as exc:
+            if exc.status != 404:
+                raise
+            owner = None
+        if owner is None or (allowed is not None and owner not in allowed):
             raise HTTPException(404, "当前分组没有可用的作品")
 
     @admin_api.get("/gallery", dependencies=[Depends(admin)])
@@ -165,12 +185,19 @@ def install_gallery_api(admin_api, portal_api, gallery, upstream, config_provide
     @admin_api.put("/gallery/comparison", dependencies=[Depends(admin)])
     async def save_comparison(value: GalleryComparison, request: Request):
         limit(request, "gallery.configure", 15)
-        jobs = {group["group_id"]: group for group in gallery.groups()}
-        if any(group_id not in jobs for group_id in value.group_ids):
-            raise HTTPException(422, "请先为所有参与对比的分组保存模型和 Key")
+        def participant_keys():
+            selected = set(value.config_ids)
+            return {row["config_id"]: (row["group_id"], row["key_id"]) for row in gallery.groups()
+                    if row["config_id"] in selected}
+
+        keys = participant_keys()
+        if len(keys) != len(value.config_ids):
+            raise HTTPException(422, "请先为所有参与对比的配置保存模型和 Key")
         options = await upstream.benchmark_keys()
+        if keys != participant_keys():
+            raise HTTPException(409, "参与配置已变更，请刷新后重新保存")
         live = {(key["group_id"], key["id"]) for key in options}
-        if any((group_id, jobs[group_id]["key_id"]) not in live for group_id in value.group_ids):
+        if not live.issuperset(keys.values()):
             raise HTTPException(422, "部分参与分组的模型 Key 已失效，请更换后保存")
         return gallery.configure_comparison(value.model_dump())
 
@@ -187,36 +214,44 @@ def install_gallery_api(admin_api, portal_api, gallery, upstream, config_provide
     async def clear_comparison():
         return gallery.clear_comparison()
 
-    @admin_api.get("/gallery/{group_id}", dependencies=[Depends(admin)])
-    async def get_gallery_job(group_id: int = Path(gt=0)):
-        return gallery.view(group_id)
-
-    @admin_api.put("/gallery/{group_id}", dependencies=[Depends(admin)])
-    async def save_gallery_job(value: GalleryJob, request: Request, group_id: int = Path(gt=0)):
+    @admin_api.post("/gallery/configs", dependencies=[Depends(admin)])
+    async def create_gallery_job(value: GalleryJobCreate, request: Request):
         limit(request, "gallery.configure", 15)
+        await upstream.benchmark_key(value.key_id, value.group_id)
+        return gallery.create(value.group_id, value.model_dump(exclude={"group_id"}))
+
+    @admin_api.get("/gallery/configs/{config_id}", dependencies=[Depends(admin)])
+    async def get_gallery_job(config_id: int = Path(gt=0)):
+        return gallery.view(config_id)
+
+    @admin_api.put("/gallery/configs/{config_id}", dependencies=[Depends(admin)])
+    async def save_gallery_job(value: GalleryJob, request: Request, config_id: int = Path(gt=0)):
+        limit(request, "gallery.configure", 15)
+        group_id = gallery.group_id_for(config_id)
         await upstream.benchmark_key(value.key_id, group_id)
         data = value.model_dump()
         # Older clients omit this field; only explicit null resets an override.
         if "timeout_seconds" not in value.model_fields_set:
             data.pop("timeout_seconds")
-        return gallery.configure(group_id, data)
+        return gallery.configure(config_id, data)
 
-    @admin_api.post("/gallery/{group_id}/pause", dependencies=[Depends(admin)])
-    async def pause_gallery_job(group_id: int = Path(gt=0)):
+    @admin_api.delete("/gallery/configs/{config_id}", dependencies=[Depends(admin)])
+    async def delete_gallery_job(config_id: int = Path(gt=0)):
+        return gallery.delete(config_id)
+
+    @admin_api.post("/gallery/configs/{config_id}/pause", dependencies=[Depends(admin)])
+    async def pause_gallery_job(config_id: int = Path(gt=0)):
         # Stopping billing must work even if the selected model key was revoked.
-        group = gallery.view(group_id)["group"]
-        config = {key: group[key] for key in GalleryJob.model_fields if key in group}
-        config["enabled"] = False
-        return gallery.configure(group_id, config)
+        return gallery.configure(config_id, {"enabled": False})
 
-    @admin_api.post("/gallery/{group_id}/run", status_code=202, dependencies=[Depends(admin)])
-    async def run_gallery_job(request: Request, group_id: int = Path(gt=0)):
+    @admin_api.post("/gallery/configs/{config_id}/run", status_code=202, dependencies=[Depends(admin)])
+    async def run_gallery_job(request: Request, config_id: int = Path(gt=0)):
         limit(request, "gallery.run", 5)
-        return await gallery.start(group_id)
+        return await gallery.start(config_id)
 
-    @admin_api.get("/gallery/{group_id}/works/{work_id}", dependencies=[Depends(admin)])
-    async def get_gallery_work(group_id: int = Path(gt=0), work_id: int = Path(gt=0)):
-        return gallery.work(group_id, work_id)
+    @admin_api.get("/gallery/configs/{config_id}/works/{work_id}", dependencies=[Depends(admin)])
+    async def get_gallery_work(config_id: int = Path(gt=0), work_id: int = Path(gt=0)):
+        return gallery.work(config_id, work_id)
 
     @portal_api.get("/gallery")
     async def portal_gallery(identity=Depends(portal), x_locale: str | None = Header(default=None, alias="X-Locale")):
@@ -235,17 +270,19 @@ def install_gallery_api(admin_api, portal_api, gallery, upstream, config_provide
     @portal_api.get("/gallery/comparison")
     async def portal_comparison(identity=Depends(portal), x_locale: str | None = Header(default=None, alias="X-Locale")):
         allowed = await visible_groups(identity, x_locale)
-        return {**project_comparison(gallery.comparison(), allowed), "timezone": config_provider().timezone}
+        visible_ids = (None if allowed is None else
+                       {row["config_id"] for row in gallery.groups() if row["group_id"] in allowed})
+        return {**project_comparison(gallery.comparison(), allowed, visible_ids), "timezone": config_provider().timezone}
 
-    @portal_api.get("/gallery/{group_id}")
-    async def portal_gallery_group(group_id: int = Path(gt=0), identity=Depends(portal), x_locale: str | None = Header(default=None, alias="X-Locale")):
-        await check_access(identity, group_id, x_locale)
-        view = gallery.view(group_id)
+    @portal_api.get("/gallery/configs/{config_id}")
+    async def portal_gallery_group(config_id: int = Path(gt=0), identity=Depends(portal), x_locale: str | None = Header(default=None, alias="X-Locale")):
+        await check_access(identity, config_id, x_locale)
+        view = gallery.view(config_id)
         return {"group": project_group(view["group"]), "stats": view["stats"],
                 "works": [project_work(work) for work in view["works"]]}
 
-    @portal_api.get("/gallery/{group_id}/works/{work_id}")
-    async def portal_gallery_work(group_id: int = Path(gt=0), work_id: int = Path(gt=0), identity=Depends(portal),
+    @portal_api.get("/gallery/configs/{config_id}/works/{work_id}")
+    async def portal_gallery_work(config_id: int = Path(gt=0), work_id: int = Path(gt=0), identity=Depends(portal),
                                   x_locale: str | None = Header(default=None, alias="X-Locale")):
-        await check_access(identity, group_id, x_locale)
-        return project_work(gallery.work(group_id, work_id), detail=True)
+        await check_access(identity, config_id, x_locale)
+        return project_work(gallery.work(config_id, work_id), detail=True)

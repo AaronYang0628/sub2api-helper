@@ -107,17 +107,21 @@ store.set_setting('modules', {'benchmark': True, 'pricing': True, 'ranking': Tru
 # An enabled reward rule gives the portal ranking its 预计奖励 column and statistics cutoff.
 store.create('automations', {'name': 'Fixture monthly rewards', 'type': 'monthly_rewards', 'enabled': True, 'timezone': 'Asia/Shanghai', 'mode': 'automatic',
                              'rewards': [{'rank': 1, 'amount': 30}, {'rank': 2, 'amount': 20}, {'rank': 3, 'amount': 10}]})
-for group_id, name, model, effort in [(3, '实际菜单可见分组', 'fixture-loopback-model', 'high'), (4, '禁止泄露分组', 'restricted-model', 'none')]:
-    app.state.gallery.configure(group_id, {'name': name, 'model': model, 'key_id': group_id,
-                                         'api_format': 'chat', 'prompt': 'Fixture immutable executed prompt',
-                                         'enabled': False, 'interval_minutes': 30, 'reasoning_effort': effort})
+config_runs = []
+for group_id, name, model, effort, runs in [(3, '可见配置 A', 'fixture-loopback-model', 'high', 2),
+                                            (3, '可见配置 B', 'fixture-peer-model', 'low', 3),
+                                            (4, '禁止泄露分组', 'restricted-model', 'none', 1)]:
+    created = app.state.gallery.create(group_id, {'name': name, 'model': model, 'key_id': group_id,
+                                                  'api_format': 'chat', 'prompt': f'Fixture executed prompt: {model}',
+                                                  'enabled': False, 'interval_minutes': 30, 'reasoning_effort': effort})
+    config_runs.extend([created['group']['config_id']] * runs)
 original_lifespan = app.router.lifespan_context
 
 @asynccontextmanager
 async def ready_lifespan(application):
     async with original_lifespan(application):
-        for group_id in (3, 4):
-            await application.state.gallery.start(group_id)
+        for config_id in config_runs:
+            await application.state.gallery.start(config_id)
             await asyncio.gather(*list(application.state.gallery._tasks.values()))
         yield
 
@@ -159,7 +163,12 @@ uvicorn.Server(uvicorn.Config(app, host='127.0.0.1', log_level='error', access_l
   const calls = [], portalLocales = [], modelQueries = [];
   let realBackendOrigin = '', liveIngress = false, realBackend;
   const fixtureCreatedAt = Date.now();
-  const groups = [{ group_id: 1, name: '白鹭单车分组', model: 'fixture-html', reasoning_effort: 'high' }, { group_id: 2, name: '月夜纸船分组', model: 'fixture-svg', reasoning_effort: 'low' }, { group_id: 3, name: '失败示例分组', model: 'fixture-failed', reasoning_effort: 'default' }, { group_id: 4, name: '等待参与分组', model: 'fixture-queued', reasoning_effort: 'medium' }];
+  const configs = [
+    { config_id: 1, group_id: 11, name: '白鹭单车', model: 'fixture-html', reasoning_effort: 'high' },
+    { config_id: 2, group_id: 11, name: '月夜纸船', model: 'fixture-svg', reasoning_effort: 'low' },
+    { config_id: 3, group_id: 12, name: '失败示例', model: 'fixture-failed', reasoning_effort: 'default' },
+    { config_id: 4, group_id: 13, name: '等待参与', model: 'fixture-queued', reasoning_effort: 'medium' },
+  ];
   const sharedPrompt = '请用 HTML 或 SVG 生成一幅自然主题作品。\n<img src=x onerror=alert(1)> 仅为同轮提示词文本';
   const validInlineImage = 'data:image/gif;base64,' + Buffer.from('47494638396101000100800000000000ffffff21ff0b4e45545343415045322e30030100000021f904000a0000002c000000000100010000020244010021f904000a0000002c00000000010001000002024c01003b', 'hex').toString('base64');
   // This carries a PNG signature but is not decodable, exercising the actual
@@ -167,24 +176,33 @@ uvicorn.Server(uvicorn.Config(app, host='127.0.0.1', log_level='error', access_l
   const corruptInlineImage = 'data:image/png;base64,' + Buffer.from('89504e470d0a1a0a0000', 'hex').toString('base64');
   const html = '<style>@keyframes fly{from{transform:translateX(0)}to{transform:translateX(40px)}}body{background:#ecfeff}.scene{height:100vh;display:grid;place-items:center}#bird{width:70px;height:40px;background:#14b8a6;border-radius:50%;animation:fly .3s linear infinite alternate}</style><main class="scene"><div id="bird"></div></main><script>parent.PWNED=1;fetch("/leak")</script><img src="/leak" onerror="parent.PWNED=2"><img src="/old-asset.png" alt="旧图"><img src="' + corruptInlineImage + '" alt="损坏内嵌图"><picture><source srcset="/old-asset.png"><img id="valid-inline-image" src="' + validInlineImage + '" srcset="/old-asset.png 2x" alt="有效内嵌动图"></picture>';
   const svg = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 240"><rect width="320" height="240" fill="#0f172a"/><circle id="moon" cx="230" cy="60" r="30" fill="#fef3c7"/><path id="boat" d="M60 155L155 120L225 155Z" fill="#14b8a6"/><text x="25" y="210" fill="white">月夜纸船</text></svg>';
-  function work(group, n) { return { id: `${group === 1 ? 'html' : group === 2 ? 'svg' : 'failed'}-${n}`, group_id: group, round_id: n ? `past-round-${n}` : 'latest-round', title: group === 1 ? `白鹭单车 ${n + 1}` : group === 2 ? `月夜纸船 ${n + 1}` : '失败作品', model: groups[group - 1].model, status: group === 3 ? 'failed' : 'success', reasoning_effort: groups[group - 1].reasoning_effort, created_at: new Date(fixtureCreatedAt - n * 60000).toISOString(), latency_ms: group === 3 ? null : 1200 + n, kind: 'html', ...(group === 3 ? { error: 'Fixture generation failed.' } : { content: group === 1 ? n === 0 ? html : '<style>body{background:#ccfbf1}</style><h2>静态作品</h2>' : svg }) }; }
-  function previewWork(group, n) {
-    const item = work(group, n);
+  function work(configId, n) {
+    const { config_id, group_id, name, model, reasoning_effort } = configs[configId - 1];
+    const failed = configId === 3;
+    return { id: `${['html', 'svg', 'failed'][configId - 1]}-${n}`, config_id, group_id, round_id: n ? `past-round-${n}` : 'latest-round',
+      title: failed ? '失败作品' : `${name} ${n + 1}`, model, reasoning_effort, status: failed ? 'failed' : 'success',
+      created_at: new Date(fixtureCreatedAt - n * 60000).toISOString(), latency_ms: failed ? null : 1200 + n, kind: 'html',
+      ...(failed ? { error: 'Fixture generation failed.' } : { content: configId === 1 ? n === 0 ? html : '<style>body{background:#ccfbf1}</style><h2>静态作品</h2>' : svg }) };
+  }
+  function previewWork(configId, n) {
+    const item = work(configId, n);
     item.preview = item.content;
     delete item.content;
     return item;
   }
-  function feedItem(group) {
+  function feedItem(configId) {
+    const config = configs[configId - 1];
     const item = {
-      ...groups[group - 1],
-      status: group === 4 ? 'queued' : group === 3 ? 'failed' : 'success',
-      created_at: new Date(fixtureCreatedAt).toISOString(),
-      round_id: 'latest-round',
-      group_name: ['OpenAI 主力', 'Claude 专线', 'Gemini 备用', 'Antigravity'][group - 1],
-      platform: ['openai', 'anthropic', 'gemini', 'antigravity'][group - 1],
-      history: group === 1 ? Array.from({ length: 6 }, (_, n) => previewWork(1, n + 1)) : group === 2 ? Array.from({ length: 3 }, (_, n) => previewWork(2, n + 1)) : [],
+      ...config,
+      status: configId === 4 ? 'queued' : configId === 3 ? 'failed' : 'success',
+      created_at: new Date(fixtureCreatedAt).toISOString(), round_id: 'latest-round',
+      group_name: ['OpenAI 主力', 'Gemini 备用', 'Antigravity'][config.group_id - 11],
+      platform: ['openai', 'gemini', 'antigravity'][config.group_id - 11],
+      history: configId === 1 ? Array.from({ length: 6 }, (_, n) => previewWork(1, n + 1)) : configId === 2 ? Array.from({ length: 3 }, (_, n) => previewWork(2, n + 1)) : [],
     };
-    if (group !== 4) item.work = previewWork(group, 0);
+    if (configId !== 4) item.work = previewWork(configId, 0);
+    // Even a malformed feed cannot splice a same-group sibling's work into this history.
+    if (configId === 2) item.history.unshift(previewWork(1, 1));
     return item;
   }
   // The portal ranking contract: the current calendar month in the rule timezone. Rows 21-25 request
@@ -276,14 +294,15 @@ uvicorn.Server(uvicorn.Config(app, host='127.0.0.1', log_level='error', access_l
       else if (url.pathname === '/_helper/api/portal/gallery/feed') {
         if (fail) { res.writeHead(503, { 'Content-Type': 'application/json' }); res.end(JSON.stringify({ detail: '示例服务暂时不可用' })); return; }
         const available = empty || noWorks ? [] : onlyFirst ? [1] : [1, 2, 3, 4];
-        const latest = available.map(group => feedItem(group));
+        const latest = available.map(feedItem);
         value = { items: latest, next_at: empty ? null : new Date(Date.now() + 3600000).toISOString(), timezone: 'Asia/Shanghai' };
       }
       else {
-        const match = url.pathname.match(/\/gallery\/(\d+)(?:\/works\/([\w-]+))?$/), group = Number(match?.[1]);
-        if (!match || !groups[group - 1]) { res.writeHead(404); res.end(); return; }
-        if (match[2]) { const n = Number(match[2].split('-').at(-1)); value = { ...work(group, n), prompt: sharedPrompt }; }
-        else { res.writeHead(404); res.end(); return; }
+        const match = url.pathname.match(/\/gallery\/configs\/(\d+)\/works\/([\w-]+)$/), configId = Number(match?.[1]);
+        if (!match || !configs[configId - 1] || (onlyFirst && configId !== 1)) { res.writeHead(404); res.end(); return; }
+        const detail = work(configId, Number(match[2].split('-').at(-1)));
+        if (match[2] !== detail.id) { res.writeHead(404); res.end(); return; }
+        value = { ...detail, prompt: sharedPrompt };
       }
       res.writeHead(200, { 'Content-Type': 'application/json' }); res.end(JSON.stringify(value)); return;
     }
@@ -303,18 +322,19 @@ uvicorn.Server(uvicorn.Config(app, host='127.0.0.1', log_level='error', access_l
     assert.equal(await page.locator('#feature-main h1,.page-head,select,[role="tab"],[role="tablist"]').count(), 0, 'embedded feed has no duplicate title, source picker or tabs');
     assert.equal(await page.locator('.helper-gallery-stat,.helper-gallery-shared-prompt').count(), 0, 'the feed contains works and a next-run line, without summary blocks');
     assert.equal(await page.locator('.helper-gallery-work').count(), 4, 'compact feed renders one row per participant');
-    assert.deepEqual(await page.locator('.helper-gallery-work').evaluateAll(nodes => nodes.map(node => node.dataset.groupId)), ['1', '2', '3', '4'], 'rows keep the server order without any baseline-based reordering');
-    assert.equal(await page.locator('.helper-gallery-work[data-group-id="1"] .helper-gallery-thumb-mini').count(), 4, 'history strip caps at 4 thumbnails per model row');
-    assert.equal(await page.locator('.helper-gallery-work[data-group-id="2"] .helper-gallery-thumb-mini').count(), 3);
+    assert.deepEqual(await page.locator('.helper-gallery-work').evaluateAll(nodes => nodes.map(node => [node.dataset.configId, node.dataset.groupId])), [['1', '11'], ['2', '11'], ['3', '12'], ['4', '13']], 'same-group configurations keep separate rows in feed order');
+    assert.equal(await page.locator('.helper-gallery-work[data-config-id="1"] .helper-gallery-thumb-mini').count(), 4, 'history strip caps at 4 thumbnails per model row');
+    assert.equal(await page.locator('.helper-gallery-work[data-config-id="2"] .helper-gallery-thumb-mini').count(), 3);
     assert.equal(await page.locator('.helper-gallery-verdict,[data-verdict]').count(), 0, 'no baseline or verdict badge exists');
     assert.equal(await page.getByRole('button', { name: '刷新', exact: true }).count(), 0, 'no manual refresh button');
     assert.equal(await page.getByText('暂无基线').count(), 0);
-    const badge = page.locator('.helper-gallery-work[data-group-id="1"] .helper-group-badge');
+    const badge = page.locator('.helper-gallery-work[data-config-id="1"] .helper-group-badge');
     assert.equal((await badge.textContent()).trim(), 'OpenAI 主力', 'the official group name is shown');
     assert(await badge.evaluate(node => node.classList.contains('helper-group-openai')));
-    assert.notEqual(await badge.evaluate(node => getComputedStyle(node).backgroundColor), await page.locator('.helper-gallery-work[data-group-id="2"] .helper-group-badge').evaluate(node => getComputedStyle(node).backgroundColor), 'platforms use distinct official colors');
+    assert.equal(await page.locator('.helper-gallery-work[data-config-id="2"] .helper-group-badge').textContent(), 'OpenAI 主力', 'two configurations share their upstream group badge');
+    assert.notEqual(await badge.evaluate(node => getComputedStyle(node).backgroundColor), await page.locator('.helper-gallery-work[data-config-id="3"] .helper-group-badge').evaluate(node => getComputedStyle(node).backgroundColor), 'platforms use distinct official colors');
     // The model is the headline; its effort is quiet meta text beside the time and latency.
-    const firstWork = page.locator('.helper-gallery-work[data-group-id="1"]').first();
+    const firstWork = page.locator('.helper-gallery-work[data-config-id="1"]').first();
     const headline = firstWork.locator('.helper-gallery-model'), effort = firstWork.locator('.helper-gallery-effort');
     assert.equal((await headline.textContent()).trim(), 'fixture-html', 'model heading carries the model name only');
     assert.equal(await headline.evaluate(node => getComputedStyle(node).fontWeight), '600', 'model heading stays the emphasised element');
@@ -323,19 +343,19 @@ uvicorn.Server(uvicorn.Config(app, host='127.0.0.1', log_level='error', access_l
     assert.equal(effortStyle.weight, '400', 'effort is not bold');
     assert.equal(effortStyle.size, '12px', 'effort uses the meta line size, below the 15px model heading');
     assert.equal(effortStyle.colour, await firstWork.locator('.helper-gallery-meta').evaluate(node => getComputedStyle(node).color), 'effort shares the muted meta colour');
-    assert((await page.locator('.helper-gallery-work[data-group-id="3"]').textContent()).includes('失败'));
-    assert((await page.locator('.helper-gallery-work[data-group-id="3"]').textContent()).includes('fixture-failed'));
-    const queued = page.locator('.helper-gallery-work[data-group-id="4"]');
+    assert((await page.locator('.helper-gallery-work[data-config-id="3"]').textContent()).includes('失败'));
+    assert((await page.locator('.helper-gallery-work[data-config-id="3"]').textContent()).includes('fixture-failed'));
+    const queued = page.locator('.helper-gallery-work[data-config-id="4"]');
     assert.match(await queued.textContent(), /等待|排队/);
     assert.equal(await queued.locator('button').count(), 0, 'an intended participant without a work has no clickable thumb button');
     assert.equal(calls.filter(value => value === '/_helper/api/portal/gallery/feed').length, 1, 'initial gallery uses one aggregate feed request');
     assert.equal(calls.filter(value => value.includes('/works/')).length, 0, 'previews do not prefetch private work details');
-    assert.equal(calls.filter(value => value === '/_helper/api/portal/gallery' || value.endsWith('/gallery/comparison') || /\/gallery\/\d+$/.test(value)).length, 0, 'flat feed does not fan out into legacy group/comparison reads');
+    assert.equal(calls.filter(value => value === '/_helper/api/portal/gallery' || value.endsWith('/gallery/comparison') || /\/gallery\/(?:configs\/)?\d+$/.test(value)).length, 0, 'flat feed does not fan out into per-config group/comparison reads');
     assert.equal(await page.locator('header,aside,.brand,.benchmark-form').count(), 0);
     assert.equal(new URL(page.url()).search, '');
     await page.screenshot({ path: path.join(directory, 'gallery-feed.png'), fullPage: true });
 
-    const artwork = page.locator('.helper-gallery-work[data-group-id="1"] iframe').first();
+    const artwork = page.locator('.helper-gallery-work[data-config-id="1"] iframe').first();
     assert.equal(await artwork.getAttribute('sandbox'), ''); assert.equal(await artwork.getAttribute('inert'), ''); assert.equal(await artwork.getAttribute('allow'), null);
     const artworkHandle = await artwork.elementHandle();
     const frame = await artworkHandle.contentFrame(); await frame.locator('#bird').waitFor({ state: 'attached' });
@@ -348,17 +368,17 @@ uvicorn.Server(uvicorn.Config(app, host='127.0.0.1', log_level='error', access_l
     assert.equal(await frame.locator('body').evaluate(node => getComputedStyle(node).backgroundColor), 'rgb(236, 254, 255)', 'inline model CSS renders under inherited CSP');
     const transforms = new Set(); for (let n = 0; n < 4; n++) { transforms.add(await frame.locator('#bird').evaluate(node => getComputedStyle(node).transform)); await page.waitForTimeout(75); } assert(transforms.size > 1, 'CSS animation remains active');
     assert.equal(await page.evaluate(() => window.PWNED), undefined); assert.equal(leaks, 0, 'model scripts/images cannot contact parent or network');
-    const moonFrame = await page.locator('.helper-gallery-work[data-group-id="2"] iframe').first().elementHandle().then(handle => handle.contentFrame()); await moonFrame.locator('#moon').waitFor({ state: 'attached' }); assert.equal(await moonFrame.locator('#moon').evaluate(node => getComputedStyle(node).fill), 'rgb(254, 243, 199)');
+    const moonFrame = await page.locator('.helper-gallery-work[data-config-id="2"] iframe').first().elementHandle().then(handle => handle.contentFrame()); await moonFrame.locator('#moon').waitFor({ state: 'attached' }); assert.equal(await moonFrame.locator('#moon').evaluate(node => getComputedStyle(node).fill), 'rgb(254, 243, 199)');
     await page.getByRole('button', { name: '查看作品：月夜纸船 1', exact: true }).click();
     await page.getByRole('dialog', { name: '作品详情', exact: true }).waitFor();
     await page.getByText('生成提示词', { exact: true }).waitFor();
     assert.equal(await page.locator('.helper-gallery-switcher button').count(), 4, 'detail modal exposes latest plus history switcher');
     assert.equal(await page.locator('.helper-gallery-dialog .helper-gallery-prompt').textContent(), sharedPrompt);
     assert.equal(await page.locator('.helper-gallery-prompt img').count(), 0);
-    assert.equal(calls.filter(value => value.endsWith('/works/svg-0')).length, 1);
+    assert.equal(calls.filter(value => value.endsWith('/gallery/configs/2/works/svg-0')).length, 1);
     await page.locator('.helper-gallery-switcher button').nth(1).click();
     await page.waitForFunction(() => document.querySelector('.helper-gallery-dialog .modal-title')?.textContent?.includes('月夜纸船 2'));
-    assert.equal(calls.filter(value => value.endsWith('/works/svg-1')).length, 1, 'history switcher loads previous work on demand');
+    assert.equal(calls.filter(value => value.endsWith('/gallery/configs/2/works/svg-1')).length, 1, 'history switcher loads previous work on demand');
     const box = await page.locator('.helper-gallery-dialog').boundingBox(); assert(box.width <= 1152 && box.height <= 1012 && box.y >= 0); await page.screenshot({ path: path.join(directory, 'gallery-detail.png'), fullPage: true }); await page.getByRole('button', { name: '关闭', exact: true }).click();
     const beforePoll = calls.filter(value => value === '/_helper/api/portal/gallery/feed').length;
     await page.clock.fastForward(30000); await page.waitForTimeout(100);
@@ -371,8 +391,15 @@ uvicorn.Server(uvicorn.Config(app, host='127.0.0.1', log_level='error', access_l
     await page.getByRole('button', { name: '查看作品：月夜纸船 1', exact: true }).click(); await page.getByText('生成提示词', { exact: true }).waitFor();
     onlyFirst = true; await page.clock.fastForward(30000);
     await page.waitForFunction(() => document.querySelectorAll('.helper-gallery-work').length === 1);
-    assert.equal(await page.locator('.helper-gallery-work[data-group-id="2"],.helper-gallery-work[data-group-id="3"],.helper-gallery-work[data-group-id="4"]').count(), 0);
-    assert.equal(await page.locator('dialog').count(), 0, 'revoked source closes its stale detail and disappears on feed refresh');
+    assert.equal(await page.locator('.helper-gallery-work[data-config-id="2"],.helper-gallery-work[data-config-id="3"],.helper-gallery-work[data-config-id="4"]').count(), 0);
+    assert.equal(await page.locator('dialog').count(), 0, 'removing a configuration closes its detail even while a same-group sibling remains');
+    assert.equal(await artworkHandle.evaluate(node => node.isConnected), true, 'removing one configuration preserves the sibling preview');
+    await firstWork.locator('.helper-gallery-thumb-mini').first().click();
+    await page.getByText('生成提示词', { exact: true }).waitFor();
+    assert.equal(calls.at(-1), '/_helper/api/portal/gallery/configs/1/works/html-1', 'remaining sibling loads its own history');
+    empty = true; await page.clock.fastForward(30000);
+    await page.locator('.helper-gallery-empty', { hasText: '暂无参测结果' }).waitFor();
+    assert.equal(await page.locator('dialog,.helper-gallery-work').count(), 0, 'loss of group access removes the remaining row and its open detail');
     await page.evaluate(() => document.querySelector('.helper-gallery').parentElement.remove()); const afterDetach = calls.length; await page.clock.fastForward(60000); await page.waitForTimeout(80); assert.equal(calls.length, afterDetach, 'detached view stops timers/requests');
 
     empty = true; await page.goto(origin + '/_helper/features/benchmark?token=fixture-jwt');
@@ -645,8 +672,13 @@ uvicorn.Server(uvicorn.Config(app, host='127.0.0.1', log_level='error', access_l
       await menu().locator('.helper-gallery-work').first().waitFor();
       assert.equal(await menu().locator('select,[role="tab"],[role="tablist"]').count(), 0);
       assert.deepEqual(await menu().locator('.helper-gallery-work').evaluateAll(nodes => [...new Set(nodes.map(node => node.dataset.groupId))]), ['3'], 'real portal exposes only the JWT user’s current group');
-      assert((await menu().locator('.helper-gallery-model').first().textContent()).includes('fixture-loopback-model'));
-      assert.equal((await menu().locator('.helper-gallery-effort').first().textContent()).trim(), '思考强度：高');
+      const rowForModel = model => menu().locator('.helper-gallery-work').filter({ hasText: model });
+      const loopback = rowForModel('fixture-loopback-model'), peer = rowForModel('fixture-peer-model');
+      assert.equal(await menu().locator('.helper-gallery-work').count(), 2, 'both configurations of the permitted group are visible');
+      assert.notEqual(await loopback.getAttribute('data-config-id'), await peer.getAttribute('data-config-id'));
+      assert.equal(await loopback.locator('.helper-gallery-thumb-mini').count(), 1);
+      assert.equal(await peer.locator('.helper-gallery-thumb-mini').count(), 2);
+      assert.equal((await loopback.locator('.helper-gallery-effort').textContent()).trim(), '思考强度：高');
       assert.equal(await menu().locator('#feature-main h1,.page-head').count(), 0);
       assert.equal(await menu().locator('.helper-gallery-stat').count(), 0);
       assert.equal(await menu().getByText('禁止泄露分组', { exact: true }).count(), 0);
@@ -655,9 +687,10 @@ uvicorn.Server(uvicorn.Config(app, host='127.0.0.1', log_level='error', access_l
       assert.equal(new URL(directFrame.url()).search, '', 'the actual feature page removes query JWT before API calls');
       const storage = await directFrame.evaluate(() => ['localStorage', 'sessionStorage'].map(name => { try { return window[name].length; } catch (error) { if (error.name === 'SecurityError') return 'blocked'; throw error; } }));
       assert(storage.every(value => value === 0 || value === 'blocked'), 'portal JWT/session stays in memory even when third-party storage is blocked');
-      await menu().locator('.helper-gallery-work .helper-gallery-thumb-primary').first().click();
+      await peer.locator('.helper-gallery-thumb-mini').last().click();
       await menu().getByText('生成提示词', { exact: true }).waitFor();
-      assert.equal(await menu().locator('.helper-gallery-dialog .helper-gallery-prompt').textContent(), 'Fixture immutable executed prompt');
+      assert.equal(await menu().locator('.helper-gallery-dialog .helper-gallery-prompt').textContent(), 'Fixture executed prompt: fixture-peer-model');
+      assert(new URL(traffic.at(-1).url).pathname.startsWith(`/_helper/api/portal/gallery/configs/${await peer.getAttribute('data-config-id')}/works/`));
       await menu().getByRole('button', { name: '关闭', exact: true }).click();
     }
     const expectedAssets = ['feature.js', 'gallery-view.js', 'style.css', 'gallery-view.css', 'feature-view.css'];

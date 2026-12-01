@@ -24,7 +24,7 @@
     return node;
   }
   function button(text, action, classes = 'btn btn-secondary btn-sm') { return el('button', { type: 'button', class: classes, onclick: action }, text); }
-  function validGroup(value) { const text = str(value); return /^[1-9][0-9]*$/.test(text) && Number.isSafeInteger(Number(text)) ? text : null; }
+  function validId(value) { const text = str(value); return /^[1-9][0-9]*$/.test(text) && Number.isSafeInteger(Number(text)) ? text : null; }
   function validWork(value) { const text = str(value); return /^[A-Za-z0-9_-]{1,128}$/.test(text) ? text : null; }
   function imageSource(work) {
     const source = str(work.content ?? work.preview), match = source.match(/^data:(image\/(?:png|jpeg|webp|gif));base64,([a-z0-9+/]+={0,2})$/i);
@@ -87,12 +87,14 @@
   }
   window.helperGallery = function helperGallery(container, { request, timezone = 'Asia/Shanghai', settingsUrl } = {}) {
     if (!(container instanceof Element) || typeof request !== 'function') throw new Error('Gallery requires a container and a request function');
-    let destroyed = false, connected = container.isConnected, refreshPromise = null, modal = null, modalGroup = null, modalSequence = 0, cardSequence = 0, feedKey = null, nextAt = null;
+    let destroyed = false, connected = container.isConnected, refreshPromise = null, modal = null, modalConfig = null, modalSequence = 0, cardSequence = 0, nextAt = null;
+    const rows = new Map(); // config_id -> the rendered snapshot; group_id is not a row key.
     const root = el('section', { class: 'helper-gallery', 'aria-label': '模型生成作品' });
     const next = el('p', { class: 'helper-gallery-info', hidden: true });
     const error = el('div', { class: 'helper-gallery-error', role: 'alert', hidden: true });
     const works = el('div', { class: 'helper-gallery-list' });
-    const empty = el('div', { class: 'helper-gallery-empty', role: 'status' }, '');
+    const empty = el('div', { class: 'helper-gallery-empty', role: 'status', hidden: true },
+      el('p', {}, '暂无参测结果'), settingsUrl ? el('a', { href: settingsUrl, class: 'btn btn-secondary btn-sm' }, '配置参测来源') : null);
     root.append(next, error, works, empty);
     container.replaceChildren(root);
     function active() { return !destroyed && (!connected || container.isConnected); }
@@ -109,7 +111,7 @@
     function latency(value) { return value !== null && value !== undefined && Number.isFinite(Number(value)) && Number(value) >= 0 ? Number(value) >= 1000 ? `${(Number(value) / 1000).toFixed(1)} 秒` : `${Math.round(Number(value))} ms` : '—'; }
     function statusLabel(value) { return STATUS_LABELS.get(value) || '等待作品'; }
     function statusBadge(status) { return el('span', { class: `pill ${status === 'success' ? 'green' : ['failed', 'interrupted'].includes(status) ? 'red' : 'gray'}` }, statusLabel(status)); }
-    function closeModal() { modalSequence++; modalGroup = null; if (modal) { if (modal.open) modal.close(); modal.remove(); modal = null; } }
+    function closeModal() { modalSequence++; modalConfig = null; if (modal) { if (modal.open) modal.close(); modal.remove(); modal = null; } }
     function updateCountdown() {
       const due = Date.parse(nextAt || '');
       next.hidden = !Number.isFinite(due);
@@ -119,7 +121,10 @@
       const hours = Math.floor(seconds / 3600), minutes = Math.floor(seconds % 3600 / 60), rest = seconds % 60;
       next.textContent = `下次生成：${hours ? `${hours}时 ` : ''}${String(minutes).padStart(2, '0')}分 ${String(rest).padStart(2, '0')}秒`;
     }
-    function makeThumb(group, work, primary, siblings) {
+    function belongsTo(work, source) {
+      return work && str(work.config_id) === str(source.config_id) && str(work.group_id) === str(source.group_id);
+    }
+    function makeThumb(source, work, primary, siblings) {
       const id = validWork(work?.id);
       const title = str(work?.title) || str(work?.model) || (primary ? '最新作品' : '历史作品');
       const status = work?.status;
@@ -131,12 +136,12 @@
         type: 'button',
         class: cls,
         'aria-label': label,
-        onclick: () => openWork(group, id, siblings),
+        onclick: () => openWork(source, id, siblings),
       }, stage);
       return trigger;
     }
     function workRow(item) {
-      const group = validGroup(item.group_id);
+      const group = validId(item.group_id);
       const work = item.work && typeof item.work === 'object' ? item.work : null;
       const id = validWork(work?.id);
       const model = str(work?.model || item.model) || '未指定模型';
@@ -145,7 +150,7 @@
       const status = item.status || work?.status;
       const title = str(work?.title) || model;
       const history = (Array.isArray(item.history) ? item.history : [])
-        .filter(entry => entry && typeof entry === 'object' && validWork(entry.id) && (!entry.group_id || str(entry.group_id) === group))
+        .filter(entry => belongsTo(entry, item) && validWork(entry.id))
         .slice(0, 4);
       const siblings = [...(id ? [work] : []), ...history];
       const serial = ++cardSequence, sourceID = `helper-gallery-source-${serial}`, modelID = `helper-gallery-model-${serial}`;
@@ -175,12 +180,13 @@
         work?.error ? el('p', { class: 'helper-gallery-card-error' }, str(work.error)) : null,
       );
       const thumbs = el('div', { class: 'helper-gallery-thumbs', 'aria-label': `${source} 作品缩略图` },
-        makeThumb(group, work ? { ...work, status } : { status }, true, siblings),
-        history.length ? el('div', { class: 'helper-gallery-history', 'aria-label': '最近历史作品' }, history.map(entry => makeThumb(group, entry, false, siblings))) : null,
+        makeThumb(item, work ? { ...work, status } : { status }, true, siblings),
+        history.length ? el('div', { class: 'helper-gallery-history', 'aria-label': '最近历史作品' }, history.map(entry => makeThumb(item, entry, false, siblings))) : null,
       );
       const row = el('article', {
         class: `card helper-gallery-work${id ? '' : ' helper-gallery-pending'}`,
         'data-group-id': group,
+        'data-config-id': item.config_id,
         'aria-describedby': `${sourceID} ${modelID}`,
         tabindex: '-1',
       }, info, thumbs);
@@ -188,20 +194,29 @@
     }
     function draw(data) {
       if (typeof data.timezone === 'string' && data.timezone) timezone = data.timezone;
-      const rawItems = data.items.filter(item => item && validGroup(item.group_id) && (!item.work?.group_id || str(item.work.group_id) === str(item.group_id)));
-      const items = rawItems;
-      if (modalGroup && !items.some(item => str(item.group_id) === modalGroup)) closeModal();
+      const items = data.items.filter(item => validId(item?.config_id) && validId(item.group_id) && (!item.work || belongsTo(item.work, item)));
+      if (modalConfig && !items.some(item => belongsTo(item, modalConfig))) closeModal();
       nextAt = data.next_at; updateCountdown(); error.hidden = true;
-      const key = JSON.stringify([timezone, items]);
-      if (key === feedKey) return;
-      feedKey = key;
-      works.replaceChildren(...items.map(workRow));
+      const visible = new Set(items.map(item => str(item.config_id)));
+      for (const [id, row] of rows) {
+        if (!visible.has(id)) { row.node.remove(); rows.delete(id); }
+      }
+      items.forEach((item, index) => {
+        const id = str(item.config_id), key = JSON.stringify([timezone, item]);
+        let row = rows.get(id);
+        if (!row || row.key !== key) {
+          const node = workRow(item);
+          row?.node.replaceWith(node);
+          rows.set(id, row = { key, node });
+        }
+        if (works.children[index] !== row.node) works.insertBefore(row.node, works.children[index] || null);
+      });
       empty.hidden = items.length > 0;
-      empty.replaceChildren(el('p', {}, '暂无参测结果'), settingsUrl ? el('a', { href: settingsUrl, class: 'btn btn-secondary btn-sm' }, '配置参测来源') : null);
     }
-    async function openWork(group, id, siblings = []) {
-      if (destroyed || !validGroup(group) || !validWork(id)) return;
-      closeModal(); modalGroup = group;
+    async function openWork(source, id, siblings = []) {
+      const configId = validId(source.config_id);
+      if (destroyed || !configId || !validWork(id)) return;
+      closeModal(); modalConfig = source;
       const sequence = modalSequence;
       const body = el('div', { class: 'modal-body helper-gallery-dialog-body' }, el('p', {}, '…'));
       const heading = el('h3', { class: 'modal-title' }, '作品详情');
@@ -216,16 +231,16 @@
                 type: 'button',
                 class: `btn btn-sm ${activeEntry ? 'btn-primary' : 'btn-secondary'}`,
                 'aria-pressed': activeEntry ? 'true' : 'false',
-                onclick: activeEntry ? null : () => openWork(group, entryId, siblings),
+                onclick: activeEntry ? null : () => openWork(source, entryId, siblings),
               }, label);
             }))
         : null;
       modal = el('dialog', { class: 'modal-content helper-gallery-dialog', 'aria-label': '作品详情' }, el('div', { class: 'modal-header' }, heading, button('关闭', closeModal)), body);
       modal.addEventListener('cancel', closeModal); document.body.append(modal); modal.showModal();
       try {
-        const work = await request(`/gallery/${group}/works/${encodeURIComponent(id)}`);
+        const work = await request(`/gallery/configs/${configId}/works/${encodeURIComponent(id)}`);
         if (!active() || !modal || modalSequence !== sequence) return;
-        if (!work || str(work.id) !== id || (work.group_id != null && str(work.group_id) !== group)) throw new Error('作品身份响应不完整，已停止展示。');
+        if (!belongsTo(work, source) || str(work.id) !== id) throw new Error('作品身份响应不完整，已停止展示。');
         heading.textContent = str(work.title) || '未命名作品';
         body.replaceChildren(
           switcher,
@@ -239,9 +254,9 @@
       } catch (failure) { if (modal && modalSequence === sequence) body.replaceChildren(switcher, el('p', { class: 'helper-gallery-error', role: 'alert' }, str(failure?.message || '作品读取失败。'))); }
     }
     function focusSource(value) {
-      const id = validGroup(value);
+      const id = validId(value);
       if (!id || destroyed) return false;
-      const target = [...works.children].find(card => card.dataset.groupId === id);
+      const target = rows.get(id)?.node;
       if (!target) return false;
       target.scrollIntoView({ block: 'nearest' }); target.focus({ preventScroll: true }); return true;
     }
@@ -255,7 +270,7 @@
           if (!data || !Array.isArray(data.items)) throw new Error('作品列表响应不完整，请稍后重试。');
           draw(data);
         } catch (failure) {
-          if (active()) { closeModal(); feedKey = null; nextAt = null; works.replaceChildren(); next.hidden = true; empty.hidden = true; error.textContent = str(failure?.message || '作品读取失败，请稍后重试。'); error.hidden = false; }
+          if (active()) { closeModal(); rows.clear(); nextAt = null; works.replaceChildren(); next.hidden = true; empty.hidden = true; error.textContent = str(failure?.message || '作品读取失败，请稍后重试。'); error.hidden = false; }
         } finally { refreshPromise = null; }
       })();
       return refreshPromise;
