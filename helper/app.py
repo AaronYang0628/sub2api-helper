@@ -21,7 +21,7 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from fastapi.exceptions import RequestValidationError
 from fastapi.staticfiles import StaticFiles
 import httpx
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from . import __version__
 from .automation import reward_amount_text
@@ -36,8 +36,8 @@ from .mailer import MailConfigurationError, Mailer, PROBLEM_TEXT, SEND_FAILED
 from .model_catalog import ModelCatalog, model_profile
 from .native_proxy import NativeProxy, is_document_request
 from .native_api import install_native_api
-from .pricing_catalog import PriceCatalog, model_row
-from .schemas import Automation, Benchmark, BenchmarkSelection, Connection, Email, EmailTemplate, Modules, Rule, Schedule, Session, SmtpPassword, Toggle, UserStatus
+from .pricing_catalog import PriceCatalog, admin_models, model_row
+from .schemas import Automation, Benchmark, BenchmarkSelection, Connection, Email, EmailTemplate, Modules, PricingSettings, Rule, Schedule, Session, SmtpPassword, Toggle, UserStatus
 from .store import Store
 from .upstream import Upstream, UpstreamError, USER_BREAKDOWN_LIMIT, localized_group_name, safe_locale
 
@@ -47,7 +47,7 @@ MODULE_NAMES = {"benchmark": "智商检测", "pricing": "模型价格统计", "r
 ACCOUNT_FIELDS = {"id", "name", "platform", "type", "status", "schedulable", "group_ids"}
 USER_FIELDS = {"id", "username", "email", "role", "status", "last_used_at", "last_active_at", "created_at"}
 HELPER_API_ROOTS = {"status", "connection", "accounts", "schedules", "users", "rules", "email-templates", "modules", "audit", "groups",
-                    "automations", "settlements", "analytics", "benchmark", "gallery", "portal", "compatibility", "menu-settings", "smtp-settings"}
+                    "automations", "settlements", "analytics", "benchmark", "gallery", "portal", "compatibility", "menu-settings", "smtp-settings", "pricing-settings"}
 ADMIN_SESSION_COOKIE = "helper_admin_session"
 ADMIN_SESSION_TTL = 7 * 24 * 3600
 _REAL_WALL_TIME = time.time
@@ -239,9 +239,19 @@ def create_app(config=None, upstream=None, store=None, mailer=None, background=T
         # Even a validation location can contain a user-supplied field name.
         if request.url.path.rstrip("/").endswith("/smtp-settings"):
             return JSONResponse(status_code=422, content={"detail": "SMTP 密码格式无效"})
-        # Pydantic errors can echo the original input, including admin keys/JWTs.
+
+        def safe_location(error):
+            loc = error["loc"]
+            safe = []
+            for i, part in enumerate(loc):
+                # Dynamic model keys and unknown fields are input, even when they look like field names.
+                dynamic = (i == 2 and loc[1] == "model_prices") or (i == len(loc) - 1 and error["type"] == "extra_forbidden")
+                allowed = type(part) is int or (isinstance(part, str) and re.fullmatch(r"[a-z_]{1,64}", part))
+                safe.append(part if allowed and not dynamic else "...")
+            return safe
+
         return JSONResponse(status_code=422, content={"detail": [
-            {"loc": list(error["loc"]), "msg": error["msg"], "type": error["type"]}
+            {"loc": safe_location(error), "msg": error["msg"], "type": error["type"]}
             for error in exc.errors()]})
 
     @app.middleware("http")
@@ -251,15 +261,18 @@ def create_app(config=None, upstream=None, store=None, mailer=None, background=T
                        (config.legacy_routes and len(path_parts) >= 3
                         and path_parts[1] == "api" and path_parts[2] in HELPER_API_ROOTS))
         if helper_path and request.method in {"POST", "PUT", "DELETE", "PATCH"}:
+            # A full 500-model settings document can exceed the normal 64 KiB even without whitespace.
+            pricing_paths = {"/_helper/api/admin/pricing-settings", "/api/pricing-settings"}
+            max_body = 2 * 1024 * 1024 if request.method == "PUT" and request.url.path.rstrip("/") in pricing_paths else 65536
             try:
-                if int(request.headers.get("content-length", "0")) > 65536:
+                if int(request.headers.get("content-length", "0")) > max_body:
                     return JSONResponse(status_code=413, content={"detail": "请求过大"})
             except ValueError:
                 return JSONResponse(status_code=400, content={"detail": "无效请求长度"})
             chunks, length = [], 0
             async for chunk in request.stream():
                 length += len(chunk)
-                if length > 65536:
+                if length > max_body:
                     return JSONResponse(status_code=413, content={"detail": "请求过大"})
                 chunks.append(chunk)
             # Starlette's wrapped request replays a cached body to the route.
@@ -662,6 +675,9 @@ def create_app(config=None, upstream=None, store=None, mailer=None, background=T
             try:
                 live = await mailer.upstream_smtp()
             except MailConfigurationError as exc:
+                if exc.problem == "not_configured" and config.smtp_host and config.smtp_from_addr:
+                    # The legacy variables are what sends mail here; the generic text would deny that.
+                    raise HTTPException(409, "sub2api 未配置 SMTP，当前使用 Helper 环境变量，无需填写密码") from None
                 raise HTTPException(409, exc.problem_text) from None
             if not live["username"]:
                 raise HTTPException(409, "sub2api 的 SMTP 未启用账号登录，无需填写密码")
@@ -937,6 +953,39 @@ def create_app(config=None, upstream=None, store=None, mailer=None, background=T
     async def modules():
         return Modules(**store.get_setting("modules", {})).model_dump()
 
+    def pricing_settings():
+        try:
+            settings = PricingSettings.model_validate(store.get_setting("pricing_settings", {}))
+        except (ValidationError, json.JSONDecodeError):
+            settings = PricingSettings()
+        return settings.model_dump(mode="json")
+
+    def pricing_etag(settings):
+        # Content-derived, so it needs no extra state and equals what a later GET reports.
+        return '"' + hashlib.sha256(json.dumps(settings, sort_keys=True, separators=(",", ":")).encode()).hexdigest()[:32] + '"'
+
+    @admin_api.get("/pricing-settings", dependencies=[Depends(admin)])
+    async def get_pricing_settings(response: Response):
+        settings = pricing_settings()
+        response.headers["ETag"] = pricing_etag(settings)
+        return settings
+
+    @admin_api.put("/pricing-settings", dependencies=[Depends(admin)])
+    async def save_pricing_settings(value: PricingSettings, request: Request, response: Response,
+                                    if_match: str | None = Header(default=None, alias="If-Match")):
+        limit(request, "pricing.update", 20)
+        async with mutations:
+            if if_match is not None:
+                # The console edits a document it has just read; another administrator may have
+                # replaced it in between. Without the header the write stays unconditional.
+                if if_match.strip() != pricing_etag(pricing_settings()):
+                    raise HTTPException(412, "定价设置已被其他管理员修改，请重新打开页面后重试")
+            settings = value.model_dump(mode="json")
+            store.set_setting("pricing_settings", settings)
+            store.audit("pricing.update", "pricing", detail=f"cost_items={len(value.cost_items)}, model_prices={len(value.model_prices)}")
+            response.headers["ETag"] = pricing_etag(settings)
+            return settings
+
     @admin_api.get("/menu-settings", dependencies=[Depends(admin)])
     async def menu_settings(request: Request):
         return await menu_settings_view(request)
@@ -1204,12 +1253,22 @@ def create_app(config=None, upstream=None, store=None, mailer=None, background=T
             raise HTTPException(403, "无权查看该分组")
         start, end = dates(start_date, end_date)
         result = await upstream.models(start, end, token=None if is_admin else identity["token"], group_id=group_id)
+        # A missing or non-list `models` is an unreadable answer, not "no usage": for an
+        # administrator it would otherwise be priced as a real loss. An explicit null is an empty list.
         stats = result.get("models") if isinstance(result, dict) else None
+        if is_admin and (not isinstance(result, dict) or "models" not in result
+                         or (stats is not None and not isinstance(stats, list))):
+            raise HTTPException(502, "上游用量统计响应不兼容，请稍后重试")
         has_catalog = await price_catalog.ensure()
-        models = [model_row(stat, price_catalog) for stat in stats or [] if isinstance(stat, dict)]
-        models.sort(key=lambda row: (-row["actual_cost"], row["model"]))
-        return {"start_date": start, "end_date": end, "group_id": group_id, "groups": groups,
-                "catalog": has_catalog, "models": models}
+        stats = [stat for stat in stats or [] if isinstance(stat, dict)]
+        response = {"start_date": start, "end_date": end, "group_id": group_id, "groups": groups, "catalog": has_catalog}
+        if is_admin:
+            days = (date.fromisoformat(end) - date.fromisoformat(start)).days + 1
+            models, response["summary"] = admin_models(stats, price_catalog, has_catalog, pricing_settings(), days, group_id is not None)
+        else:
+            models = [model_row(stat, price_catalog) for stat in stats]
+        models.sort(key=lambda row: (row["actual_cost"] is None, -(row["actual_cost"] or 0), row["model"]))
+        return {**response, "models": models}
 
     @portal_api.get("/ranking")
     async def portal_ranking(identity=Depends(portal)):

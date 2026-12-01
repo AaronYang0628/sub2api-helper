@@ -48,55 +48,91 @@ const PRICE_KEYS = ['input', 'output', 'cache_read', 'cache_write'];
 const PRICE_LABELS = ['输入', '输出', '缓存读', '缓存写'];
 const PRICE_SPAN = PRICE_KEYS.length * 2 + 5;
 const PRICING_FOOT = '单位：USD / 百万 Token。实际价 = 官方价 × 实际倍率（实付 ÷ 标准计费）。';
-// One row of the merged table (upstream PlazaModelPricingTable.vue): usage, the public catalog's official
-// unit prices, what was paid per million tokens, and the multiplier between them. A paid price below or
-// above the official one is coloured; without a catalog price there is nothing to compare.
-function pricingRow(row) {
+const BALANCE_HELP = '实际结余 = 实付费用 − 标准价。标准价 = Σ 各类 Token 用量 × 每百万 Token 单价；单价优先取公开价格库，未收录的模型取管理员补录的官方价。这是按当前单价的估算，不是供应商账单；有 Token 用量但缺少单价的类别按 0 计，结余偏高。红色为盈利，绿色为亏损。';
+const marginColor = value => value > 0 ? 'text-red-600 dark:text-red-400' : value < 0 ? 'text-green-600 dark:text-green-400' : '';
+const marginMoney = (value, digits) => value == null ? '—' : (value > 0 ? '+' : value < 0 ? '−' : '') + usd(Math.abs(value), digits);
+function pricingHelp(id, lines) {
+  return node('span', { class: 'group relative ml-1 inline-flex items-center align-middle' },
+    node('button', { type: 'button', 'aria-label': '说明', 'aria-describedby': id },
+      strokeIcon('M13 16h-1v-4h-1m1-4h.01M21 12a9 9 0 11-18 0 9 9 0 0118 0z', 'h-4 w-4 cursor-help text-gray-400 transition-colors hover:text-primary-600 dark:text-gray-500 dark:hover:text-primary-400')),
+    node('div', { id, role: 'tooltip', class: 'fv-help-bubble hidden group-hover:block group-focus-within:block rounded-lg bg-gray-900 p-3 text-xs leading-relaxed text-white shadow-xl ring-1 ring-white/10 dark:bg-gray-800' },
+      lines.map(line => node('div', {}, line))));
+}
+function pricingSummary(summary) {
+  const group = summary.scope === 'group', costs = summary.costs;
+  const period = { day: '日', month: '月', year: '年' };
+  const netHelp = group ? ['选择具体分组时不扣除固定成本；固定成本只在「全部分组」下按日期范围分摊后从结余中减去。']
+    : ['净盈亏 = 实际结余 − 固定成本。固定成本 = Σ 成本项折合每月 × 所选天数 ÷ 30（日 ×30、月 ×1、年 ÷12）。',
+      ...costs.map(item => `${item.name}：${usd(item.amount, 2)} /${period[item.period]} → ${usd(item.monthly, 2)} /月 → 本时段 ${usd(item.share, 2)}`),
+      '成本项与补录官方价在 Helper 管理台「排名与奖励 → 定价与成本」维护。'];
+  const estimate = summary.unpriced > 0 ? `${summary.unpriced} 个模型缺少参考价，未计入`
+    : summary.estimated > 0 ? `${summary.estimated} 个模型按已知单价估算` : '按参考单价估算';
+  const paidCaption = `${summary.rows} 个模型`;
+  const tile = (label, amount, caption, help) => node('div', { class: 'card p-4 overflow-visible min-w-0 mb-0' },
+    node('p', { class: 'text-xs font-medium text-gray-500 dark:text-gray-400' }, label, help),
+    node('p', { class: `text-xl font-bold break-words ${help ? marginColor(amount) : ''}` }, help ? marginMoney(amount, 2) : amount == null ? '—' : usd(amount, 2)),
+    node('p', { class: 'text-xs text-gray-500 dark:text-gray-400' }, caption));
+  return node('div', { class: 'fv-pricing-stats grid grid-cols-2 gap-4 lg:grid-cols-4' },
+    tile('实付费用', summary.actual_cost, paidCaption),
+    tile('标准价（官方价）', summary.standard, '按参考单价估算'),
+    tile('实际结余', summary.balance, estimate, pricingHelp('fv-balance-help', [BALANCE_HELP])),
+    tile('净盈亏', group ? null : summary.net, group ? '选择「全部分组」后扣除固定成本' : `已扣除 ${costs.length} 项固定成本`, pricingHelp('fv-net-help', netHelp)));
+}
+// Public and manually supplied prices are whole-model alternatives, never mixed category by category.
+function pricingRow(row, admin) {
+  const custom = admin && row.price_source === 'custom';
+  const reference = row.official ?? (custom ? row.custom : null);
+  const margin = admin && row.balance > 0 ? ' fv-profit' : admin && row.balance < 0 ? ' fv-loss' : '';
   const diff = row.multiplier == null ? null : row.multiplier - 1;
   const paid = key => {
-    const tone = diff === null || row.official?.[key] == null ? '' : diff < -0.0005 ? 'fv-down' : diff > 0.0005 ? 'fv-up' : '';
+    const tone = diff === null || reference?.[key] == null ? '' : diff < -0.0005 ? 'fv-down' : diff > 0.0005 ? 'fv-up' : '';
     return node('td', { class: ['fv-num', 'fv-strong', tone].filter(Boolean).join(' ') }, unitPrice(row.actual?.[key]));
   };
-  return node('tr', { class: 'fv-pricing-row' },
+  return node('tr', { class: `fv-pricing-row${margin}` },
     node('td', { class: 'fv-sticky-col fv-model-cell', title: row.model },
       node('div', { class: 'fv-model-name-wrap' }, node('span', { class: 'fv-model-name' }, row.model),
-        !row.official ? node('span', { class: 'pill gray' }, '未收录官方价') : null)),
-    node('td', { class: 'fv-num' }, num(row.requests)),
-    node('td', { class: 'fv-num', title: `输入 ${num(row.input_tokens)} · 输出 ${num(row.output_tokens)} · 缓存读 ${num(row.cache_read_tokens)} · 缓存写 ${num(row.cache_write_tokens)}` }, num(row.total_tokens)),
-    node('td', { class: 'fv-num' }, usd(row.actual_cost)),
-    PRICE_KEYS.map(key => node('td', { class: 'fv-num' }, unitPrice(row.official?.[key]))),
+        custom ? node('span', { class: 'pill blue', title: '管理员补录：公开价格库未收录' }, '补录官方价') : !reference ? node('span', { class: 'pill gray' }, '未收录官方价') : null)),
+    node('td', { class: 'fv-num', title: num(row.requests) }, compact(row.requests)),
+    node('td', { class: 'fv-num', title: `总 Token ${num(row.total_tokens)} · 输入 ${num(row.input_tokens)} · 输出 ${num(row.output_tokens)} · 缓存读 ${num(row.cache_read_tokens)} · 缓存写 ${num(row.cache_write_tokens)}` }, compact(row.total_tokens)),
+    node('td', { class: 'fv-num' }, admin && row.actual_cost == null ? '—' : usd(row.actual_cost)),
+    PRICE_KEYS.map(key => node('td', { class: 'fv-num' }, unitPrice(reference?.[key]))),
     PRICE_KEYS.map(paid),
-    node('td', { class: 'fv-num' }, row.multiplier !== null && row.multiplier !== undefined ? node('span', { class: 'pill blue' }, `×${Number(row.multiplier.toFixed(4))}`) : '—'));
+    node('td', { class: 'fv-num' }, row.multiplier !== null && row.multiplier !== undefined ? node('span', { class: 'pill blue' }, `×${Number(row.multiplier.toFixed(4))}`) : '—'),
+    admin ? node('td', { class: 'fv-num' }, node('span', { class: marginColor(row.balance) }, marginMoney(row.balance, 4)),
+      row.invalid ? node('span', { class: 'pill gray ml-1', title: '上游返回的用量或费用字段缺失或无效，未计入合计' }, '数据不全') : null,
+      row.incomplete?.length ? node('span', { class: 'pill amber ml-1', title: row.incomplete.map(key => PRICE_LABELS[PRICE_KEYS.indexOf(key)] ?? key).join('、') }, '单价不全') : null) : null);
 }
-async function pricing() {
+async function pricing(admin) {
   const state = { group_id: '', range: '30', page: 1, pageSize: 20, ...presetRange('30') };
   const controls = node('div', { class: 'fv-toolbar' });
   const output = node('div', { class: 'fv' });
   featureMain.replaceChildren(node('section', { class: 'fv' }, controls, output));
-  let models = null, sequence = 0;
-  // Two header tiers: the model and the multiplier span both; usage, official and paid prices each get a
-  // title over their own columns.
+  let models = [], summary = null, sequence = 0;
+  // Usage, official and paid prices each get a title over their own columns.
   const head = node('thead', {},
     node('tr', {},
       node('th', { rowspan: '2', class: 'fv-sticky-col', scope: 'col' }, '模型'),
       node('th', { colspan: '3', class: 'fv-group-head', scope: 'colgroup' }, '用量统计'),
       node('th', { colspan: '4', class: 'fv-group-head', scope: 'colgroup' }, '官方单价（$ / 1M）'),
       node('th', { colspan: '4', class: 'fv-group-head', scope: 'colgroup' }, '实际单价（$ / 1M）'),
-      node('th', { rowspan: '2', class: 'fv-num', scope: 'col' }, '倍率')),
+      node('th', { rowspan: '2', class: 'fv-num', scope: 'col' }, '实际倍率'),
+      admin ? node('th', { rowspan: '2', class: 'fv-num', scope: 'col' }, '实际结余') : null),
     node('tr', {}, ['请求数', '总 Token', '实付费用', ...PRICE_LABELS, ...PRICE_LABELS].map(label => node('th', { class: 'fv-num', scope: 'col' }, label))));
   const table = body => node('div', { class: 'fv-table-scroll' }, node('table', { class: 'table fv-table fv-pricing-table' }, head, body));
-  const placeholder = content => node('tr', {}, node('td', { colspan: String(PRICE_SPAN), class: 'fv-table-state' }, content));
+  const placeholder = content => node('tr', {}, node('td', { colspan: String(PRICE_SPAN + Number(admin)), class: 'fv-table-state' }, content));
   // The wide table scrolls sideways with its model column pinned; the page bar closes the card.
   function draw() {
     const pages = Math.max(1, Math.ceil(models.length / state.pageSize));
     state.page = Math.min(Math.max(1, state.page), pages);
-    if (!models.length) { output.replaceChildren(node('p', { class: 'fv-muted' }, '当前条件下暂无使用记录')); return; }
-    output.replaceChildren(node('section', { class: 'card fv-pricing-card' },
-      table(node('tbody', {}, models.slice((state.page - 1) * state.pageSize, state.page * state.pageSize).map(pricingRow))),
+    output.replaceChildren();
+    if (admin && summary) output.append(pricingSummary(summary));
+    if (!models.length) { output.append(node('p', { class: 'fv-muted' }, '当前条件下暂无使用记录')); return; }
+    output.append(node('section', { class: 'card fv-pricing-card' },
+      table(node('tbody', {}, models.slice((state.page - 1) * state.pageSize, state.page * state.pageSize).map(row => pricingRow(row, admin)))),
       pagination({ total: models.length, page: state.page, pageSize: state.pageSize,
         onPage: page => { state.page = page; draw(); },
         onPageSize: pageSize => { state.pageSize = pageSize; state.page = 1; draw(); } })),
-      node('p', { class: 'fv-muted fv-foot' }, PRICING_FOOT));
+      node('p', { class: 'fv-muted fv-foot' }, PRICING_FOOT, admin ? '结余按当前参考单价估算，不是供应商账单；红色为盈利，绿色为亏损。' : null));
   }
   output.replaceChildren(node('section', { class: 'card fv-pricing-card' }, table(node('tbody', {},
     placeholder(node('span', { class: 'spinner', role: 'status', 'aria-label': '加载中' }))))));
@@ -125,6 +161,7 @@ async function pricing() {
       if (current !== sequence) return;
       drawControls(data.groups || []);
       models = Array.isArray(data.models) ? data.models : [];
+      summary = data.summary;
       draw();
     } catch (error) { if (current === sequence) output.replaceChildren(node('p', { class: 'fv-error', role: 'alert' }, error.message)); }
   }
@@ -455,7 +492,7 @@ async function initialize() {
     const modules = await request('/modules');
     if (!modules[feature]) throw new Error('此功能尚未上线，或已被管理员关闭。');
     if (feature === 'benchmark') { featureMain.replaceChildren(); await benchmark(session.role); return; }
-    if (feature === 'pricing') await pricing(); else if (feature === 'catalog') await catalog(); else await ranking();
+    if (feature === 'pricing') await pricing(session.role === 'admin'); else if (feature === 'catalog') await catalog(); else await ranking();
   } catch (err) {
     loginToken = '';
     featureMain.replaceChildren(node('div', { class: 'feature-context', role: 'alert' }, node('p', {}, err.message)));

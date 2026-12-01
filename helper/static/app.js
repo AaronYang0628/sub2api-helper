@@ -67,11 +67,12 @@ function toast(message, error = false) {
   target.className = `toast ${error ? 'toast-error' : 'toast-success'}`; target.hidden = false;
   clearTimeout(toastTimer); toastTimer = setTimeout(dismiss, error ? 6500 : 3500);
 }
-async function api(path, method = 'GET', body) {
+async function api(path, method = 'GET', body, options = {}) {
   const headers = {};
   if (!isNativeConsole) headers['X-Helper-UI'] = '1';
   if (token) headers.Authorization = `Bearer ${token}`;
   if (body !== undefined) headers['Content-Type'] = 'application/json';
+  Object.assign(headers, options.headers);
   const response = await fetch(`${ADMIN_API}${path}`, {
     method,
     credentials: isNativeConsole ? 'omit' : 'same-origin',
@@ -91,7 +92,7 @@ async function api(path, method = 'GET', body) {
     const detail = data?.detail || data?.message || `请求失败 (${response.status})`;
     throw new Error(typeof detail === 'string' ? detail : JSON.stringify(detail));
   }
-  return data;
+  return options.etag ? { data, etag: response.headers.get('etag') } : data;
 }
 async function run(action, message, reload = true) {
   try { await action(); if (message) toast(message); if (reload) await render(); }
@@ -546,14 +547,95 @@ function settlementContent(settlements, automations, error) {
 }
 // Each card loads on its own: a slow or failed metric never hides the settlement records.
 // `refresh` promises only re-paint an already loaded card (e.g. rule names), never gate it.
-function lazyCard(version, title, description, busy, load, paint, refresh = []) {
+function lazyCard(version, title, description, busy, load, paint, refresh = [], action) {
   const body = el('div', {}, el('div', { class: 'loading' }, el('span', { class: 'spinner' }), busy));
   const current = () => version === generation && authorized;
   let data;
   const show = () => { const content = paint(data); body.replaceChildren(...(Array.isArray(content) ? content : [content]).filter(node => node != null)); };
   load().then(value => { if (!current()) return; data = value; show(); }).catch(error => { if (version !== generation) return; if (!authorized) { render(); return; } body.replaceChildren(el('div', { class: 'card-body' }, notice(errorText(error), 'error'))); });
   for (const extra of refresh) extra.then(() => { if (data !== undefined && current()) show(); }, () => {});
-  return card(title, description, body);
+  return card(title, description, body, action);
+}
+const costPeriods = { day: '日', month: '月', year: '年' };
+const priceFields = { input: '输入', output: '输出', cache_read: '缓存读', cache_write: '缓存写' };
+// Settings amounts are decimal strings with at most eight fractional digits. Keep this display-only
+// conversion in decimal units too, including annual costs that do not divide evenly by twelve.
+const costDecimal = new Intl.NumberFormat('en-US', { useGrouping: false, maximumFractionDigits: 8 });
+function monthlyAmount({ amount, period }) {
+  const [whole, fraction = ''] = costDecimal.format(amount).split('.');
+  const units = BigInt(whole + fraction.padEnd(8, '0'));
+  const monthly = period === 'day' ? units * 30n : period === 'year' ? (units + 6n) / 12n : units;
+  const digits = monthly.toString().padStart(9, '0');
+  return digits.slice(0, -8) + '.' + digits.slice(-8).replace(/0+$/, '').padEnd(2, '0');
+}
+// The editor read one version of the whole document and replaces it. Sending that version's ETag
+// makes the server refuse (412) a write that would silently drop another administrator's change.
+async function changePricing(apply) {
+  const { data: settings, etag } = await api('/pricing-settings', 'GET', undefined, { etag: true });
+  apply(settings);
+  return api('/pricing-settings', 'PUT', settings, { headers: etag ? { 'If-Match': etag } : {} });
+}
+function costChange(original, index, replacement) {
+  return changePricing(({ cost_items }) => {
+    if (!original) { cost_items.push(replacement); return; }
+    const matches = item => item && item.name === original.name && item.period === original.period && item.amount === original.amount;
+    const position = matches(cost_items[index]) ? index : cost_items.findIndex(matches);
+    if (position < 0) throw new Error('成本项已变更，请重新打开页面后重试。');
+    cost_items.splice(position, 1, ...(replacement ? [replacement] : []));
+  });
+}
+function editCostItem(item, index) {
+  const period = el('select', { name: 'period' }, Object.entries(costPeriods).map(([value, label]) => el('option', { value }, label)));
+  period.value = item?.period || 'month';
+  modal(item ? '编辑成本项' : '新增成本项', [
+    field('名称', input('name', item?.name, 'text', { required: true, maxlength: 100 })),
+    field('金额（站点额度）', input('amount', item?.amount, 'number', { required: true, min: 0, step: '0.01' })), field('周期', period)
+  ], form => {
+    const data = new FormData(form);
+    return costChange(item, index, { name: data.get('name').trim(), amount: data.get('amount'), period: data.get('period') });
+  });
+}
+function modelPriceChange(original, price, name, replacement) {
+  return changePricing(settings => {
+    const prices = settings.model_prices;
+    if (original !== undefined) {
+      if (!Object.hasOwn(prices, original) || Object.keys(priceFields).some(key => prices[original][key] !== price[key])) throw new Error('官方价已变更，请重新打开页面后重试。');
+      delete prices[original];
+    }
+    if (!replacement) return;
+    if (Object.keys(prices).some(key => key.trim().toLowerCase() === name.toLowerCase())) throw new Error('该模型已有补录官方价，请使用编辑。');
+    settings.model_prices = { ...prices, [name]: replacement };
+  });
+}
+function editModelPrice(model, price) {
+  modal(model === undefined ? '补录官方价' : '编辑官方价', [
+    field('模型', input('model', model, 'text', { required: true })),
+    ...Object.entries(priceFields).map(([key, label]) => field(`${label} ($ / 1M)`, input(key, price?.[key] ?? '', 'number', { min: 0, step: 'any', placeholder: '未知' })))
+  ], form => {
+    const data = new FormData(form);
+    const replacement = Object.fromEntries(Object.keys(priceFields).map(key => [key, data.get(key) || null]));
+    // The server answers this with a field-level validation list; say it here in plain words.
+    if (Object.values(replacement).every(value => value === null)) throw new Error('至少填写一种单价');
+    return modelPriceChange(model, price, data.get('model').trim(), replacement);
+  });
+}
+function pricingActions(name, edit, remove) {
+  return el('div', { class: 'button-group' }, button('编辑', edit, 'link'), button('删除', () => {
+    if (confirm(`确认删除「${name}」？`)) run(remove, '已删除');
+  }, 'link danger'));
+}
+function pricingSection(version) {
+  const settings = api('/pricing-settings'), load = () => settings;
+  return el('section', { id: 'rewards-pricing', class: 'rules-section' },
+    el('div', { class: 'rules-section-head' }, el('div', {}, el('h2', {}, '定价与成本'), el('p', {}, '修改会改变模型价格统计页的结余估算，不改变历史计费'))),
+    el('div', { class: 'overview-grid' },
+      lazyCard(version, '成本项', '', '正在读取成本项…', load, ({ cost_items }) => cost_items.length
+        ? table(['名称', '周期', '金额（站点额度）', '折合每月', '操作'], cost_items.map((item, index) => row([item.name, costPeriods[item.period], item.amount, monthlyAmount(item), pricingActions(item.name, () => editCostItem(item, index), () => costChange(item, index))])))
+        : empty('暂无成本项'), [], button('＋ 新增成本项', () => editCostItem(), 'primary')),
+      lazyCard(version, '模型官方价补录', '单价按每 100 万 Token 计（$ / 1M）', '正在读取补录官方价…', load, ({ model_prices }) => {
+        const entries = Object.entries(model_prices);
+        return entries.length ? table(['模型', '输入', '输出', '缓存读', '缓存写 ($ / 1M)', '操作'], entries.map(([model, price]) => row([model, ...Object.keys(priceFields).map(key => price[key] ?? '—'), pricingActions(model, () => editModelPrice(model, price), () => modelPriceChange(model, price))]))) : empty('暂无补录官方价');
+      }, [], button('＋ 补录官方价', () => editModelPrice(), 'primary'))));
 }
 function rewardsPage() {
   const version = generation;
@@ -561,6 +643,7 @@ function rewardsPage() {
     el('section', { id: 'rewards-settlements', class: 'rules-section' }, lazyCard(version, '月度结算记录', '', '正在读取结算记录…',
       () => api('/settlements').catch(error => { throw new Error(`结算记录读取失败：${errorText(error)}`); }), data => settlementContent(data, state.automations, ''),
       [api('/automations').then(rules => { state.automations = Array.isArray(rules) ? rules : []; })])),
+    pricingSection(version),
     el('div', { class: 'overview-grid' },
       lazyCard(version, '模型维度价格统计', '', '正在读取统计数据…', () => api('/analytics/models'), data => metricsTable(data, 'models')),
       lazyCard(version, '用户用量排名', '', '正在读取统计数据…', () => api('/analytics/ranking'), data => metricsTable(data, 'ranking')))];
@@ -696,11 +779,18 @@ function metricColumns(rows, kind) {
   const rest = [...present].filter(key => !known.includes(key) && !last.includes(key)).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
   return [...new Set(known), ...rest, ...last];
 }
-function metricCell(item, key, pinned) {
+function modelCostTint({ cost, actual_cost }) {
+  if (!Number.isFinite(cost) || !Number.isFinite(actual_cost)) return '';
+  return actual_cost > cost ? 'metric-profit' : actual_cost < cost ? 'metric-loss' : '';
+}
+function metricCell(item, key, pinned, tint) {
   // A user without an email on file is still named in the pinned column, whose title keeps the full text on hover.
   const value = pinned && key === 'email' ? item.email || item.username : item[key];
   const text = typeof value === 'number' ? (/cost/.test(key) ? `$${value.toFixed(4)}` : value.toLocaleString('zh-CN', { maximumFractionDigits: 2 })) : String(value ?? '—');
-  return el('td', pinned ? { class: 'sticky-col', title: text } : {}, text);
+  const color = (key === 'cost' || key === 'actual_cost') && tint ? (tint === 'metric-profit' ? 'text-red-600 dark:text-red-400' : 'text-green-600 dark:text-green-400') : '';
+  const cell = el('td', pinned ? { class: 'sticky-col', title: text } : {}, text);
+  if (color) cell.classList.add(...color.split(' '));
+  return cell;
 }
 function metricsTable(data, kind) {
   const source = extractRows(data, kind === 'ranking' ? ['ranking', 'users', 'items'] : ['models', 'items', 'stats']);
@@ -722,7 +812,10 @@ function metricsTable(data, kind) {
     const total = rows.length, last = Math.max(1, Math.ceil(total / view.size));
     view.page = Math.min(Math.max(view.page, 1), last);
     const from = (view.page - 1) * view.size, slice = rows.slice(from, from + view.size);
-    tbody.replaceChildren(...slice.map(item => el('tr', {}, columns.map(([key], index) => metricCell(item, key, index === 0)))));
+    tbody.replaceChildren(...slice.map(item => {
+      const tint = kind === 'models' ? modelCostTint(item) : '';
+      return el('tr', { class: tint }, columns.map(([key], index) => metricCell(item, key, index === 0, tint)));
+    }));
     summary.replaceChildren('显示第 ', el('span', {}, from + 1), ' 到 ', el('span', {}, from + slice.length), ' 条，共 ', el('span', {}, total), ' 条');
     pageSize.value = String(view.size);
     previous.disabled = view.page === 1; next.disabled = view.page === last;

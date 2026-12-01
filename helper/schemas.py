@@ -1,6 +1,7 @@
 from datetime import time
 from decimal import Decimal
-from typing import Literal
+from typing import Annotated, Literal
+from unicodedata import category
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
@@ -116,6 +117,49 @@ class Modules(Input):
     # computes, reads or sends its own prices there.
     catalog_prices: bool = True
     visibility: ModuleVisibility = Field(default_factory=ModuleVisibility)
+
+
+class CostItem(Input):
+    name: str = Field(min_length=1, max_length=100)
+    amount: Decimal = Field(ge=0, le=1000000000, decimal_places=6)
+    period: Literal["day", "month", "year"]
+
+
+UnitPrice = Annotated[Decimal, Field(ge=0, le=1000000, decimal_places=8)]
+
+
+class ModelPrice(Input):
+    input: UnitPrice | None = None
+    output: UnitPrice | None = None
+    cache_read: UnitPrice | None = None
+    cache_write: UnitPrice | None = None
+
+    @model_validator(mode="after")
+    def has_price(self):
+        if all(price is None for price in (self.input, self.output, self.cache_read, self.cache_write)):
+            raise ValueError("至少填写一种单价")
+        return self
+
+
+class PricingSettings(Input):
+    cost_items: list[CostItem] = Field(default_factory=list, max_length=50)
+    model_prices: dict[str, ModelPrice] = Field(default_factory=dict, max_length=500)
+
+    @field_validator("model_prices", mode="before")
+    @classmethod
+    def valid_model_names(cls, value):
+        # Check before whitespace normalization can collapse two distinct JSON keys.
+        if isinstance(value, dict):
+            seen = set()
+            for key in value:
+                if (not isinstance(key, str) or not 1 <= len(key.strip()) <= 200
+                        or any(category(char) == "Cc" for char in key)):
+                    raise ValueError("模型名称格式无效")
+                name = key.strip().lower()
+                if name in seen:
+                    raise ValueError("模型名称不能重复")
+                seen.add(name)
+        return value
 
 
 class Session(Input):

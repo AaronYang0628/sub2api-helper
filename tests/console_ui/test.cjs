@@ -6,6 +6,7 @@ const http = require('node:http');
 const os = require('node:os');
 const path = require('node:path');
 const { createRequire } = require('node:module');
+const { createHash } = require('node:crypto');
 const root = path.resolve(__dirname, '../..');
 const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.env.HELPER_PLAYWRIGHT_PATH || 'playwright-core');
 (async () => {
@@ -27,6 +28,7 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
   ];
   let delayPreviewMs = 0, holdMetrics = false, failSettlements = false, holdCompatibility = false;
   let metricRows = 12;
+  let pricingSettings = { cost_items: [], model_prices: {} }, pricingConflict = false;
   const metricFailure = {}, pendingCompatibility = [];
   // Twelve rows per metric: enough to page, and wide enough to scroll inside a phone. The JSON lists the
   // naming field last (models) or the numeric user_id first (ranking), so a table that inherited the server's
@@ -35,7 +37,7 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
   const metricReply = route => route === '/analytics/models'
     ? { models: Array.from({ length: metricRows }, (_, index) => ({
       requests: 12 + index, input_tokens: 30 + index, output_tokens: 10 + index, cache_read_tokens: 5 + index, ...(index === metricRows - 1 ? { cache_creation_tokens: 2 + index } : {}),
-      total_tokens: 40 + index, cost: 0.5 + index, actual_cost: 0.4 + index, model: index ? `fixture-model-${index + 1}` : 'fixture-model'
+      total_tokens: 40 + index, cost: 0.5 + index, actual_cost: index < 5 ? [0.6, 1.4, 2.5, null, '1.40'][index] : 0.4 + index, model: index ? `fixture-model-${index + 1}` : 'fixture-model'
     })) }
     : { ranking: Array.from({ length: metricRows }, (_, index) => {
       const name = index ? `fixture-user-${index + 1}` : 'fixture-user';
@@ -57,10 +59,10 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
     if (url.pathname.startsWith('/_helper/api/admin/')) {
       let raw = ''; for await (const part of req) raw += part;
       const body = raw ? JSON.parse(raw) : undefined;
-      if (req.method !== 'GET') writes.push({ path: url.pathname, method: req.method, body });
+      if (req.method !== 'GET') writes.push({ path: url.pathname, method: req.method, body, ifMatch: req.headers['if-match'] });
       const route = url.pathname.slice('/_helper/api/admin'.length);
       requests.push({ method: req.method, path: route });
-      let result = {}, code = 200;
+      let result = {}, code = 200, extraHeaders = {};
       if (route.startsWith('/analytics/')) {
         if (holdMetrics) { pendingMetrics.push(res); return; }
         if (metricFailure[route]) { code = metricFailure[route]; result = { detail: '此统计暂不可用' }; } else result = metricReply(route);
@@ -93,6 +95,22 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
       else if (route === '/gallery/options') result = { groups: [{ id: 1, name: '主力订阅分组' }], keys: [{ id: 14, group_id: 1, name: '画廊测试 Key' }], group_error: null, key_error: null };
       else if (route === '/gallery/comparison') result = { config: null, round: null };
       else if (route === '/settlements') { if (failSettlements) { code = 503; result = { detail: '结算记录暂不可用' }; } else result = settlements; }
+      else if (route === '/pricing-settings') {
+        // The same contract as the server: a content-derived ETag on reads, If-Match on writes.
+        const tag = () => `"${createHash('sha256').update(JSON.stringify(pricingSettings)).digest('hex').slice(0, 32)}"`;
+        if (req.method === 'PUT' && req.headers['if-match'] && req.headers['if-match'] !== tag()) {
+          code = 412; result = { detail: '定价设置已被其他管理员修改，请重新打开页面后重试' };
+        } else if (req.method === 'PUT' && Object.values(body.model_prices).some(price => Object.values(price).every(value => value === null))) {
+          code = 422; result = { detail: '至少填写一种单价' };
+        } else if (req.method === 'PUT' && Object.values(body.model_prices).some(price => Number(price.input) > 1000000)) {
+          code = 422; result = { detail: [{ loc: ['body', 'model_prices', '...', 'input'], msg: 'Input should be less than or equal to 1000000', type: 'less_than_equal' }] };
+        } else { if (req.method === 'PUT') pricingSettings = body; result = pricingSettings; extraHeaders = { ETag: tag() }; }
+        // Simulate another administrator saving right after this read: the next write carries a stale tag.
+        if (req.method === 'GET' && pricingConflict) {
+          pricingConflict = false;
+          pricingSettings = { ...pricingSettings, cost_items: [...pricingSettings.cost_items, { name: '他人新增', period: 'month', amount: '7' }] };
+        }
+      }
       else if (route === '/email-templates' || route.startsWith('/email-templates/')) {
         if (req.method === 'GET') result = emailTemplates;
         else if (req.method === 'POST') { const created = { id: String(emailTemplates.length + 1), ...body }; emailTemplates.push(created); result = created; }
@@ -124,7 +142,7 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
         else if (req.method === 'PUT') { const id = parts[2]; const idx = automations.findIndex(a => String(a.id) === id); automations[idx] = { ...automations[idx], ...body, id }; result = automations[idx]; }
       }
       else if (['/users', '/audit'].includes(route)) result = [];
-      res.writeHead(code, { 'Content-Type': 'application/json' }); res.end(JSON.stringify(result)); return;
+      res.writeHead(code, { 'Content-Type': 'application/json', ...extraHeaders }); res.end(JSON.stringify(result)); return;
     }
     if (url.pathname === '/favicon.ico') { res.writeHead(204); res.end(); return; }
     if (url.pathname === '/host.css') { res.writeHead(200, { 'Content-Type': 'text/css' }); res.end('body{margin:0}.host{padding:16px}.native-reference{display:flex;align-items:center;gap:16px;margin-bottom:16px}.native-reference input{width:220px}.host iframe{display:block;width:100%;height:1100px;border:0}'); return; }
@@ -440,7 +458,12 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
     assert.equal(await mainRegion.getByText('正在读取统计数据…', { exact: true }).count(), 2, 'both metric cards show their own loading state');
     assert.equal(await records.getByText('正在读取结算记录…', { exact: true }).count(), 0, 'settlement records do not wait for metrics');
     assert.equal(await records.locator('tbody tr').count(), 4, 'settlement history moved out of rules');
-    assert.deepEqual([...new Set(requests.map(r => r.path).filter(path => !['/status', '/gallery'].includes(path)))].sort(), ['/analytics/models', '/analytics/ranking', '/automations', '/settlements'], 'rewards loads records plus both metrics');
+    const pricing = page.locator('#rewards-settlements + #rewards-pricing.rules-section');
+    await pricing.getByRole('heading', { name: '定价与成本' }).waitFor();
+    await pricing.getByText('修改会改变模型价格统计页的结余估算，不改变历史计费', { exact: true }).waitFor();
+    await pricing.locator('.empty').getByText('暂无成本项').waitFor();
+    await pricing.locator('.empty').getByText('暂无补录官方价').waitFor();
+    assert.deepEqual([...new Set(requests.map(r => r.path).filter(path => !['/status', '/gallery'].includes(path)))].sort(), ['/analytics/models', '/analytics/ranking', '/automations', '/pricing-settings', '/settlements'], 'rewards loads records, pricing settings and both metrics');
     assert((await rowText(0)).startsWith('2026-102026-10-01 — 2026-10-311#101$80$245.80已发放旧月度奖励规则'), 'latest month ranks first and resolves the originating rule');
     assert.equal(await records.locator('tbody tr').first().locator('td').last().textContent(), '已核对余额记录');
     assert((await rowText(2)).includes('3#103$10$128.60待人工核对旧月度奖励规则') && (await rowText(2)).includes('fixture：发放结果未知，等待人工核对'), 'uncertain payout keeps its manual-review status and reason');
@@ -466,7 +489,7 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
     assert.equal(await mainRegion.locator('table').count(), 3); assert.equal(await mainRegion.locator('.notice.error').count(), 0);
     assert.equal(await page.getByRole('link', { name: '排名与奖励', exact: true }).getAttribute('aria-current'), 'page');
     // Metric tables: column 0 is pinned, the column order never follows the server's JSON field order, and rows page client-side.
-    const [modelsCard, rankingCard] = [0, 1].map(index => mainRegion.locator('.overview-grid > .card').nth(index));
+    const [modelsCard, rankingCard] = [0, 1].map(index => mainRegion.locator('#rewards-pricing + .overview-grid > .card').nth(index));
     assert.deepEqual(await modelsCard.locator('thead th').allTextContents(), ['模型', '请求数', '输入 Token', '输出 Token', '缓存读取 Token', '缓存写入 Token', '总 Token', '费用（USD）', '实际费用（USD）'], 'models lead with the model name, then usage and cost; a field only the last row carries still gets its column');
     assert.deepEqual(await rankingCard.locator('thead th').allTextContents(), ['邮箱', '排名', '用户', '请求数', '输入 Token', '输出 Token', 'Token', '实际费用（USD）', '用户 ID'], 'ranking leads with the email and closes with the numeric user ID although the server listed user_id first');
     for (const [card, first] of [[modelsCard, 'fixture-model'], [rankingCard, 'fixture-user@example.test']]) {
@@ -480,6 +503,32 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
       assert.deepEqual(await card.locator('.table-page-nav button').evaluateAll(nodes => nodes.map(node => node.getAttribute('aria-label') || node.textContent)), ['上一页', '1', '2', '下一页']);
       assert.equal(await card.locator('.table-page-nav [aria-current="page"]').textContent(), '1');
     }
+    const modelRows = modelsCard.locator('tbody tr');
+    assert.deepEqual(await modelRows.evaluateAll(rows => rows.slice(0, 5).map(row => row.className)), ['metric-profit', 'metric-loss', '', '', ''], 'above, below, equal, missing and nonnumeric-type costs');
+    for (const [index, classes] of [[0, 'text-red-600 dark:text-red-400'], [1, 'text-green-600 dark:text-green-400']]) {
+      const cells = modelRows.nth(index).locator('td');
+      assert.deepEqual((await cells.evaluateAll(nodes => nodes.map(n => n.className))).slice(-2), [classes, classes]);
+      assert.equal(await cells.first().getAttribute('class'), 'sticky-col', 'the pinned cell gets its tint from the row');
+    }
+    for (const dark of [false, true]) {
+      await page.evaluate(value => document.documentElement.classList.toggle('dark', value), dark);
+      for (const [index, color] of [[0, 'red'], [1, 'green']]) {
+        const metricRow = modelRows.nth(index);
+        await modelsCard.locator('thead th').first().hover();
+        for (const hovered of [false, true]) {
+          if (hovered) await metricRow.locator('.sticky-col').hover();
+          const backgrounds = await metricRow.locator('td').evaluateAll(cells => cells.map(cell => getComputedStyle(cell).backgroundColor));
+          assert.equal(new Set(backgrounds).size, 1, `all ${color} cells match the pinned background (dark=${dark}, hover=${hovered})`);
+          assert.match(backgrounds[0], /^rgb\(/, 'the tint is opaque');
+          const [r, g] = backgrounds[0].match(/\d+/g).map(Number);
+          assert(color === 'red' ? r > g : g > r);
+          assert.equal(Math.max(r, g) < 150, dark, 'tints follow the active theme');
+          const ink = await metricRow.locator('td').last().evaluate(cell => getComputedStyle(cell).color);
+          assert.equal(ink, color === 'red' ? (dark ? 'rgb(248, 113, 113)' : 'rgb(220, 38, 38)') : (dark ? 'rgb(74, 222, 128)' : 'rgb(22, 163, 74)'), 'the cost text overrides the default table ink');
+        }
+      }
+    }
+    await page.evaluate(() => document.documentElement.classList.remove('dark'));
     // A user without an email on file is still named in the pinned column.
     const noEmail = rankingCard.locator('tbody tr').nth(1).locator('td.sticky-col');
     assert.equal(await noEmail.textContent(), 'fixture-user-2'); assert.equal(await noEmail.getAttribute('title'), 'fixture-user-2');
@@ -549,6 +598,65 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
       }
     }
     metricRows = 12;
+    // Opening an editor does not freeze the other card's data: simulate another admin saving before submit.
+    const [costCard, priceCard] = ['成本项', '模型官方价补录'].map(name => pricing.locator('.card').filter({ has: page.getByRole('heading', { name, exact: true }) }));
+    const lastPricingPut = () => writes.filter(w => w.path.endsWith('/pricing-settings') && w.method === 'PUT').at(-1).body;
+    const submitPricing = () => dialog.getByRole('button', { name: '保存', exact: true }).click();
+    await costCard.getByRole('button', { name: '新增成本项' }).click();
+    const cost = { name: '机房', amount: '0.19', period: 'day' };
+    await dialog.getByLabel('名称', { exact: true }).fill(cost.name);
+    assert.equal(await dialog.getByLabel('金额（站点额度）').getAttribute('step'), '0.01');
+    await dialog.getByLabel('金额（站点额度）').fill(cost.amount);
+    await dialog.getByLabel('周期').selectOption(cost.period);
+    const price = { input: '2.00', output: '4.25', cache_read: null, cache_write: null };
+    const otherPrices = { 'fixture-alpha': price, 'fixture-beta': { ...price, input: '1.00' } };
+    pricingSettings.model_prices = otherPrices;
+    await submitPricing(); await costCard.getByText(cost.name, { exact: true }).waitFor();
+    assert.deepEqual(lastPricingPut(), { cost_items: [cost], model_prices: otherPrices });
+    assert.deepEqual((await costCard.locator('tbody td').allTextContents()).slice(0, 4), ['机房', '日', '0.19', '5.70']);
+    const alpha = priceCard.locator('tr').filter({ hasText: 'fixture-alpha' });
+    await alpha.getByRole('button', { name: '编辑' }).click();
+    await dialog.locator('[name=output]').fill('0');
+    await dialog.locator('[name=input]').fill('');
+    const annual = { name: '域名', period: 'year', amount: '10.00' };
+    pricingSettings.cost_items.unshift(annual);
+    await submitPricing(); await costCard.getByText(annual.name, { exact: true }).waitFor();
+    const changedPrices = { ...otherPrices, 'fixture-alpha': { ...price, input: null, output: '0' } };
+    assert.deepEqual(lastPricingPut(), { cost_items: [annual, cost], model_prices: changedPrices });
+    await costCard.getByText('0.83333333', { exact: true }).waitFor();
+    await priceCard.getByRole('button', { name: '补录官方价' }).click();
+    await dialog.getByLabel('模型', { exact: true }).fill('fixture-empty');
+    assert.equal(await dialog.getByPlaceholder('未知', { exact: true }).count(), 4);
+    const putsBeforeEmptyPrice = writes.filter(w => w.path.endsWith('/pricing-settings') && w.method === 'PUT').length;
+    await submitPricing(); await dialog.getByRole('alert').getByText('至少填写一种单价').waitFor();
+    assert.equal(writes.filter(w => w.path.endsWith('/pricing-settings') && w.method === 'PUT').length, putsBeforeEmptyPrice, 'an empty price never reaches the server');
+    await dialog.locator('[name=input]').fill('1000001');
+    await submitPricing(); await dialog.getByRole('alert').getByText(/Input should be less than or equal to 1000000/).waitFor();
+    assert.deepEqual(pricingSettings.model_prices, changedPrices, 'a 422 leaves the saved document untouched');
+    await dialog.getByRole('button', { name: '取消', exact: true }).click();
+    // A newly inserted cost may shift the index of the item about to be deleted.
+    const monthly = { name: '存储', period: 'month', amount: '8.00' };
+    pricingSettings.cost_items.unshift(monthly);
+    const confirmation = page.waitForEvent('dialog');
+    await costCard.locator('tr').filter({ hasText: cost.name }).getByRole('button', { name: '删除' }).click();
+    assert((await confirmation).message().includes(cost.name));
+    await costCard.getByText(monthly.name, { exact: true }).waitFor();
+    assert.deepEqual(lastPricingPut(), { cost_items: [monthly, annual], model_prices: changedPrices });
+    assert.equal(await costCard.getByText(cost.name, { exact: true }).count(), 0);
+    // Another administrator saved between the editor's read and its write: the stale version is
+    // refused with a readable reason, the editor stays open and the other change survives.
+    await costCard.getByRole('button', { name: '新增成本项' }).click();
+    await dialog.getByLabel('名称', { exact: true }).fill('并发冲突');
+    await dialog.getByLabel('金额（站点额度）').fill('1');
+    pricingConflict = true;
+    await submitPricing(); await dialog.getByRole('alert').getByText('定价设置已被其他管理员修改，请重新打开页面后重试').waitFor();
+    assert.equal(await dialog.getByRole('button', { name: '保存', exact: true }).isEnabled(), true, 'a refused write leaves the editor usable');
+    const staleWrite = writes.filter(w => w.path.endsWith('/pricing-settings') && w.method === 'PUT').at(-1);
+    assert.match(staleWrite.ifMatch, /^"[0-9a-f]{32}"$/, 'the write carries the tag of the version it read');
+    assert(staleWrite.body.cost_items.some(item => item.name === '并发冲突'));
+    assert(!pricingSettings.cost_items.some(item => item.name === '并发冲突'), 'the refused edit never replaced the stored document');
+    assert(pricingSettings.cost_items.some(item => item.name === '他人新增'), 'the other administrator\'s edit survives');
+    await dialog.getByRole('button', { name: '取消', exact: true }).click();
     await page.setViewportSize({ width: 390, height: 844 }); await page.evaluate(() => document.documentElement.classList.add('dark'));
     await page.goto(origin + '/_helper/setup#analytics'); await page.locator('.helper-gallery-admin-catalog').waitFor(); await page.waitForLoadState('networkidle');
     assert.equal(await page.locator('#main .benchmark-form, #main .secondary-analytics').count(), 0);

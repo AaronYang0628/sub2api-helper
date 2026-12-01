@@ -22,7 +22,7 @@
  * inside the card with its model column pinned, and the page bar closes the card. */
 .fv-pricing-card { margin-bottom: 0; }
 .fv-table-scroll { overflow-x: auto; }
-/* Thirteen columns: each keeps a readable width, so the table scrolls sideways wherever it is shown. */
+/* Each column keeps a readable width, so the table scrolls sideways wherever it is shown. */
 .feature-shell .fv-pricing-table { min-width: max-content; }
 .feature-shell .fv-pricing-table th, .feature-shell .fv-pricing-table td { min-width: 6.5rem; padding: .5rem 1rem; vertical-align: middle; }
 .feature-shell .fv-pricing-table thead th { padding-top: .625rem; padding-bottom: .625rem; background: #f9fafb; color: #6b7280; font-size: .75rem; font-weight: 500; text-transform: uppercase; letter-spacing: .05em; }
@@ -44,6 +44,22 @@
 .feature-shell .fv-pricing-table tbody tr:hover .fv-sticky-col { background: #f9fafb; }
 .dark .feature-shell .fv-pricing-table tbody tr:hover .fv-sticky-col { background: #1e293b; }
 @media (min-width: 640px) { .fv-sticky-col { max-width: 16rem; } }
+
+/* Only the scrolling cells are tinted. The pinned cell retains its opaque surface and divider. */
+.fv-profit { --fv-tint: #fef2f2; --fv-tint-hover: #fee2e2; --fv-accent: #dc2626; }
+.fv-loss { --fv-tint: #f0fdf4; --fv-tint-hover: #dcfce7; --fv-accent: #16a34a; }
+.dark .fv-profit { --fv-tint: rgba(239,68,68,.10); --fv-tint-hover: rgba(239,68,68,.16); --fv-accent: #f87171; }
+.dark .fv-loss { --fv-tint: rgba(34,197,94,.10); --fv-tint-hover: rgba(34,197,94,.16); --fv-accent: #4ade80; }
+:is(.fv-profit, .fv-loss) > td:not(.fv-sticky-col) { background: var(--fv-tint); }
+:is(.fv-profit, .fv-loss):hover > td:not(.fv-sticky-col) { background: var(--fv-tint-hover); }
+:is(.fv-profit, .fv-loss) > .fv-sticky-col { box-shadow: inset 3px 0 0 var(--fv-accent), inset -1px 0 0 #f3f4f6; }
+.dark :is(.fv-profit, .fv-loss) > .fv-sticky-col { box-shadow: inset 3px 0 0 var(--fv-accent), inset -1px 0 0 #1e293b; }
+
+/* Keep an open explanation above the sticky table header. On a phone the two icons sit in
+ * opposite columns: open toward the middle and leave room for the label preceding the icon. */
+.fv-pricing-card { isolation: isolate; }
+.fv-help-bubble { position: absolute; z-index: 20; top: 100%; left: 0; width: min(20rem, calc(100vw - 2rem), calc(50vw + 2rem)); max-height: 65vh; overflow: auto; overflow-wrap: anywhere; }
+.fv-pricing-stats > :last-child .fv-help-bubble { left: auto; right: 0; }
 
 /* Ranking: the # and 用户 columns stay put while the usage columns scroll. The rank column is pinned to one
  * width so the user column can sit exactly beside it; its padding shrinks to keep the 24px medal inside. */

@@ -24,7 +24,7 @@
 | 本人模型统计 | `GET /api/v1/usage/dashboard/models` | 使用用户 JWT，仅本人数据 |
 | 用量排名 | `GET /api/v1/admin/dashboard/users-ranking` | `data.ranking`、总成本、请求数与 token 数；最多 50 行，没有 token 拆分，只供管理端分析接口 `/_helper/api/admin/analytics/ranking` 读取 |
 | 用户用量明细 | `GET /api/v1/admin/dashboard/user-breakdown` | 传 `start_date,end_date,timezone,sort_by=actual_cost,limit=200`；Helper 只保留 `user_id,email,requests,input_tokens,output_tokens,cache_tokens,total_tokens,actual_cost`，`cost` 与 `account_cost` 绝不透出。门户排名页取规则时区的本自然月至今（日界使用规则时区，未启用规则时为配置时区），再用 `GET /api/v1/admin/users` 仅保留可参与评奖的正常普通用户，并按结算顺序在服务端固定名次 |
-| 模型统计（含分组过滤） | `GET /api/v1/admin/dashboard/models`、`GET /api/v1/usage/dashboard/models` | 价格页传入 `group_id`；使用 `cost`（标准计费）与 `actual_cost` 推算实际倍率，实际单价 = 官方价 × 倍率；不使用 `account_cost` |
+| 模型统计（含分组过滤） | `GET /api/v1/admin/dashboard/models`、`GET /api/v1/usage/dashboard/models` | 价格页传入 `group_id`；使用 `cost`（标准计费）与 `actual_cost` 推算实际倍率，实际单价 = 官方价 × 倍率；不使用 `account_cost`。仅管理员看到按各类 Token 和当前参考价估算的结余（不是账单）：优先用公开价，缺价的模型才用补录价，价格库不可用则不估算；仅「全部分组」按 30 天/月分摊并扣除固定成本 |
 | 官方模型价格 | 外部：`Wei-Shaw/model-price-repo` 的 `model_prices_and_context_window.json` 与同名 `.sha256` | 每 token 价格，Helper 换算为每百万 Token；先校验哈希再使用，6 小时内存缓存，失败时沿用旧缓存，不发送用户或部署信息 |
 | 默认模型单价 | `GET /api/v1/admin/channels/model-pricing?model=...` | `found,input_price,output_price,cache_write_price,cache_read_price` |
 | 版本 | `GET /api/v1/admin/system/version` | `data.version` |
@@ -42,6 +42,8 @@
 | 余额奖励 | `POST /api/v1/admin/users/:id/balance` | `balance` 为增加额、`operation:add`、月结快照中的备注 `notes`（年月、名次、奖励金额）和 `Idempotency-Key` |
 
 统计日期为 `start_date`、`end_date`，格式 `YYYY-MM-DD`，结束日期含当天。显式传递 `timezone=Asia/Shanghai`（门户排名页传规则时区，未启用规则时为配置时区）。模型统计的 `cost` 为标准计费，`actual_cost` 为实际扣除，`account_cost` 为管理端成本；普通用户页面不应暴露管理端成本。默认模型定价为每 token，换算每百万 token 需乘以一百万，不能直接将累计消费称为单价。
+
+定价与成本设置由管理员通过 `GET/PUT /_helper/api/admin/pricing-settings` 读写，是 Helper 的本地文档，不调用上游设置接口，也不改变历史计费。
 
 ## 必须保留的行为与限制
 

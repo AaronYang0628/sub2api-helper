@@ -82,6 +82,13 @@
   .table th.sticky-col { @apply z-20 bg-gray-50 dark:bg-dark-800; }
   .table td.sticky-col { @apply bg-white dark:bg-dark-800; }
   .table tbody tr:hover td.sticky-col { @apply bg-gray-50 dark:bg-dark-700; }
+  /* Tint cells, not the row underneath them: the sticky cell must remain opaque while scrolling. */
+  .table tbody tr.metric-profit > td { @apply bg-red-50 dark:bg-red-950; }
+  .table tbody tr.metric-profit:hover > td { @apply bg-red-100 dark:bg-red-900; }
+  .table tbody tr.metric-loss > td { @apply bg-green-50 dark:bg-green-950; }
+  .table tbody tr.metric-loss:hover > td { @apply bg-green-100 dark:bg-green-900; }
+  .table .metric-profit > td[class~="text-red-600"] { @apply text-red-600 dark:text-red-400; }
+  .table .metric-loss > td[class~="text-green-600"] { @apply text-green-600 dark:text-green-400; }
   /* Mirrors upstream Pagination.vue at the caption size of the cards it sits in. */
   .table-pagination { @apply flex flex-wrap items-center justify-between gap-3 border-t border-gray-100 px-4 py-3 text-xs text-gray-500 dark:border-dark-700 dark:text-dark-400 sm:px-6; }
   .table-pagination-info { @apply flex min-w-0 flex-wrap items-center gap-3; }

@@ -230,6 +230,27 @@ uvicorn.Server(uvicorn.Config(app, host='127.0.0.1', log_level='error', access_l
         total_tokens: Object.values(tokens).reduce((sum, value) => sum + value, 0), cost: known ? 100 : 0, actual_cost: known ? 50 : 0, multiplier, official, actual };
     });
   }
+  // Deliberately fixed server results: the view formats the numbers, it does not calculate the margins.
+  function adminPricingContract(group) {
+    const price = input => ({ input, output: null, cache_read: null, cache_write: null });
+    const base = { requests: 1200, input_tokens: 1000000, output_tokens: 0, cache_read_tokens: 0, cache_write_tokens: 0, total_tokens: 1000000 };
+    const rows = [
+      { model: 'catalog-model', ...base, cache_write_tokens: 500000, total_tokens: 1500000, cost: 2, actual_cost: 6, multiplier: 3, official: price(2), actual: price(6),
+        price_source: 'catalog', standard: '2.00', balance: '4.00', incomplete: ['cache_write'] },
+      { model: 'custom-model', ...base, cost: 8, actual_cost: 6, multiplier: 0.75, official: null, actual: price(6),
+        price_source: 'custom', custom: price('8.00'), standard: '8.00', balance: '-2.00' },
+      { model: 'break-even', ...base, cost: 1.5, actual_cost: 1.5, multiplier: 1, official: price(1.5), actual: price(1.5),
+        price_source: 'catalog', standard: '1.50', balance: '0.00' },
+      { model: 'unpriced', ...base, cost: 5, actual_cost: 0, multiplier: 0, official: null, actual: null, price_source: null, standard: null, balance: null },
+      // Upstream usage fields were missing: excluded from every total and marked in the row.
+      { model: 'broken', ...base, cost: 3, actual_cost: null, multiplier: null, official: price(2), actual: null, price_source: 'catalog', standard: null, balance: null, invalid: true },
+    ];
+    const costs = [{ name: '托管', period: 'day', amount: '1.00', monthly: '30.00', share: '30.00' },
+      { name: '域名', period: 'year', amount: '120.00', monthly: '10.00', share: '10.00' }];
+    return { models: group ? rows.slice(0, 1) : rows, summary: { scope: group ? 'group' : 'all', days: 30, rows: group ? 1 : 5,
+      unpriced: group ? 0 : 1, estimated: 1, actual_cost: group ? '6.00' : '13.50', standard: group ? '2.00' : '11.50', balance: group ? '4.00' : '2.00',
+      fixed_cost: group ? null : '40.00', net: group ? null : '-38.00', costs: group ? [] : costs, coverage: 'ok' } };
+  }
   // The 可用模型 contract: per-group gateway listings plus what the public catalog states. Never a site price.
   const catalogContract = (changes = {}) => ({ catalog: true, prices: true, updated_at: new Date().toISOString(), groups: [
     { id: 3, name: 'OpenAI 主力', platform: 'openai', status: 'ok', stale: false, models: [
@@ -276,7 +297,7 @@ uvicorn.Server(uvicorn.Config(app, host='127.0.0.1', log_level='error', access_l
       portalLocales.push([url.pathname, req.headers['x-locale']]);
       let body = ''; for await (const chunk of req) body += chunk; const input = body ? JSON.parse(body) : {};
       let value;
-      if (url.pathname.endsWith('/session')) value = { session: 'fixture-session', role: input.token === 'fixture-admin-jwt' ? 'admin' : 'user' };
+      if (url.pathname.endsWith('/session')) value = input.token === 'fixture-admin-jwt' ? { session: 'fixture-admin-session', role: 'admin' } : { session: 'fixture-session', role: 'user' };
       else if (url.pathname.endsWith('/modules')) value = { benchmark: true, ranking: true, catalog: true, pricing: true };
       else if (url.pathname === '/_helper/api/portal/catalog') value = catalogBody;
       else if (url.pathname === '/_helper/api/portal/models') {
@@ -284,7 +305,8 @@ uvicorn.Server(uvicorn.Config(app, host='127.0.0.1', log_level='error', access_l
         modelQueries.push(url.search);
         value = { start_date: url.searchParams.get('start_date'), end_date: url.searchParams.get('end_date'), group_id: url.searchParams.get('group_id'), catalog: true,
           groups: [{ id: 1, name: 'OpenAI 主力', platform: 'openai' }, { id: 2, name: 'Claude 专线', platform: 'anthropic' }],
-          models: pricingEmpty ? [] : pricingContract(url.searchParams.get('group_id') === '2' ? 3 : 25) };
+          ...(req.headers['x-portal-session'] === 'fixture-admin-session' ? adminPricingContract(url.searchParams.has('group_id'))
+            : { models: pricingEmpty ? [] : pricingContract(url.searchParams.get('group_id') === '2' ? 3 : 25) }) };
       }
       else if (url.pathname === '/_helper/api/portal/ranking') {
         if (fail) { res.writeHead(503, { 'Content-Type': 'application/json' }); res.end(JSON.stringify({ detail: '示例服务暂时不可用' })); return; }
@@ -526,7 +548,14 @@ uvicorn.Server(uvicorn.Config(app, host='127.0.0.1', log_level='error', access_l
     await page.goto(origin + '/_helper/features/pricing?token=x&theme=light');
     await page.locator('.fv-pricing-row').first().waitFor();
     assert.deepEqual(await page.locator('.fv-pricing-table thead tr:first-child th').evaluateAll(nodes => nodes.map(node => [node.textContent.trim(), node.getAttribute('rowspan'), node.getAttribute('colspan')])),
-      [['模型', '2', null], ['用量统计', null, '3'], ['官方单价（$ / 1M）', null, '4'], ['实际单价（$ / 1M）', null, '4'], ['倍率', '2', null]]);
+      [['模型', '2', null], ['用量统计', null, '3'], ['官方单价（$ / 1M）', null, '4'], ['实际单价（$ / 1M）', null, '4'], ['实际倍率', '2', null]]);
+    assert.equal(await pricingCard.getByRole('columnheader', { name: '实际结余' }).count(), 0);
+    assert.equal(await page.locator('.fv-pricing-stats,.grid > .card').count(), 0, 'ordinary viewers see no margin tiles');
+    const usageCells = page.locator('.fv-pricing-row').first().locator('td');
+    assert.equal(await usageCells.nth(1).textContent(), '1.0K');
+    assert.equal(await usageCells.nth(1).getAttribute('title'), '1,000');
+    assert.equal(await usageCells.nth(2).textContent(), '1.5M');
+    assert.equal(await usageCells.nth(2).getAttribute('title'), '总 Token 1,503,701 · 输入 1,234,567 · 输出 234,567 · 缓存读 34,567 · 缓存写 0');
     assert.deepEqual(await page.locator('.fv-pricing-table thead tr:nth-child(2) th').evaluateAll(nodes => nodes.map(node => node.textContent.trim())),
       ['请求数', '总 Token', '实付费用', '输入', '输出', '缓存读', '缓存写', '输入', '输出', '缓存读', '缓存写']);
     assert.equal(await page.locator('.fv-pricing-row').count(), 20, 'first page shows 20 models');
@@ -555,6 +584,57 @@ uvicorn.Server(uvicorn.Config(app, host='127.0.0.1', log_level='error', access_l
     await page.goto(origin + '/_helper/features/pricing?token=x&theme=dark');
     await page.locator('.fv-pricing-row').first().waitFor();
     assert.deepEqual(await stickyColumns(pricingCard, '.fv-sticky-col', '.fv-table-scroll', ['.fv-sticky-col']), ['rgb(30, 41, 59)', 'rgb(15, 23, 42)']);
+    await page.goto(origin + '/_helper/features/pricing?token=fixture-admin-jwt&theme=light');
+    const tiles = page.locator('.fv-pricing-stats > .card'), priceRows = pricingCard.locator('.fv-pricing-row');
+    await tiles.first().waitFor();
+    assert.deepEqual(await tiles.evaluateAll(cards => cards.map(card => [...card.children].map((p, i) => i === 0 ? p.firstChild.textContent : p.textContent))), [
+      ['实付费用', '$13.50', '5 个模型'], ['标准价（官方价）', '$11.50', '按参考单价估算'],
+      ['实际结余', '+$2.00', '1 个模型缺少参考价，未计入'], ['净盈亏', '−$38.00', '已扣除 2 项固定成本']]);
+    assert.equal(await pricingCard.getByRole('columnheader', { name: '实际结余', exact: true }).getAttribute('rowspan'), '2');
+    const margins = priceRows.locator('td:last-child > span:first-child');
+    assert.deepEqual(await margins.allTextContents(), ['+$4.0000', '−$2.0000', '$0.0000', '—', '—']);
+    assert.deepEqual((await priceRows.locator('td:nth-child(4)').allTextContents()).slice(-2), ['$0.0000', '—'], 'a missing payment is not a zero payment');
+    assert.deepEqual(await priceRows.evaluateAll(rows => rows.map(row => [row.classList.contains('fv-profit'), row.classList.contains('fv-loss')])), [[true, false], [false, true], [false, false], [false, false], [false, false]]);
+    assert.equal(await priceRows.last().getByText('数据不全', { exact: true }).getAttribute('title'), '上游返回的用量或费用字段缺失或无效，未计入合计');
+    assert.equal(await priceRows.last().locator('.pill.gray').textContent(), '数据不全');
+    assert.equal(await priceRows.first().getByText('单价不全', { exact: true }).getAttribute('title'), '缓存写');
+    assert.equal(await priceRows.first().locator('.pill.amber').textContent(), '单价不全');
+    const customCells = priceRows.nth(1).locator('td');
+    assert.equal(await customCells.first().locator('.pill.blue').getAttribute('title'), '管理员补录：公开价格库未收录');
+    assert.equal(await customCells.first().locator('.pill').textContent(), '补录官方价');
+    assert.equal(await customCells.nth(4).textContent(), '$8'); assert.equal(await customCells.nth(8).textContent(), '$6');
+    assert.match(await page.locator('.fv-foot').textContent(), /结余按当前参考单价估算，不是供应商账单；红色为盈利，绿色为亏损。$/);
+    const styles = (locator, key) => locator.evaluateAll((nodes, key) => nodes.map(node => getComputedStyle(node)[key]), key);
+    for (const dark of [false, true]) {
+      await page.evaluate(dark => document.documentElement.classList.toggle('dark', dark), dark);
+      const colors = dark ? ['rgb(248, 113, 113)', 'rgb(74, 222, 128)'] : ['rgb(220, 38, 38)', 'rgb(22, 163, 74)'];
+      assert.deepEqual((await styles(margins, 'color')).slice(0, 2), colors);
+      assert.deepEqual((await styles(tiles.locator('.text-xl'), 'color')).slice(2), colors);
+      assert.deepEqual((await styles(priceRows.locator('td:nth-child(2)'), 'backgroundColor')).slice(0, 2), dark ? ['rgba(239, 68, 68, 0.1)', 'rgba(34, 197, 94, 0.1)'] : ['rgb(254, 242, 242)', 'rgb(240, 253, 244)']);
+      (await styles(priceRows.locator('.fv-sticky-col'), 'boxShadow')).slice(0, 2).forEach((shadow, i) => assert(shadow.includes(`${colors[i]} 3px 0px 0px`)));
+    }
+    const readHelp = async (tile, action) => {
+      const button = tile.getByRole('button', { name: '说明' }), bubble = tile.locator('[role="tooltip"]');
+      assert.equal(await bubble.isVisible(), false);
+      if (action === 'hover') await button.hover(); else await button.focus();
+      await bubble.waitFor();
+      const bounds = await bubble.boundingBox(), icon = await button.boundingBox();
+      assert(bounds.x >= 0 && bounds.x + bounds.width <= 390 && bounds.y >= icon.y + icon.height - 1, 'tooltip fits below its icon inside the phone viewport');
+      assert(await page.evaluate(() => document.documentElement.scrollWidth <= document.documentElement.clientWidth), 'tiles and the open tooltip do not widen the document');
+      const lines = await bubble.locator(':scope > div').allTextContents();
+      await page.mouse.move(0, 0); await button.blur(); await bubble.waitFor({ state: 'hidden' });
+      return lines;
+    };
+    assert.match((await readHelp(tiles.nth(2), 'hover'))[0], /实际结余 = 实付费用 − 标准价。标准价 = Σ 各类 Token 用量 × 每百万 Token 单价/);
+    assert.deepEqual(await readHelp(tiles.nth(3), 'focus'), [
+      '净盈亏 = 实际结余 − 固定成本。固定成本 = Σ 成本项折合每月 × 所选天数 ÷ 30（日 ×30、月 ×1、年 ÷12）。',
+      '托管：$1.00 /日 → $30.00 /月 → 本时段 $30.00', '域名：$120.00 /年 → $10.00 /月 → 本时段 $10.00',
+      '成本项与补录官方价在 Helper 管理台「排名与奖励 → 定价与成本」维护。']);
+    await page.getByRole('combobox', { name: '分组', exact: true }).selectOption('2');
+    await tiles.last().getByText('选择「全部分组」后扣除固定成本', { exact: true }).waitFor();
+    assert.equal(await tiles.last().locator('.text-xl').textContent(), '—');
+    assert.equal(await tiles.nth(2).locator('p').last().textContent(), '1 个模型按已知单价估算');
+    assert.deepEqual(await readHelp(tiles.last(), 'focus'), ['选择具体分组时不扣除固定成本；固定成本只在「全部分组」下按日期范围分摊后从结余中减去。']);
     assert.equal(leaks, 0); assert.equal(await page.evaluate(() => localStorage.length + sessionStorage.length), 0); assert.deepEqual(errors, []);
     await page.close();
 
@@ -708,7 +788,11 @@ uvicorn.Server(uvicorn.Config(app, host='127.0.0.1', log_level='error', access_l
     assert.equal(await menu().locator('.helper-gallery-work,.helper-gallery-stat,select').count(), 0);
     assert.equal(await menu().getByRole('link', { name: '配置参测来源', exact: true }).count(), 0);
     const frameTitle = async () => (await livePage.locator('#feature-menu').elementHandle().then(handle => handle.contentFrame())).title();
-    await livePage.goto(parentOrigin + '/real-menu?mode=cross&auth=user&feature=pricing');
+    const [priceResponse] = await Promise.all([
+      livePage.waitForResponse(response => new URL(response.url()).pathname === '/_helper/api/portal/models'),
+      livePage.goto(parentOrigin + '/real-menu?mode=cross&auth=user&feature=pricing'),
+    ]);
+    assert(priceResponse.ok(), `real pricing API returned ${priceResponse.status()}: ${await priceResponse.text()}`);
     await menu().locator('.fv-pricing-row').first().waitFor();
     assert.equal(await menu().locator('#feature-main h1,.page-head').count(), 0, 'pricing iframe must not duplicate the host title or intro');
     assert.equal(await menu().getByText('模型价格统计', { exact: true }).count(), 0);

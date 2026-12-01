@@ -462,7 +462,16 @@ class AppTests(unittest.TestCase):
 
     def test_user_models_use_user_bearer_and_expose_official_vs_effective_prices(self):
         self.enable_modules(pricing=True)
+        self.store.set_setting("pricing_settings", {"cost_items": [{"name": "rent", "period": "day", "amount": "1"}],
+                                                    "model_prices": {"gpt-sample": {"input": "9"}}})
         response = self.client.get("/_helper/api/portal/models?start_date=2026-11-01&end_date=2026-11-17&group_id=3", headers=self.portal())
+        self.assertEqual(response.content, (
+            '{"start_date":"2026-11-01","end_date":"2026-11-17","group_id":3,"groups":[{"id":3,"name":"OpenAI 主力",'
+            '"platform":"openai"}],"catalog":false,"models":[{"model":"gpt-sample","requests":5,"input_tokens":1000,'
+            '"output_tokens":500,"cache_read_tokens":4000,"cache_write_tokens":200,"total_tokens":5700,"cost":2.0,'
+            '"actual_cost":1.0,"multiplier":0.5,"official":{"input":1.0,"output":4.0,"cache_read":0.1,"cache_write":2.0},'
+            '"actual":{"input":0.5,"output":2.0,"cache_read":0.05,"cache_write":1.0}}]}'
+        ).encode())
         self.assertEqual(response.status_code, 200, response.text)
         body = response.json()
         self.assertEqual(self.upstream.model_tokens, ["user-jwt"])
@@ -491,6 +500,208 @@ class AppTests(unittest.TestCase):
         row = self.client.get("/_helper/api/portal/models", headers=self.portal()).json()["models"][0]
         self.assertIsNone(row["official"])
         self.assertIsNone(row["actual"])
+
+    def test_admin_models_summary_only_includes_valid_priced_rows(self):
+        self.enable_modules(pricing=True)
+        self.catalog.ensure = AsyncMock(return_value=True)
+        self.store.set_setting("pricing_settings", {"model_prices": {"custom": {"output": "2.10"}, "invalid": {"input": "1"}},
+                                                    "cost_items": [{"name": "rent", "amount": "30", "period": "month"}]})
+        base = {"cost": 2, "actual_cost": 1, "input_tokens": 0, "output_tokens": 1000000,
+                "cache_read_tokens": 0, "cache_creation_tokens": 0, "account_cost": 99}
+        self.upstream.models = AsyncMock(return_value={"models": [base | {"model": "gpt-sample"},
+            base | {"model": "CUSTOM", "cost": 3, "cache_creation_tokens": 500}, base | {"model": "unknown"},
+            base | {"model": "invalid", "input_tokens": True},
+            # Unpriced and unreadable at once: one excluded model, counted once.
+            base | {"model": "unknown-broken", "input_tokens": True}]})
+        path = "/_helper/api/portal/models?start_date=2026-11-01&end_date=2026-11-02"
+        headers = self.portal("admin-jwt")
+        for group in (False, True):
+            with self.subTest(group=group):
+                response = self.client.get(path + ("&group_id=3" if group else ""), headers=headers)
+                self.assertEqual(response.status_code, 200, response.text)
+                self.assertNotIn("account_cost", response.text)
+                body = response.json()
+                rows = {r['model']: r for r in body['models']}
+                catalog, custom, unknown, invalid = (rows[m] for m in ("gpt-sample", "CUSTOM", "unknown", "invalid"))
+                self.assertIs(rows['unknown-broken']['invalid'], True)
+                self.assertEqual((rows['unknown-broken']['price_source'], rows['unknown-broken']['standard']), (None, None))
+                self.assertEqual((catalog['price_source'], catalog['standard'], catalog['balance']), ('catalog', '4.00', '-3.00'))
+                self.assertEqual((custom['price_source'], custom['standard'], custom['balance']), ('custom', '2.10', '-1.10'))
+                self.assertEqual(custom['custom'], {'input': None, 'output': '2.10', 'cache_read': None, 'cache_write': None})
+                self.assertEqual(custom['actual'], {'input': None, 'output': 0.7, 'cache_read': None, 'cache_write': None})
+                self.assertIsNone(custom['official'])
+                self.assertEqual(custom['incomplete'], ['cache_write'])
+                self.assertNotIn('custom', catalog)
+                self.assertNotIn('incomplete', catalog)
+                self.assertNotIn('invalid', custom)
+                self.assertEqual((unknown['price_source'], unknown['standard'], unknown['balance']), (None, None, None))
+                self.assertIs(invalid['invalid'], True)
+                self.assertIsNone(invalid['standard'])
+                self.assertIsNone(invalid['balance'])
+                self.assertEqual(body['summary'], {'scope': 'group' if group else 'all', 'days': 2, 'rows': 5,
+                    'estimated': 1, 'unpriced': 2, 'actual_cost': '2.00', 'standard': '6.10', 'balance': '-4.10',
+                    'fixed_cost': None if group else '2.00', 'net': None if group else '-6.10', 'coverage': 'ok',
+                    'costs': [] if group else [{'name': 'rent', 'period': 'month', 'amount': '30.00', 'monthly': '30.00', 'share': '2.00'}]})
+                self.assertEqual(sum(row['price_source'] is None for row in rows.values()), body['summary']['unpriced'])
+
+    def test_missing_actual_cost_is_not_a_zero_paid_unit_price(self):
+        self.enable_modules(pricing=True)
+        self.catalog.ensure = AsyncMock(return_value=True)
+        self.store.set_setting('pricing_settings', {'model_prices': {'custom': {'input': '2.50'}}})
+        stats = {'cost': 1, 'input_tokens': 1000000, 'output_tokens': 0, 'cache_read_tokens': 0, 'cache_creation_tokens': 0}
+        self.upstream.models = AsyncMock(return_value={'models': [stats | {'model': name} for name in ('custom', 'gpt-sample')]})
+        rows = self.client.get('/_helper/api/portal/models', headers=self.portal('admin-jwt')).json()['models']
+        self.assertEqual([row['price_source'] for row in rows], ['custom', 'catalog'])
+        for row in rows:
+            self.assertIs(row['invalid'], True)
+            for field in ('actual_cost', 'actual', 'multiplier', 'standard', 'balance'):
+                self.assertIsNone(row[field])
+
+    def test_admin_models_totals_use_unrounded_rows_across_display_pages(self):
+        self.enable_modules(pricing=True)
+        self.catalog.ensure = AsyncMock(return_value=True)
+        self.catalog.models = {f'tiny-{i}': {'input_cost_per_token': 1e-9} for i in range(25)}
+        self.upstream.models = AsyncMock(return_value={'models': [{'model': name, 'input_tokens': 1, 'output_tokens': 0,
+            'cache_read_tokens': 0, 'cache_creation_tokens': 0, 'actual_cost': 1} for name in self.catalog.models]})
+        body = self.client.get('/_helper/api/portal/models', headers=self.portal('admin-jwt')).json()
+        self.assertEqual([row['standard'] for row in body['models']], ['0.00'] * 25)
+        self.assertEqual(body['summary']['rows'], 25)
+        self.assertEqual(body['summary']['actual_cost'], '25.00')
+        self.assertEqual(body['summary']['standard'], '0.00000002')
+
+    def test_empty_admin_models_still_deducts_fixed_costs(self):
+        self.enable_modules(pricing=True)
+        self.catalog.ensure = AsyncMock(return_value=True)
+        self.store.set_setting("pricing_settings", {"cost_items": [{"name": "rent", "amount": "0.50", "period": "day"}]})
+        self.upstream.models = AsyncMock(return_value={"models": []})
+        body = self.client.get("/_helper/api/portal/models?start_date=2024-01-01&end_date=2024-12-31", headers=self.portal("admin-jwt")).json()
+        self.assertEqual(body['models'], [])
+        self.assertEqual(body['summary'], {'scope': 'all', 'days': 366, 'rows': 0, 'unpriced': 0, 'estimated': 0,
+            'actual_cost': '0.00', 'standard': '0.00', 'balance': '0.00', 'fixed_cost': '183.00', 'net': '-183.00',
+            'coverage': 'ok', 'costs': [{'name': 'rent', 'period': 'day', 'amount': '0.50', 'monthly': '15.00', 'share': '183.00'}]})
+
+    def test_unavailable_catalog_does_not_price_admin_models_or_prorate(self):
+        self.enable_modules(pricing=True)
+        self.store.set_setting("pricing_settings", {"cost_items": [{"name": "rent", "period": "day", "amount": "1"}],
+                                                    "model_prices": {"gpt-sample": {"input": "9"}}})
+        body = self.client.get("/_helper/api/portal/models", headers=self.portal("admin-jwt")).json()
+        self.assertIs(body['catalog'], False)
+        row, = body['models']
+        for key in ('actual', 'official', 'standard', 'balance', 'price_source'):
+            self.assertIsNone(row[key])
+        for key in ('invalid', 'incomplete', 'custom', 'account_cost'):
+            self.assertNotIn(key, row)
+        self.assertEqual(body['summary'], {'scope': 'all', 'days': 30, 'rows': 1, 'unpriced': None, 'estimated': None,
+            'actual_cost': None, 'standard': None, 'balance': None, 'fixed_cost': None, 'net': None, 'costs': [], 'coverage': 'unavailable'})
+
+    def test_malformed_model_statistics_are_an_error_rather_than_a_priced_loss(self):
+        self.enable_modules(pricing=True)
+        self.catalog.ensure = AsyncMock(return_value=True)
+        self.store.set_setting("pricing_settings", {"cost_items": [{"name": "rent", "amount": "30", "period": "month"}]})
+        for payload in ({"code": 0, "data": {"models": []}}, {"models": {"model": "gpt-sample"}}, {"models": "none"}, [], None):
+            with self.subTest(payload=payload):
+                self.upstream.models = AsyncMock(return_value=payload)
+                admin = self.client.get("/_helper/api/portal/models", headers=self.portal("admin-jwt"))
+                self.assertEqual(admin.status_code, 502, admin.text)
+                self.assertNotIn("summary", admin.text)
+                ordinary = self.client.get("/_helper/api/portal/models", headers=self.portal())
+                self.assertEqual(ordinary.status_code, 200, ordinary.text)
+                self.assertEqual(ordinary.json()["models"], [])
+                self.assertNotIn("summary", ordinary.json())
+        # An explicit null is what a gateway emits for no rows at all: it is an empty list, not an outage.
+        for payload in ({"models": None}, {"models": []}):
+            with self.subTest(payload=payload):
+                self.upstream.models = AsyncMock(return_value=payload)
+                body = self.client.get("/_helper/api/portal/models", headers=self.portal("admin-jwt")).json()
+                self.assertEqual((body['models'], body['summary']['rows'], body['summary']['net']), ([], 0, '-30.00'))
+
+    def test_smtp_save_explains_the_legacy_fallback_instead_of_denying_any_configuration(self):
+        path = "/_helper/api/admin/smtp-settings"
+        legacy = {"smtp_host": "legacy.example.test", "smtp_from_addr": "legacy@example.test"}
+        with self.smtp_client(host="", sender="", **legacy) as client:
+            response = client.put(path, json={"password": "unused-value"})
+            self.assertEqual(response.status_code, 409)
+            self.assertEqual(response.json(), {"detail": "sub2api 未配置 SMTP，当前使用 Helper 环境变量，无需填写密码"})
+            self.assertIsNone(client.app.state.store.get_setting(SMTP_SETTING))
+
+    def test_pricing_settings_admin_only_round_trip_and_invalid_stored_document(self):
+        path = '/_helper/api/admin/pricing-settings'
+        settings = {'cost_items': [{'name': 'rent', 'period': 'year', 'amount': '88.80'}],
+                    'model_prices': {'My-Model': {'input': '1.00000001', 'output': '0', 'cache_read': None, 'cache_write': None}}}
+        self.assertEqual(self.client.get(path).status_code, 401)
+        self.assertEqual(self.client.put(path, json=settings).status_code, 401)
+        self.assertEqual(self.client.get(path, headers=self.auth).json(), {'cost_items': [], 'model_prices': {}})
+        self.assertEqual(self.client.put(path, json=settings, headers=self.auth).json(), settings)
+        self.assertEqual(self.client.get(path, headers=self.auth).json(), settings)
+        self.assertEqual(self.store.get_setting('pricing_settings'), settings)
+        user = self.portal()
+        for headers in (user, {'Authorization': 'Bearer ' + user['X-Portal-Session']}):
+            denied = self.client.get(path, headers=headers)
+            self.assertEqual(denied.status_code, 401)
+            self.assertNotIn('My-Model', denied.text)
+            self.assertEqual(self.client.put(path, headers=headers, json={}).status_code, 401)
+        self.assertEqual(self.store.get_setting('pricing_settings'), settings)
+        audit, = self.store.audits()
+        self.assertEqual(audit['action'], 'pricing.update')
+        self.assertEqual(audit['detail'], 'cost_items=1, model_prices=1')
+        self.store.set_setting('pricing_settings', {'model_prices': {'bad': {}}, 'cost_items': settings['cost_items']})
+        self.assertEqual(self.client.get(path, headers=self.auth).json(), {'cost_items': [], 'model_prices': {}})
+
+    def test_pricing_settings_refuse_to_overwrite_a_replaced_version(self):
+        path = '/_helper/api/admin/pricing-settings'
+        document = lambda name: {'cost_items': [{'name': name, 'period': 'month', 'amount': '1'}], 'model_prices': {}}
+        first = self.client.get(path, headers=self.auth)
+        stale = first.headers['etag']
+        self.assertRegex(stale, r'^"[0-9a-f]{32}"$')
+        self.assertEqual(self.client.get(path, headers=self.auth).headers['etag'], stale, 'the same document has one tag')
+        # Two editors read the same version; the first write wins and the second is refused, not merged.
+        saved = self.client.put(path, json=document('first'), headers=self.auth | {'If-Match': stale})
+        self.assertEqual(saved.status_code, 200, saved.text)
+        self.assertNotEqual(saved.headers['etag'], stale)
+        self.assertEqual(self.client.get(path, headers=self.auth).json(), document('first'))
+        refused = self.client.put(path, json=document('second'), headers=self.auth | {'If-Match': stale})
+        self.assertEqual(refused.status_code, 412)
+        self.assertEqual(refused.json(), {'detail': '定价设置已被其他管理员修改，请重新打开页面后重试'})
+        self.assertEqual(self.store.get_setting('pricing_settings'), document('first'), 'the first edit survives')
+        self.assertEqual([a['action'] for a in self.store.audits()], ['pricing.update'], 'a refused write changes nothing')
+        # A client that sends no header keeps the unconditional write it always had.
+        self.assertEqual(self.client.put(path, json=document('third'), headers=self.auth).status_code, 200)
+        self.assertEqual(self.client.put(path, json=document('fourth'), headers=self.auth | {'If-Match': '"stale"'}).status_code, 412)
+
+    def test_pricing_settings_accepts_full_sized_price_list(self):
+        path = '/_helper/api/admin/pricing-settings'
+        price = {'input': '1.00000001', 'output': '99.99', 'cache_read': '0.10', 'cache_write': '2.25'}
+        settings = {'cost_items': [], 'model_prices': {f'{i:03}-' + 'a' * 196: price for i in range(500)}}
+        response = self.client.put(path, json=settings, headers=self.auth)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(self.client.get(path, headers=self.auth).json(), settings)
+
+    def test_pricing_settings_reject_invalid_values_without_echoing_dynamic_keys(self):
+        path = '/_helper/api/admin/pricing-settings'
+        item = {'name': 'rent', 'period': 'day', 'amount': '1.00'}
+        for body in ([{'cost_items': [item | {k: v}]} for k, v in [('amount', '-1'), ('amount', 'one'), ('amount', '0.0000001'),
+                                                                       ('amount', '1000000001'), ('period', 'week'), ('name', '')]]
+                     + [{'model_prices': {'x': {k: v}}} for k, v in [('input', '-1'), ('output', 'NaN'), ('input', '1000001'),
+                                                                        ('input', '0.000000001'), ('input', None), ('input', True)]]
+                     + [{'model_prices': {key: {'input': '0'}}} for key in (' ', 'bad\n', 'a' * 201)]
+                     + [{'model_prices': {'AA': {'input': '0'}, ' aa ': {'output': '1'}}}, {'cost_items': [item] * 51},
+                        {'model_prices': {str(i): {'input': '1'} for i in range(501)}}]):
+            with self.subTest(fields=list(body)):
+                self.assertEqual(self.client.put(path, json=body, headers=self.auth).status_code, 422)
+        # A dynamic key can look exactly like a schema field; only the structural position matters.
+        for name in ('input', 'model_prices'):
+            response = self.client.put(path, json={'model_prices': {name: {'output': 'NaN'}}}, headers=self.auth)
+            self.assertEqual(response.status_code, 422)
+            self.assertEqual(response.json()['detail'][0]['loc'], ['body', 'model_prices', '...', 'output'])
+        for name in (self.config.admin_token, 'private_model'):
+            for price, suffix in [({'input': 'bad-number'}, 'input'), ({'private_field': 2}, '...')]:
+                response = self.client.put(path, json={'model_prices': {name: price}}, headers=self.auth)
+                self.assertEqual(response.status_code, 422)
+                self.assertNotIn(name, response.text)
+                self.assertNotIn('private_field', response.text)
+                self.assertNotIn('bad-number', response.text)
+                self.assertEqual(response.json()['detail'][0]['loc'], ['body', 'model_prices', '...', suffix])
+        self.assertFalse(self.store.audits())
 
     ROW_KEYS = ["rank", "label", "requests", "input_tokens", "output_tokens", "cache_tokens", "total_tokens", "actual_cost", "is_me", "reward"]
 

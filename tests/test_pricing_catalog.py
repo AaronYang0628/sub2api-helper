@@ -4,10 +4,11 @@ import asyncio
 import hashlib
 import json
 import unittest
+from decimal import Decimal
 
 import httpx
 
-from helper.pricing_catalog import PriceCatalog, model_row
+from helper.pricing_catalog import CustomPrices, PriceCatalog, admin_cost, admin_models, model_row, money_text, proration, reference_price
 
 CATALOG = {
     "gpt-sample": {"input_cost_per_token": 1e-06, "output_cost_per_token": 4e-06,
@@ -85,6 +86,60 @@ class PriceCatalogTests(unittest.TestCase):
         self.assertIsNone(catalog.lookup("no-prices"))
         self.assertIsNone(catalog.lookup("unknown"))
         self.assertIsNone(catalog.lookup(None))
+
+    def test_reference_price_precedence_is_per_model_not_per_category(self):
+        catalog = PriceCatalog("")
+        catalog.models = {"partial": {"input_cost_per_token": 0}, "no-prices": CATALOG["no-prices"]}
+        custom_price = {"input": "2.01", "output": "3.00", "cache_read": None, "cache_write": None}
+        custom = CustomPrices({name: custom_price for name in ("PARTIAL", "No-Prices")})
+        self.assertEqual(reference_price({"model": "Partial"}, catalog, custom, True),
+                         ({"input": 0.0, "output": None, "cache_read": None, "cache_write": None}, "catalog"))
+        self.assertEqual(reference_price({"model": "provider/NO-PRICES-20260101"}, catalog, custom, True), (custom_price, "custom"))
+        self.assertEqual(reference_price({"model": "other"}, catalog, custom, True), (None, None))
+        for name in ("partial", "no-prices"):
+            self.assertEqual(reference_price({"model": name}, catalog, custom, False), (None, None))
+
+    def test_catalog_costing_uses_decimal_source_not_public_display_rounding(self):
+        body = b'{"precise":{"input_cost_per_token":0.000000000000015}}'
+        catalog = PriceCatalog("")
+        catalog.models = catalog.parse(body, hashlib.sha256(body).hexdigest())
+        stat = {"model": "precise", "actual_cost": 1, "input_tokens": 100_000_000, "output_tokens": 0,
+                "cache_read_tokens": 0, "cache_creation_tokens": 0}
+        self.assertEqual(model_row(stat, catalog)["official"]["input"], 0.0)  # legacy response
+        price, source = reference_price(stat, catalog, CustomPrices({}), True)
+        self.assertEqual(source, "catalog")
+        self.assertEqual(admin_cost(stat, price), (Decimal("0.0000015"), [], False))
+        rows, _ = admin_models([stat], catalog, True, {"model_prices": {}, "cost_items": []}, 1, False)
+        self.assertEqual(rows[0]["official"], model_row(stat, catalog)["official"])
+        self.assertEqual(rows[0]["standard"], "0.0000015")
+
+    def test_admin_cost_uses_exact_counts_and_only_flags_missing_nonzero_categories(self):
+        stat = {"actual_cost": 2.5, "input_tokens": 2, "output_tokens": 3, "cache_read_tokens": 4, "cache_creation_tokens": 5}
+        price = {"input": 0.1, "output": "1.02", "cache_read": "0.05", "cache_write": "2.12"}
+        self.assertEqual(admin_cost(stat, price), (Decimal("0.00001406"), [], False))
+        self.assertEqual(admin_cost(stat | {"output_tokens": 0}, price | {"cache_write": None, "output": None}),
+                         (Decimal("0.0000004"), ["cache_write"], False))
+        for key in ("input_tokens", "output_tokens", "cache_read_tokens", "cache_creation_tokens", "actual_cost"):
+            for value in (None, True, -1, "1", float("nan"), float("inf")):
+                with self.subTest(key=key, value=value):
+                    self.assertEqual(admin_cost(stat | {key: value}, price), (None, [], True))
+            self.assertEqual(admin_cost({k: v for k, v in stat.items() if k != key}, price), (None, [], True))
+        self.assertEqual(admin_cost(stat | {"input_tokens": 1.0}, price), (None, [], True))
+
+    def test_money_text_keeps_cents_and_rounds_only_beyond_eight_places(self):
+        for value, expected in [("0", "0.00"), ("4.5", "4.50"), ("-0.000000001", "0.00"),
+                                ("-0.00000001", "-0.00000001"), ("1.023456789", "1.02345679")]:
+            self.assertEqual(money_text(Decimal(value)), expected)
+
+    def test_proration_for_day_month_and_year_uses_range_not_calendar_month(self):
+        items = [{"name": period, "period": period, "amount": amount}
+                 for period, amount in (("day", "0.50"), ("month", "45.00"), ("year", "90.00"))]
+        for days in (1, 30, 31, 366):
+            with self.subTest(days=days):
+                total, costs = proration(days, items)
+                self.assertEqual(total, days * Decimal("2.25"))
+                for cost, item, monthly, daily in zip(costs, items, ("15.00", "45.00", "7.50"), ("0.5", "1.5", "0.25")):
+                    self.assertEqual(cost, item | {"monthly": monthly, "share": format(days * Decimal(daily), ".2f")})
 
     def test_effective_price_scales_official_price_by_observed_multiplier(self):
         catalog = PriceCatalog("")
