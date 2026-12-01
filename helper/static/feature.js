@@ -44,34 +44,62 @@ function presetRange(kind) {
   if (kind === 'month') start.setDate(1); else start.setDate(end.getDate() - (kind === '7' ? 6 : 29));
   return { start_date: isoDay(start), end_date: isoDay(end) };
 }
-const PRICE_ROWS = [['input', '输入', 'input_tokens'], ['output', '输出', 'output_tokens'], ['cache_read', '缓存读取', 'cache_read_tokens'], ['cache_write', '缓存写入', 'cache_write_tokens']];
-function modelCard(row) {
-  const missing = !row.official;
-  const diff = row.multiplier === null || row.multiplier === undefined ? null : row.multiplier - 1;
-  const rows = PRICE_ROWS.filter(([, , tokens]) => Number(row[tokens]) > 0).map(([key, label, tokens]) => node('tr', {},
-    node('td', {}, label),
-    node('td', { class: 'fv-num' }, num(row[tokens])),
-    node('td', { class: 'fv-num' }, unitPrice(row.official?.[key])),
-    node('td', { class: 'fv-num fv-strong' }, unitPrice(row.actual?.[key])),
-    node('td', { class: `fv-num ${diff === null || missing ? '' : diff < -0.0005 ? 'fv-down' : diff > 0.0005 ? 'fv-up' : ''}` },
-      diff === null || missing || row.official?.[key] == null ? '—' : Math.abs(diff) <= 0.0005 ? '持平' : `${diff > 0 ? '+' : ''}${(diff * 100).toFixed(1)}%`)));
-  return node('article', { class: 'card fv-model' },
-    node('header', { class: 'fv-model-head' },
-      node('h3', {}, row.model),
-      node('span', { class: 'fv-muted' }, `${num(row.requests)} 次请求 · ${num(row.total_tokens)} Token · 实付 ${usd(row.actual_cost)}`),
-      row.multiplier !== null && row.multiplier !== undefined ? node('span', { class: 'pill blue' }, `倍率 ×${Number(row.multiplier.toFixed(4))}`) : null,
-      missing ? node('span', { class: 'pill gray' }, '未收录官方价') : null),
-    rows.length ? node('div', { class: 'table-wrap' }, node('table', { class: 'table fv-table' },
-      node('thead', {}, node('tr', {}, ['类型', 'Token 数', '官方价', '实际价', '对比'].map((h, i) => node('th', { class: i ? 'fv-num' : '' }, h)))),
-      node('tbody', {}, rows))) : node('p', { class: 'fv-muted' }, '本周期无 Token 用量'));
+const PRICE_KEYS = ['input', 'output', 'cache_read', 'cache_write'];
+const PRICE_LABELS = ['输入', '输出', '缓存读', '缓存写'];
+const PRICE_SPAN = PRICE_KEYS.length * 2 + 5;
+const PRICING_FOOT = '单位：USD / 百万 Token。实际价 = 官方价 × 实际倍率（实付 ÷ 标准计费）。';
+// One row of the merged table (upstream PlazaModelPricingTable.vue): usage, the public catalog's official
+// unit prices, what was paid per million tokens, and the multiplier between them. A paid price below or
+// above the official one is coloured; without a catalog price there is nothing to compare.
+function pricingRow(row) {
+  const diff = row.multiplier == null ? null : row.multiplier - 1;
+  const paid = key => {
+    const tone = diff === null || row.official?.[key] == null ? '' : diff < -0.0005 ? 'fv-down' : diff > 0.0005 ? 'fv-up' : '';
+    return node('td', { class: ['fv-num', 'fv-strong', tone].filter(Boolean).join(' ') }, unitPrice(row.actual?.[key]));
+  };
+  return node('tr', { class: 'fv-pricing-row' },
+    node('td', { class: 'fv-sticky-col fv-model-cell', title: row.model },
+      node('div', { class: 'fv-model-name-wrap' }, node('span', { class: 'fv-model-name' }, row.model),
+        !row.official ? node('span', { class: 'pill gray' }, '未收录官方价') : null)),
+    node('td', { class: 'fv-num' }, num(row.requests)),
+    node('td', { class: 'fv-num', title: `输入 ${num(row.input_tokens)} · 输出 ${num(row.output_tokens)} · 缓存读 ${num(row.cache_read_tokens)} · 缓存写 ${num(row.cache_write_tokens)}` }, num(row.total_tokens)),
+    node('td', { class: 'fv-num' }, usd(row.actual_cost)),
+    PRICE_KEYS.map(key => node('td', { class: 'fv-num' }, unitPrice(row.official?.[key]))),
+    PRICE_KEYS.map(paid),
+    node('td', { class: 'fv-num' }, row.multiplier !== null && row.multiplier !== undefined ? node('span', { class: 'pill blue' }, `×${Number(row.multiplier.toFixed(4))}`) : '—'));
 }
 async function pricing() {
-  const state = { group_id: '', range: '30', ...presetRange('30') };
-  const results = node('div', { class: 'fv-models' });
+  const state = { group_id: '', range: '30', page: 1, pageSize: 20, ...presetRange('30') };
   const controls = node('div', { class: 'fv-toolbar' });
-  const root = node('section', { class: 'fv' }, controls, results);
-  featureMain.replaceChildren(root);
-  let sequence = 0;
+  const output = node('div', { class: 'fv' });
+  featureMain.replaceChildren(node('section', { class: 'fv' }, controls, output));
+  let models = null, sequence = 0;
+  // Two header tiers: the model and the multiplier span both; usage, official and paid prices each get a
+  // title over their own columns.
+  const head = node('thead', {},
+    node('tr', {},
+      node('th', { rowspan: '2', class: 'fv-sticky-col', scope: 'col' }, '模型'),
+      node('th', { colspan: '3', class: 'fv-group-head', scope: 'colgroup' }, '用量统计'),
+      node('th', { colspan: '4', class: 'fv-group-head', scope: 'colgroup' }, '官方单价（$ / 1M）'),
+      node('th', { colspan: '4', class: 'fv-group-head', scope: 'colgroup' }, '实际单价（$ / 1M）'),
+      node('th', { rowspan: '2', class: 'fv-num', scope: 'col' }, '倍率')),
+    node('tr', {}, ['请求数', '总 Token', '实付费用', ...PRICE_LABELS, ...PRICE_LABELS].map(label => node('th', { class: 'fv-num', scope: 'col' }, label))));
+  const table = body => node('div', { class: 'fv-table-scroll' }, node('table', { class: 'table fv-table fv-pricing-table' }, head, body));
+  const placeholder = content => node('tr', {}, node('td', { colspan: String(PRICE_SPAN), class: 'fv-table-state' }, content));
+  // The wide table scrolls sideways with its model column pinned; the page bar closes the card.
+  function draw() {
+    const pages = Math.max(1, Math.ceil(models.length / state.pageSize));
+    state.page = Math.min(Math.max(1, state.page), pages);
+    if (!models.length) { output.replaceChildren(node('p', { class: 'fv-muted' }, '当前条件下暂无使用记录')); return; }
+    output.replaceChildren(node('section', { class: 'card fv-pricing-card' },
+      table(node('tbody', {}, models.slice((state.page - 1) * state.pageSize, state.page * state.pageSize).map(pricingRow))),
+      pagination({ total: models.length, page: state.page, pageSize: state.pageSize,
+        onPage: page => { state.page = page; draw(); },
+        onPageSize: pageSize => { state.pageSize = pageSize; state.page = 1; draw(); } })),
+      node('p', { class: 'fv-muted fv-foot' }, PRICING_FOOT));
+  }
+  output.replaceChildren(node('section', { class: 'card fv-pricing-card' }, table(node('tbody', {},
+    placeholder(node('span', { class: 'spinner', role: 'status', 'aria-label': '加载中' }))))));
   function drawControls(groups) {
     const groupSelect = node('select', { class: 'fv-input', 'aria-label': '分组', onchange: event => { state.group_id = event.target.value; load(); } },
       node('option', { value: '' }, '全部分组'),
@@ -89,17 +117,50 @@ async function pricing() {
   }
   async function load() {
     const current = ++sequence;
+    // Every load follows a new group or date range, so the list is read from its first page again.
+    state.page = 1;
     const query = new URLSearchParams({ start_date: state.start_date, end_date: state.end_date, ...(state.group_id ? { group_id: state.group_id } : {}) });
     try {
       const data = await request(`/models?${query}`);
       if (current !== sequence) return;
       drawControls(data.groups || []);
-      results.replaceChildren(...(data.models.length ? [...data.models.map(modelCard), node('p', { class: 'fv-muted fv-foot' }, '单位：USD / 百万 Token。实际价 = 官方价 × 实际倍率（实付 ÷ 标准计费）。')]
-        : [node('p', { class: 'fv-muted' }, '当前条件下暂无使用记录')]));
-    } catch (error) { if (current === sequence) results.replaceChildren(node('p', { class: 'fv-error', role: 'alert' }, error.message)); }
+      models = Array.isArray(data.models) ? data.models : [];
+      draw();
+    } catch (error) { if (current === sequence) output.replaceChildren(node('p', { class: 'fv-error', role: 'alert' }, error.message)); }
   }
   drawControls([]);
   await load();
+}
+// Pagination mirrors upstream Pagination.vue (components/common/Pagination.vue): the range shown, the page
+// size and page buttons with the first, the last and the pages around the current one. Nothing for an empty list.
+const PAGE_SIZES = [10, 20, 50, 100];
+const PAGER_PATHS = { prev: 'M15.75 19.5L8.25 12l7.5-7.5', next: 'M8.25 4.5l7.5 7.5-7.5 7.5' };
+function visiblePages(page, totalPages) {
+  if (totalPages <= 7) return Array.from({ length: totalPages }, (_, index) => index + 1);
+  const start = Math.max(2, page - 2), end = Math.min(totalPages - 1, page + 2);
+  return [1, ...(start > 2 ? ['…'] : []), ...Array.from({ length: end - start + 1 }, (_, index) => start + index), ...(end < totalPages - 1 ? ['…'] : []), totalPages];
+}
+function pagination({ total, page, pageSize, onPage, onPageSize }) {
+  if (!(total > 0)) return null;
+  const totalPages = Math.ceil(total / pageSize);
+  const current = Math.min(Math.max(1, page), totalPages);
+  const strong = text => node('span', { class: 'fv-page-strong' }, String(text));
+  const size = node('select', { class: 'fv-input fv-page-size', 'aria-label': '每页条数', onchange: event => onPageSize(Number(event.target.value)) },
+    PAGE_SIZES.map(value => node('option', { value: String(value) }, `${value} 条/页`)));
+  size.value = String(pageSize);
+  // Chevron buttons like upstream's desktop bar; the narrow bar keeps the words.
+  const step = (label, target, path, extra) => node('button', { type: 'button', class: `fv-page-btn fv-page-step ${extra}`, 'aria-label': label, disabled: target < 1 || target > totalPages || target === current, onclick: () => { if (target >= 1 && target <= totalPages && target !== current) onPage(target); } },
+    strokeIcon(path, 'fv-page-icon'), node('span', { class: 'fv-page-text' }, label));
+  return node('div', { class: 'fv-pagination' },
+    node('div', { class: 'fv-page-info' },
+      node('p', { class: 'fv-page-summary' }, '显示第 ', strong((current - 1) * pageSize + 1), ' 到 ', strong(Math.min(current * pageSize, total)), ' 条，共 ', strong(total), ' 条'),
+      node('label', { class: 'fv-page-size-wrap' }, node('span', { 'aria-hidden': 'true' }, '每页'), size)),
+    node('nav', { class: 'fv-page-nav', 'aria-label': '分页' },
+      step('上一页', current - 1, PAGER_PATHS.prev, 'is-prev'),
+      visiblePages(current, totalPages).map(item => item === '…'
+        ? node('span', { class: 'fv-page-ellipsis', 'aria-hidden': 'true' }, '…')
+        : node('button', { type: 'button', class: `fv-page-btn fv-page-number${item === current ? ' is-active' : ''}`, 'aria-label': `第 ${item} 页`, 'aria-current': item === current ? 'page' : undefined, onclick: () => { if (item !== current) onPage(item); } }, String(item))),
+      step('下一页', current + 1, PAGER_PATHS.next, 'is-next')));
 }
 // Ranking mirrors upstream's usage table (components/admin/usage/UserTokenRanking.vue) plus one reward column.
 // Every Tailwind class stays in a full literal so the style build keeps it.
@@ -107,9 +168,6 @@ const RK_CARD = 'card mb-0';
 const RK_TOOLBAR = 'flex flex-wrap items-center justify-between gap-3 border-b border-gray-100 px-4 py-3 dark:border-dark-700/50 sm:px-6';
 const RK_NOTE = 'text-xs text-gray-400 dark:text-gray-500';
 const RK_TOOLS = 'flex items-center gap-3';
-const RK_LIMIT = 'w-28';
-// block w-full makes the native control fill its box like upstream's select trigger.
-const RK_SELECT = 'block w-full rounded-xl border border-gray-200 bg-white px-4 py-2.5 text-sm text-gray-900 dark:border-dark-600 dark:bg-dark-800 dark:text-gray-100';
 const RK_SCROLL = 'overflow-x-auto';
 const RK_TABLE = 'w-full min-w-max divide-y divide-gray-200 dark:divide-dark-700';
 const RK_HEAD = 'bg-gray-50 dark:bg-dark-800';
@@ -140,7 +198,6 @@ const RK_NONE = 'text-gray-400 dark:text-gray-500';
 const RK_EMPTY = 'py-12 text-center text-sm text-gray-400';
 const RK_LOADING = 'py-12 text-center';
 const RK_COLUMNS = [['requests', '请求数'], ['input_tokens', '输入 Token'], ['output_tokens', '输出 Token'], ['cache_tokens', '缓存 Token'], ['total_tokens', '总 Token'], ['actual_cost', '费用']];
-const RK_LIMITS = [20, 50, 100, 200];
 const RK_SPAN = RK_COLUMNS.length + 3;
 // Upstream formatCompactNumber: 950, 1.2K, 18.3M, 1.1B.
 const compact = value => { const n = Number(value) || 0; const [scale, unit] = n >= 1e9 ? [1e9, 'B'] : n >= 1e6 ? [1e6, 'M'] : n >= 1e3 ? [1e3, 'K'] : [1, '']; return unit ? (n / scale).toFixed(1) + unit : String(n); };
@@ -168,9 +225,9 @@ function rankingRow(item) {
   // plain number instead of a medal, and the reward cell says so instead of showing a prize.
   const medal = item.tentative ? '' : RK_MEDALS[rank - 1];
   return node('tr', { class: RK_ROW },
-    node('td', { class: RK_RANK_CELL }, medal ? node('span', { class: `${RK_MEDAL} ${medal}` }, String(rank))
+    node('td', { class: `${RK_RANK_CELL} fv-rk-sticky-rank` }, medal ? node('span', { class: `${RK_MEDAL} ${medal}` }, String(rank))
       : node('span', { class: RK_PLAIN, title: item.tentative ? '榜单可能不完整，该名次暂定' : undefined }, String(rank))),
-    node('td', { class: RK_USER, title: item.label },
+    node('td', { class: `${RK_USER} fv-rk-sticky-user`, title: item.label },
       item.label,
       item.is_me ? node('span', { class: RK_ME }, '我') : null,
       item.user_id ? node('span', { class: RK_USER_ID }, `#${item.user_id}`) : null),
@@ -186,35 +243,41 @@ function rankingRow(item) {
 // data === null draws the upstream loading row.
 function rankingTable(data) {
   const rows = Array.isArray(data?.ranking) ? data.ranking : [];
-  const state = { sort: 'actual_cost', limit: 50 };
-  const head = node('thead', { class: RK_HEAD }), body = node('tbody', { class: RK_BODY });
-  function draw() {
+  const state = { sort: 'actual_cost', page: 1, pageSize: 20 };
+  const head = node('thead', { class: RK_HEAD }), body = node('tbody', { class: RK_BODY }), foot = node('div');
+  // A new sort column or page size starts again at the first page; the page always stays inside the list.
+  function draw(reset = false) {
+    if (reset) state.page = 1;
+    state.page = Math.min(Math.max(1, state.page), Math.max(1, Math.ceil(rows.length / state.pageSize)));
     // Sorting only reorders rows on screen: rank and reward stay those of the official settlement order.
     const amount = (item, key) => Number(item[key]) || 0;
     const sorted = state.sort === 'actual_cost' ? rows : [...rows].sort((a, b) => amount(b, state.sort) - amount(a, state.sort) || amount(b, 'actual_cost') - amount(a, 'actual_cost') || amount(b, 'total_tokens') - amount(a, 'total_tokens') || a.rank - b.rank);
     const placeholder = (classes, content) => node('tr', {}, node('td', { colspan: RK_SPAN, class: classes }, content));
     head.replaceChildren(node('tr', {},
-      node('th', { class: RK_TH_RANK }, '#'),
-      node('th', { class: RK_TH_USER }, '用户'),
+      node('th', { class: `${RK_TH_RANK} fv-rk-sticky-rank`, scope: 'col' }, '#'),
+      node('th', { class: `${RK_TH_USER} fv-rk-sticky-user`, scope: 'col' }, '用户'),
       RK_COLUMNS.map(([key, label]) => node('th', { class: RK_TH_SORT, 'aria-sort': key === state.sort ? 'descending' : undefined },
-        node('button', { type: 'button', class: `${RK_SORT} ${key === state.sort ? RK_SORT_ON : RK_SORT_OFF}`, onclick: () => { if (key !== state.sort) { state.sort = key; draw(); } } },
+        node('button', { type: 'button', class: `${RK_SORT} ${key === state.sort ? RK_SORT_ON : RK_SORT_OFF}`, onclick: () => { if (key !== state.sort) { state.sort = key; draw(true); } } },
           label, key === state.sort ? [' ', node('span', { 'aria-hidden': 'true' }, '↓')] : null))),
       node('th', { class: RK_TH_REWARD }, '预计奖励')));
-    body.replaceChildren(...(data ? rows.length ? sorted.slice(0, state.limit).map(rankingRow)
+    body.replaceChildren(...(data ? rows.length ? sorted.slice((state.page - 1) * state.pageSize, state.page * state.pageSize).map(rankingRow)
       : [placeholder(RK_EMPTY, '暂无数据')] : [placeholder(RK_LOADING, node('span', { class: 'spinner', role: 'status', 'aria-label': '加载中' }))]));
+    const bar = pagination({ total: rows.length, page: state.page, pageSize: state.pageSize,
+      onPage: page => { state.page = page; draw(); },
+      onPageSize: pageSize => { state.pageSize = pageSize; draw(true); } });
+    foot.hidden = !bar;
+    if (bar) foot.replaceChildren(bar);
   }
-  const limit = node('select', { class: RK_SELECT, 'aria-label': '显示数量', onchange: event => { state.limit = Number(event.target.value); draw(); } }, RK_LIMITS.map(value => node('option', { value: String(value) }, `Top ${value}`)));
-  limit.value = String(state.limit);
   draw();
   return node('section', { class: RK_CARD },
     node('div', { class: RK_TOOLBAR },
       node('p', { class: RK_NOTE }, rankingSubtitle(data)),
-      node('div', { class: RK_TOOLS },
-        // A capped upstream list is cut before ineligible accounts are dropped, so only the listed rows are
-        // counted - and the caveat shows even when none of the cut rows is eligible.
-        data && (rows.length || data.truncated) ? node('span', { class: RK_NOTE }, data.truncated ? `已列出 ${rows.length} 位用户，榜单可能不完整` : `共 ${rows.length} 位用户`) : null,
-        node('div', { class: RK_LIMIT }, limit))),
-    node('div', { class: RK_SCROLL }, node('table', { class: RK_TABLE }, head, body)));
+      // A capped upstream list is cut before ineligible accounts are dropped, so only the listed rows are
+      // counted - and the caveat shows even when none of the cut rows is eligible.
+      data && (rows.length || data.truncated) ? node('div', { class: RK_TOOLS },
+        node('span', { class: RK_NOTE }, data.truncated ? `已列出 ${rows.length} 位用户，榜单可能不完整` : `共 ${rows.length} 位用户`)) : null),
+    node('div', { class: RK_SCROLL }, node('table', { class: RK_TABLE }, head, body)),
+    foot);
 }
 async function ranking() {
   featureMain.replaceChildren(rankingTable(null));
@@ -226,14 +289,15 @@ const EFFORT_LABELS = { none: '关闭', minimal: '最低', low: '低', medium: '
 const MODALITY_LABELS = { text: '文本', image: '图片', audio: '音频', video: '视频' };
 const MODE_LABELS = { image_generation: '图像生成', video_generation: '视频生成', embedding: '向量', realtime: '实时', audio_speech: '语音合成', audio_transcription: '语音转写', completion: '文本补全' };
 // Same geometry and stroke as upstream Icon.vue (see helper/static/icons.js for the licence).
-const CATALOG_ICONS = { copy: 'M8 16H6a2 2 0 01-2-2V6a2 2 0 012-2h8a2 2 0 012 2v2m-6 12h8a2 2 0 002-2v-8a2 2 0 00-2-2h-8a2 2 0 00-2 2v8a2 2 0 002 2z', check: 'M4.5 12.75l6 6 9-13.5' };
-function catalogIcon(name) {
+function strokeIcon(d, className) {
   const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
-  for (const [key, value] of Object.entries({ viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor', 'stroke-width': '1.5', 'aria-hidden': 'true', class: 'fv-copy-icon' })) svg.setAttribute(key, value);
+  for (const [key, value] of Object.entries({ viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor', 'stroke-width': '1.5', 'aria-hidden': 'true', class: className })) svg.setAttribute(key, value);
   const path = document.createElementNS('http://www.w3.org/2000/svg', 'path');
-  for (const [key, value] of Object.entries({ 'stroke-linecap': 'round', 'stroke-linejoin': 'round', d: CATALOG_ICONS[name] })) path.setAttribute(key, value);
+  for (const [key, value] of Object.entries({ 'stroke-linecap': 'round', 'stroke-linejoin': 'round', d })) path.setAttribute(key, value);
   svg.append(path); return svg;
 }
+const CATALOG_ICONS = { copy: 'M8 16H6a2 2 0 01-2-2V6a2 2 0 012-2h8a2 2 0 012 2v2m-6 12h8a2 2 0 002-2v-8a2 2 0 00-2-2h-8a2 2 0 00-2 2v8a2 2 0 002 2z', check: 'M4.5 12.75l6 6 9-13.5' };
+const catalogIcon = name => strokeIcon(CATALOG_ICONS[name], 'fv-copy-icon');
 // sub2api embeds custom pages in an iframe without a clipboard permission, so the Clipboard API is
 // only the first choice; selecting a hidden textarea works in any frame while the click is active.
 async function copyText(text) {

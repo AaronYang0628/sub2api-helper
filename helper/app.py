@@ -1176,7 +1176,7 @@ def create_app(config=None, upstream=None, store=None, mailer=None, background=T
             label = f"用户 #{rank}"
             if is_admin:
                 user = users[user_id]
-                label = next((value for value in (user.get("username"), user.get("email")) if isinstance(value, str) and value.strip()), f"用户 #{user_id}")
+                label = next((value for value in (user.get("email"), user.get("username")) if isinstance(value, str) and value.strip()), f"用户 #{user_id}")
             row = {"rank": rank, "label": label, "requests": item["requests"], "input_tokens": item["input_tokens"],
                    "output_tokens": item["output_tokens"], "cache_tokens": item["cache_tokens"], "total_tokens": item["total_tokens"],
                    "actual_cost": item["actual_cost"], "is_me": user_id == me}

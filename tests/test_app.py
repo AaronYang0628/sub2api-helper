@@ -444,8 +444,8 @@ class AppTests(unittest.TestCase):
         self.monthly_rewards(zone="Asia/Tokyo", rewards=("30", "20.5", "10.000000"))
         body = self.client.get("/_helper/api/portal/ranking", headers=self.portal("admin-jwt")).json()
         self.assertEqual([(row["rank"], row["label"], row["user_id"], row["total_tokens"], row["is_me"], row["reward"]) for row in body["ranking"]], [
-            (1, "Alice", 7, 100, False, "30.00"), (2, "Carol", 9, 9000, False, "20.50"), (3, "Bob", 8, 500, False, "10.00"),
-            (4, "Dave", 10, 9000, False, None), (5, "Erin", 11, 9000, False, None), (6, "Frank", 12, 50, False, None)])
+            (1, "alice@example.test", 7, 100, False, "30.00"), (2, "carol@example.test", 9, 9000, False, "20.50"), (3, "bob@example.test", 8, 500, False, "10.00"),
+            (4, "dave@example.test", 10, 9000, False, None), (5, "erin@example.test", 11, 9000, False, None), (6, "frank@example.test", 12, 50, False, None)])
         self.assertEqual(list(body["ranking"][0]), self.ROW_KEYS[:-1] + ["user_id", "reward"])
         # Day boundaries use the rule timezone, the same zone the month window is computed in.
         self.assertEqual(self.upstream.breakdown_calls, [(body["start_date"], body["end_date"], "Asia/Tokyo")])
@@ -477,7 +477,7 @@ class AppTests(unittest.TestCase):
         self.monthly_rewards()
         body = self.client.get("/_helper/api/portal/ranking", headers=self.portal("admin-jwt")).json()
         self.assertEqual([(row["rank"], row["user_id"], row["label"], row["reward"]) for row in body["ranking"]],
-                         [(1, 7, "Alice", "30.00"), (2, 8, "Bob", "20.00")])
+                         [(1, 7, "alice@example.test", "30.00"), (2, 8, "bob@example.test", "20.00")])
         self.assertIs(body["truncated"], False)
 
     def test_ranking_gives_a_rank_without_amount_no_reward(self):
@@ -549,19 +549,19 @@ class AppTests(unittest.TestCase):
         self.assertEqual(response.status_code, 200)
         rows = response.json()["ranking"]
         self.assertEqual([(row["rank"], row["label"], row["user_id"], row["is_me"]) for row in rows],
-                         [(1, "Bob", 8, False), (2, "Alice", 7, False)])
+                         [(1, "bob@example.test", 8, False), (2, "alice@example.test", 7, False)])
         self.assertEqual([list(row) for row in rows], [self.ROW_KEYS[:-1] + ["user_id", "reward"]] * 2)
-        self.assertEqual(rows[0], {"rank": 1, "label": "Bob", "requests": 200, "input_tokens": 5000, "output_tokens": 1000, "cache_tokens": 800,
+        self.assertEqual(rows[0], {"rank": 1, "label": "bob@example.test", "requests": 200, "input_tokens": 5000, "output_tokens": 1000, "cache_tokens": 800,
                                    "total_tokens": 6000, "actual_cost": 2.5, "is_me": False, "user_id": 8, "reward": None})
         for forbidden in ("private_future_field", "account_cost", "Administrator", "admin@example.test", "removed@example.test", "secret"):
             self.assertNotIn(forbidden, response.text)
 
-    def test_admin_ranking_label_falls_back_to_email_then_user_id(self):
+    def test_admin_ranking_label_falls_back_to_username_then_user_id(self):
         self.enable_modules(ranking=True)
-        self.upstream.users[0].pop("username")
+        self.upstream.users[0].pop("email")
         self.upstream.users[1].update(username="", email=None)
         rows = self.client.get("/_helper/api/portal/ranking", headers=self.portal("admin-jwt")).json()["ranking"]
-        self.assertEqual([(row["label"], row["user_id"]) for row in rows], [("用户 #8", 8), ("alice@example.test", 7)])
+        self.assertEqual([(row["label"], row["user_id"]) for row in rows], [("用户 #8", 8), ("Alice", 7)])
         self.assertEqual(all(list(row) == self.ROW_KEYS[:-1] + ["user_id", "reward"] for row in rows), True)
 
     def test_disabled_module_denies_portal_data_and_page(self):

@@ -155,8 +155,8 @@ uvicorn.Server(uvicorn.Config(app, host='127.0.0.1', log_level='error', access_l
   await fs.writeFile(cssInput, await fs.readFile(path.join(root, 'ui/upstream.css'), 'utf8') + '\n' + await fs.readFile(path.join(root, 'ui/adapters.css'), 'utf8'));
   const compiled = spawnSync(process.execPath, [path.join(root, 'ui/node_modules/tailwindcss/lib/cli.js'), '-i', cssInput, '-c', path.join(root, 'ui/tailwind.config.js'), '-o', cssFile, '--minify'], { encoding: 'utf8' });
   assert.equal(compiled.status, 0, compiled.stderr);
-  let empty = false, noWorks = false, fail = false, onlyFirst = false, truncated = false, leaks = 0;
-  const calls = [], portalLocales = [];
+  let empty = false, noWorks = false, fail = false, onlyFirst = false, truncated = false, leaks = 0, pricingEmpty = false;
+  const calls = [], portalLocales = [], modelQueries = [];
   let realBackendOrigin = '', liveIngress = false, realBackend;
   const fixtureCreatedAt = Date.now();
   const groups = [{ group_id: 1, name: '白鹭单车分组', model: 'fixture-html', reasoning_effort: 'high' }, { group_id: 2, name: '月夜纸船分组', model: 'fixture-svg', reasoning_effort: 'low' }, { group_id: 3, name: '失败示例分组', model: 'fixture-failed', reasoning_effort: 'default' }, { group_id: 4, name: '等待参与分组', model: 'fixture-queued', reasoning_effort: 'medium' }];
@@ -188,7 +188,7 @@ uvicorn.Server(uvicorn.Config(app, host='127.0.0.1', log_level='error', access_l
     return item;
   }
   // The portal ranking contract: the current calendar month in the rule timezone. Rows 21-25 request
-  // most but spend least, so a column sort has to happen before the Top N cut.
+  // most but spend least, so a column sort has to happen over the whole list before the page is cut.
   const shanghaiNow = () => Object.fromEntries(new Intl.DateTimeFormat('en-US', { timeZone: 'Asia/Shanghai', year: 'numeric', month: '2-digit', day: '2-digit' }).formatToParts(new Date()).map(({ type, value }) => [type, value]));
   function rankingContract({ year, month, day }, noRows, mode, capped) {
     const last = new Date(Date.UTC(Number(year), Number(month), 0)).getUTCDate();
@@ -197,6 +197,20 @@ uvicorn.Server(uvicorn.Config(app, host='127.0.0.1', log_level='error', access_l
         input_tokens: (25 - rank) * 1000000, output_tokens: (25 - rank) * 100000, cache_tokens: 0, total_tokens: (25 - rank) * 1100000, actual_cost: 1000 - rank * 10, reward: rank <= 3 ? ['30.00', '20.00', '10.00'][index] : null, ...(capped && rank === 25 ? { tentative: true } : {}) }; }),
       rewards: mode ? { rewards: [{ rank: 1, amount: '30.00' }, { rank: 2, amount: '20.00' }, { rank: 3, amount: '10.00' }], timezone: 'Asia/Shanghai', mode,
         settlement_at: `${year}-${month}-${String(last).padStart(2, '0')}T23:59:59+08:00` } : null };
+  }
+  // The 模型价格统计 contract: one row per model with the public catalog's official unit prices, the paid
+  // unit prices derived from the observed multiplier, and no price at all for a model the catalog does not
+  // know. The multiplier climbs from 0.25 past 1, so paid prices fall below, match and rise above official.
+  function pricingContract(count) {
+    return Array.from({ length: count }, (_, index) => {
+      const known = index !== count - 1;
+      const multiplier = known ? Number((0.25 + index * 0.05).toFixed(6)) : null;
+      const official = known ? { input: 2, output: 8, cache_read: 0.2, cache_write: null } : null;
+      const actual = official && multiplier !== null ? Object.fromEntries(Object.entries(official).map(([key, value]) => [key, value === null ? null : Number((value * multiplier).toFixed(6))])) : null;
+      const tokens = { input_tokens: 1234567 - index * 1000, output_tokens: 234567, cache_read_tokens: 34567, cache_write_tokens: 0 };
+      return { model: index === 0 ? 'gpt-sample' : known ? `fixture-model-${String(index).padStart(2, '0')}` : 'private-finetune', requests: 1000 - index * 10, ...tokens,
+        total_tokens: Object.values(tokens).reduce((sum, value) => sum + value, 0), cost: known ? 100 : 0, actual_cost: known ? 50 : 0, multiplier, official, actual };
+    });
   }
   // The 可用模型 contract: per-group gateway listings plus what the public catalog states. Never a site price.
   const catalogContract = (changes = {}) => ({ catalog: true, prices: true, updated_at: new Date().toISOString(), groups: [
@@ -245,8 +259,15 @@ uvicorn.Server(uvicorn.Config(app, host='127.0.0.1', log_level='error', access_l
       let body = ''; for await (const chunk of req) body += chunk; const input = body ? JSON.parse(body) : {};
       let value;
       if (url.pathname.endsWith('/session')) value = { session: 'fixture-session', role: input.token === 'fixture-admin-jwt' ? 'admin' : 'user' };
-      else if (url.pathname.endsWith('/modules')) value = { benchmark: true, ranking: true, catalog: true };
+      else if (url.pathname.endsWith('/modules')) value = { benchmark: true, ranking: true, catalog: true, pricing: true };
       else if (url.pathname === '/_helper/api/portal/catalog') value = catalogBody;
+      else if (url.pathname === '/_helper/api/portal/models') {
+        // Only the second group is narrower; an empty range answers with no models at all.
+        modelQueries.push(url.search);
+        value = { start_date: url.searchParams.get('start_date'), end_date: url.searchParams.get('end_date'), group_id: url.searchParams.get('group_id'), catalog: true,
+          groups: [{ id: 1, name: 'OpenAI 主力', platform: 'openai' }, { id: 2, name: 'Claude 专线', platform: 'anthropic' }],
+          models: pricingEmpty ? [] : pricingContract(url.searchParams.get('group_id') === '2' ? 3 : 25) };
+      }
       else if (url.pathname === '/_helper/api/portal/ranking') {
         if (fail) { res.writeHead(503, { 'Content-Type': 'application/json' }); res.end(JSON.stringify({ detail: '示例服务暂时不可用' })); return; }
         // empty: no usage and no reward rule; noWorks: usage table still empty under a rule.
@@ -368,50 +389,145 @@ uvicorn.Server(uvicorn.Config(app, host='127.0.0.1', log_level='error', access_l
     assert.equal(await page.locator('.helper-gallery-work,.helper-gallery-stat,select').count(), 0, 'configured sources without work do not become invented participants or metric blocks');
     assert((await page.locator('.helper-gallery-empty').boundingBox()).height <= 120);
     noWorks = false;
-    // Ranking page against the portal contract: upstream's usage table plus one 预计奖励 column.
+    // Ranking page against the portal contract: upstream's usage table plus one 预计奖励 column, with the
+    // # and 用户 columns pinned and the list paged instead of cut to a Top N.
     const rankingUrl = theme => origin + `/_helper/features/ranking?token=x&theme=${theme}`;
     const monthLabel = String(Number(shanghaiNow().month));
-    const rankingSubtitle = () => page.locator('#feature-main section.card > div > p').textContent();
-    const rankingCount = () => page.locator('#feature-main section.card > div > div > span').textContent();
+    const rankingCard = page.locator('#feature-main section.card');
+    const rankingSubtitle = () => rankingCard.locator(':scope > div:first-child > p').textContent();
+    const rankingCount = () => rankingCard.locator(':scope > div:first-child > div > span').textContent();
+    const rankingPager = rankingCard.locator('.fv-pagination');
+    const pageSummary = () => rankingPager.locator('.fv-page-summary').textContent();
+    const nextButton = () => page.getByRole('button', { name: '下一页', exact: true });
+    // The sticky columns keep their place while a usage column moves, sit exactly beside each other, and
+    // stay opaque and on top so the scrolled columns do not show through.
+    const stickyColumns = async (card, selector, scrollName, stickyNames, extra) => {
+      const scroller = card.locator(scrollName);
+      await scroller.evaluate(el => el.scrollIntoView({ block: 'start', behavior: 'instant' }));
+      const geometry = () => scroller.evaluate((el, names) => {
+        const left = cell => Math.round(cell.getBoundingClientRect().left * 10) / 10;
+        return { scroll: el.scrollLeft, width: el.clientWidth, content: el.scrollWidth, pinned: names.map(name => [...el.querySelectorAll(name)].slice(0, 3).map(left)), moving: left(el.querySelector('tbody td:nth-child(3)')) };
+      }, stickyNames);
+      const start = await geometry();
+      assert(start.content > start.width, 'the table scrolls inside its card instead of the page');
+      await scroller.evaluate(el => { el.scrollLeft = 300; });
+      const scrolled = await geometry();
+      assert(scrolled.scroll > 0 && scrolled.moving < start.moving, 'the usage columns scroll underneath');
+      assert.deepEqual(scrolled.pinned, start.pinned, 'the sticky columns stay pinned');
+      if (extra) assert(extra(start.pinned), 'the second sticky column sits exactly beside the first');
+      const cover = await scroller.evaluate((el, names) => {
+        const opaque = cell => { const parts = getComputedStyle(cell).backgroundColor.match(/[\d.]+/g).map(Number); return parts.length === 3 || parts[3] === 1; };
+        const onTop = cell => { const box = cell.getBoundingClientRect(); return cell.contains(document.elementFromPoint(box.left + 3, box.top + box.height / 2)) && cell.contains(document.elementFromPoint(box.right - 3, box.top + box.height / 2)); };
+        return names.flatMap(name => ['thead', 'tbody'].map(part => { const cell = el.querySelector(`${part} ${name}`); return [opaque(cell), onTop(cell), getComputedStyle(cell).backgroundColor]; }));
+      }, stickyNames);
+      assert(cover.every(([opaque, onTop]) => opaque && onTop), 'the sticky cells are opaque and on top of the scrolled columns: ' + JSON.stringify(cover));
+      return cover.map(entry => entry[2]);
+    };
     await page.setViewportSize({ width: 390, height: 844 });
     empty = true; await page.goto(rankingUrl('light')); await page.getByText('暂无数据', { exact: true }).waitFor();
     assert.equal(await page.locator('tbody tr').count(), 1, 'a month without usage shows the upstream empty row');
     assert.equal(await rankingSubtitle(), `${monthLabel} 月用量排行`, 'without a reward rule nothing promises a payout');
     assert.equal(await page.getByText('位用户').count(), 0, 'the user count stays hidden while empty');
-    assert.equal(await page.locator('select[aria-label="显示数量"]').inputValue(), '50');
-    assert.deepEqual(await page.locator('select[aria-label="显示数量"] option').evaluateAll(nodes => nodes.map(node => node.textContent)), ['Top 20', 'Top 50', 'Top 100', 'Top 200']);
+    assert.equal(await rankingPager.count(), 0, 'an empty month has no page bar');
     fail = true; await page.goto(rankingUrl('light')); await page.getByRole('alert').waitFor();
     assert.equal(await page.locator('#feature-main section.card').count(), 0, 'a failed load leaves only the error');
     fail = false; empty = false; noWorks = true; await page.goto(rankingUrl('light')); await page.getByText('暂无数据', { exact: true }).waitFor();
     assert.match(await rankingSubtitle(), new RegExp(`^${monthLabel} 月用量排行 · 统计至 ${monthLabel}月\\d{1,2}日 23:59:59，审核后发放$`), 'the cutoff is a statistics deadline and approval mode says so');
     noWorks = false; await page.goto(rankingUrl('light')); await page.locator('tbody tr td:nth-child(2)').first().waitFor();
     assert.equal(await rankingCount(), '共 25 位用户');
+    assert.equal(await page.locator('select[aria-label="显示数量"]').count(), 0, 'the Top N picker is gone');
+    assert.equal(await rankingPager.locator('select[aria-label="每页条数"]').inputValue(), '20');
+    assert.deepEqual(await rankingPager.locator('select[aria-label="每页条数"] option').evaluateAll(nodes => nodes.map(node => node.textContent)), ['10 条/页', '20 条/页', '50 条/页', '100 条/页']);
+    assert.deepEqual(await page.evaluate(() => [visiblePages(1, 2), visiblePages(1, 12), visiblePages(5, 12), visiblePages(11, 12), visiblePages(6, 7)]),
+      [[1, 2], [1, 2, 3, '…', 12], [1, '…', 3, 4, 5, 6, 7, '…', 12], [1, '…', 9, 10, 11, 12], [1, 2, 3, 4, 5, 6, 7]], 'page buttons follow upstream: the first, the last and the pages around the current one');
+    assert.equal(await pageSummary(), '显示第 1 到 20 条，共 25 条');
+    assert.equal(await rankingPager.locator('[aria-current="page"]').textContent(), '1');
+    assert.equal(await page.getByRole('button', { name: '上一页', exact: true }).isDisabled(), true);
     let ranked = await rankingRows(page);
-    assert.deepEqual(ranked.map(row => row.user.endsWith('我')), Array.from({ length: 25 }, (_, index) => index === 6), 'only the viewer’s own row is marked');
+    assert.equal(ranked.length, 20, 'the first page lists twenty users');
+    assert.deepEqual(ranked.map(row => row.user.endsWith('我')), Array.from({ length: 20 }, (_, index) => index === 6), 'only the viewer’s own row is marked');
     assert.deepEqual(await page.locator('tbody .rounded-full').evaluateAll(nodes => nodes.map(node => node.textContent.trim())), ['1', '2', '3'], 'only the top three carry medal badges');
-    assert.deepEqual(ranked.map(row => row.reward), ['$30.00', '$20.00', '$10.00', ...Array(22).fill('—')], 'reward badges belong to the official ranks');
-    assert(await page.locator('#feature-main section.card .overflow-x-auto').evaluate(node => node.scrollWidth > node.clientWidth && document.documentElement.scrollWidth <= innerWidth), 'the table scrolls inside its card instead of the page');
+    assert.deepEqual(ranked.map(row => row.reward), ['$30.00', '$20.00', '$10.00', ...Array(17).fill('—')], 'reward badges belong to the official ranks');
+    // 3.25rem on a phone: the rank column is exactly that wide, so the user column follows it without a gap.
+    assert.deepEqual(await stickyColumns(rankingCard, '.fv-rk-sticky-user', '.overflow-x-auto', ['.fv-rk-sticky-rank', '.fv-rk-sticky-user'],
+      pinned => Math.abs(pinned[1][0] - pinned[0][0] - 52) < 0.5 && Math.abs(pinned[1][1] - pinned[0][1] - 52) < 0.5), ['rgb(249, 250, 251)', 'rgb(255, 255, 255)', 'rgb(249, 250, 251)', 'rgb(255, 255, 255)']);
+    await rankingCard.locator('.overflow-x-auto').evaluate(node => { node.scrollLeft = 0; });
     await page.screenshot({ path: path.join(directory, 'ranking-mobile.png'), fullPage: true });
-    await page.locator('select[aria-label="显示数量"]').selectOption('20');
+    // The next page continues the official order with the users who request most but spend least.
+    await nextButton().click();
     ranked = await rankingRows(page);
-    assert.deepEqual(ranked.map(row => Number(row.rank)), Array.from({ length: 20 }, (_, index) => index + 1), 'Top N keeps the first N official ranks');
+    assert.equal(await pageSummary(), '显示第 21 到 25 条，共 25 条');
+    assert.equal(await rankingPager.locator('[aria-current="page"]').textContent(), '2');
+    assert.deepEqual(ranked.map(row => Number(row.rank)), [21, 22, 23, 24, 25], 'the next page continues the official order');
+    assert.equal(await nextButton().isDisabled(), true);
+    // A column sort runs over all 25 rows first and starts again at page 1; ranks and rewards stay official.
     await page.getByRole('button', { name: '请求数', exact: true }).click();
     ranked = await rankingRows(page);
-    assert.deepEqual(ranked.map(row => Number(row.rank)), [25, 24, 23, 22, 21, ...Array.from({ length: 15 }, (_, index) => 20 - index)], 'rows are sorted by the column first and cut to Top 20 afterwards');
+    assert.equal(await pageSummary(), '显示第 1 到 20 条，共 25 条', 'a new sort column starts at the first page');
+    assert.deepEqual(ranked.map(row => Number(row.rank)), [25, 24, 23, 22, 21, ...Array.from({ length: 15 }, (_, index) => 20 - index)], 'rows are sorted by the column first and the page is cut afterwards');
+    assert.equal(await page.locator('tbody .rounded-full').count(), 0, 'no medal row remains on a page without the top three');
     await page.getByRole('button', { name: '请求数', exact: true }).click();
     assert.equal(Number((await rankingRows(page))[0].rank), 25, 'clicking the active column keeps the order');
     await page.getByRole('button', { name: '费用', exact: true }).focus(); await page.keyboard.press('Enter');
     assert.deepEqual((await rankingRows(page)).map(row => Number(row.rank)), Array.from({ length: 20 }, (_, index) => index + 1), 'Enter on a focused header sorts by cost');
+    await nextButton().click();
+    assert.equal(await pageSummary(), '显示第 21 到 25 条，共 25 条');
+    await rankingPager.locator('select[aria-label="每页条数"]').selectOption('50');
+    ranked = await rankingRows(page);
+    assert.equal(ranked.length, 25, 'a larger page shows the whole list');
+    assert.equal(await pageSummary(), '显示第 1 到 25 条，共 25 条', 'a new page size starts at the first page');
+    assert.equal(await rankingPager.locator('.fv-page-number').count(), 1, 'a single page has one page button');
+    assert.equal(await nextButton().isDisabled(), true);
     truncated = true; await page.goto(rankingUrl('dark')); await page.locator('tbody tr td:nth-child(2)').first().waitFor();
     assert.equal(await rankingCount(), '已列出 25 位用户，榜单可能不完整', 'a capped list counts the listed rows and says the ranking may be incomplete');
+    assert.equal(await page.locator('tbody .rounded-full').count(), 3, 'rows above the cut keep their medals');
+    assert.deepEqual(await stickyColumns(rankingCard, '.fv-rk-sticky-user', '.overflow-x-auto', ['.fv-rk-sticky-rank', '.fv-rk-sticky-user'],
+      pinned => Math.abs(pinned[1][0] - pinned[0][0] - 52) < 0.5 && Math.abs(pinned[1][1] - pinned[0][1] - 52) < 0.5), ['rgb(30, 41, 59)', 'rgb(15, 23, 42)', 'rgb(30, 41, 59)', 'rgb(15, 23, 42)']);
+    await rankingCard.locator('.overflow-x-auto').evaluate(node => { node.scrollLeft = 0; });
     // The real API marks a row tied at the cut-off cost as tentative: no medal, and the reward cell says so.
+    await nextButton().click();
     const lastRow = page.locator('tbody tr').last();
     assert.equal((await rankingRows(page)).at(-1).reward, '暂定', 'a tentative row says so instead of showing a prize');
     assert.equal(await lastRow.locator('.rounded-full').count(), 0, 'a tentative row gets no rank medal');
     assert.equal(await lastRow.locator('td').first().locator('span').getAttribute('title'), '榜单可能不完整，该名次暂定');
-    assert.equal(await page.locator('tbody .rounded-full').count(), 3, 'rows above the cut keep their medals');
     await page.screenshot({ path: path.join(directory, 'ranking-mobile-dark.png'), fullPage: true });
     truncated = false;
+    // Pricing page: one merged wide table with two-tier header, pinned model column and pagination.
+    const pricingCard = page.locator('.fv-pricing-card');
+    const pricingPager = pricingCard.locator('.fv-pagination');
+    await page.setViewportSize({ width: 1280, height: 900 });
+    await page.goto(origin + '/_helper/features/pricing?token=x&theme=light');
+    await page.locator('.fv-pricing-row').first().waitFor();
+    assert.deepEqual(await page.locator('.fv-pricing-table thead tr:first-child th').evaluateAll(nodes => nodes.map(node => [node.textContent.trim(), node.getAttribute('rowspan'), node.getAttribute('colspan')])),
+      [['模型', '2', null], ['用量统计', null, '3'], ['官方单价（$ / 1M）', null, '4'], ['实际单价（$ / 1M）', null, '4'], ['倍率', '2', null]]);
+    assert.deepEqual(await page.locator('.fv-pricing-table thead tr:nth-child(2) th').evaluateAll(nodes => nodes.map(node => node.textContent.trim())),
+      ['请求数', '总 Token', '实付费用', '输入', '输出', '缓存读', '缓存写', '输入', '输出', '缓存读', '缓存写']);
+    assert.equal(await page.locator('.fv-pricing-row').count(), 20, 'first page shows 20 models');
+    assert.equal(await pricingPager.locator('.fv-page-summary').textContent(), '显示第 1 到 20 条，共 25 条');
+    // Exercise the widest navigation window inside a real phone-width card, not just the two-page fixture.
+    await page.setViewportSize({ width: 320, height: 844 });
+    await page.evaluate(() => document.querySelector('.fv-pricing-card').append(pagination({ total: 120, page: 5, pageSize: 10, onPage: n => { document.body.dataset.selectedPage = n; }, onPageSize() {} })));
+    const longPager = pricingPager.last();
+    assert(await longPager.evaluate(bar => [...bar.querySelectorAll('.fv-page-step')].every(step => step.getBoundingClientRect().left >= bar.getBoundingClientRect().left && step.getBoundingClientRect().right <= bar.getBoundingClientRect().right)), 'both step buttons fit even in the middle of twelve pages');
+    await longPager.getByRole('button', { name: '下一页' }).click();
+    assert.equal(await page.locator('body').getAttribute('data-selected-page'), '6');
+    await longPager.evaluate(bar => { bar.remove(); window.scrollTo(0, 0); });
+    await page.setViewportSize({ width: 390, height: 844 });
+    assert.deepEqual(await stickyColumns(pricingCard, '.fv-sticky-col', '.fv-table-scroll', ['.fv-sticky-col']), ['rgb(249, 250, 251)', 'rgb(255, 255, 255)']);
+    await page.getByRole('button', { name: '下一页', exact: true }).click();
+    assert.equal(await page.locator('.fv-pricing-row').count(), 5, 'second page shows remaining 5 models');
+    assert.equal(await pricingPager.locator('.fv-page-summary').textContent(), '显示第 21 到 25 条，共 25 条');
+    assert((await page.locator('.fv-pricing-row').last().textContent()).includes('未收录官方价'));
+    await page.locator('select[aria-label="分组"]').selectOption('2');
+    await page.waitForFunction(() => document.querySelectorAll('.fv-pricing-row').length === 3);
+    assert.equal(await pricingPager.locator('.fv-page-summary').textContent(), '显示第 1 到 3 条，共 3 条', 'changing group resets pagination to page 1');
+    pricingEmpty = true;
+    await page.locator('select[aria-label="分组"]').selectOption('');
+    await page.getByText('当前条件下暂无使用记录', { exact: true }).waitFor();
+    pricingEmpty = false;
+    await page.goto(origin + '/_helper/features/pricing?token=x&theme=dark');
+    await page.locator('.fv-pricing-row').first().waitFor();
+    assert.deepEqual(await stickyColumns(pricingCard, '.fv-sticky-col', '.fv-table-scroll', ['.fv-sticky-col']), ['rgb(30, 41, 59)', 'rgb(15, 23, 42)']);
     assert.equal(leaks, 0); assert.equal(await page.evaluate(() => localStorage.length + sessionStorage.length), 0); assert.deepEqual(errors, []);
     await page.close();
 
@@ -560,7 +676,7 @@ uvicorn.Server(uvicorn.Config(app, host='127.0.0.1', log_level='error', access_l
     assert.equal(await menu().getByRole('link', { name: '配置参测来源', exact: true }).count(), 0);
     const frameTitle = async () => (await livePage.locator('#feature-menu').elementHandle().then(handle => handle.contentFrame())).title();
     await livePage.goto(parentOrigin + '/real-menu?mode=cross&auth=user&feature=pricing');
-    await menu().locator('table').waitFor();
+    await menu().locator('.fv-pricing-row').first().waitFor();
     assert.equal(await menu().locator('#feature-main h1,.page-head').count(), 0, 'pricing iframe must not duplicate the host title or intro');
     assert.equal(await menu().getByText('模型价格统计', { exact: true }).count(), 0);
     assert((await menu().locator('#feature-main').textContent()).includes('gpt-sample'));
@@ -610,7 +726,7 @@ uvicorn.Server(uvicorn.Config(app, host='127.0.0.1', log_level='error', access_l
     assert.deepEqual(admin.ranking.map(row => row.user_id), [7, 8, 10, 11, 13], 'administrators receive real user ids in the official order');
     assert(admin.ranking.every(row => Object.keys(row).every(key => !/^(username|email|cost|account_cost)$/.test(key))), 'labels come from the user list and usage never carries the standard cost');
     const named = await rankingRows(menu());
-    assert(named.every(row => { const [, label, id] = row.user.match(/^(.+)#(\d+)$/), name = fixtureUser[id] || ''; return label === name || label === `${name.toLowerCase()}@example.test`; }), 'administrators see real labels and user ids');
+    assert(named.every(row => { const [, label, id] = row.user.match(/^(.+)#(\d+)$/), name = fixtureUser[id] || ''; return label === `${name.toLowerCase()}@example.test`; }), 'the pinned identity shows the email to administrators even when the user has a name');
     assert.deepEqual(named.map(row => [row.rank, row.reward, ...row.numbers]), official.map(row => [row.rank, row.reward, ...row.numbers]), 'both viewers see the same ranks, rewards and numbers');
     assert.equal(await menu().locator('tbody td:nth-child(2)').first().getAttribute('title'), named[0].user.slice(0, named[0].user.lastIndexOf('#')), 'a truncated label stays available as the cell title');
     assert.equal(await menu().getByText('我', { exact: true }).count(), 0, 'an administrator is not a reward candidate');
@@ -668,7 +784,7 @@ uvicorn.Server(uvicorn.Config(app, host='127.0.0.1', log_level='error', access_l
     assert.equal(await menu().locator('#feature-main').count(), 0);
     assert.deepEqual(liveErrors, []);
     await livePage.close();
-    console.log(JSON.stringify({ passed: true, screenshots: directory, checks: ['single aggregate flat feed without selectors/tabs', 'latest participants ahead of bounded recent history', 'source/model/thought on each card', 'actual queued participant placeholders', 'executed prompt plaintext in on-demand detail', 'HTML CSS renders/animates in sandbox', 'legacy broken images become notes without requests; valid inline GIF remains', 'raw SVG visible', 'scripts/network blocked', 'no detail prefetch or group fanout', 'one aggregate poll with immediate ACL revocation cleanup', 'compact empty state without invented participants', 'gallery/pricing/ranking frames have no duplicate titles or intro', 'real pricing data', 'upstream-style ranking table with official ranks and reward badges (empty, error, Top N, sort, capped)', 'anonymous and admin ranking through the real portal API', 'display-only catalog: names, catalog facts, reference prices, copy (Clipboard API, selection fallback, manual)', 'catalog search and 复制全部', 'catalog price and catalog switches, stale state, narrow grid', 'real catalog through the portal API with group ACL and no key material', 'copy inside the real menu frame', 'group names in the viewer\'s interface language (page header, admin translation, user localisation)', 'empty user/admin configuration entry', 'actual same-origin and loopback cross-origin menu iframe', 'real JWT rejection and current group ACL', 'real CSP rejects unauthorized ancestor', 'all real feature assets load without JWT referrer', 'detached cleanup', 'mobile/dark/no key storage'] }, null, 2));
+    console.log(JSON.stringify({ passed: true, screenshots: directory, checks: ['single aggregate flat feed without selectors/tabs', 'latest participants ahead of bounded recent history', 'source/model/thought on each card', 'actual queued participant placeholders', 'executed prompt plaintext in on-demand detail', 'HTML CSS renders/animates in sandbox', 'legacy broken images become notes without requests; valid inline GIF remains', 'raw SVG visible', 'scripts/network blocked', 'no detail prefetch or group fanout', 'one aggregate poll with immediate ACL revocation cleanup', 'compact empty state without invented participants', 'gallery/pricing/ranking frames have no duplicate titles or intro', 'real pricing data', 'upstream-style ranking table with official ranks and reward badges (empty, error, sticky columns, pagination, sort, capped)', 'anonymous and admin ranking through the real portal API', 'display-only catalog: names, catalog facts, reference prices, copy (Clipboard API, selection fallback, manual)', 'catalog search and 复制全部', 'catalog price and catalog switches, stale state, narrow grid', 'real catalog through the portal API with group ACL and no key material', 'copy inside the real menu frame', 'group names in the viewer\'s interface language (page header, admin translation, user localisation)', 'empty user/admin configuration entry', 'actual same-origin and loopback cross-origin menu iframe', 'real JWT rejection and current group ACL', 'real CSP rejects unauthorized ancestor', 'all real feature assets load without JWT referrer', 'detached cleanup', 'mobile/dark/no key storage'] }, null, 2));
   } finally {
     if (realBackend) {
       realBackend.child.kill('SIGTERM');

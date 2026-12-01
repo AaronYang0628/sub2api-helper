@@ -77,6 +77,29 @@
   /* Match TablePageLayout.vue's native admin table cells. */
   .embed-shell .table th, .feature-shell .table th { @apply px-5 py-4 text-sm font-medium normal-case tracking-normal; }
   .embed-shell .table td, .feature-shell .table td { @apply px-5 py-4; }
+  /* Pinned first column of the metric tables. Its own opaque background hides the cells that scroll under it. */
+  .table th.sticky-col, .table td.sticky-col { @apply sticky left-0 z-10 max-w-[140px] truncate border-r border-gray-200 sm:max-w-[240px] dark:border-dark-700; }
+  .table th.sticky-col { @apply z-20 bg-gray-50 dark:bg-dark-800; }
+  .table td.sticky-col { @apply bg-white dark:bg-dark-800; }
+  .table tbody tr:hover td.sticky-col { @apply bg-gray-50 dark:bg-dark-700; }
+  /* Mirrors upstream Pagination.vue at the caption size of the cards it sits in. */
+  .table-pagination { @apply flex flex-wrap items-center justify-between gap-3 border-t border-gray-100 px-4 py-3 text-xs text-gray-500 dark:border-dark-700 dark:text-dark-400 sm:px-6; }
+  .table-pagination-info { @apply flex min-w-0 flex-wrap items-center gap-3; }
+  .table-pagination-summary { @apply whitespace-nowrap; }
+  .table-pagination-summary span { @apply font-medium text-gray-700 dark:text-gray-300; }
+  .table-page-size { @apply flex items-center gap-2 whitespace-nowrap; }
+  .table-page-size select { @apply h-8 rounded-md border border-gray-300 bg-white px-2.5 text-xs font-medium text-gray-700 hover:bg-gray-50 dark:border-dark-600 dark:bg-dark-700 dark:text-gray-200 dark:hover:bg-dark-600; }
+  /* The button row wraps rather than being clipped by the card when a long page window meets a narrow phone. */
+  .table-page-nav { @apply relative z-0 inline-flex -space-x-px flex-wrap items-center rounded-md shadow-sm; }
+  .table-page-numbers { @apply inline-flex -space-x-px flex-wrap items-center; }
+  .table-page-nav button { @apply relative inline-flex h-8 items-center justify-center whitespace-nowrap border border-gray-300 bg-white px-2 text-xs font-medium text-gray-700 transition-colors hover:bg-gray-50 disabled:cursor-not-allowed disabled:opacity-50 dark:border-dark-600 dark:bg-dark-700 dark:text-gray-300 dark:hover:bg-dark-600; }
+  .table-page-nav > button:first-child, .table-page-nav > button:last-child { @apply w-9 text-gray-500 dark:text-gray-400; }
+  .table-page-nav > button:first-child { @apply rounded-l-md; }
+  .table-page-nav > button:last-child { @apply rounded-r-md; }
+  .table-page-nav button[aria-current='page'] { @apply z-10 border-primary-500 bg-primary-50 text-primary-600 hover:bg-primary-50 dark:border-primary-500 dark:bg-primary-900/30 dark:text-primary-400 dark:hover:bg-primary-900/30; }
+  .table-page-chevron { @apply h-5 w-5 shrink-0; }
+  .table-page-chevron-previous { @apply rotate-180; }
+  .table-page-ellipsis { @apply relative inline-flex h-8 items-center border border-gray-300 bg-white px-1 text-xs font-medium text-gray-500 dark:border-dark-600 dark:bg-dark-700 dark:text-gray-400; }
   .table td .name { @apply font-medium text-gray-900 dark:text-gray-100; }
   .secondary { @apply mt-0.5 block text-xs text-gray-500 dark:text-dark-400; }
   .wrap { @apply min-w-[180px] max-w-md whitespace-normal break-words; }

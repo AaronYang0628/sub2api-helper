@@ -10,10 +10,6 @@
 .fv-foot { padding: 0 .25rem; }
 .fv-error { color: #dc2626; font-size: .875rem; }
 .dark .fv-error { color: #f87171; }
-.fv-models { display: flex; flex-direction: column; gap: .75rem; }
-.fv-model { padding: .75rem 1rem; }
-.fv-model-head { display: flex; flex-wrap: wrap; align-items: center; gap: .25rem .75rem; margin-bottom: .5rem; }
-.fv-model-head h3 { margin: 0; font-size: 1rem; font-weight: 600; overflow-wrap: anywhere; }
 .fv-table th, .fv-table td { padding: .5rem .75rem; white-space: nowrap; }
 .fv-table .fv-num, .fv-num { text-align: right; font-variant-numeric: tabular-nums; }
 .fv-strong { font-weight: 600; }
@@ -21,6 +17,91 @@
 .fv-up { color: #dc2626; font-weight: 600; }
 .dark .fv-down { color: #34d399; }
 .dark .fv-up { color: #f87171; }
+
+/* 模型价格统计: one merged table in the manner of upstream PlazaModelPricingTable.vue. It scrolls sideways
+ * inside the card with its model column pinned, and the page bar closes the card. */
+.fv-pricing-card { margin-bottom: 0; }
+.fv-table-scroll { overflow-x: auto; }
+/* Thirteen columns: each keeps a readable width, so the table scrolls sideways wherever it is shown. */
+.feature-shell .fv-pricing-table { min-width: max-content; }
+.feature-shell .fv-pricing-table th, .feature-shell .fv-pricing-table td { min-width: 6.5rem; padding: .5rem 1rem; vertical-align: middle; }
+.feature-shell .fv-pricing-table thead th { padding-top: .625rem; padding-bottom: .625rem; background: #f9fafb; color: #6b7280; font-size: .75rem; font-weight: 500; text-transform: uppercase; letter-spacing: .05em; }
+.dark .feature-shell .fv-pricing-table thead th { background: #1e293b; color: #94a3b8; }
+.feature-shell .fv-pricing-table .fv-group-head { text-align: center; }
+.feature-shell .fv-pricing-table tbody tr { background: #fff; }
+.dark .feature-shell .fv-pricing-table tbody tr { background: #0f172a; }
+.feature-shell .fv-pricing-table tbody tr:hover { background: #f9fafb; }
+.dark .feature-shell .fv-pricing-table tbody tr:hover { background: #1e293b; }
+.feature-shell .fv-pricing-table .fv-table-state { padding: 3rem 0; text-align: center; }
+.feature-shell .fv-pricing-table td.fv-model-cell { white-space: normal; overflow-wrap: anywhere; }
+.fv-model-name-wrap { display: flex; flex-wrap: wrap; align-items: center; gap: .25rem .375rem; }
+.fv-model-name { font-weight: 500; color: #111827; overflow-wrap: anywhere; }
+.dark .fv-model-name { color: #fff; }
+/* The pinned model column. The right edge is drawn inside the cell, so it follows the cell under border-collapse. */
+.fv-sticky-col { position: sticky; left: 0; z-index: 10; max-width: 10rem; background: #fff; box-shadow: inset -1px 0 0 #f3f4f6; }
+.feature-shell th.fv-sticky-col { z-index: 20; }
+.dark .fv-sticky-col { background: #0f172a; box-shadow: inset -1px 0 0 #1e293b; }
+.feature-shell .fv-pricing-table tbody tr:hover .fv-sticky-col { background: #f9fafb; }
+.dark .feature-shell .fv-pricing-table tbody tr:hover .fv-sticky-col { background: #1e293b; }
+@media (min-width: 640px) { .fv-sticky-col { max-width: 16rem; } }
+
+/* Ranking: the # and 用户 columns stay put while the usage columns scroll. The rank column is pinned to one
+ * width so the user column can sit exactly beside it; its padding shrinks to keep the 24px medal inside. */
+:root { --rk-rank-width: 3.25rem; }
+.feature-shell .fv-rk-sticky-rank { position: sticky; left: 0; z-index: 10; width: var(--rk-rank-width); min-width: var(--rk-rank-width); max-width: var(--rk-rank-width); padding-left: .75rem; padding-right: .75rem; background: #fff; }
+.feature-shell th.fv-rk-sticky-rank { z-index: 20; background: #f9fafb; }
+.feature-shell .fv-rk-sticky-user { position: sticky; left: var(--rk-rank-width); z-index: 10; max-width: 9.5rem; background: #fff; box-shadow: inset -1px 0 0 #e5e7eb; }
+.feature-shell th.fv-rk-sticky-user { z-index: 20; background: #f9fafb; }
+.feature-shell tbody tr:hover .fv-rk-sticky-rank, .feature-shell tbody tr:hover .fv-rk-sticky-user { background: #f9fafb; }
+.dark .feature-shell .fv-rk-sticky-rank, .dark .feature-shell .fv-rk-sticky-user { background: #0f172a; }
+.dark .feature-shell .fv-rk-sticky-user { box-shadow: inset -1px 0 0 #334155; }
+.dark .feature-shell th.fv-rk-sticky-rank, .dark .feature-shell th.fv-rk-sticky-user { background: #1e293b; }
+.dark .feature-shell tbody tr:hover .fv-rk-sticky-rank, .dark .feature-shell tbody tr:hover .fv-rk-sticky-user { background: #1e293b; }
+@media (min-width: 640px) {
+  :root { --rk-rank-width: 4rem; }
+  .feature-shell .fv-rk-sticky-rank { padding-left: 1.25rem; padding-right: 1.25rem; }
+  .feature-shell .fv-rk-sticky-user { max-width: 260px; }
+}
+
+/* Page bar, mirroring upstream Pagination.vue: the range shown, the page size and the page buttons. Upstream
+ * swaps the row for prev / 第 x / y 页 / next under 640px; here the parts wrap instead, so the range and the page
+ * size stay on a phone, and the step buttons keep their words. */
+.fv-pagination { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: .5rem 1rem; padding: .75rem 1rem; border-top: 1px solid #e5e7eb; }
+.dark .fv-pagination { border-top-color: #334155; }
+.fv-page-info { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem 1rem; min-width: 0; }
+.fv-page-summary { margin: 0; font-size: .875rem; line-height: 1.25rem; color: #374151; }
+.dark .fv-page-summary { color: #d1d5db; }
+.fv-page-strong { font-weight: 500; }
+.fv-page-size-wrap { display: inline-flex; align-items: center; gap: .5rem; font-size: .875rem; color: #374151; }
+.dark .fv-page-size-wrap { color: #d1d5db; }
+.fv-page-size { width: auto; height: 2rem; padding: 0 .75rem; border-radius: .5rem; }
+.fv-page-nav { position: relative; z-index: 0; display: inline-flex; margin-left: auto; border-radius: .375rem; box-shadow: 0 1px 2px 0 rgba(0, 0, 0, .05); }
+.dark .fv-page-nav { box-shadow: 0 1px 2px 0 rgba(0, 0, 0, .4); }
+.fv-page-nav > :not([hidden]) ~ :not([hidden]) { margin-left: -1px; }
+.fv-page-btn, .fv-page-ellipsis { position: relative; display: inline-flex; align-items: center; justify-content: center; border: 1px solid #d1d5db; background: #fff; color: #374151; font-size: .875rem; font-weight: 500; line-height: 1.25rem; }
+.dark .fv-page-btn, .dark .fv-page-ellipsis { border-color: #475569; background: #1e293b; color: #d1d5db; }
+.fv-page-btn:hover:not(:disabled) { background: #f9fafb; }
+.dark .fv-page-btn:hover:not(:disabled) { background: #475569; }
+.fv-page-btn:disabled { cursor: not-allowed; opacity: .5; }
+.fv-page-step { padding: .5rem; color: #6b7280; }
+.dark .fv-page-step { color: #94a3b8; }
+.fv-page-step.is-prev { border-top-left-radius: .375rem; border-bottom-left-radius: .375rem; }
+.fv-page-step.is-next { border-top-right-radius: .375rem; border-bottom-right-radius: .375rem; }
+.fv-page-number { padding: .5rem 1rem; }
+.fv-page-number.is-active { z-index: 10; border-color: #14b8a6; background: #f0fdfa; color: #0d9488; }
+.dark .fv-page-number.is-active { background: rgba(19, 78, 74, .3); color: #2dd4bf; }
+.fv-page-ellipsis { padding: .5rem .75rem; color: #6b7280; cursor: default; }
+.dark .fv-page-ellipsis { color: #94a3b8; }
+.fv-page-icon { width: 1.25rem; height: 1.25rem; flex: none; }
+@media (max-width: 639px) {
+  .fv-page-icon, .fv-page-ellipsis, .fv-page-number:not(.is-active) { display: none; }
+  .fv-page-step { padding: .5rem 1rem; }
+  .fv-page-size-wrap > span { display: none; }
+}
+@media (min-width: 640px) {
+  .fv-pagination { padding: .75rem 1.5rem; }
+  .fv-page-text { display: none; }
+}
 
 /* 可用模型 page: one card per group, copy-first model names, the upstream table on wide screens
  * and one grid per model on narrow ones. Plain CSS; nothing here is this site's pricing. */

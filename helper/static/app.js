@@ -674,14 +674,70 @@ function extractRows(data, keys) {
   }
   return [];
 }
+// Captions for the metric tables; unknown keys keep their raw name.
+const METRIC_LABELS = { model: '模型', model_name: '模型', name: '名称', rank: '排名', username: '用户', email: '邮箱', user_id: '用户 ID', requests: '请求数', request_count: '请求数', input_tokens: '输入 Token', output_tokens: '输出 Token', cache_tokens: '缓存 Token', cache_read_tokens: '缓存读取 Token', cache_creation_tokens: '缓存写入 Token', tokens: 'Token', total_tokens: '总 Token', cost: '费用（USD）', total_cost: '费用（USD）', actual_cost: '实际费用（USD）', percentage: '占比' };
+const METRIC_USAGE = {
+  models: ['requests', 'request_count', 'input_tokens', 'output_tokens', 'cache_read_tokens', 'cache_creation_tokens', 'cache_tokens', 'tokens', 'total_tokens', 'cost', 'total_cost', 'actual_cost', 'percentage'],
+  ranking: ['requests', 'request_count', 'input_tokens', 'output_tokens', 'cache_tokens', 'tokens', 'total_tokens', 'cost', 'total_cost', 'actual_cost']
+};
+const PAGE_SIZES = [10, 20, 50];
+// The server's JSON field order never shapes the table: scalar fields are gathered from every row,
+// known columns take a fixed order, the rest sort by name, and the numeric user ID closes the ranking.
+function metricColumns(rows, kind) {
+  const present = new Set();
+  for (const item of rows) if (item && typeof item === 'object') for (const [key, value] of Object.entries(item)) if (value !== null && typeof value !== 'object') present.add(key);
+  const ranking = kind === 'ranking';
+  // Column 0 names the row: the model, or for the ranking the user's email (username when the data has none).
+  const identity = (ranking ? ['email', 'username'] : ['model', 'model_name', 'name']).find(key => present.has(key));
+  const known = [identity, ...(ranking ? ['rank', 'username'] : []), ...(METRIC_USAGE[kind] || METRIC_USAGE.models)].filter(key => present.has(key));
+  const last = ranking && present.has('user_id') ? ['user_id'] : [];
+  const rest = [...present].filter(key => !known.includes(key) && !last.includes(key)).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+  return [...new Set(known), ...rest, ...last];
+}
+function metricCell(item, key, pinned) {
+  // A user without an email on file is still named in the pinned column, whose title keeps the full text on hover.
+  const value = pinned && key === 'email' ? item.email || item.username : item[key];
+  const text = typeof value === 'number' ? (/cost/.test(key) ? `$${value.toFixed(4)}` : value.toLocaleString('zh-CN', { maximumFractionDigits: 2 })) : String(value ?? '—');
+  return el('td', pinned ? { class: 'sticky-col', title: text } : {}, text);
+}
 function metricsTable(data, kind) {
   const rows = extractRows(data, kind === 'ranking' ? ['ranking', 'users', 'items'] : ['models', 'items', 'stats']);
   if (!rows.length) return empty('暂无统计数据');
-  const labels = { model: '模型', model_name: '模型', name: '名称', rank: '排名', username: '用户', email: '邮箱', user_id: '用户 ID', requests: '请求数', request_count: '请求数', tokens: 'Token', total_tokens: '总 Token', input_tokens: '输入 Token', output_tokens: '输出 Token', cost: '费用（USD）', total_cost: '费用（USD）', actual_cost: '实际费用（USD）', percentage: '占比' };
-  const keys = Object.keys(rows[0]).filter(k => typeof rows[0][k] !== 'object');
-  return table(keys.map(k => labels[k] || k), rows.map(item => row(keys.map(k => {
-    const value = item[k]; if (typeof value === 'number') return /cost/.test(k) ? `$${value.toFixed(4)}` : value.toLocaleString('zh-CN', { maximumFractionDigits: 2 }); return value ?? '—';
-  }))));
+  const columns = metricColumns(rows, kind).map(key => [key, METRIC_LABELS[key] || key]);
+  const view = { page: 1, size: PAGE_SIZES[0] };
+  const tbody = el('tbody'), summary = el('p', { class: 'table-pagination-summary' }), numbers = el('span', { class: 'table-page-numbers' });
+  const pageSize = el('select', { 'aria-label': '每页条数' }, PAGE_SIZES.map(size => el('option', { value: size }, `${size} 条/页`)));
+  const turn = page => { view.page = page; paint(); };
+  // Chevron steps with spoken names, as in upstream Pagination.vue; text labels would not fit a phone beside the page numbers.
+  const previous = el('button', { type: 'button', 'aria-label': '上一页', onclick: () => turn(view.page - 1) }, helperIcon('chevronRight', 'table-page-chevron table-page-chevron-previous'));
+  const next = el('button', { type: 'button', 'aria-label': '下一页', onclick: () => turn(view.page + 1) }, helperIcon('chevronRight', 'table-page-chevron'));
+  pageSize.addEventListener('change', () => { view.size = Number(pageSize.value); turn(1); });
+  // Paging re-paints the rows on screen and the controls only; the table itself and its scroll position stay.
+  function paint() {
+    const total = rows.length, last = Math.max(1, Math.ceil(total / view.size));
+    view.page = Math.min(Math.max(view.page, 1), last);
+    const from = (view.page - 1) * view.size, slice = rows.slice(from, from + view.size);
+    tbody.replaceChildren(...slice.map(item => el('tr', {}, columns.map(([key], index) => metricCell(item, key, index === 0)))));
+    summary.replaceChildren('显示第 ', el('span', {}, from + 1), ' 到 ', el('span', {}, from + slice.length), ' 条，共 ', el('span', {}, total), ' 条');
+    pageSize.value = String(view.size);
+    previous.disabled = view.page === 1; next.disabled = view.page === last;
+    // Same window as upstream Pagination.vue: first, …, current ± 2, …, last.
+    const visible = [];
+    if (last <= 7) for (let n = 1; n <= last; n++) visible.push(n);
+    else {
+      const start = Math.max(2, view.page - 2), end = Math.min(last - 1, view.page + 2);
+      visible.push(1, ...(start > 2 ? ['…'] : []), ...Array.from({ length: end - start + 1 }, (_, i) => start + i), ...(end < last - 1 ? ['…'] : []), last);
+    }
+    const refocus = numbers.contains(document.activeElement);
+    numbers.replaceChildren(...visible.map(n => typeof n === 'number'
+      ? el('button', { type: 'button', 'data-page': n, ...(n === view.page ? { 'aria-current': 'page' } : {}), onclick: () => turn(n) }, n)
+      : el('span', { class: 'table-page-ellipsis' }, n)));
+    if (refocus) numbers.querySelector('[aria-current="page"]')?.focus({ preventScroll: true });
+  }
+  paint();
+  return [el('div', { class: 'table-wrap' }, el('table', { class: 'table' }, el('thead', {}, el('tr', {}, columns.map(([, label], index) => el('th', index ? {} : { class: 'sticky-col' }, label)))), tbody)),
+    el('div', { class: 'table-pagination' }, el('div', { class: 'table-pagination-info' }, summary, el('label', { class: 'table-page-size' }, '每页条数', pageSize)),
+      el('nav', { class: 'table-page-nav', 'aria-label': kind === 'ranking' ? '用户排名分页' : '模型统计分页' }, previous, numbers, next))];
 }
 async function rulesHubPage() {
   const results = await Promise.allSettled(['/schedules', '/rules', '/email-templates', '/automations'].map(path => api(path)));

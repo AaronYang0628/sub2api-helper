@@ -21,10 +21,21 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
     { id: '2', name: '旧月度奖励规则', type: 'monthly_rewards', timezone: 'Europe/London', enabled: false, mode: 'approval', rewards: [{ rank: 1, amount: 50 }, { rank: 2, amount: 30 }, { rank: 3, amount: 10 }] }
   ];
   let delayPreviewMs = 0, holdMetrics = false, failSettlements = false, holdCompatibility = false;
+  let metricRows = 12;
   const metricFailure = {}, pendingCompatibility = [];
+  // Twelve rows per metric: enough to page, and wide enough to scroll inside a phone. The JSON lists the
+  // naming field last (models) or the numeric user_id first (ranking), so a table that inherited the server's
+  // field order would fail the header checks. Only the last model carries cache_creation_tokens, and the
+  // second user has no email on file.
   const metricReply = route => route === '/analytics/models'
-    ? { models: [{ model: 'fixture-model', requests: 12, input_tokens: 30, output_tokens: 10, total_tokens: 40, cost: 0.5, actual_cost: 0.4 }] }
-    : { ranking: [{ rank: 1, user_id: 7, username: 'fixture-user', requests: 9, tokens: 100, actual_cost: 1.25 }] };
+    ? { models: Array.from({ length: metricRows }, (_, index) => ({
+      requests: 12 + index, input_tokens: 30 + index, output_tokens: 10 + index, cache_read_tokens: 5 + index, ...(index === metricRows - 1 ? { cache_creation_tokens: 2 + index } : {}),
+      total_tokens: 40 + index, cost: 0.5 + index, actual_cost: 0.4 + index, model: index ? `fixture-model-${index + 1}` : 'fixture-model'
+    })) }
+    : { ranking: Array.from({ length: metricRows }, (_, index) => {
+      const name = index ? `fixture-user-${index + 1}` : 'fixture-user';
+      return { user_id: 7 + index, username: name, email: index === 1 ? '' : `${name}@example.test`, rank: index + 1, requests: 9 + index, input_tokens: 60 + index, output_tokens: 40 + index, tokens: 100 + index, actual_cost: 1.25 + index };
+    }) };
   const settlements = [
     { month: '2026-10', start_date: '2026-10-01', end_date: '2026-10-31', timezone: 'Europe/London', rule_id: '2', actions: [
       { user_id: 101, rank: 1, amount: '80', actual_cost: '245.80', month: '2026-10', status: 'done', completed_at: '2026-11-01T00:02:00Z' },
@@ -385,6 +396,45 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
     await page.reload(); await records.locator('table').waitFor(); await mainRegion.getByText('fixture-model', { exact: true }).waitFor(); await mainRegion.getByText('fixture-user', { exact: true }).waitFor();
     assert.equal(await mainRegion.locator('table').count(), 3); assert.equal(await mainRegion.locator('.notice.error').count(), 0);
     assert.equal(await page.getByRole('link', { name: '排名与奖励', exact: true }).getAttribute('aria-current'), 'page');
+    // Metric tables: column 0 is pinned, the column order never follows the server's JSON field order, and rows page client-side.
+    const [modelsCard, rankingCard] = [0, 1].map(index => mainRegion.locator('.overview-grid > .card').nth(index));
+    assert.deepEqual(await modelsCard.locator('thead th').allTextContents(), ['模型', '请求数', '输入 Token', '输出 Token', '缓存读取 Token', '缓存写入 Token', '总 Token', '费用（USD）', '实际费用（USD）'], 'models lead with the model name, then usage and cost; a field only the last row carries still gets its column');
+    assert.deepEqual(await rankingCard.locator('thead th').allTextContents(), ['邮箱', '排名', '用户', '请求数', '输入 Token', '输出 Token', 'Token', '实际费用（USD）', '用户 ID'], 'ranking leads with the email and closes with the numeric user ID although the server listed user_id first');
+    for (const [card, first] of [[modelsCard, 'fixture-model'], [rankingCard, 'fixture-user@example.test']]) {
+      assert.equal(await card.locator('thead th.sticky-col').count(), 1, 'exactly the first header is pinned');
+      assert.equal(await card.locator('thead th').first().evaluate(node => node.classList.contains('sticky-col')), true, 'the first header is the pinned one');
+      const pinned = card.locator('tbody td.sticky-col').first();
+      assert.equal(await pinned.textContent(), first); assert.equal(await pinned.getAttribute('title'), first, 'pinned cells keep their full text for hover');
+      assert.equal(await card.locator('tbody tr').count(), 10, 'the first page shows ten rows');
+      await card.getByText('显示第 1 到 10 条，共 12 条', { exact: true }).waitFor();
+      assert.equal(await card.getByRole('button', { name: '上一页', exact: true }).isDisabled(), true, 'the first page has nothing before it');
+      assert.deepEqual(await card.locator('.table-page-nav button').evaluateAll(nodes => nodes.map(node => node.getAttribute('aria-label') || node.textContent)), ['上一页', '1', '2', '下一页']);
+      assert.equal(await card.locator('.table-page-nav [aria-current="page"]').textContent(), '1');
+    }
+    // A user without an email on file is still named in the pinned column.
+    const noEmail = rankingCard.locator('tbody tr').nth(1).locator('td.sticky-col');
+    assert.equal(await noEmail.textContent(), 'fixture-user-2'); assert.equal(await noEmail.getAttribute('title'), 'fixture-user-2');
+    // Each card pages on its own.
+    await modelsCard.getByRole('button', { name: '下一页', exact: true }).click();
+    await modelsCard.getByText('显示第 11 到 12 条，共 12 条', { exact: true }).waitFor();
+    assert.equal(await modelsCard.locator('tbody tr').count(), 2, 'the last page shows the remaining rows');
+    assert.equal(await modelsCard.getByRole('button', { name: '下一页', exact: true }).isDisabled(), true, 'the last page has nothing after it');
+    assert.equal(await modelsCard.locator('tbody td.sticky-col').first().textContent(), 'fixture-model-11');
+    assert.equal(await rankingCard.locator('tbody tr').count(), 10, 'paging one card leaves the other where it was');
+    assert.equal(await rankingCard.locator('.table-pagination-summary').textContent(), '显示第 1 到 10 条，共 12 条');
+    await rankingCard.getByRole('button', { name: '下一页', exact: true }).click();
+    await rankingCard.getByText('显示第 11 到 12 条，共 12 条', { exact: true }).waitFor();
+    assert.equal(await rankingCard.locator('tbody tr').count(), 2);
+    assert.equal(await modelsCard.locator('tbody tr').count(), 2);
+    assert.equal(await rankingCard.locator('tbody td.sticky-col').last().getAttribute('title'), 'fixture-user-12@example.test');
+    for (const card of [modelsCard, rankingCard]) {
+      await card.getByRole('combobox', { name: '每页条数' }).selectOption('20');
+      await card.getByText('显示第 1 到 12 条，共 12 条', { exact: true }).waitFor();
+      assert.equal(await card.locator('tbody tr').count(), 12, 'a larger page shows every row');
+      assert.equal(await card.getByRole('button', { name: '上一页', exact: true }).isDisabled(), true, 'changing the page size returns to the first page');
+      assert.equal(await card.getByRole('button', { name: '下一页', exact: true }).isDisabled(), true);
+      assert.equal(await card.getByRole('combobox', { name: '每页条数' }).inputValue(), '20');
+    }
     await page.setViewportSize({ width: 1280, height: 1000 });
     await page.screenshot({ path: path.join(directory, 'rewards-desktop.png'), fullPage: true });
     const reviewAction = settlements[0].actions[2]; reviewAction.status = 'done';
@@ -394,8 +444,42 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
     reviewAction.status = 'needs_review';
     await page.reload(); await records.locator('.notice.warning').waitFor();
     for (const width of [390, 320]) { await page.setViewportSize({ width, height: 844 }); assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), `rewards has no page-wide overflow at ${width}px`); }
+    // Scrolled sideways on a phone, the pinned column stays on the table's left edge, leaves room for the
+    // other columns, and the pagination controls wrap inside the card instead of being clipped.
+    await page.setViewportSize({ width: 390, height: 844 });
+    for (const [card, name] of [[modelsCard, 'models'], [rankingCard, 'ranking']]) {
+      const pinned = await card.evaluate(async node => {
+        const wrap = node.querySelector('.table-wrap');
+        wrap.scrollLeft = 120;
+        await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+        const wrapBox = wrap.getBoundingClientRect(), cellBox = node.querySelector('tbody td.sticky-col').getBoundingClientRect();
+        return { scrolled: wrap.scrollLeft, wrap: wrapBox.left, cell: cellBox.left, width: cellBox.width, half: innerWidth / 2, cardRight: node.getBoundingClientRect().right,
+          controlsRight: Math.max(...[...node.querySelectorAll('.table-page-nav button, .table-page-size select')].map(control => control.getBoundingClientRect().right)) };
+      });
+      assert.equal(pinned.scrolled, 120, `${name}: the table overflows its card and really scrolled`);
+      assert(Math.abs(pinned.cell - pinned.wrap) <= 1, `${name}: the pinned column stays on the table's left edge (cell ${pinned.cell}, wrap ${pinned.wrap})`);
+      assert(pinned.width <= pinned.half, `${name}: the pinned column leaves room for the other columns (${pinned.width}px)`);
+      assert(pinned.controlsRight <= pinned.cardRight, `${name}: the pagination controls wrap inside the card instead of being clipped`);
+    }
     await page.setViewportSize({ width: 390, height: 844 }); await page.evaluate(() => document.documentElement.classList.add('dark')); await page.waitForTimeout(350);
     await page.screenshot({ path: path.join(directory, 'rewards-mobile-dark.png'), fullPage: true });
+    // A long page window on the narrowest phone: seven page numbers, then the widest window with both
+    // ellipses. The joined button row must stay inside the card instead of being clipped by it.
+    await page.setViewportSize({ width: 320, height: 844 });
+    for (const [count, steps, expected] of [[70, [], ['上一页', '1', '2', '3', '4', '5', '6', '7', '下一页']], [95, ['3', '5'], ['上一页', '1', '…', '3', '4', '5', '6', '7', '…', '10', '下一页']]]) {
+      metricRows = count;
+      await page.reload(); await mainRegion.locator('.table-pagination').first().waitFor();
+      for (const card of [modelsCard, rankingCard]) {
+        for (const target of steps) await card.getByRole('button', { name: target, exact: true }).click();
+        const bar = await card.locator('.table-page-nav').evaluate(node => ({ names: [...node.querySelectorAll('button, .table-page-ellipsis')].map(item => item.getAttribute('aria-label') || item.textContent), current: node.querySelector('[aria-current="page"]')?.textContent,
+          right: node.getBoundingClientRect().right, cardRight: node.closest('.card').getBoundingClientRect().right, rows: node.closest('.card').querySelectorAll('tbody tr').length }));
+        assert.deepEqual(bar.names, expected, `${count} rows: the page window follows upstream's first, …, current ± 2, …, last`);
+        assert.equal(bar.current, steps.at(-1) || '1'); assert.equal(bar.rows, 10);
+        assert(bar.right <= bar.cardRight, `${count} rows: the page buttons stay inside the card at 320px (${bar.right} > ${bar.cardRight})`);
+      }
+    }
+    metricRows = 12;
+    await page.setViewportSize({ width: 390, height: 844 }); await page.evaluate(() => document.documentElement.classList.add('dark'));
     await page.goto(origin + '/_helper/setup#analytics'); await page.locator('.helper-gallery-admin-catalog').waitFor(); await page.waitForLoadState('networkidle');
     assert.equal(await page.locator('#main .benchmark-form, #main .secondary-analytics').count(), 0);
     await page.screenshot({ path: path.join(directory, 'analytics-mobile-dark.png'), fullPage: true });
@@ -441,6 +525,6 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
     unverified = false;
     assert(resources.length >= 9 && resources.every(item => item.status === 200)); assert.deepEqual(errors, []);
     assert(writes.some(item => item.path.endsWith('/menu-settings') && item.method === 'PUT')); assert(writes.some(item => item.path.endsWith('/menu-settings/sync')));
-    console.log(JSON.stringify({ passed: true, screenshots: directory, nativeButton: reference, nativeInput, tableStyle, checks: ['horizontal switches at320/390', 'native iframe typography and zoom', 'table and modal metrics', 'local SVG assets', 'origin draft/save/autodetect', 'explicit verified sync/errors', 'user/admin placement per page with unconfirmed-save restore', 'official reference-price switch', 'slow, denied and failed cards stay independent', 'rules and 智商检测 request no history or metrics', 'legacy #settlements and #automations hashes', 'embedded #rewards console', 'native controls remain interactive'] }, null, 2));
+    console.log(JSON.stringify({ passed: true, screenshots: directory, nativeButton: reference, nativeInput, tableStyle, checks: ['horizontal switches at320/390', 'native iframe typography and zoom', 'table and modal metrics', 'local SVG assets', 'origin draft/save/autodetect', 'explicit verified sync/errors', 'user/admin placement per page with unconfirmed-save restore', 'official reference-price switch', 'slow, denied and failed cards stay independent', 'pinned first column, fixed column order and per-card paging for metric tables', 'rules and 智商检测 request no history or metrics', 'legacy #settlements and #automations hashes', 'embedded #rewards console', 'native controls remain interactive'] }, null, 2));
   } finally { holdCompatibility = false; for (const response of [...pendingMetrics, ...pendingCompatibility]) { try { response.end('{}'); } catch (_) { /* already answered */ } } await browser.close(); await new Promise(resolve => server.close(resolve)); }
 })().catch(error => { console.error(error); process.exitCode = 1; });
