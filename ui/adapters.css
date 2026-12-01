@@ -89,6 +89,16 @@
   .table tbody tr.metric-loss:hover > td { @apply bg-green-100 dark:bg-green-900; }
   .table .metric-profit > td[class~="text-red-600"] { @apply text-red-600 dark:text-red-400; }
   .table .metric-loss > td[class~="text-green-600"] { @apply text-green-600 dark:text-green-400; }
+  .table.metric-ranking .sticky-col { @apply lg:max-w-[22rem]; }
+  .table tbody tr.metric-top-1 > td { @apply bg-amber-50 dark:bg-[#2b2726]; }
+  .table tbody tr.metric-top-1:hover > td { @apply bg-amber-100 dark:bg-[#403b33]; }
+  .table .metric-top-1 > td.sticky-col { @apply shadow-[inset_3px_0_#f59e0b] dark:shadow-[inset_3px_0_#fbbf24]; }
+  .table tbody tr.metric-top-2 > td { @apply bg-gray-100 dark:bg-[#20273b]; }
+  .table tbody tr.metric-top-2:hover > td { @apply bg-gray-200 dark:bg-[#323d4d]; }
+  .table .metric-top-2 > td.sticky-col { @apply shadow-[inset_3px_0_#6b7280] dark:shadow-[inset_3px_0_#9ca3af]; }
+  .table tbody tr.metric-top-3 > td { @apply bg-orange-50 dark:bg-[#2b2227]; }
+  .table tbody tr.metric-top-3:hover > td { @apply bg-orange-100 dark:bg-[#403534]; }
+  .table .metric-top-3 > td.sticky-col { @apply shadow-[inset_3px_0_#f97316] dark:shadow-[inset_3px_0_#fb923c]; }
   /* Mirrors upstream Pagination.vue at the caption size of the cards it sits in. */
   .table-pagination { @apply flex flex-wrap items-center justify-between gap-3 border-t border-gray-100 px-4 py-3 text-xs text-gray-500 dark:border-dark-700 dark:text-dark-400 sm:px-6; }
   .table-pagination-info { @apply flex min-w-0 flex-wrap items-center gap-3; }

@@ -159,7 +159,7 @@ uvicorn.Server(uvicorn.Config(app, host='127.0.0.1', log_level='error', access_l
   await fs.writeFile(cssInput, await fs.readFile(path.join(root, 'ui/upstream.css'), 'utf8') + '\n' + await fs.readFile(path.join(root, 'ui/adapters.css'), 'utf8'));
   const compiled = spawnSync(process.execPath, [path.join(root, 'ui/node_modules/tailwindcss/lib/cli.js'), '-i', cssInput, '-c', path.join(root, 'ui/tailwind.config.js'), '-o', cssFile, '--minify'], { encoding: 'utf8' });
   assert.equal(compiled.status, 0, compiled.stderr);
-  let empty = false, noWorks = false, fail = false, onlyFirst = false, truncated = false, leaks = 0, pricingEmpty = false;
+  let empty = false, noWorks = false, fail = false, onlyFirst = false, rankingCutoff = 0, leaks = 0, pricingEmpty = false;
   const calls = [], portalLocales = [], modelQueries = [];
   let realBackendOrigin = '', liveIngress = false, realBackend;
   const fixtureCreatedAt = Date.now();
@@ -208,11 +208,11 @@ uvicorn.Server(uvicorn.Config(app, host='127.0.0.1', log_level='error', access_l
   // The portal ranking contract: the current calendar month in the rule timezone. Rows 21-25 request
   // most but spend least, so a column sort has to happen over the whole list before the page is cut.
   const shanghaiNow = () => Object.fromEntries(new Intl.DateTimeFormat('en-US', { timeZone: 'Asia/Shanghai', year: 'numeric', month: '2-digit', day: '2-digit' }).formatToParts(new Date()).map(({ type, value }) => [type, value]));
-  function rankingContract({ year, month, day }, noRows, mode, capped) {
+  function rankingContract({ year, month, day }, noRows, mode, cutoff) {
     const last = new Date(Date.UTC(Number(year), Number(month), 0)).getUTCDate();
-    return { start_date: `${year}-${month}-01`, end_date: `${year}-${month}-${day}`, timezone: 'Asia/Shanghai', truncated: capped,
-      ranking: noRows ? [] : Array.from({ length: 25 }, (_, index) => { const rank = index + 1; return { rank, label: `用户 #${rank}`, is_me: rank === 7, requests: rank > 20 ? 9000 + rank : rank * 37,
-        input_tokens: (25 - rank) * 1000000, output_tokens: (25 - rank) * 100000, cache_tokens: 0, total_tokens: (25 - rank) * 1100000, actual_cost: 1000 - rank * 10, reward: rank <= 3 ? ['30.00', '20.00', '10.00'][index] : null, ...(capped && rank === 25 ? { tentative: true } : {}) }; }),
+    return { start_date: `${year}-${month}-01`, end_date: `${year}-${month}-${day}`, timezone: 'Asia/Shanghai', truncated: Boolean(cutoff),
+      ranking: noRows ? [] : Array.from({ length: cutoff || 25 }, (_, index) => { const rank = index + 1; return { rank, label: `${String.fromCharCode(97 + index)}a***@example.test`, is_me: rank === 7, requests: rank > 20 ? 9000 + rank : rank * 37,
+        input_tokens: (25 - rank) * 1000000, output_tokens: (25 - rank) * 100000, cache_tokens: 0, total_tokens: (25 - rank) * 1100000, actual_cost: 1000 - rank * 10, reward: rank <= 3 && rank !== cutoff ? ['30.00', '20.00', '10.00'][index] : null, ...(rank === cutoff ? { tentative: true } : {}) }; }),
       rewards: mode ? { rewards: [{ rank: 1, amount: '30.00' }, { rank: 2, amount: '20.00' }, { rank: 3, amount: '10.00' }], timezone: 'Asia/Shanghai', mode,
         settlement_at: `${year}-${month}-${String(last).padStart(2, '0')}T23:59:59+08:00` } : null };
   }
@@ -311,7 +311,7 @@ uvicorn.Server(uvicorn.Config(app, host='127.0.0.1', log_level='error', access_l
       else if (url.pathname === '/_helper/api/portal/ranking') {
         if (fail) { res.writeHead(503, { 'Content-Type': 'application/json' }); res.end(JSON.stringify({ detail: '示例服务暂时不可用' })); return; }
         // empty: no usage and no reward rule; noWorks: usage table still empty under a rule.
-        value = rankingContract(shanghaiNow(), empty || noWorks, empty ? null : 'approval', truncated);
+        value = rankingContract(shanghaiNow(), empty || noWorks, empty ? null : 'approval', rankingCutoff);
       }
       else if (url.pathname === '/_helper/api/portal/gallery/feed') {
         if (fail) { res.writeHead(503, { 'Content-Type': 'application/json' }); res.end(JSON.stringify({ detail: '示例服务暂时不可用' })); return; }
@@ -467,10 +467,34 @@ uvicorn.Server(uvicorn.Config(app, host='127.0.0.1', log_level='error', access_l
       const cover = await scroller.evaluate((el, names) => {
         const opaque = cell => { const parts = getComputedStyle(cell).backgroundColor.match(/[\d.]+/g).map(Number); return parts.length === 3 || parts[3] === 1; };
         const onTop = cell => { const box = cell.getBoundingClientRect(); return cell.contains(document.elementFromPoint(box.left + 3, box.top + box.height / 2)) && cell.contains(document.elementFromPoint(box.right - 3, box.top + box.height / 2)); };
-        return names.flatMap(name => ['thead', 'tbody'].map(part => { const cell = el.querySelector(`${part} ${name}`); return [opaque(cell), onTop(cell), getComputedStyle(cell).backgroundColor]; }));
+        return names.flatMap(name => [el.querySelector(`thead ${name}`), ...[...el.querySelectorAll(`tbody ${name}`)].slice(0, name.startsWith('.fv-rk-') ? 3 : 1)]
+          .map(cell => [opaque(cell), onTop(cell), getComputedStyle(cell).backgroundColor]));
       }, stickyNames);
       assert(cover.every(([opaque, onTop]) => opaque && onTop), 'the sticky cells are opaque and on top of the scrolled columns: ' + JSON.stringify(cover));
       return cover.map(entry => entry[2]);
+    };
+    // Normal, hover and left accent, in settlement order (the fourth entry is a plain row).
+    const rankPalette = {
+      light: [ ['rgb(255, 251, 235)', 'rgb(254, 243, 199)', 'rgb(245, 158, 11)'], ['rgb(243, 244, 246)', 'rgb(229, 231, 235)', 'rgb(107, 114, 128)'],
+        ['rgb(255, 247, 237)', 'rgb(255, 237, 213)', 'rgb(249, 115, 22)'], ['rgb(255, 255, 255)', 'rgb(249, 250, 251)', null] ],
+      dark: [ ['rgb(43, 39, 38)', 'rgb(64, 59, 51)', 'rgb(251, 191, 36)'], ['rgb(32, 39, 59)', 'rgb(50, 61, 77)', 'rgb(156, 163, 175)'],
+        ['rgb(43, 34, 39)', 'rgb(64, 53, 52)', 'rgb(251, 146, 60)'], ['rgb(15, 23, 42)', 'rgb(30, 41, 59)', null] ],
+    };
+    const checkRankStyle = async (rank, [normal, hover, accent]) => {
+      const row = rankingCard.locator('tbody tr').nth(rank - 1);
+      assert.deepEqual(await row.evaluate(el => [...el.classList].filter(name => name.startsWith('fv-rk-top-'))), accent ? [`fv-rk-top-${rank}`] : []);
+      for (const color of [normal, hover]) {
+        if (color === normal) await page.mouse.move(0, 0);
+        else await row.locator('.fv-rk-sticky-rank').hover();
+        const cells = await row.locator('td').evaluateAll(nodes => nodes.map(node => {
+          const style = getComputedStyle(node);
+          return { bg: style.backgroundColor, shadow: style.boxShadow };
+        }));
+        assert.deepEqual(cells.map(cell => cell.bg), cells.map((_, i) => i < 2 || accent ? color : 'rgba(0, 0, 0, 0)'), `rank ${rank}: pinned and scrolling cell backgrounds`);
+        assert.equal(cells[0].shadow, accent ? `${accent} 3px 0px 0px 0px inset` : 'none', `rank ${rank}: left accent`);
+        assert(cells.slice(1).every(cell => !cell.shadow.includes(' 3px 0px')), 'only the pinned rank cell takes the accent');
+      }
+      await page.mouse.move(0, 0);
     };
     await page.setViewportSize({ width: 390, height: 844 });
     empty = true; await page.goto(rankingUrl('light')); await page.getByText('暂无数据', { exact: true }).waitFor();
@@ -498,8 +522,15 @@ uvicorn.Server(uvicorn.Config(app, host='127.0.0.1', log_level='error', access_l
     assert.deepEqual(await page.locator('tbody .rounded-full').evaluateAll(nodes => nodes.map(node => node.textContent.trim())), ['1', '2', '3'], 'only the top three carry medal badges');
     assert.deepEqual(ranked.map(row => row.reward), ['$30.00', '$20.00', '$10.00', ...Array(17).fill('—')], 'reward badges belong to the official ranks');
     // 3.25rem on a phone: the rank column is exactly that wide, so the user column follows it without a gap.
-    assert.deepEqual(await stickyColumns(rankingCard, '.fv-rk-sticky-user', '.overflow-x-auto', ['.fv-rk-sticky-rank', '.fv-rk-sticky-user'],
-      pinned => Math.abs(pinned[1][0] - pinned[0][0] - 52) < 0.5 && Math.abs(pinned[1][1] - pinned[0][1] - 52) < 0.5), ['rgb(249, 250, 251)', 'rgb(255, 255, 255)', 'rgb(249, 250, 251)', 'rgb(255, 255, 255)']);
+    const checkRankColumns = async theme => {
+      await page.mouse.move(0, 0);
+      const header = theme === 'dark' ? 'rgb(30, 41, 59)' : 'rgb(249, 250, 251)';
+      const column = [header, ...rankPalette[theme].slice(0, 3).map(([rest]) => rest)];
+      assert.deepEqual(await stickyColumns(rankingCard, '.fv-rk-sticky-user', '.overflow-x-auto', ['.fv-rk-sticky-rank', '.fv-rk-sticky-user'],
+        pinned => Math.abs(pinned[1][0] - pinned[0][0] - 52) < 0.5 && Math.abs(pinned[1][1] - pinned[0][1] - 52) < 0.5), [...column, ...column]);
+      for (const [i, colors] of rankPalette[theme].entries()) await checkRankStyle(i + 1, colors);
+    };
+    await checkRankColumns('light');
     await rankingCard.locator('.overflow-x-auto').evaluate(node => { node.scrollLeft = 0; });
     await page.screenshot({ path: path.join(directory, 'ranking-mobile.png'), fullPage: true });
     // The next page continues the official order with the users who request most but spend least.
@@ -527,11 +558,10 @@ uvicorn.Server(uvicorn.Config(app, host='127.0.0.1', log_level='error', access_l
     assert.equal(await pageSummary(), '显示第 1 到 25 条，共 25 条', 'a new page size starts at the first page');
     assert.equal(await rankingPager.locator('.fv-page-number').count(), 1, 'a single page has one page button');
     assert.equal(await nextButton().isDisabled(), true);
-    truncated = true; await page.goto(rankingUrl('dark')); await page.locator('tbody tr td:nth-child(2)').first().waitFor();
+    rankingCutoff = 25; await page.goto(rankingUrl('dark')); await page.locator('tbody tr td:nth-child(2)').first().waitFor();
     assert.equal(await rankingCount(), '已列出 25 位用户，榜单可能不完整', 'a capped list counts the listed rows and says the ranking may be incomplete');
     assert.equal(await page.locator('tbody .rounded-full').count(), 3, 'rows above the cut keep their medals');
-    assert.deepEqual(await stickyColumns(rankingCard, '.fv-rk-sticky-user', '.overflow-x-auto', ['.fv-rk-sticky-rank', '.fv-rk-sticky-user'],
-      pinned => Math.abs(pinned[1][0] - pinned[0][0] - 52) < 0.5 && Math.abs(pinned[1][1] - pinned[0][1] - 52) < 0.5), ['rgb(30, 41, 59)', 'rgb(15, 23, 42)', 'rgb(30, 41, 59)', 'rgb(15, 23, 42)']);
+    await checkRankColumns('dark');
     await rankingCard.locator('.overflow-x-auto').evaluate(node => { node.scrollLeft = 0; });
     // The real API marks a row tied at the cut-off cost as tentative: no medal, and the reward cell says so.
     await nextButton().click();
@@ -540,7 +570,13 @@ uvicorn.Server(uvicorn.Config(app, host='127.0.0.1', log_level='error', access_l
     assert.equal(await lastRow.locator('.rounded-full').count(), 0, 'a tentative row gets no rank medal');
     assert.equal(await lastRow.locator('td').first().locator('span').getAttribute('title'), '榜单可能不完整，该名次暂定');
     await page.screenshot({ path: path.join(directory, 'ranking-mobile-dark.png'), fullPage: true });
-    truncated = false;
+    rankingCutoff = 3;
+    for (const theme of ['light', 'dark']) {
+      await page.goto(rankingUrl(theme));
+      await page.getByText('暂定', { exact: true }).waitFor();
+      await checkRankStyle(3, rankPalette[theme][3]); // No bronze when the cut falls at rank 3.
+    }
+    rankingCutoff = 0;
     // Pricing page: one merged wide table with two-tier header, pinned model column and pagination.
     const pricingCard = page.locator('.fv-pricing-card');
     const pricingPager = pricingCard.locator('.fv-pagination');
@@ -819,7 +855,9 @@ uvicorn.Server(uvicorn.Config(app, host='127.0.0.1', log_level='error', access_l
     assert.deepEqual(await menu().locator('thead th').evaluateAll(nodes => nodes.map(node => node.textContent.replace('↓', '').trim())),
       ['#', '用户', '请求数', '输入 Token', '输出 Token', '缓存 Token', '总 Token', '费用', '预计奖励'], 'the header copies upstream and appends the reward column');
     const official = await rankingRows(menu());
-    assert.deepEqual(official.map(row => row.user), ['用户 #1我', '用户 #2', '用户 #3', '用户 #4', '用户 #5'], 'ordinary viewers see rank labels only, with Alice (user 7) marked as me');
+    const masked = ['al***@example.test', 'bo***@example.test', 'ca***@example.test', 'da***@example.test', 'fr***@example.test'];
+    assert.deepEqual(official.map(row => row.user), [masked[0] + '我', ...masked.slice(1)], 'ordinary viewers see masked labels, with Alice (user 7) marked as me');
+    assert.deepEqual(await menu().locator('tbody .fv-rk-sticky-user').evaluateAll(cells => cells.map(cell => cell.title)), masked, 'the title preserves only the supplied masked label');
     assert.deepEqual(await menu().locator('tbody .rounded-full').evaluateAll(nodes => nodes.map(node => node.textContent.trim())), ['1', '2', '3'], 'only the top three carry medal badges');
     assert.deepEqual(official.map(row => row.reward), ['$30.00', '$20.00', '$10.00', '—', '—'], 'reward badges belong to the official ranks');
     assert.deepEqual(official.map(row => [row.numbers[0].replace(/\D/g, ''), ...row.numbers.slice(1)]), [
@@ -829,7 +867,7 @@ uvicorn.Server(uvicorn.Config(app, host='127.0.0.1', log_level='error', access_l
     assert.match(await menu().locator('#feature-main section.card > div > p').textContent(), /^\d{1,2} 月用量排行 · 统计至 \d{1,2}月\d{1,2}日 23:59:59，月结后自动发放$/, 'the cutoff ends the statistics without promising a payout at that second');
     const ordinary = JSON.parse(ordinaryBody);
     assert(ordinary.ranking.every(row => Object.keys(row).every(key => !/^(user_id|username|email|cost|account_cost|tokens)$/.test(key))), 'ordinary rows carry no id, name, email or standard cost');
-    assert(!/Alice|Bob|Carol|Dave|Erin|Frank|Administrator|example\.test/i.test(ordinaryBody + await menu().locator('table').textContent()), 'ordinary ranking stays anonymous');
+    assert(!/Alice|Bob|Carol|Dave|Erin|Frank|Administrator|[\w.+-]+@example\.test/i.test(ordinaryBody + await menu().locator('table').textContent()), 'ordinary ranking exposes neither usernames nor complete fixture addresses');
     assert.match(ordinary.rewards.settlement_at, /^\d{4}-\d{2}-\d{2}T23:59:59[+-]\d{2}:\d{2}$/);
     // Bob (rank 2) has the most tokens: sorting by tokens moves him up while rank and reward stay official.
     await menu().getByRole('button', { name: '总 Token', exact: true }).click();

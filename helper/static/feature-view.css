@@ -64,15 +64,24 @@
 /* Ranking: the # and 用户 columns stay put while the usage columns scroll. The rank column is pinned to one
  * width so the user column can sit exactly beside it; its padding shrinks to keep the 24px medal inside. */
 :root { --rk-rank-width: 3.25rem; }
-.feature-shell .fv-rk-sticky-rank { position: sticky; left: 0; z-index: 10; width: var(--rk-rank-width); min-width: var(--rk-rank-width); max-width: var(--rk-rank-width); padding-left: .75rem; padding-right: .75rem; background: #fff; }
+.feature-shell { --rk-bg: #fff; --rk-hover: #f9fafb; }
+.dark .feature-shell { --rk-bg: #0f172a; --rk-hover: #1e293b; }
+.fv-rk-top-1 { --rk-bg: #fffbeb; --rk-hover: #fef3c7; --rk-accent: #f59e0b; }
+.fv-rk-top-2 { --rk-bg: #f3f4f6; --rk-hover: #e5e7eb; --rk-accent: #6b7280; }
+.fv-rk-top-3 { --rk-bg: #fff7ed; --rk-hover: #ffedd5; --rk-accent: #f97316; }
+.dark .fv-rk-top-1 { --rk-bg: #2b2726; --rk-hover: #403b33; --rk-accent: #fbbf24; }
+.dark .fv-rk-top-2 { --rk-bg: #20273b; --rk-hover: #323d4d; --rk-accent: #9ca3af; }
+.dark .fv-rk-top-3 { --rk-bg: #2b2227; --rk-hover: #403534; --rk-accent: #fb923c; }
+:is(.fv-rk-top-1, .fv-rk-top-2, .fv-rk-top-3) > td { background: var(--rk-bg); }
+:is(.fv-rk-top-1, .fv-rk-top-2, .fv-rk-top-3):hover > td { background: var(--rk-hover); }
+:is(.fv-rk-top-1, .fv-rk-top-2, .fv-rk-top-3) > .fv-rk-sticky-rank { box-shadow: inset 3px 0 0 var(--rk-accent); }
+.feature-shell .fv-rk-sticky-rank { position: sticky; left: 0; z-index: 10; width: var(--rk-rank-width); min-width: var(--rk-rank-width); max-width: var(--rk-rank-width); padding-left: .75rem; padding-right: .75rem; background: var(--rk-bg); }
 .feature-shell th.fv-rk-sticky-rank { z-index: 20; background: #f9fafb; }
-.feature-shell .fv-rk-sticky-user { position: sticky; left: var(--rk-rank-width); z-index: 10; max-width: 9.5rem; background: #fff; box-shadow: inset -1px 0 0 #e5e7eb; }
+.feature-shell .fv-rk-sticky-user { position: sticky; left: var(--rk-rank-width); z-index: 10; max-width: 9.5rem; background: var(--rk-bg); box-shadow: inset -1px 0 0 #e5e7eb; }
 .feature-shell th.fv-rk-sticky-user { z-index: 20; background: #f9fafb; }
-.feature-shell tbody tr:hover .fv-rk-sticky-rank, .feature-shell tbody tr:hover .fv-rk-sticky-user { background: #f9fafb; }
-.dark .feature-shell .fv-rk-sticky-rank, .dark .feature-shell .fv-rk-sticky-user { background: #0f172a; }
+.feature-shell tbody tr:hover :is(.fv-rk-sticky-rank, .fv-rk-sticky-user) { background: var(--rk-hover); }
 .dark .feature-shell .fv-rk-sticky-user { box-shadow: inset -1px 0 0 #334155; }
 .dark .feature-shell th.fv-rk-sticky-rank, .dark .feature-shell th.fv-rk-sticky-user { background: #1e293b; }
-.dark .feature-shell tbody tr:hover .fv-rk-sticky-rank, .dark .feature-shell tbody tr:hover .fv-rk-sticky-user { background: #1e293b; }
 @media (min-width: 640px) {
   :root { --rk-rank-width: 4rem; }
   .feature-shell .fv-rk-sticky-rank { padding-left: 1.25rem; padding-right: 1.25rem; }

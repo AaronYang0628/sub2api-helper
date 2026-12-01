@@ -12,7 +12,7 @@ from unittest.mock import AsyncMock, patch
 from fastapi.testclient import TestClient
 import httpx
 
-from helper.app import create_app
+from helper.app import create_app, mask_identity
 from helper.config import Config
 from helper.credentials import SMTP_SETTING
 from helper.mailer import MailDeliveryError, MailNotSent, PROBLEM_TEXT
@@ -710,7 +710,18 @@ class AppTests(unittest.TestCase):
                 "last_error": "private", "rewards": [{"rank": rank, "amount": amount} for rank, amount in zip((1, 2, 3), rewards)]} | extra
         return self.store.create("automations", rule)
 
-    def test_user_ranking_is_anonymous_projection_and_marks_self(self):
+    def test_mask_identity(self):
+        for value, expected in (
+            ("alice@example.com", "al***@example.com"), ("ab@x.com", "a***@x.com"), ("a@x.com", "a***@x.com"),
+            ("ab***@x.com", "***@x.com"), ("Alice", "Al***"), ("Bo", "B***"), ("用户甲@example.com", "用户***@example.com"),
+            ("alice@team@Example.COM", "al***@Example.COM"), ("ab***", "***"), ("", None), ("  ", None), (None, None), (123, None),
+            ("@", "***"), ("@x.com", "***@x.com"), ("alice@localhost", "***"), ("alice@x. com", "***"),
+            ("alice@x.com ", "***"), ("alice@x.\x00com", "***"), ("alice@" + "d" * 250 + ".com", "***"),
+        ):
+            with self.subTest(value=value):
+                self.assertEqual(mask_identity(value), expected)
+
+    def test_user_ranking_is_masked_projection_and_marks_self(self):
         self.enable_modules(ranking=True)
         response = self.client.get("/_helper/api/portal/ranking", headers=self.portal())
         self.assertEqual(response.status_code, 200, response.text)
@@ -719,15 +730,15 @@ class AppTests(unittest.TestCase):
         self.assertIsNone(body["rewards"])
         self.assertIs(body["truncated"], False)
         rows = body["ranking"]
-        # Ordinary viewers get rank pseudonyms only: no names, e-mail, user ids or upstream fields of any kind.
+        # Only the masked label identifies a user; raw identities and upstream-only fields stay private.
         self.assertEqual([list(row) for row in rows], [self.ROW_KEYS, self.ROW_KEYS])
         self.assertEqual(rows, [
-            {"rank": 1, "label": "用户 #1", "requests": 200, "input_tokens": 5000, "output_tokens": 1000, "cache_tokens": 800,
+            {"rank": 1, "label": "bo***@example.test", "requests": 200, "input_tokens": 5000, "output_tokens": 1000, "cache_tokens": 800,
              "total_tokens": 6000, "actual_cost": 2.5, "is_me": False, "reward": None},
-            {"rank": 2, "label": "用户 #2", "requests": 100, "input_tokens": 4000, "output_tokens": 500, "cache_tokens": 300,
+            {"rank": 2, "label": "al***@example.test", "requests": 100, "input_tokens": 4000, "output_tokens": 500, "cache_tokens": 300,
              "total_tokens": 4500, "actual_cost": 1.5, "is_me": True, "reward": None},
         ])
-        for forbidden in ("Alice", "Bob", "alice@example.test", "bob@example.test", "Administrator", "admin@example.test",
+        for forbidden in ("Alice", "Bob", "alice", "bob", "alice@example.test", "bob@example.test", "Administrator", "admin@example.test",
                           "removed@example.test", "email", "username", "user_id", "private_future_field", "account_cost", "secret"):
             self.assertNotIn(forbidden, response.text)
         start, end, zone = self.upstream.breakdown_calls[0]
@@ -740,7 +751,7 @@ class AppTests(unittest.TestCase):
         self.upstream.users[1]["status"] = "disabled"
         self.monthly_rewards()
         body = self.client.get("/_helper/api/portal/ranking", headers=self.portal()).json()
-        self.assertEqual([(row["rank"], row["label"], row["reward"]) for row in body["ranking"]], [(1, "用户 #1", "30.00")])
+        self.assertEqual([(row["rank"], row["label"], row["reward"]) for row in body["ranking"]], [(1, "al***@example.test", "30.00")])
         rewards = body["rewards"]
         self.assertEqual(set(rewards), {"rewards", "timezone", "mode", "settlement_at"})
         self.assertEqual(rewards["rewards"], [{"rank": 1, "amount": "30"}, {"rank": 2, "amount": "20"}, {"rank": 3, "amount": "10"}])
@@ -806,10 +817,10 @@ class AppTests(unittest.TestCase):
         self.assertRegex(body["rewards"]["settlement_at"], r"^[0-9]{4}-[0-9]{2}-[0-9]{2}T23:59:59[+]09:00$")
         ordinary = self.client.get("/_helper/api/portal/ranking", headers=self.portal()).json()
         self.assertEqual([(row["rank"], row["label"], row["is_me"], row["reward"]) for row in ordinary["ranking"]], [
-            (1, "用户 #1", True, "30.00"), (2, "用户 #2", False, "20.50"), (3, "用户 #3", False, "10.00"),
-            (4, "用户 #4", False, None), (5, "用户 #5", False, None), (6, "用户 #6", False, None)])
+            (1, "al***@example.test", True, "30.00"), (2, "ca***@example.test", False, "20.50"), (3, "bo***@example.test", False, "10.00"),
+            (4, "da***@example.test", False, None), (5, "er***@example.test", False, None), (6, "fr***@example.test", False, None)])
         self.assertEqual([list(row) for row in ordinary["ranking"]], [self.ROW_KEYS] * 6)
-        for forbidden in ("Alice", "Bob", "Carol", "Dave", "Erin", "Frank", "@example.test", "user_id", "account_cost", "secret"):
+        for forbidden in ("Alice", "Bob", "Carol", "Dave", "Erin", "Frank", "alice", "bob", "carol", "dave", "erin", "frank", "user_id", "account_cost", "secret"):
             self.assertNotIn(forbidden, json_text(ordinary))
 
     def test_ranking_gives_zero_spend_rows_no_reward_even_in_the_top_three(self):
@@ -850,7 +861,7 @@ class AppTests(unittest.TestCase):
                                for user_id in range(1000, 1200)]  # the cap; 199 of these ids belong to unlisted users
         body = self.client.get("/_helper/api/portal/ranking", headers=self.portal()).json()
         self.assertIs(body["truncated"], True)
-        self.assertEqual([row["label"] for row in body["ranking"]], ["用户 #1"])
+        self.assertEqual([row["label"] for row in body["ranking"]], ["ze***@example.test"])
         self.upstream.usage.pop()
         body = self.client.get("/_helper/api/portal/ranking", headers=self.portal()).json()
         self.assertIs(body["truncated"], False)
@@ -908,6 +919,53 @@ class AppTests(unittest.TestCase):
                                    "total_tokens": 6000, "actual_cost": 2.5, "is_me": False, "user_id": 8, "reward": None})
         for forbidden in ("private_future_field", "account_cost", "Administrator", "admin@example.test", "removed@example.test", "secret"):
             self.assertNotIn(forbidden, response.text)
+
+    def test_user_ranking_label_falls_back_to_masked_username_then_rank(self):
+        self.enable_modules(ranking=True)
+        self.upstream.users[0].pop("email")
+        self.upstream.users[1].update(username="", email=None)
+        rows = self.client.get("/_helper/api/portal/ranking", headers=self.portal()).json()["ranking"]
+        self.assertEqual([(row["label"], row["is_me"]) for row in rows], [("用户 #1", False), ("Al***", True)])
+        self.assertEqual([list(row) for row in rows], [self.ROW_KEYS] * 2)
+
+    def test_ranking_identity_projection_handles_unusual_stored_addresses(self):
+        self.enable_modules(ranking=True)
+        path = "/_helper/api/portal/ranking"
+        ordinary, admin = self.portal(), self.portal("admin-jwt")
+        first, second = self.upstream.users[:2]
+        first["username"] = "PrivateHandle"
+        second["email"] = "alpha+other@EXAMPLE.test"
+        for email, expected in (
+            ("", "Pr***"), (" \t", "Pr***"), ("q@EXAMPLE.test", "q***@EXAMPLE.test"), ("qr@EXAMPLE.test", "q***@EXAMPLE.test"),
+            ("al" + "x" * 8192 + "@EXAMPLE.test", "al***@EXAMPLE.test"), ("alpha+private@EXAMPLE.test", "al***@EXAMPLE.test"),
+            ("ab***@x.test", "***@x.test"), ("***@x.test", "***"), ("\x00q@x.test", "***@x.test"), ("bad@x.\ntest", "***"),
+        ):
+            with self.subTest(label=expected):
+                first["email"] = email
+                response = self.client.get(path, headers=ordinary)
+                self.assertEqual(response.status_code, 200)
+                rows = response.json()["ranking"]
+                # Colliding labels must not merge rows or move the self marker to the other user.
+                self.assertEqual([(row["label"], row["is_me"]) for row in rows], [("al***@EXAMPLE.test", False), (expected, True)])
+                self.assertEqual([list(row) for row in rows], [self.ROW_KEYS] * 2)
+                for raw in ("PrivateHandle", second["username"], second["email"], '"user_id"', '"email"', '"username"'):
+                    self.assertNotIn(raw, response.text)
+                if email.strip():
+                    self.assertNotIn(email, response.text)
+                admin_rows = self.client.get(path, headers=admin).json()["ranking"]
+                self.assertEqual([(row["user_id"], row["label"]) for row in admin_rows],
+                                 [(second["id"], second["email"]), (first["id"], email if email.strip() else first["username"])])
+
+    def test_a_masked_label_never_equals_the_complete_address_of_another_listed_user(self):
+        self.enable_modules(ranking=True)
+        first, second = self.upstream.users[:2]
+        # abigail@example.test is masked to ab***@example.test, which is the real address of the other user.
+        first["email"], second["email"] = "ab***@example.test", "abigail@example.test"
+        response = self.client.get("/_helper/api/portal/ranking", headers=self.portal())
+        rows = response.json()["ranking"]
+        self.assertEqual([row["label"] for row in rows], ["***@example.test"] * 2)
+        for complete in ("ab***@example.test", "abigail@example.test", "user_id"):
+            self.assertNotIn(complete, response.text)
 
     def test_admin_ranking_label_falls_back_to_username_then_user_id(self):
         self.enable_modules(ranking=True)

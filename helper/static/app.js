@@ -765,6 +765,7 @@ const METRIC_USAGE = {
   models: ['requests', 'request_count', 'input_tokens', 'output_tokens', 'cache_read_tokens', 'cache_creation_tokens', 'cache_tokens', 'tokens', 'total_tokens', 'cost', 'total_cost', 'actual_cost', 'percentage'],
   ranking: ['requests', 'request_count', 'input_tokens', 'output_tokens', 'cache_tokens', 'tokens', 'total_tokens', 'cost', 'total_cost', 'actual_cost']
 };
+const METRIC_TOP = ['metric-top-1', 'metric-top-2', 'metric-top-3'];
 const PAGE_SIZES = [10, 20, 50];
 // The server's JSON field order never shapes the table: scalar fields are gathered from every row,
 // known columns take a fixed order, the rest sort by name, and the numeric user ID closes the ranking.
@@ -814,7 +815,8 @@ function metricsTable(data, kind) {
     const from = (view.page - 1) * view.size, slice = rows.slice(from, from + view.size);
     tbody.replaceChildren(...slice.map(item => {
       const tint = kind === 'models' ? modelCostTint(item) : '';
-      return el('tr', { class: tint }, columns.map(([key], index) => metricCell(item, key, index === 0, tint)));
+      const medal = kind === 'ranking' && !item.tentative ? METRIC_TOP[item.rank - 1] : '';
+      return el('tr', { class: medal || tint }, columns.map(([key], index) => metricCell(item, key, index === 0, tint)));
     }));
     summary.replaceChildren('显示第 ', el('span', {}, from + 1), ' 到 ', el('span', {}, from + slice.length), ' 条，共 ', el('span', {}, total), ' 条');
     pageSize.value = String(view.size);
@@ -833,7 +835,7 @@ function metricsTable(data, kind) {
     if (refocus) numbers.querySelector('[aria-current="page"]')?.focus({ preventScroll: true });
   }
   paint();
-  return [el('div', { class: 'table-wrap' }, el('table', { class: 'table' }, el('thead', {}, el('tr', {}, columns.map(([, label], index) => el('th', index ? {} : { class: 'sticky-col' }, label)))), tbody)),
+  return [el('div', { class: 'table-wrap' }, el('table', { class: kind === 'ranking' ? 'table metric-ranking' : 'table' }, el('thead', {}, el('tr', {}, columns.map(([, label], index) => el('th', index ? {} : { class: 'sticky-col' }, label)))), tbody)),
     el('div', { class: 'table-pagination' }, el('div', { class: 'table-pagination-info' }, summary, el('label', { class: 'table-page-size' }, '每页条数', pageSize)),
       el('nav', { class: 'table-page-nav', 'aria-label': kind === 'ranking' ? '用户排名分页' : '模型统计分页' }, previous, numbers, next))];
 }

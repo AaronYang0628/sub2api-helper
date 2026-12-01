@@ -34,6 +34,7 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
   // naming field last (models) or the numeric user_id first (ranking), so a table that inherited the server's
   // field order would fail the header checks. Only the last model carries cache_creation_tokens, and the
   // second user has no email on file.
+  const longEmail = 'fixture-ranking-user-03@sub.example.test';
   const metricReply = route => route === '/analytics/models'
     ? { models: Array.from({ length: metricRows }, (_, index) => ({
       requests: 12 + index, input_tokens: 30 + index, output_tokens: 10 + index, cache_read_tokens: 5 + index, ...(index === metricRows - 1 ? { cache_creation_tokens: 2 + index } : {}),
@@ -41,7 +42,10 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
     })) }
     : { ranking: Array.from({ length: metricRows }, (_, index) => {
       const name = index ? `fixture-user-${index + 1}` : 'fixture-user';
-      return { user_id: 7 + index, username: name, email: index === 1 ? '' : `${name}@example.test`, requests: 9 + index, input_tokens: 60 + index, output_tokens: 40 + index, tokens: 100 + index, actual_cost: 1.25 + index };
+      const email = index === 1 ? '' : index === 2 ? longEmail : `${name}@example.test`;
+      // The long-list fixture returns explicit ranks out of order, including a tentative one.
+      const rankInfo = metricRows === 70 && index < 2 ? { rank: 2 - index, tentative: index === 0 } : {};
+      return { user_id: 7 + index, username: name, email, ...rankInfo, requests: 9 + index, input_tokens: 60 + index, output_tokens: 40 + index, tokens: 100 + index, actual_cost: 1.25 + index };
     }) };
   const settlements = [
     { month: '2026-10', start_date: '2026-10-01', end_date: '2026-10-31', timezone: 'Europe/London', rule_id: '2', actions: [
@@ -510,8 +514,33 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
       assert.deepEqual((await cells.evaluateAll(nodes => nodes.map(n => n.className))).slice(-2), [classes, classes]);
       assert.equal(await cells.first().getAttribute('class'), 'sticky-col', 'the pinned cell gets its tint from the row');
     }
+    const rankingRows = rankingCard.locator('tbody tr');
+    assert.deepEqual(await rankingRows.evaluateAll(rows => rows.slice(0, 4).map(row => row.className)), ['metric-top-1', 'metric-top-2', 'metric-top-3', '']);
+    // Each entry is [rest, hover, left accent] in rank order.
+    const medalColors = {
+      light: [['255, 251, 235', '254, 243, 199', '245, 158, 11'], ['243, 244, 246', '229, 231, 235', '107, 114, 128'], ['255, 247, 237', '255, 237, 213', '249, 115, 22']],
+      dark: [['43, 39, 38', '64, 59, 51', '251, 191, 36'], ['32, 39, 59', '50, 61, 77', '156, 163, 175'], ['43, 34, 39', '64, 53, 52', '251, 146, 60']]
+    };
     for (const dark of [false, true]) {
       await page.evaluate(value => document.documentElement.classList.toggle('dark', value), dark);
+      await rankingCard.locator('thead th.sticky-col').hover();
+      const scrolled = await rankingCard.locator('.table-wrap').evaluate(wrap => { wrap.scrollLeft = 250; return wrap.scrollLeft; });
+      assert(scrolled > 0, 'probe medal rows with usage cells scrolled behind the identity column');
+      assert.equal(await rankingRows.nth(3).locator('.sticky-col').evaluate(cell => getComputedStyle(cell).backgroundColor), dark ? 'rgb(30, 41, 59)' : 'rgb(255, 255, 255)', 'rank four keeps its ordinary pinned background');
+      for (const [index, [rest, hover, accent]] of medalColors[dark ? 'dark' : 'light'].entries()) {
+        const cells = rankingRows.nth(index).locator('td'), pinned = cells.first();
+        for (const color of [rest, hover]) {
+          if (color === hover) await pinned.hover();
+          const covered = await pinned.evaluate(cell => {
+            const box = cell.getBoundingClientRect(), y = box.top + box.height / 2;
+            return cell.closest('.table-wrap').scrollLeft > 0 && [box.left + 3, box.right - 3].every(x => cell.contains(document.elementFromPoint(x, y)));
+          });
+          assert(covered, `rank ${index + 1}: the pinned identity is on top after a horizontal scroll`);
+          const backgrounds = await cells.evaluateAll(nodes => nodes.map(node => getComputedStyle(node).backgroundColor));
+          assert.deepEqual([...new Set(backgrounds)], [`rgb(${color})`], `rank ${index + 1}: every cell has the opaque medal background`);
+        }
+        assert((await pinned.evaluate(cell => getComputedStyle(cell).boxShadow)).includes(`rgb(${accent}) 3px 0px 0px 0px inset`), `rank ${index + 1}: 3px left accent`);
+      }
       for (const [index, color] of [[0, 'red'], [1, 'green']]) {
         const metricRow = modelRows.nth(index);
         await modelsCard.locator('thead th').first().hover();
@@ -555,6 +584,9 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
       assert.equal(await card.getByRole('combobox', { name: '每页条数' }).inputValue(), '20');
     }
     await page.setViewportSize({ width: 1280, height: 1000 });
+    const longEmailCell = rankingCard.locator('td.sticky-col').filter({ hasText: longEmail });
+    const isClipped = cell => cell.scrollWidth > cell.clientWidth;
+    assert.equal(await longEmailCell.evaluate(isClipped), false, 'the full address fits the desktop ranking column');
     await page.screenshot({ path: path.join(directory, 'rewards-desktop.png'), fullPage: true });
     const reviewAction = settlements[0].actions[2]; reviewAction.status = 'done';
     await page.reload(); await records.locator('table').waitFor();
@@ -566,6 +598,8 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
     // Scrolled sideways on a phone, the pinned column stays on the table's left edge, leaves room for the
     // other columns, and the pagination controls wrap inside the card instead of being clipped.
     await page.setViewportSize({ width: 390, height: 844 });
+    assert.equal(await longEmailCell.evaluate(isClipped), true, 'the same address still truncates on a phone');
+    assert.equal(await longEmailCell.getAttribute('title'), longEmail, 'the truncated address keeps its full title');
     for (const [card, name] of [[modelsCard, 'models'], [rankingCard, 'ranking']]) {
       const pinned = await card.evaluate(async node => {
         const wrap = node.querySelector('.table-wrap');
@@ -588,6 +622,11 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
     for (const [count, steps, expected] of [[70, [], ['上一页', '1', '2', '3', '4', '5', '6', '7', '下一页']], [95, ['3', '5'], ['上一页', '1', '…', '3', '4', '5', '6', '7', '…', '10', '下一页']]]) {
       metricRows = count;
       await page.reload(); await mainRegion.locator('.table-pagination').first().waitFor();
+      if (count === 70) {
+        await rankingRows.first().waitFor();
+        assert.equal(await rankingRows.first().getAttribute('class'), '', 'a tentative top-three rank has no tint');
+        assert.equal(await rankingRows.nth(1).getAttribute('class'), 'metric-top-1', 'the API rank takes priority over row order');
+      }
       for (const card of [modelsCard, rankingCard]) {
         for (const target of steps) await card.getByRole('button', { name: target, exact: true }).click();
         const bar = await card.locator('.table-page-nav').evaluate(node => ({ names: [...node.querySelectorAll('button, .table-page-ellipsis')].map(item => item.getAttribute('aria-label') || item.textContent), current: node.querySelector('[aria-current="page"]')?.textContent,

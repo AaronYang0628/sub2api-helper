@@ -169,11 +169,11 @@
   };
   // Portal ranking rows in the official order (actual_cost descending, ties by total tokens).
   const portalRankingRows = [
-    { rank: 1, label: '用户 #1', requests: 8200, input_tokens: 18345000, output_tokens: 4210000, cache_tokens: 123456, total_tokens: 22555000, actual_cost: 245.8, is_me: false },
-    { rank: 2, label: '用户 #2', requests: 6400, input_tokens: 31000000, output_tokens: 2000000, cache_tokens: 1000000, total_tokens: 34000000, actual_cost: 180.24, is_me: true },
-    { rank: 3, label: '用户 #3', requests: 4100, input_tokens: 5120000, output_tokens: 1000000, cache_tokens: 80000, total_tokens: 6200000, actual_cost: 128.6, is_me: false },
-    { rank: 4, label: '用户 #4', requests: 2380, input_tokens: 2400000, output_tokens: 640000, cache_tokens: 0, total_tokens: 3040000, actual_cost: 77.25, is_me: false },
-    { rank: 5, label: '用户 #5', requests: 1120, input_tokens: 980000, output_tokens: 150000, cache_tokens: 40000, total_tokens: 1170000, actual_cost: 42.1, is_me: false },
+    { rank: 1, label: 'de***@example.invalid', requests: 8200, input_tokens: 18345000, output_tokens: 4210000, cache_tokens: 123456, total_tokens: 22555000, actual_cost: 245.8, is_me: false },
+    { rank: 2, label: 'de***@example.invalid', requests: 6400, input_tokens: 31000000, output_tokens: 2000000, cache_tokens: 1000000, total_tokens: 34000000, actual_cost: 180.24, is_me: true },
+    { rank: 3, label: 'de***@example.invalid', requests: 4100, input_tokens: 5120000, output_tokens: 1000000, cache_tokens: 80000, total_tokens: 6200000, actual_cost: 128.6, is_me: false },
+    { rank: 4, label: 'ch***@example.invalid', requests: 2380, input_tokens: 2400000, output_tokens: 640000, cache_tokens: 0, total_tokens: 3040000, actual_cost: 77.25, is_me: false },
+    { rank: 5, label: '示例***', requests: 1120, input_tokens: 980000, output_tokens: 150000, cache_tokens: 40000, total_tokens: 1170000, actual_cost: 42.1, is_me: false },
     { rank: 6, label: '用户 #6', requests: 120, input_tokens: 300000, output_tokens: 20000, cache_tokens: 0, total_tokens: 320000, actual_cost: 12.5, is_me: false },
   ];
   function portalRanking() {

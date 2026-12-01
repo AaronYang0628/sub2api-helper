@@ -261,7 +261,7 @@ function rankingRow(item) {
   // A row the API marks tentative has no settled order yet (the upstream list was cut inside a tie):
   // plain number instead of a medal, and the reward cell says so instead of showing a prize.
   const medal = item.tentative ? '' : RK_MEDALS[rank - 1];
-  return node('tr', { class: RK_ROW },
+  return node('tr', { class: medal ? `${RK_ROW} fv-rk-top-${rank}` : RK_ROW },
     node('td', { class: `${RK_RANK_CELL} fv-rk-sticky-rank` }, medal ? node('span', { class: `${RK_MEDAL} ${medal}` }, String(rank))
       : node('span', { class: RK_PLAIN, title: item.tentative ? '榜单可能不完整，该名次暂定' : undefined }, String(rank))),
     node('td', { class: `${RK_USER} fv-rk-sticky-user`, title: item.label },

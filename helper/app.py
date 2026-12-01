@@ -53,6 +53,24 @@ ADMIN_SESSION_TTL = 7 * 24 * 3600
 _REAL_WALL_TIME = time.time
 
 
+def mask_identity(value: object) -> str | None:
+    if not isinstance(value, str) or not value.strip():
+        return None
+    local, at, domain = value.rpartition("@")
+    if not at:
+        local, domain = value, ""
+    elif len(domain) > 253 or "." not in domain or any(c.isspace() or not c.isprintable() for c in domain):
+        return "***"
+    prefix = local[:2] if len(local) > 2 else local[:1]
+    masked = prefix + "***" if all(c.isprintable() and not c.isspace() for c in prefix) else "***"
+    if masked == local:
+        masked = "***"
+    # For an all-star mailbox, adding stars can still leave the entire address as a suffix.
+    if at and local and masked.endswith(local):
+        return "***"
+    return masked + at + domain
+
+
 def _session_hash(token: str) -> str:
     return hashlib.sha256(token.encode("utf-8")).hexdigest()
 
@@ -1296,10 +1314,12 @@ def create_app(config=None, upstream=None, store=None, mailer=None, background=T
         rows = []
         for item in ordered:
             rank, user_id = len(rows) + 1, item["user_id"]
-            label = f"用户 #{rank}"
+            user = users.get(user_id, {})
             if is_admin:
-                user = users[user_id]
                 label = next((value for value in (user.get("email"), user.get("username")) if isinstance(value, str) and value.strip()), f"用户 #{user_id}")
+            else:
+                email = user.get("email") if user else item.get("email")
+                label = mask_identity(email) or mask_identity(user.get("username")) or f"用户 #{rank}"
             row = {"rank": rank, "label": label, "requests": item["requests"], "input_tokens": item["input_tokens"],
                    "output_tokens": item["output_tokens"], "cache_tokens": item["cache_tokens"], "total_tokens": item["total_tokens"],
                    "actual_cost": item["actual_cost"], "is_me": user_id == me}
@@ -1314,6 +1334,18 @@ def create_app(config=None, upstream=None, store=None, mailer=None, background=T
                 # The page shows these ranks as provisional: no medal, reward 暂定.
                 row["tentative"] = True
             rows.append(row)
+        if not is_admin and rows:
+            # The masked label of one user can coincide with the complete address or name of another
+            # listed user (abigail@x is masked to ab***@x, which may be somebody else's real address).
+            # No complete identity may ever appear in the response.
+            complete = {value.strip().lower() for user in users.values()
+                        for value in (user.get("email"), user.get("username")) if isinstance(value, str) and value.strip()}
+            for row in rows:
+                label = row["label"]
+                while label.strip().lower() in complete:
+                    domain = label.partition("@")[2] if "@" in label else ""
+                    label = "***@" + domain if domain and not label.startswith("***@") else f"用户 #{row['rank']}"
+                row["label"] = label
         return {"start_date": first.isoformat(), "end_date": today.isoformat(), "timezone": zone,
                 "ranking": rows, "rewards": summary, "truncated": truncated}
 
