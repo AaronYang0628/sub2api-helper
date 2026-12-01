@@ -264,6 +264,26 @@ class MailerTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(raised.exception.retryable, not ready)
                 self.assertEqual(any(isinstance(call.args[0], bytes) for call in client.send.call_args_list), ready)
 
+    async def test_teardown_failure_after_acceptance_is_not_a_delivery_outcome(self):
+        # The final 2xx to DATA (or a successful login for a connection test) settles the result. A
+        # QUIT that times out afterwards must neither open a manual review nor fail the connection test.
+        accepted = [(250, b"MAIL ok"), (250, b"RCPT ok"), (354, b"send body"), (250, b"accepted")]
+        for message, replies, invoke in ((MAIL, accepted, self.mailer.send), (None, [], self.mailer.test)):
+            with self.subTest(test_only=message is None):
+                client = SMTP()
+                client.helo_resp = b"ok"
+                client.login = Mock()
+                client.send = Mock()
+                client.getreply = Mock(side_effect=[*replies, TimeoutError("QUIT reply never came")])
+                self.secure.return_value = client
+                self.upstream.settings_data["smtp_port"] = 465
+                if message is None:
+                    self.assertEqual(await invoke(), {"ok": True, "problem": None, "problem_text": None})
+                else:
+                    await invoke(*message)  # Returns normally: there is nothing left to review or retry.
+                    self.assertTrue(any(isinstance(sent.args[0], bytes) for sent in client.send.call_args_list))
+                self.assertEqual(client.getreply.call_count, len(replies) + 1, "QUIT was attempted and its reply failed")
+
     async def test_status_only_caches_redacted_results_for_thirty_seconds(self):
         with patch("helper.mailer.monotonic", return_value=10) as clock:
             (await self.mailer.status())["configured"] = False

@@ -157,7 +157,7 @@ def install_gallery_api(admin_api, portal_api, gallery, upstream, config_provide
 
     @admin_api.get("/gallery/logs", dependencies=[Depends(admin)])
     async def gallery_logs(config_id: int | None = Query(None, gt=0, lt=2**63), failures: bool = True,
-                           limit: int = Query(50, ge=1, le=100), before_id: int | None = None):
+                           limit: int = Query(50, ge=1, le=100), before_id: int | None = Query(None, ge=1, lt=2**63)):
         return {**gallery.log(config_id, failures=failures, limit=limit, before_id=before_id),
                 "timezone": config_provider().timezone}
 

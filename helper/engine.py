@@ -249,8 +249,9 @@ class Engine:
         else:
             mail = self._rule_mail_cache[1]
         if not mail["configured"]:
-            for rule, _, _ in pending:
-                self._error("rules", rule, now, mail["problem"])
+            # Unreadable rows found for the same rule stay visible next to the mail problem.
+            for rule, _, failures in pending:
+                self._error("rules", rule, now, "; ".join([mail["problem_text"] or mail["problem"], *failures]))
             return
         for rule, pairs, failures in pending:
             errors = list(failures)

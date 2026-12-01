@@ -209,7 +209,8 @@ class GalleryApiTests(unittest.TestCase):
         path = '/_helper/api/admin/gallery/logs'
         for headers in ({}, self.portal()):
             self.assertEqual(self.client.get(path, headers=headers).status_code, 401)
-        for query in ('limit=101', 'limit=0', 'config_id=0', 'config_id=-1', 'before_id=nope', 'failures=nope'):
+        for query in ('limit=101', 'limit=0', 'config_id=0', 'config_id=-1', 'before_id=nope', 'before_id=0', 'before_id=-1',
+                      'before_id=9223372036854775808', 'failures=nope'):
             response = self.client.get(path + '?' + query, headers=self.auth)
             self.assertEqual(response.status_code, 422, response.text)
         cid = self.configure()['group']['config_id']

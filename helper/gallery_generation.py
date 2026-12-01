@@ -148,8 +148,9 @@ INVISIBLE = frozenset("ᅟᅠㅤﾠ⠀")
 
 
 def _unrendered(char):
+    # Sk covers the emoji modifiers (U+1F3FB-1F3FF): a swatch on its own, a splitter inside a token.
     category = unicodedata.category(char)
-    return category[0] == "M" or category in {"Co", "Cn"} or char in INVISIBLE
+    return category[0] == "M" or category in {"Co", "Cn", "Sk"} or char in INVISIBLE
 
 
 def _redact(text, *, api_key, host):
@@ -168,6 +169,13 @@ def _redact(text, *, api_key, host):
     # leave a URL's query or an email address's local part behind.
     spans = [(visible[m.start()], visible[m.end()-1] + 1, label)
              for pattern, label in patterns for m in pattern.finditer(bare)]
+    if api_key:
+        # A key echoed with blanks inside it is still the key: matching it on the text without
+        # spaces lets the hit cover the blanks too. Ordinary prose keeps every space.
+        solid = [i for i, c in enumerate(chars) if c != ' ' and not _unrendered(c)]
+        tight = ''.join(chars[i] for i in solid)
+        spans.extend((solid[m.start()], solid[m.end()-1] + 1, '<redacted>')
+                     for m in re.finditer(re.escape(api_key), tight))
     kept, last = [], 0
     for start, end, label in sorted(spans, key=lambda span: (span[0], -span[1])):
         if start >= last:

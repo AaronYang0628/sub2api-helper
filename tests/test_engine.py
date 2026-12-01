@@ -295,9 +295,24 @@ class EngineTests(unittest.IsolatedAsyncioTestCase):
         await self.engine.tick(NOW)
         self.assertEqual(self.upstream.writes, [])
         self.assertEqual(self.mailer.sent, [])
-        self.assertEqual(self.store.get("rules", rule["id"])["last_error"], "not_configured")
+        self.assertEqual(self.store.get("rules", rule["id"])["last_error"], PROBLEM_TEXT["not_configured"])
         self.assertEqual(self.store.ledger_list("rule:"), {})
         self.assertEqual(self.upstream.reads, 0)
+
+    async def test_mail_preflight_failure_keeps_unreadable_rows_in_the_rule_error(self):
+        rule = self.rule()
+
+        class Unreadable(dict):
+            def get(self, *args, **kwargs):
+                raise RuntimeError("unreadable row")
+
+        base = self.upstream.users[0]
+        self.upstream.users = [Unreadable(base | {"id": 9}), base | {"id": 8}]
+        self.mailer.configured = False
+        await self.engine.tick(NOW)
+        self.assertEqual(self.mailer.sent, [])
+        self.assertEqual(self.store.get("rules", rule["id"])["last_error"],
+                         PROBLEM_TEXT["not_configured"] + "; user 9: RuntimeError")
 
     async def test_no_eligible_users_skips_mail_preflight_and_marks_run(self):
         rule = self.rule(days=365)

@@ -564,6 +564,25 @@ class GenerationTests(unittest.IsolatedAsyncioTestCase):
             await self.run_with(lambda _: httpx.Response(400, json={'error': {'message': 'é ' + key}}))
         self.assertEqual(accented.exception.summary['message'], 'é <redacted>')
 
+    async def test_gateway_summary_redacts_a_key_echoed_with_blanks_or_controls_inside(self):
+        key = self.request.api_key
+        # Controls and blanks are normalized to a space before matching, which would split the key into
+        # two harmless-looking halves that together still spell the credential.
+        for sep in ('\n', '\r', '\t', ' ', chr(0xA0)):
+            for split_at in (4, 9):
+                with self.subTest(sep=repr(sep), split_at=split_at), self.assertRaises(GenerationFailure) as failed:
+                    await self.run_with(lambda _: httpx.Response(400, json={'error': {'message': f'bad key {key[:split_at]}{sep}{key[split_at:]} rejected'}}))
+                self.assertEqual(failed.exception.summary['message'], 'bad key <redacted> rejected')
+        # An emoji modifier draws a swatch of its own but is a splitter inside a token.
+        for modifier in (chr(0x1F3FB), chr(0x1F3FF)):
+            with self.subTest(modifier=hex(ord(modifier))), self.assertRaises(GenerationFailure) as split:
+                await self.run_with(lambda _: httpx.Response(400, json={'error': {'message': f'key {key[:4]}{modifier}{key[4:]} rejected'}}))
+            self.assertEqual(split.exception.summary['message'], 'key <redacted> rejected')
+        # Spaces in ordinary prose are untouched when the key is not there.
+        with self.assertRaises(GenerationFailure) as prose:
+            await self.run_with(lambda _: httpx.Response(400, json={'error': {'message': 'invalid ordinary key: no such model'}}))
+        self.assertEqual(prose.exception.summary['message'], 'invalid ordinary key: no such model')
+
     async def test_error_body_has_its_own_deadline_and_keeps_the_http_classification(self):
         class Slow(Stream):
             async def __aiter__(self):

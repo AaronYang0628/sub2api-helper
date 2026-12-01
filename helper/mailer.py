@@ -175,7 +175,7 @@ class Mailer:
 
     @staticmethod
     def _deliver(cfg, message):
-        data_started = False
+        data_started = accepted = False
         try:
             context = ssl.create_default_context()
             implicit = cfg["tls"] == "ssl"
@@ -191,6 +191,7 @@ class Mailer:
                 if cfg["username"]:
                     smtp.login(cfg["username"], cfg["password"])
                 if message is None:
+                    accepted = True  # The login succeeded; the QUIT reply below says nothing about it.
                     return
                 # Only the 354 reply to DATA permits smtplib to transmit the body.
                 # Even losing the connection while waiting for 354 is safe to retry.
@@ -210,7 +211,11 @@ class Mailer:
                         raise smtplib.SMTPRecipientsRefused(rejected)
                 finally:
                     smtp.getreply = getreply
+                accepted = True  # The server replied 2xx to DATA; QUIT cannot change that outcome.
         except Exception as exc:
+            if accepted:
+                # Only the teardown failed (for example a QUIT timeout after the final 2xx).
+                return
             if not data_started:
                 problem = "auth_failed" if isinstance(exc, smtplib.SMTPAuthenticationError) else "connection_failed"
                 raise MailNotSent(problem) from None
