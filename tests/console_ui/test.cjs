@@ -802,7 +802,7 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
     assert.equal(await method.getAttribute('maxlength'), '40');
     const presetIds = await page.evaluate(() => PAYMENT_METHODS.map(m => {
       const icon = paymentIcon(m.id, 'check-icon');
-      return icon instanceof SVGSVGElement && icon.classList.contains('check-icon') && icon.childElementCount === m.paths.length ? m.id : null;
+      return icon instanceof SVGSVGElement && icon.classList.contains('check-icon') && icon.childElementCount === m.paths.length + (m.rects || []).length ? m.id : null;
     }));
     assert.deepEqual(presetIds, ['alipay', 'wechat', 'card', 'stripe', 'paypal', 'visa', 'mastercard', 'unionpay', 'usdt', 'bank', 'cash']);
     await method.press('ArrowDown'); await dialog.getByRole('listbox').waitFor();
