@@ -4,6 +4,8 @@ from contextlib import asynccontextmanager, suppress
 from datetime import date, datetime, timedelta, timezone
 from dataclasses import replace
 from decimal import Decimal
+from email.errors import HeaderParseError
+from email.headerregistry import Address
 import hmac
 import hashlib
 import ipaddress
@@ -28,16 +30,16 @@ from .automation import reward_amount_text
 from .benchmark import run_benchmark
 from .config import Config
 from .credentials import CredentialVault, SMTP_SETTING
-from .engine import Engine
+from .engine import Engine, eligible_user, reminder_mail
 from .gallery import Gallery, GalleryError
 from .gallery_api import install_gallery_api
 from .gallery_generation import GenerationFailure, generate_artwork
 from .mailer import MailConfigurationError, Mailer, PROBLEM_TEXT, SEND_FAILED
-from .model_catalog import ModelCatalog, model_profile
+from .model_catalog import MAX_GROUPS, ModelCatalog, model_profile
 from .native_proxy import NativeProxy, is_document_request
 from .native_api import install_native_api
-from .pricing_catalog import PriceCatalog, admin_models, model_row
-from .schemas import Automation, Benchmark, BenchmarkSelection, Connection, Email, EmailTemplate, Modules, PricingSettings, Rule, Schedule, Session, SmtpPassword, Toggle, UserStatus
+from .pricing_catalog import PriceCatalog, admin_models, console_analytics, model_row
+from .schemas import Automation, Benchmark, BenchmarkSelection, Connection, Email, EmailTemplate, Modules, PricingSettings, ReminderTest, Rule, Schedule, Session, SmtpPassword, Toggle, UserStatus
 from .store import Store
 from .upstream import Upstream, UpstreamError, USER_BREAKDOWN_LIMIT, localized_group_name, safe_locale
 
@@ -46,8 +48,8 @@ STATIC = Path(__file__).parent / "static"
 MODULE_NAMES = {"benchmark": "智商检测", "pricing": "模型价格统计", "ranking": "用户用量排名", "catalog": "可用模型"}
 ACCOUNT_FIELDS = {"id", "name", "platform", "type", "status", "schedulable", "group_ids"}
 USER_FIELDS = {"id", "username", "email", "role", "status", "last_used_at", "last_active_at", "created_at"}
-HELPER_API_ROOTS = {"status", "connection", "accounts", "schedules", "users", "rules", "email-templates", "modules", "audit", "groups",
-                    "automations", "settlements", "analytics", "benchmark", "gallery", "portal", "compatibility", "menu-settings", "smtp-settings", "pricing-settings"}
+HELPER_API_ROOTS = {"status", "connection", "accounts", "schedules", "users", "rules", "reminder-marks", "email-templates", "modules", "audit", "groups",
+                    "automations", "settlements", "analytics", "benchmark", "gallery", "portal", "compatibility", "menu-settings", "smtp-settings", "pricing-settings", "pricing-models"}
 ADMIN_SESSION_COOKIE = "helper_admin_session"
 ADMIN_SESSION_TTL = 7 * 24 * 3600
 _REAL_WALL_TIME = time.time
@@ -892,6 +894,83 @@ def create_app(config=None, upstream=None, store=None, mailer=None, background=T
         store.audit("user.email", str(user_id))
         return {"ok": True}
 
+    def reminder_token(rule_id, recipient, subject, body):
+        # JSON framing keeps the fields distinct even when a template contains separators.
+        message = json.dumps([rule_id, recipient, subject, body], separators=(",", ":"))
+        return hashlib.sha256(message.encode()).hexdigest()
+
+    async def reminder_user(user_id):
+        user = await upstream.get_user(user_id)
+        # A broken detail response must not preview or send somebody else's mail.
+        if not isinstance(user, dict) or type(user.get("id")) is not int or user["id"] != user_id:
+            return {}
+        return user
+
+    def reminder_recipient(user):
+        email = user.get("email")
+        return email if isinstance(email, str) else ""
+
+    def valid_test_recipient(recipient):
+        if not 1 <= len(recipient) <= 254 or not recipient.isprintable():
+            return False
+        try:
+            address = Address(addr_spec=recipient)
+            if not address.username or not address.domain or address.addr_spec != recipient:
+                return False
+            # A single RFC 5322 header address can still have an invalid SMTP destination.
+            domain = address.domain
+            if domain.startswith("[") and domain.endswith("]"):
+                literal = domain[1:-1]
+                if literal.lower().startswith("ipv6:"):
+                    return "%" not in literal and bool(ipaddress.IPv6Address(literal[5:]))
+                return bool(ipaddress.IPv4Address(literal))
+            host = domain.encode("idna").decode("ascii")
+            return len(host) <= 253 and all(re.fullmatch(r"[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?", label)
+                                            for label in host.split("."))
+        except (ValueError, IndexError, HeaderParseError):
+            return False
+
+    @admin_api.get("/users/{user_id}/reminder-preview", dependencies=[Depends(admin)])
+    async def reminder_preview(user_id: int = ApiPath(gt=0), rule_id: int = Query(gt=0)):
+        rule = existing("rules", str(rule_id))
+        user = await reminder_user(user_id)
+        recipient = reminder_recipient(user)
+        subject, body = reminder_mail(rule, user)
+        return {"rule_id": rule_id, "rule_name": rule["name"], "rule_enabled": rule.get("enabled", False),
+                "disable_after_email": rule.get("disable_after_email", False), "recipient": recipient,
+                "subject": subject, "body": body, "idle": eligible_user(user, rule, datetime.now(timezone.utc)) is not None,
+                "last_used_at": user["last_used_at"] if isinstance(user.get("last_used_at"), str) else None,
+                "token": reminder_token(rule_id, recipient, subject, body)}
+
+    @admin_api.post("/users/{user_id}/reminder-test", dependencies=[Depends(admin)])
+    async def send_reminder_test(value: ReminderTest, request: Request, user_id: int = ApiPath(gt=0)):
+        limit(request, "rule.test_email", 10)
+        rule = existing("rules", str(value.rule_id))
+        mail = await engine.mail_status()
+        if not mail["configured"]:
+            raise HTTPException(409, mail["problem_text"])
+        user = await reminder_user(user_id)
+        recipient = reminder_recipient(user)
+        if not valid_test_recipient(recipient):
+            raise HTTPException(409, "用户没有有效的单一收件地址")
+        subject, body = reminder_mail(rule, user)
+        if value.token != reminder_token(value.rule_id, recipient, subject, body):
+            raise HTTPException(409, "规则或用户资料在预览后发生了变化，请重新预览后再发送")
+        try:
+            await mailer.send(recipient, subject, body)
+        except Exception:
+            store.audit("rule.test_email", user_id, "error", SEND_FAILED)
+            raise HTTPException(502, SEND_FAILED) from None
+        at = datetime.now(timezone.utc).isoformat()
+        store.ledger_set(f"reminder-test:user:{user_id}", {"rule_id": value.rule_id, "rule_name": rule["name"], "at": at})
+        store.audit("rule.test_email", user_id, detail=f"rule={value.rule_id}")
+        return {"ok": True, "at": at}
+
+    @admin_api.get("/reminder-marks", dependencies=[Depends(admin)])
+    async def reminder_marks():
+        return {"marks": {key.removeprefix("reminder-test:user:"): value
+                          for key, value in store.ledger_list("reminder-test:user:").items()}}
+
     @admin_api.post("/users/{user_id}/status", dependencies=[Depends(admin)])
     async def user_status(value: UserStatus, user_id: int = ApiPath(gt=0)):
         async with mutations:
@@ -1037,18 +1116,23 @@ def create_app(config=None, upstream=None, store=None, mailer=None, background=T
         async with mutations:
             # The three original switches keep their contract: the request states all of them,
             # so {} still takes every original module offline. Settings an older client cannot
-            # know about (可用模型, its reference prices, and each page's placement) change only
-            # when the request mentions them.
+            # know about change only when the request mentions them.
             submitted = value.model_dump(exclude_unset=True)
-            stored = Modules(**store.get_setting("modules", {})).model_dump()
+            previous = Modules(**store.get_setting("modules", {}))
+            stored = previous.model_dump()
             for key in ("benchmark", "pricing", "ranking"):
                 stored[key] = submitted.get(key, False)
-            for key in ("catalog", "catalog_prices"):
+            for key in ("catalog", "catalog_prices", "ranking_admins"):
                 if key in submitted:
                     stored[key] = submitted[key]
             stored["visibility"].update(submitted.get("visibility") or {})
             merged = Modules(**stored)
-            await sync_menu_modules(merged, request)
+            if previous.ranking_admins != merged.ranking_admins and previous.model_copy(update={"ranking_admins": merged.ranking_admins}) == merged:
+                # A local eligibility switch must not rewrite even a drifted upstream menu.
+                store.set_setting("modules", stored)
+                store.audit("modules.update", "ranking_admins", detail=str(merged.ranking_admins))
+            else:
+                await sync_menu_modules(merged, request)
             return merged.model_dump()
 
     @admin_api.get("/audit", dependencies=[Depends(admin)])
@@ -1159,7 +1243,59 @@ def create_app(config=None, upstream=None, store=None, mailer=None, background=T
 
     @admin_api.get("/analytics/models", dependencies=[Depends(admin)])
     async def models(start_date: str | None = None, end_date: str | None = None):
-        return await upstream.models(*dates(start_date, end_date))
+        payload = await upstream.models(*dates(start_date, end_date))
+        if not isinstance(payload, dict) or not isinstance(payload.get("models"), list):
+            raise HTTPException(502, "上游用量统计响应不兼容，请稍后重试")
+        available = await price_catalog.ensure()
+        return console_analytics(payload, price_catalog, pricing_settings()["model_prices"], available)
+
+    @admin_api.get("/pricing-models", dependencies=[Depends(admin)])
+    async def pricing_models():
+        days = 366
+        available = await price_catalog.ensure()
+        saved = pricing_settings()["model_prices"]
+        # Match the case-insensitive settings keys, preserving their spelling for the editor.
+        names = {name.lower(): name for name in saved}
+        priced = set(names)
+        used = set()
+        notes = []
+        if available:
+            today = datetime.now(ZoneInfo(config.timezone)).date()
+            try:
+                usage = await upstream.models((today - timedelta(days=days - 1)).isoformat(), today.isoformat())
+                # As on the portal, an explicit null is the upstream's empty usage list.
+                if (not isinstance(usage, dict) or "models" not in usage
+                        or (usage["models"] is not None and not isinstance(usage["models"], list))):
+                    raise UpstreamError("上游用量统计响应不兼容")
+                for row in usage["models"] or []:
+                    name = row.get("model") if isinstance(row, dict) else None
+                    if isinstance(name, str) and name.strip():
+                        name = name.strip()
+                        names.setdefault(name.lower(), name)
+                        used.add(name.lower())
+            except (UpstreamError, TimeoutError):
+                notes.append("近 366 天的模型用量暂不可用")
+
+            try:
+                groups = await upstream.list_groups()
+                active = [group for group in groups if group.get("status") == "active"]
+                if len(groups) > MAX_GROUPS:
+                    notes.append(f"分组数量超过 {MAX_GROUPS}，本次最多读取 {MAX_GROUPS} 个启用分组")
+                listings = await model_catalog.listings(active[:MAX_GROUPS]) if active else {}
+                for listing in listings.values():
+                    if listing["stale"] or listing["status"] == "unavailable":
+                        notes.append(listing["note"] or "部分分组的模型清单暂不可用")
+                    if listing["status"] in ("ok", "empty"):
+                        for model in listing["models"]:
+                            name = model["name"]
+                            names.setdefault(name.lower(), name)
+            except (UpstreamError, TimeoutError):
+                notes.append("暂时无法读取分组模型清单")
+
+        return {"models": [{"name": names[key], "used": key in used, "priced": key in priced} for key in sorted(names)
+                           if not available or price_catalog.lookup(names[key]) is None],
+                "incomplete": not available or bool(notes), "coverage": "ok" if available else "unavailable",
+                "notes": list(dict.fromkeys(notes)), "days": days}
 
     @admin_api.get("/analytics/ranking", dependencies=[Depends(admin)])
     async def ranking(start_date: str | None = None, end_date: str | None = None):
@@ -1290,15 +1426,15 @@ def create_app(config=None, upstream=None, store=None, mailer=None, background=T
 
     @portal_api.get("/ranking")
     async def portal_ranking(identity=Depends(portal)):
-        module_access("ranking", identity)
+        include_admins = module_access("ranking", identity)["ranking_admins"]
         now = datetime.now(timezone.utc)
         summary = rewards_summary(now)
         zone = summary["timezone"] if summary else config.timezone
         first, today = month_window(zone, now)
         result = await upstream.user_breakdown(first.isoformat(), today.isoformat(), timezone=zone)
-        # Only ordinary active users are eligible for rewards, so the table lists exactly them.
-        users = {user["id"]: user for user in await upstream.list_users()
-                 if isinstance(user, dict) and user.get("role") == "user" and user.get("status") == "active"
+        all_users = [user for user in await upstream.list_users() if isinstance(user, dict)]
+        roles = ("user", "admin") if include_admins else ("user",)
+        users = {user["id"]: user for user in all_users if user.get("role") in roles and user.get("status") == "active"
                  and type(user.get("id")) is int}
         is_admin = identity["profile"].get("role") == "admin"
         me = identity["profile"].get("id")
@@ -1336,15 +1472,23 @@ def create_app(config=None, upstream=None, store=None, mailer=None, background=T
             rows.append(row)
         if not is_admin and rows:
             # The masked label of one user can coincide with the complete address or name of another
-            # listed user (abigail@x is masked to ab***@x, which may be somebody else's real address).
+            # user, even an unlisted one (abigail@x is masked to ab***@x, which may be somebody else's real address).
             # No complete identity may ever appear in the response.
-            complete = {value.strip().lower() for user in users.values()
+            complete = {value.strip().lower() for user in all_users
                         for value in (user.get("email"), user.get("username")) if isinstance(value, str) and value.strip()}
             for row in rows:
                 label = row["label"]
-                while label.strip().lower() in complete:
-                    domain = label.partition("@")[2] if "@" in label else ""
-                    label = "***@" + domain if domain and not label.startswith("***@") else f"用户 #{row['rank']}"
+                if label.strip().lower() in complete:
+                    base = f"用户 #{row['rank']}"
+                    domain = label.partition("@")[2]
+                    label = "***@" + domain if domain else base
+                    if label.lower() in complete:
+                        label = base
+                        # Each collision consumes a distinct full identity, so this loop is bounded.
+                        for suffix in range(2, len(complete) + 2):
+                            if label not in complete:
+                                break
+                            label = f"{base}-{suffix}"
                 row["label"] = label
         return {"start_date": first.isoformat(), "end_date": today.isoformat(), "timezone": zone,
                 "ranking": rows, "rewards": summary, "truncated": truncated}

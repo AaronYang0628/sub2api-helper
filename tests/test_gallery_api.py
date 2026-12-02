@@ -13,6 +13,7 @@ from fastapi.testclient import TestClient
 
 from helper.app import create_app
 from helper.config import Config
+from helper.gallery import DEFAULT_PROMPT
 from helper.gallery_generation import FAILURE_MESSAGES, GenerationFailure, generate_artwork
 from helper.store import Store
 from helper.upstream import UpstreamError
@@ -114,7 +115,7 @@ class GalleryApiTests(unittest.TestCase):
     @staticmethod
     def job(**changes):
         return {"name": "Group three gallery", "model": "fixture-model", "key_id": 31,
-                "api_format": "chat", "prompt": CONFIG_PROMPT, "interval_minutes": 30, "enabled": False} | changes
+                "api_format": "chat", "interval_minutes": 30, "enabled": False} | changes
 
     def create_config(self, group_id, **changes):
         body = self.job(key_id=41 if group_id == 4 else 31) | changes | {"group_id": group_id}
@@ -170,8 +171,8 @@ class GalleryApiTests(unittest.TestCase):
 
     def configure_comparison(self, **changes):
         self.upstream.key_material = {31: "anthropic-key-server-only", 41: "kimi-key-server-only"}
-        self.configure(3, name="Anthropic gallery", model="fixture-claude", prompt="Private Anthropic standalone prompt", api_format="chat")
-        self.configure(4, name="Kimi gallery", model="fixture-kimi", prompt="Private Kimi standalone prompt", api_format="responses")
+        self.configure(3, name="Anthropic gallery", model="fixture-claude", api_format="chat")
+        self.configure(4, name="Kimi gallery", model="fixture-kimi", api_format="responses")
         response = self.client.put("/_helper/api/admin/gallery/comparison", headers=self.auth, json=self.comparison(**changes))
         self.assertEqual(response.status_code, 200, response.text)
         return response.json()
@@ -231,7 +232,7 @@ class GalleryApiTests(unittest.TestCase):
         self.assertEqual(self.client.get(path, headers=self.auth, params={'config_id': cid + 1}).json()['items'], [])
 
     def test_configuration_checks_owned_key_group_and_defaults_to_paused(self):
-        value = self.job()
+        value = self.job(prompt=CONFIG_PROMPT)  # Old clients may still submit a creative prompt.
         del value["enabled"]
         response = self.client.post("/_helper/api/admin/gallery/configs", headers=self.auth, json=value | {"group_id": 3})
         self.assertEqual(response.status_code, 200, response.text)
@@ -240,7 +241,8 @@ class GalleryApiTests(unittest.TestCase):
         view = self.admin_view()
         self.assertEqual(view["group"]["group_id"], 3)
         self.assertFalse(view["group"]["enabled"])
-        self.assertEqual(view["group"]["prompt"], CONFIG_PROMPT)
+        self.assertEqual(view["group"]["prompt"], DEFAULT_PROMPT)
+        self.assertEqual(self.configure(prompt=CONFIG_PROMPT)["group"]["prompt"], DEFAULT_PROMPT)
         self.assertEqual(view["group"]["key_id"], 31)
         response = self.client.get("/_helper/api/admin/gallery", headers=self.auth)
         self.assertEqual(response.status_code, 200)
@@ -251,7 +253,7 @@ class GalleryApiTests(unittest.TestCase):
     def test_unusable_or_cross_group_model_key_cannot_replace_existing_config(self):
         self.configure()
         before = self.admin_view()["group"]
-        response = self.client.put(f"/_helper/api/admin/gallery/configs/{self.config_ids[3]}", headers=self.auth, json=self.job(key_id=41, prompt="wrong group"))
+        response = self.client.put(f"/_helper/api/admin/gallery/configs/{self.config_ids[3]}", headers=self.auth, json=self.job(key_id=41))
         self.assertGreaterEqual(response.status_code, 400, response.text)
         self.assertEqual(self.admin_view()["group"], before)
         self.upstream.key_unavailable = True
@@ -344,7 +346,7 @@ class GalleryApiTests(unittest.TestCase):
                     self.assertEqual(response.json(), missing.json())
 
     def test_invalid_gallery_config_is_rejected_before_key_lookup(self):
-        invalid = [{"name": ""}, {"model": ""}, {"key_id": 0}, {"prompt": ""},
+        invalid = [{"name": ""}, {"model": ""}, {"key_id": 0}, {"prompt": ""}, {"prompt": "x" * 8001},
                    {"api_format": "unsupported"}, {"interval_minutes": 4}, {"interval_minutes": 1441}]
         for change in invalid:
             with self.subTest(change=change):
@@ -391,7 +393,7 @@ class GalleryApiTests(unittest.TestCase):
         summary = self.generate_one()
         self.assertEqual(self.generator.await_count, 1)
         self.assertEqual(self.generated[0], {"model": "fixture-model", "api_format": "responses",
-                                            "prompt": CONFIG_PROMPT, "api_key": MODEL_KEY, "reasoning_effort": "default"})
+                                            "prompt": DEFAULT_PROMPT, "api_key": MODEL_KEY, "reasoning_effort": "default"})
         self.assertGreaterEqual(self.upstream.key_lookups.count((31, 3)), 2, "The worker must resolve the key again at execution time")
         response = self.client.get(f"/_helper/api/admin/gallery/configs/{self.config_ids[3]}/works/{summary['id']}", headers=self.auth)
         self.assertEqual(response.status_code, 200, response.text)
@@ -569,7 +571,7 @@ class GalleryApiTests(unittest.TestCase):
 
     def test_ordinary_list_and_group_config_are_projected_to_current_accessible_groups(self):
         self.configure()
-        self.configure(4, name="Inaccessible gallery", prompt="Hidden group configuration")
+        self.configure(4, name="Inaccessible gallery")
         ordinary = self.portal()
         response = self.client.get("/_helper/api/portal/gallery", headers=ordinary)
         self.assertEqual(response.status_code, 200, response.text)
@@ -577,8 +579,8 @@ class GalleryApiTests(unittest.TestCase):
         self.assertEqual([group["group_id"] for group in groups], [3])
         self.assertNotIn("key_id", groups[0])
         self.assertNotIn("prompt", groups[0])
-        self.assertNotIn(CONFIG_PROMPT, response.text)
-        self.assertNotIn("Hidden group configuration", response.text)
+        self.assertNotIn(DEFAULT_PROMPT, response.text)
+        self.assertNotIn("Inaccessible gallery", response.text)
         self.assertNotIn(MODEL_KEY, response.text)
         response = self.client.get(f"/_helper/api/portal/gallery/configs/{self.config_ids[3]}", headers=ordinary)
         self.assertEqual(response.status_code, 200, response.text)
@@ -593,7 +595,7 @@ class GalleryApiTests(unittest.TestCase):
         ordinary = self.portal()
         listing = self.client.get(f"/_helper/api/portal/gallery/configs/{self.config_ids[3]}", headers=ordinary)
         self.assertEqual(listing.status_code, 200, listing.text)
-        self.assertNotIn(CONFIG_PROMPT, listing.text)
+        self.assertNotIn(DEFAULT_PROMPT, listing.text)
         response = self.client.get(f"/_helper/api/portal/gallery/configs/{self.config_ids[3]}/works/{summary['id']}", headers=ordinary)
         self.assertEqual(response.status_code, 200, response.text)
         self.assertEqual(response.json()["prompt"], self.generated[0]["prompt"])
@@ -610,7 +612,7 @@ class GalleryApiTests(unittest.TestCase):
         self.configure()
         summary = self.generate_one()
         executed = self.generated[0]["prompt"]
-        self.configure(prompt="New private configuration for future work only")
+        self.configure_comparison(prompt="New private configuration for future work only")
         response = self.client.get(f"/_helper/api/portal/gallery/configs/{self.config_ids[3]}/works/{summary['id']}", headers=self.portal())
         self.assertEqual(response.status_code, 200, response.text)
         self.assertEqual(response.json()["prompt"], executed)
@@ -649,7 +651,7 @@ class GalleryApiTests(unittest.TestCase):
                 response = self.client.get(path, headers=ordinary)
                 self.assertGreaterEqual(response.status_code, 400)
                 self.assertNotIn("Group three gallery", response.text)
-                self.assertNotIn(CONFIG_PROMPT, response.text)
+                self.assertNotIn(DEFAULT_PROMPT, response.text)
 
     def test_administrator_portal_can_view_all_configured_groups(self):
         self.configure()
@@ -779,7 +781,7 @@ class GalleryApiTests(unittest.TestCase):
         self.assertEqual(visible["round"]["prompt"], COMPARISON_PROMPT)
         self.assertEqual([item["group_id"] for item in visible["round"]["items"]], [3])
         self.assertEqual(visible["round"]["items"][0]["work"]["round_id"], latest["id"])
-        for hidden in ("Kimi gallery", "fixture-kimi", "Private Kimi standalone prompt", "Future private shared prompt",
+        for hidden in ("Kimi gallery", "fixture-kimi", DEFAULT_PROMPT, "Future private shared prompt",
                        "key_id", "anthropic-key-server-only", "kimi-key-server-only"):
             self.assertNotIn(hidden, response.text)
         self.upstream.allowed["user-jwt"] = []
@@ -871,7 +873,7 @@ class GalleryApiTests(unittest.TestCase):
         self.configure(reasoning_effort="high")
         summary = self.generate_one()
         self.assertEqual(self.generated[0]["reasoning_effort"], "high")
-        self.configure(reasoning_effort="low", prompt="Future prompt stays private")
+        self.configure(reasoning_effort="low")
         ordinary = self.portal()
         listing = self.client.get("/_helper/api/portal/gallery", headers=ordinary)
         self.assertEqual(listing.status_code, 200, listing.text)
@@ -881,11 +883,11 @@ class GalleryApiTests(unittest.TestCase):
         self.assertEqual(detail.status_code, 200, detail.text)
         self.assertEqual(detail.json()["group"]["reasoning_effort"], "low")
         self.assertEqual(detail.json()["works"][0]["reasoning_effort"], "high")
-        self.assertNotIn("Future prompt stays private", detail.text)
+        self.assertNotIn(DEFAULT_PROMPT, detail.text)
         work = self.client.get(f"/_helper/api/portal/gallery/configs/{self.config_ids[3]}/works/{summary['id']}", headers=ordinary)
         self.assertEqual(work.status_code, 200, work.text)
         self.assertEqual(work.json()["reasoning_effort"], "high")
-        self.assertEqual(work.json()["prompt"], CONFIG_PROMPT)
+        self.assertEqual(work.json()["prompt"], DEFAULT_PROMPT)
         self.assertNotIn(MODEL_KEY, work.text)
 
     def test_public_comparison_retains_each_visible_models_requested_reasoning_setting(self):
@@ -921,7 +923,7 @@ class GalleryApiTests(unittest.TestCase):
 
     def test_feed_returns_recent_works_together_after_one_current_group_access_check(self):
         self.configure(3, name="Visible Anthropic", model="visible-claude", reasoning_effort="high")
-        self.configure(4, name="Private Kimi source", model="private-kimi", prompt="Hidden future instructions")
+        self.configure(4, name="Private Kimi source", model="private-kimi")
         first = self.generate_one(3)
         latest = self.generate_one(3)
         hidden = self.generate_one(4)
@@ -941,7 +943,7 @@ class GalleryApiTests(unittest.TestCase):
         self.assertTrue(all(item["reasoning_effort"] == "high" and item["work"]["reasoning_effort"] == "high" for item in items))
         self.assertIn("preview", items[0]["work"])
         self.assertIn("preview", items[0]["history"][0])
-        for private in ("Private Kimi source", "private-kimi", "Hidden future instructions", CONFIG_PROMPT,
+        for private in ("Private Kimi source", "private-kimi", DEFAULT_PROMPT,
                         "key_id", "api_key", "content_bytes", MODEL_KEY, self.config.sub2api_admin_key):
             self.assertNotIn(private, response.text)
         self.assertIsNone(response.json()["next_at"])
@@ -1036,7 +1038,7 @@ class GalleryApiTests(unittest.TestCase):
         self.assertEqual(item["round_id"], completed["id"])
         self.assertEqual(item["work"]["round_id"], completed["id"])
         self.assertEqual(item["model"], "fixture-claude")
-        for private in ("Kimi gallery", "fixture-kimi", COMPARISON_PROMPT, "Private Anthropic standalone prompt",
+        for private in ("Kimi gallery", "fixture-kimi", COMPARISON_PROMPT, DEFAULT_PROMPT,
                         "key_id", "anthropic-key-server-only", "kimi-key-server-only"):
             self.assertNotIn(private, response.text)
 

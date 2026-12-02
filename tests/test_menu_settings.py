@@ -210,6 +210,16 @@ class MenuSettingsTests(unittest.TestCase):
         self.assertEqual(len(self.upstream.writes), 1)
         self.assertEqual(self.upstream.settings_data["custom_menu_items"], [reordered[0] | {"visibility": "admin"}, *reordered[1:]])
 
+    def test_changing_ranking_eligibility_never_writes_upstream_menus(self):
+        flags = {"ranking": True}
+        self.assertIs(self.client.put(PREFIX + "/modules", headers=self.auth, json=flags).json()["ranking_admins"], True)
+        self.upstream.writes.clear()
+        self.upstream.settings_data["custom_menu_items"].pop()  # Even a drifted menu is not a request to repair it.
+        saved = self.client.put(PREFIX + "/modules", headers=self.auth, json=flags | {"ranking_admins": False})
+        self.assertIs(saved.json()["ranking_admins"], False)
+        self.assertIs(self.store.get_setting("modules")["ranking_admins"], False)
+        self.assertEqual(self.upstream.writes, [])
+
     def test_sync_keeps_first_owned_row_and_appends_after_original_maximum(self):
         first = {"id": "sub2api-helper-ranking", "page_slug": "first"}  # No sort_order to overwrite.
         foreign = {"id": ["unknown", "format"], "sort_order": 7}  # Not an owned ID; retain verbatim.

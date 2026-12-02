@@ -2,6 +2,8 @@
 
 import asyncio
 from copy import deepcopy
+from datetime import date
+from unittest.mock import AsyncMock
 import json
 import tempfile
 import unittest
@@ -486,6 +488,95 @@ class CatalogApiTests(unittest.TestCase):
         self.assertEqual(response.status_code, 200, response.text)
         return response.text, response.json()
 
+    def pricing_models(self):
+        response = self.client.get('/_helper/api/admin/pricing-models', headers=self.auth)
+        self.assertEqual(response.status_code, 200, response.text)
+        for secret in (KEY_THREE, KEY_FOUR, KEY_FIVE, self.config.admin_token, self.config.sub2api_admin_key):
+            self.assertNotIn(secret, response.text)
+        return response.json()
+
+    def test_pricing_models_unites_usage_listings_and_saved_names_without_public_prices(self):
+        self.upstream.models = AsyncMock(return_value={'models': [{'model': name} for name in
+            ('used-only', 'grok-4.7', 'existing', 'deepseek-chat', 'provider/GPT-5.2-20260101')]})
+        self.prices.models['unknown-custom-model'] = {'mode': 'chat'}  # metadata alone isn't a price
+        self.store.set_setting('pricing_settings', {'model_prices': {name: {'input': '0'} for name in
+            ('Existing', 'saved-only', 'legacy-flagship')}})
+        body = self.pricing_models()
+        self.assertEqual(body['coverage'], 'ok')
+        self.assertEqual(body['days'], 366)
+        start, end = self.upstream.models.await_args.args
+        self.assertEqual((date.fromisoformat(end) - date.fromisoformat(start)).days, 365)
+        self.assertFalse(self.upstream.models.await_args.kwargs)  # no group and no user credential
+        self.assertEqual(sorted(self.upstream.fake.reads), sorted([KEY_THREE, KEY_FOUR, KEY_FIVE]))
+        self.assertEqual(body['models'], [
+            {'name': 'Existing', 'used': True, 'priced': True}, {'name': 'grok-4.7', 'used': True, 'priced': False},
+            {'name': 'saved-only', 'used': False, 'priced': True}, {'name': 'unknown-custom-model', 'used': False, 'priced': False},
+            {'name': 'used-only', 'used': True, 'priced': False}])
+        self.assertIs(body['incomplete'], True)
+        self.assertIn('管理员模型 Key', ' '.join(body['notes']))  # active group six has no key
+
+    def test_pricing_models_empty_usage_is_not_a_failed_listing(self):
+        self.upstream.models = AsyncMock(return_value={'models': None})
+        self.upstream.directory = self.upstream.directory[:2]
+        body = self.pricing_models()
+        self.assertIs(body['incomplete'], False)
+        self.assertEqual(body['notes'], [])
+        self.assertEqual(body['models'], [{'name': 'grok-4.7', 'used': False, 'priced': False}])
+
+    def test_pricing_models_reports_timeouts_and_keeps_stale_names_with_the_note(self):
+        self.upstream.directory = self.upstream.directory[:1]
+        fake = self.upstream.fake
+        fake.answers[KEY_THREE] = asyncio.TimeoutError()
+        first = self.pricing_models()
+        self.assertIs(first['incomplete'], True)
+        self.assertIn('超时', ' '.join(first['notes']))
+        self.assertNotIn('grok-4.7', [m['name'] for m in first['models']])
+        fake.answers[KEY_THREE] = LISTINGS[KEY_THREE]
+        fake.now += 60
+        fresh = self.pricing_models()
+        self.assertIs(fresh['incomplete'], False)
+        self.assertEqual(fresh['notes'], [])
+        self.assertIn('grok-4.7', [m['name'] for m in fresh['models']])
+        fake.now += 300
+        fake.answers[KEY_THREE] = asyncio.TimeoutError()
+        stale = self.pricing_models()
+        self.assertEqual(stale['models'], fresh['models'])
+        self.assertIs(stale['incomplete'], True)
+        self.assertEqual(stale['notes'], first['notes'])
+
+    def test_pricing_models_reads_independent_sources_on_errors_or_excess_groups(self):
+        self.upstream.directory = self.upstream.directory[:1]
+        with unittest.mock.patch.object(self.upstream, 'models', side_effect=UpstreamError('usage unavailable')):
+            body = self.pricing_models()
+            self.assertIs(body['incomplete'], True)
+            self.assertIn('grok-4.7', [m['name'] for m in body['models']])
+        with unittest.mock.patch.object(self.upstream, 'list_groups', side_effect=UpstreamError('groups unavailable')):
+            body = self.pricing_models()
+            self.assertIs(body['incomplete'], True)
+            self.assertEqual(body['models'], [{'name': 'gpt-sample', 'used': True, 'priced': False}])
+        self.upstream.directory = [dict(group(n), status='active') for n in range(1, 502)]
+        body = self.pricing_models()
+        self.assertIs(body['incomplete'], True)
+        self.assertIn('500', ' '.join(body['notes']))
+
+    def test_pricing_models_unverified_only_lists_saved_names_and_does_not_gate_puts(self):
+        self.prices.ensure = AsyncMock(return_value=False)
+        self.upstream.models = AsyncMock()
+        self.upstream.list_groups = AsyncMock()
+        path = '/_helper/api/admin/pricing-models'
+        for headers in (self.portal(), self.portal('admin-jwt')):
+            self.assertEqual(self.client.get(path, headers=headers).status_code, 401)
+        self.prices.ensure.assert_not_awaited()
+        self.assertEqual(self.pricing_models()['models'], [])
+        payload = {'model_prices': {'not-in-the-list': {'input': '1'}}}
+        self.assertEqual(self.client.put('/_helper/api/admin/pricing-settings', headers=self.auth, json=payload).status_code, 200)
+        body = self.pricing_models()
+        self.assertEqual(body['coverage'], 'unavailable')
+        self.assertEqual(body['models'], [{'name': 'not-in-the-list', 'used': False, 'priced': True}])
+        self.upstream.models.assert_not_awaited()
+        self.upstream.list_groups.assert_not_awaited()
+        self.assertEqual(self.upstream.fake.key_reads, 0)
+
     def test_the_catalog_is_off_until_an_admin_turns_it_on(self):
         self.assertEqual(self.client.get("/_helper/api/portal/catalog", headers=self.portal()).status_code, 404)
         self.assertEqual(self.client.get("/_helper/features/catalog").status_code, 404)
@@ -604,7 +695,7 @@ class CatalogApiTests(unittest.TestCase):
         self.assertIn("<svg", MENU_ICONS["catalog"])
         self.assertEqual(Modules(**{"benchmark": True}).model_dump()["visibility"], {key: "user" for key in MODULE_NAMES})
         self.assertEqual(self.client.get("/_helper/api/admin/modules", headers=self.auth).json(),
-                         {**GROUPS, "catalog_prices": True, "visibility": {key: "user" for key in MODULE_NAMES}})
+                         {**GROUPS, "catalog_prices": True, "ranking_admins": True, "visibility": {key: "user" for key in MODULE_NAMES}})
 
     def test_an_admin_side_page_refuses_its_data_to_signed_in_users_on_every_portal_route(self):
         self.store.set_setting("modules", self.modules)
@@ -649,7 +740,7 @@ class CatalogApiTests(unittest.TestCase):
 
     def test_partial_updates_keep_settings_an_older_client_cannot_know(self):
         moved = {"benchmark": "user", "pricing": "user", "ranking": "admin", "catalog": "admin"}
-        self.store.set_setting("modules", {**self.modules, "catalog_prices": False, "visibility": moved})
+        self.store.set_setting("modules", {**self.modules, "catalog_prices": False, "ranking_admins": False, "visibility": moved})
         # An older console states the three original switches only.
         response = self.client.put("/_helper/api/admin/modules", json={"benchmark": True, "pricing": True, "ranking": True}, headers=self.auth)
         self.assertEqual(response.status_code, 200, response.text)
@@ -663,7 +754,8 @@ class CatalogApiTests(unittest.TestCase):
         response = self.client.put("/_helper/api/admin/modules", json={"catalog": True, "visibility": {"catalog": "user"}}, headers=self.auth)
         self.assertEqual(response.json()["visibility"], {"benchmark": "user", "pricing": "user", "ranking": "admin", "catalog": "user"})
         self.assertEqual(response.json()["catalog_prices"], False)
-        for body in ({"catalog_prices": 2}, {"visibility": {"catalog": "everyone"}}, {"visibility": {"unknown": "admin"}}, {"visibility": []}, {"catalog": None}):
+        self.assertIs(response.json()["ranking_admins"], False)
+        for body in ({"ranking_admins": "false"}, {"catalog_prices": 2}, {"visibility": {"catalog": "everyone"}}, {"visibility": {"unknown": "admin"}}, {"visibility": []}, {"catalog": None}):
             with self.subTest(body=body):
                 self.assertEqual(self.client.put("/_helper/api/admin/modules", json=body, headers=self.auth).status_code, 422)
 

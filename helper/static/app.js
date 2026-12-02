@@ -67,6 +67,14 @@ function toast(message, error = false) {
   target.className = `toast ${error ? 'toast-error' : 'toast-success'}`; target.hidden = false;
   clearTimeout(toastTimer); toastTimer = setTimeout(dismiss, error ? 6500 : 3500);
 }
+async function copyText(text) {
+  try { await navigator.clipboard.writeText(text); return true; } catch (_) { /* An embedded console may lack clipboard permission. */ }
+  const area = el('textarea', { class: 'sr-only', readonly: true, tabindex: '-1', value: text });
+  const previous = document.activeElement;
+  document.body.append(area);
+  try { area.select(); return document.execCommand('copy'); } catch (_) { return false; }
+  finally { area.remove(); previous?.focus({ preventScroll: true }); }
+}
 async function api(path, method = 'GET', body, options = {}) {
   const headers = {};
   if (!isNativeConsole) headers['X-Helper-UI'] = '1';
@@ -123,10 +131,18 @@ function modal(title, content, save, submitText = '保存') {
   const submit = el('button', { class: 'button primary', type: 'submit' }, submitText);
   form.append(el('div', { class: 'dialog-header' }, el('h2', {}, title), button('✕', () => editor.close(), 'ghost', { 'aria-label': '关闭' })), el('div', { class: 'dialog-body' }, content, feedback), el('div', { class: 'dialog-footer' }, button('取消', () => editor.close()), submit));
   form.addEventListener('submit', async event => {
-    event.preventDefault(); feedback.textContent = ''; submit.disabled = true;
-    try { await save(form); editor.close(); await render(); } catch (error) { feedback.textContent = errorText(error); } finally { submit.disabled = false; }
+    event.preventDefault();
+    if (submit.disabled) return;
+    feedback.textContent = ''; submit.disabled = true;
+    try {
+      await save(form);
+      // A slow send can finish after the operator closed it and opened a different editor.
+      if (editor.contains(form)) editor.close();
+      await render();
+    } catch (error) { feedback.textContent = errorText(error); } finally { submit.disabled = false; }
   });
   editor.replaceChildren(form); editor.showModal();
+  return submit;
 }
 function setConnectionState(connected) {
   const summary = $('#connection-summary');
@@ -320,21 +336,79 @@ function sendEmail(user) {
     await api(`/users/${user.id}/email`, 'POST', { subject: data.get('subject'), body: data.get('body') }); toast('邮件已发送');
   }, '发送邮件');
 }
+async function reminderTestDialog({ user, rule }) {
+  const ruleSelect = el('select', { name: 'rule_id' }, state.rules.map(r => el('option', { value: r.id }, r.name + (r.enabled ? '' : '（已暂停）'))));
+  if (rule) ruleSelect.value = String(rule.id);
+  const userSelect = rule ? el('select', { name: 'user_id', disabled: true }, el('option', { value: '' }, '选择用户')) : null;
+  const preview = el('div', { class: 'inline-preview', 'aria-live': 'polite' });
+  let version = 0, current = null;
+  const retryPreview = button('重新预览', () => loadPreview(), 'small', { hidden: true });
+  const submit = modal('测试提醒', [field('规则', ruleSelect), userSelect ? field('用户', userSelect) : null,
+    notice('这是一封真实邮件，只用于检查模板与送达；不会计入自动提醒的发送记录，也不会触发禁用。', 'warning'), preview, retryPreview], async () => {
+    if (!current) throw new Error('请先核对邮件预览。');
+    const { userId, rule_id, token, recipient } = current;
+    if (!confirm(`确认向 ${recipient} 发送这封测试提醒？`)) throw new Error('已取消发送。');
+    ruleSelect.disabled = true; if (userSelect) userSelect.disabled = true;
+    try { await api(`/users/${userId}/reminder-test`, 'POST', { rule_id, token }); }
+    catch (error) { current = null; submit.hidden = true; retryPreview.hidden = false; throw error; }
+    finally { ruleSelect.disabled = false; if (userSelect) userSelect.disabled = false; }
+    toast(`测试提醒已发送给 ${recipient}`);
+    // The user page reloads marks as part of modal()'s render. The rules page has no user table.
+    if (rule) await api('/reminder-marks').catch(error => toast(`测试提醒已发送给 ${recipient}；标记读取失败：${errorText(error)}`, true));
+  }, '发送测试提醒');
+  async function loadPreview() {
+    const request = ++version, userId = user?.id || userSelect?.value;
+    current = null; submit.hidden = false; submit.disabled = true; retryPreview.hidden = true; $('.form-error', submit.form).textContent = '';
+    if (!ruleSelect.value || !userId) { preview.textContent = !ruleSelect.value ? '暂无提醒规则' : '请选择收件用户。'; return; }
+    preview.textContent = '正在读取邮件预览…';
+    try {
+      const data = await api(`/users/${userId}/reminder-preview?rule_id=${encodeURIComponent(ruleSelect.value)}`);
+      if (request !== version) return;
+      preview.replaceChildren(el('div', { class: 'inline-preview-head' }, el('strong', {}, data.subject)),
+        el('p', { class: 'caption mb-2' }, `收件人：${data.recipient || '无邮箱'}`), el('div', { class: 'template-preview' }, data.body));
+      if (!data.idle) preview.append(notice('该用户目前未达到闲置条件。'));
+      if (data.rule_enabled) preview.append(notice('该规则启用中，之后仍会按计划自动提醒。'));
+      current = { userId, ...data }; submit.disabled = !data.recipient || !data.token;
+    } catch (error) {
+      if (request === version) { preview.replaceChildren(notice(errorText(error), 'error')); retryPreview.hidden = false; }
+    }
+  }
+  ruleSelect.addEventListener('change', loadPreview); userSelect?.addEventListener('change', loadPreview);
+  loadPreview();
+  if (userSelect) {
+    try {
+      const users = await api('/users');
+      userSelect.append(...users.map(u => el('option', { value: u.id, disabled: !u.email }, `${u.email || '无邮箱'} · #${u.id}`)));
+      userSelect.disabled = false;
+    } catch (error) { preview.replaceChildren(notice(`用户读取失败：${errorText(error)}`, 'error')); }
+  }
+}
 async function usersPage() {
-  state.users = await api('/users'); const target = el('div');
+  const [users, rules, marks] = await Promise.allSettled(['/users', '/rules', '/reminder-marks'].map(path => api(path)));
+  if (users.status === 'rejected') throw users.reason;
+  state.users = users.value; state.rules = rules.status === 'fulfilled' ? rules.value : [];
+  const reminded = marks.status === 'fulfilled' ? marks.value.marks : {};
+  const target = el('div');
   function paint(query = '', onlyActive = true) {
     const users = state.users.filter(u => (!onlyActive || u.status === 'active') && `${u.email} ${u.username} ${u.id}`.toLowerCase().includes(query.toLowerCase()));
-    target.replaceChildren(users.length ? table(['用户', '状态', '角色', '最后模型调用', '注册时间', '操作'], users.map(u => row([
-      nameCell(u.email, u.username ? `${u.username} · #${u.id}` : `#${u.id}`), pill(u.status, u.status === 'active' ? 'green' : 'red'), pill(u.role || 'user'), fmtTime(u.last_used_at), fmtTime(u.created_at),
-      el('div', { class: 'button-group' }, button('✉ 发邮件', () => sendEmail(u), 'small', { disabled: !state.status.mail_configured }), button(u.status === 'active' ? '禁用' : '启用', () => {
-        const status = u.status === 'active' ? 'disabled' : 'active'; if (confirm(`确认${status === 'active' ? '启用' : '禁用'}用户 ${u.email}？`)) run(() => api(`/users/${u.id}/status`, 'POST', { status }), '用户状态已更新');
-      }, `small ${u.status === 'active' ? 'danger' : ''}`, { disabled: u.role === 'admin' }))
-    ]))) : empty('没有匹配的用户'));
+    target.replaceChildren(users.length ? table(['用户', '状态', '角色', '最后模型调用', '注册时间', '操作'], users.map(u => {
+      const mark = reminded[u.id];
+      return el('tr', { class: mark ? 'reminded' : '' },
+        el('td', {}, nameCell(u.email, u.username ? `${u.username} · #${u.id}` : `#${u.id}`), mark ? pill(`已发测试提醒 · ${fmtTime(mark.at)}`, 'amber') : null),
+        el('td', {}, pill(u.status, u.status === 'active' ? 'green' : 'red')), el('td', {}, pill(u.role || 'user')),
+        el('td', {}, fmtTime(u.last_used_at)), el('td', {}, fmtTime(u.created_at)),
+        el('td', {}, el('div', { class: 'button-group' }, button('✉ 发邮件', () => sendEmail(u), 'small', { disabled: !state.status.mail_configured }),
+          button('测试提醒', () => reminderTestDialog({ user: u }), 'small', { disabled: !u.email || !state.rules.length }),
+          button(u.status === 'active' ? '禁用' : '启用', () => {
+            const status = u.status === 'active' ? 'disabled' : 'active'; if (confirm(`确认${status === 'active' ? '启用' : '禁用'}用户 ${u.email}？`)) run(() => api(`/users/${u.id}/status`, 'POST', { status }), '用户状态已更新');
+          }, `small ${u.status === 'active' ? 'danger' : ''}`, { disabled: u.role === 'admin' }))));
+    })) : empty('没有匹配的用户'));
   }
   let query = ''; let active = true;
   const search = input('search', '', 'search', { placeholder: '搜索邮箱、用户名或 ID', oninput: e => { query = e.target.value; paint(query, active); } });
   paint();
-  return [mailNotice(),
+  return [mailNotice(), rules.status === 'rejected' ? notice(`闲置提醒读取失败：${errorText(rules.reason)}`, 'error') : null,
+    marks.status === 'rejected' ? notice(`测试提醒标记读取失败：${errorText(marks.reason)}`, 'error') : null,
     card('', '', [el('div', { class: 'toolbar' }, el('div', { class: 'search' }, search), switcher(true, async value => { active = value; paint(query, active); }, '仅启用用户'), el('span', { class: 'count' }, `共 ${state.users.length} 位用户`)), target])];
 }
 function editEmailTemplate(item = {}) {
@@ -578,21 +652,76 @@ async function changePricing(apply) {
 function costChange(original, index, replacement) {
   return changePricing(({ cost_items }) => {
     if (!original) { cost_items.push(replacement); return; }
-    const matches = item => item && item.name === original.name && item.period === original.period && item.amount === original.amount;
+    const matches = item => item && item.name === original.name && item.period === original.period && item.amount === original.amount
+      && (item.payment_icon || '') === (original.payment_icon || '') && (item.payment_method || '') === (original.payment_method || '')
+      && (item.paid_at || null) === (original.paid_at || null);
     const position = matches(cost_items[index]) ? index : cost_items.findIndex(matches);
     if (position < 0) throw new Error('成本项已变更，请重新打开页面后重试。');
     cost_items.splice(position, 1, ...(replacement ? [replacement] : []));
   });
+}
+function paymentMethodField(item) {
+  const icon = input('payment_icon', item?.payment_icon || '', 'hidden');
+  const logo = el('span', {}, paymentIcon(icon.value, 'h-5 w-5'));
+  const list = el('ul', { id: 'payment-presets', class: 'max-h-40 overflow-y-auto rounded-lg border border-gray-200 dark:border-dark-700', role: 'listbox', 'aria-label': '支付方式预设', hidden: true });
+  const text = input('payment_method', item?.payment_method || '', 'text', { id: 'cost-payment-method', role: 'combobox', maxlength: 40, autocomplete: 'off', 'aria-expanded': 'false', 'aria-autocomplete': 'list', 'aria-controls': list.id });
+  let options = [], active = -1;
+  function close() {
+    list.hidden = true; text.setAttribute('aria-expanded', 'false'); text.removeAttribute('aria-activedescendant');
+  }
+  function select(method) {
+    if (!text.value.trim() || PAYMENT_METHODS.some(m => m.label === text.value)) text.value = method.label;
+    icon.value = method.id; logo.replaceChildren(paymentIcon(method.id, 'h-5 w-5'));
+    close(); text.focus();
+  }
+  function open(query = '') {
+    options = PAYMENT_METHODS.filter(m => `${m.label} ${m.id}`.toLowerCase().includes(query.trim().toLowerCase()));
+    active = -1; text.removeAttribute('aria-activedescendant');
+    list.replaceChildren(...options.map(method => el('li', { role: 'option', id: `pay-${method.id}`, 'aria-selected': String(method.id === icon.value),
+      class: 'flex cursor-pointer items-center gap-2 px-3 py-2 hover:bg-gray-100 dark:hover:bg-dark-700',
+      onmousedown: event => event.preventDefault(), onclick: () => select(method) }, paymentIcon(method.id, 'h-5 w-5'), method.label)));
+    if (!options.length) list.append(el('li', { class: 'caption px-3 py-2', role: 'presentation' }, '无匹配预设，可保留自定义名称'));
+    list.hidden = false; text.setAttribute('aria-expanded', 'true');
+  }
+  text.addEventListener('input', () => {
+    if (!text.value.trim()) { icon.value = ''; logo.replaceChildren(paymentIcon('', 'h-5 w-5')); }
+    open(text.value);
+  });
+  text.addEventListener('keydown', event => {
+    if (event.isComposing) return;
+    if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+      event.preventDefault(); if (list.hidden) open();
+      if (!options.length) return;
+      const step = event.key === 'ArrowDown' ? 1 : -1;
+      active = active < 0 ? (step > 0 ? 0 : options.length - 1) : (active + step + options.length) % options.length;
+      Array.from(list.children).forEach((node, i) => {
+        node.classList.toggle('bg-primary-50', i === active); node.classList.toggle('dark:bg-dark-700', i === active);
+      });
+      text.setAttribute('aria-activedescendant', list.children[active].id); list.children[active].scrollIntoView({ block: 'nearest' });
+    } else if (event.key === 'Enter' && !list.hidden) {
+      event.preventDefault(); if (options.length) select(options[Math.max(0, active)]); else close();
+    } else if (event.key === 'Escape' && !list.hidden) { event.preventDefault(); close(); }
+  });
+  const toggle = button(helperIcon('chevronRight', 'rotate-90'), () => { if (list.hidden) open(); else close(); text.focus(); }, 'ghost', { 'aria-label': '选择支付方式', 'aria-controls': list.id });
+  const widget = el('div', { class: 'field' }, el('label', { for: text.id, class: 'font-medium' }, '支付方式'), icon, el('div', { class: 'flex items-center gap-2' }, logo, text, toggle), list);
+  widget.addEventListener('focusout', event => { if (!widget.contains(event.relatedTarget)) close(); });
+  return widget;
+}
+function costPaymentCell(item) {
+  const label = item.payment_method || PAYMENT_METHODS.find(method => method.id === item.payment_icon)?.label;
+  return label ? el('span', { class: 'inline-flex items-center gap-2' }, paymentIcon(item.payment_icon, 'h-5 w-5'), label) : '—';
 }
 function editCostItem(item, index) {
   const period = el('select', { name: 'period' }, Object.entries(costPeriods).map(([value, label]) => el('option', { value }, label)));
   period.value = item?.period || 'month';
   modal(item ? '编辑成本项' : '新增成本项', [
     field('名称', input('name', item?.name, 'text', { required: true, maxlength: 100 })),
-    field('金额（站点额度）', input('amount', item?.amount, 'number', { required: true, min: 0, step: '0.01' })), field('周期', period)
+    field('金额（站点额度）', input('amount', item?.amount, 'number', { required: true, min: 0, step: '0.01' })), field('周期', period),
+    paymentMethodField(item), field('支付时间', input('paid_at', item?.paid_at || '', 'date'))
   ], form => {
     const data = new FormData(form);
-    return costChange(item, index, { name: data.get('name').trim(), amount: data.get('amount'), period: data.get('period') });
+    return costChange(item, index, { name: data.get('name').trim(), amount: data.get('amount'), period: data.get('period'),
+      payment_icon: data.get('payment_icon'), payment_method: data.get('payment_method').trim(), paid_at: data.get('paid_at') || null });
   });
 }
 function modelPriceChange(original, price, name, replacement) {
@@ -607,17 +736,32 @@ function modelPriceChange(original, price, name, replacement) {
     settings.model_prices = { ...prices, [name]: replacement };
   });
 }
-function editModelPrice(model, price) {
-  modal(model === undefined ? '补录官方价' : '编辑官方价', [
-    field('模型', input('model', model, 'text', { required: true })),
+async function editModelPrice(model, price) {
+  const adding = model === undefined;
+  const modelField = adding ? el('select', { name: 'model', required: true, disabled: true }, el('option', { value: '' }, '选择模型')) : input('model', model, 'text', { readonly: true });
+  const status = el('div', { role: 'status', class: 'caption' }, '正在读取模型清单…');
+  const submit = modal(adding ? '补录官方价' : '编辑官方价', [
+    field('模型', modelField), adding ? status : null,
     ...Object.entries(priceFields).map(([key, label]) => field(`${label} ($ / 1M)`, input(key, price?.[key] ?? '', 'number', { min: 0, step: 'any', placeholder: '未知' })))
   ], form => {
     const data = new FormData(form);
     const replacement = Object.fromEntries(Object.keys(priceFields).map(key => [key, data.get(key) || null]));
     // The server answers this with a field-level validation list; say it here in plain words.
     if (Object.values(replacement).every(value => value === null)) throw new Error('至少填写一种单价');
-    return modelPriceChange(model, price, data.get('model').trim(), replacement);
+    return modelPriceChange(model, price, model ?? data.get('model').trim(), replacement);
   });
+  if (!adding) return;
+  submit.disabled = true;
+  try {
+    const { models, incomplete, coverage, notes } = await api('/pricing-models');
+    const messages = [...(coverage !== 'ok' ? ['价格库暂不可用，暂时无法补录官方价'] : []), ...(incomplete ? ['部分分组的模型清单暂不可用'] : []), ...(notes || [])];
+    status.replaceChildren(...messages.map(message => el('p', {}, message)));
+    if (coverage !== 'ok') return;
+    const groups = ['有用量', '其他', '已补录'].map(label => el('optgroup', { label }));
+    for (const { name, used, priced } of models) groups[priced ? 2 : used ? 0 : 1].append(el('option', { value: name, disabled: priced }, priced ? `${name} 已补录` : name));
+    modelField.append(...groups);
+    modelField.disabled = false; submit.disabled = false;
+  } catch (error) { status.textContent = `模型清单读取失败：${errorText(error)}`; }
 }
 function pricingActions(name, edit, remove) {
   return el('div', { class: 'button-group' }, button('编辑', edit, 'link'), button('删除', () => {
@@ -630,7 +774,7 @@ function pricingSection(version) {
     el('div', { class: 'rules-section-head' }, el('div', {}, el('h2', {}, '定价与成本'), el('p', {}, '修改会改变模型价格统计页的结余估算，不改变历史计费'))),
     el('div', { class: 'overview-grid' },
       lazyCard(version, '成本项', '', '正在读取成本项…', load, ({ cost_items }) => cost_items.length
-        ? table(['名称', '周期', '金额（站点额度）', '折合每月', '操作'], cost_items.map((item, index) => row([item.name, costPeriods[item.period], item.amount, monthlyAmount(item), pricingActions(item.name, () => editCostItem(item, index), () => costChange(item, index))])))
+        ? table(['名称', '周期', '金额（站点额度）', '折合每月', '支付方式', '支付时间', '操作'], cost_items.map((item, index) => row([item.name, costPeriods[item.period], item.amount, monthlyAmount(item), costPaymentCell(item), item.paid_at || '—', pricingActions(item.name, () => editCostItem(item, index), () => costChange(item, index))])))
         : empty('暂无成本项'), [], button('＋ 新增成本项', () => editCostItem(), 'primary')),
       lazyCard(version, '模型官方价补录', '单价按每 100 万 Token 计（$ / 1M）', '正在读取补录官方价…', load, ({ model_prices }) => {
         const entries = Object.entries(model_prices);
@@ -681,7 +825,7 @@ async function modulesPage() {
   function accept(data) { settings = data; savedOrigin = data.public_origin || ''; origin.value = savedOrigin; state.status.public_url = savedOrigin; settingsError = ''; syncUncertain = false; }
   // Upstream lists a custom menu item either for users (and an admin's personal section) or for admins only.
   const placementOf = key => state.modules.visibility?.[key] === 'admin' ? 'admin' : 'user';
-  const placements = [], priceSwitches = [];
+  const placements = [];
   async function saveModules(changes, message) {
     busy = true; paint(); setFeedback('正在更新功能并核对上游菜单…');
     try { state.modules = await api('/modules', 'PUT', { ...state.modules, ...changes }); toast(message); await render(); }
@@ -707,12 +851,21 @@ async function modulesPage() {
         return el('label', { class: 'segment' }, input, el('span', {}, label));
       })));
   }
+  function moduleOption(key, label, checked, action) {
+    const toggle = switcher(checked, value => action(value, control));
+    const control = toggle.querySelector('input');
+    control.setAttribute('aria-label', label);
+    switches.push({ control, key });
+    return el('div', { class: 'module-option' }, el('span', {}, label), toggle);
+  }
+  function rankingAdmins() {
+    return moduleOption('ranking', '管理员参与排名', state.modules.ranking_admins !== false, (value, control) => {
+      if (!confirm(value ? '确认让管理员参与排名与月度奖励？' : '确认让管理员退出排名与月度奖励？已冻结的结算不受影响。')) { control.checked = !value; return; }
+      return saveModules({ ranking_admins: value }, value ? '管理员已参与排名与奖励' : '管理员已退出排名与奖励');
+    });
+  }
   function referencePrices() {
-    // Public list prices from the model catalog; switching them off removes them from the page's data.
-    const toggle = switcher(state.modules.catalog_prices !== false, value => saveModules({ catalog_prices: value }, value ? '已显示官方参考价' : '已隐藏官方参考价'));
-    toggle.querySelector('input').setAttribute('aria-label', '显示官方参考价');
-    priceSwitches.push(toggle.querySelector('input'));
-    return el('div', { class: 'module-option' }, el('span', {}, '显示官方参考价'), toggle);
+    return moduleOption('catalog', '显示官方参考价', state.modules.catalog_prices !== false, value => saveModules({ catalog_prices: value }, value ? '已显示官方参考价' : '已隐藏官方参考价'));
   }
   function paint() {
     const changed = dirty(), previewOrigin = draftOrigin();
@@ -720,10 +873,14 @@ async function modulesPage() {
     sync.disabled = busy || changed || !settings?.ready;
     for (const { control, key } of switches) control.disabled = busy || changed || (!settings?.ready && !state.modules[key]);
     for (const input of placements) input.disabled = busy || changed || (!settings?.ready && !state.modules[input.name.replace('module-placement-', '')]);
-    for (const input of priceSwitches) input.disabled = busy || changed || (!settings?.ready && !state.modules.catalog);
     status.replaceChildren(syncUncertain ? notice('上次同步未得到确认。当前菜单状态未知，请刷新页面核对。', 'warning') : settingsError ? notice(`菜单状态读取失败：${settingsError}`, 'warning') : settings?.in_sync ? notice('上游菜单与已保存的配置一致。', 'success') : notice('菜单尚未同步到已保存的配置。', 'warning'), ...(settings?.problems || []).map(problem => notice(String(problem), 'warning')));
     previewLabel.textContent = changed ? '以下为未保存的菜单地址预览。先保存域名，再同步菜单。' : '以下为已保存配置的菜单地址预览；同步结果以上方核对状态为准。';
-    for (const [key, target] of previews) target.textContent = previewOrigin ? `${previewOrigin}/_helper/features/${key}${placementOf(key) === 'admin' ? '（仅管理员侧栏）' : ''}` : '填写有效访问域名后显示预览地址';
+    for (const [key, { text, copy }] of previews) {
+      copy.value = previewOrigin ? `${previewOrigin}/_helper/features/${key}` : '';
+      copy.hidden = !copy.value;
+      text.textContent = copy.value ? copy.value + (placementOf(key) === 'admin' ? '（仅管理员侧栏）' : '') : '填写有效访问域名后显示预览地址';
+      text.title = text.textContent;
+    }
   }
   origin.addEventListener('input', () => { setFeedback(''); paint(); });
   form.addEventListener('submit', async event => {
@@ -743,9 +900,15 @@ async function modulesPage() {
         await saveModules({ [key]: value }, '功能状态与上游菜单已确认同步');
       }, state.modules[key] ? '已启用' : '启用');
     switches.push({ control: toggle.querySelector('input'), key });
-    const url = el('div', { class: 'module-url' }); previews.set(key, url);
+    const text = el('span', { class: 'module-url-text' });
+    const copy = el('button', { type: 'button', title: '复制链接', 'aria-label': '复制链接', onclick: async () => {
+      const copied = await copyText(copy.value);
+      toast(copied ? '已复制链接' : '复制失败，请手动复制', !copied);
+    } }, helperIcon('clipboard'));
+    const url = el('div', { class: 'module-url' }, text, copy);
+    previews.set(key, { text, copy });
     return el('section', { class: 'card module-card' }, el('div', { class: 'module-icon' }, helperIcon(icon)), el('h2', {}, title),
-      key === 'catalog' ? referencePrices() : null,
+      key === 'catalog' ? referencePrices() : key === 'ranking' ? rankingAdmins() : null,
       el('div', { class: 'module-bottom' }, pill(state.modules[key] ? '功能已启用' : '功能已关闭', state.modules[key] ? 'green' : ''), toggle), placement(key, title), url);
   }));
   paint();
@@ -760,9 +923,13 @@ function extractRows(data, keys) {
   return [];
 }
 // Captions for the metric tables; unknown keys keep their raw name.
-const METRIC_LABELS = { model: '模型', model_name: '模型', name: '名称', rank: '排名', username: '用户', email: '邮箱', user_id: '用户 ID', requests: '请求数', request_count: '请求数', input_tokens: '输入 Token', output_tokens: '输出 Token', cache_tokens: '缓存 Token', cache_read_tokens: '缓存读取 Token', cache_creation_tokens: '缓存写入 Token', tokens: 'Token', total_tokens: '总 Token', cost: '费用（USD）', total_cost: '费用（USD）', actual_cost: '实际费用（USD）', percentage: '占比' };
+const METRIC_LABELS = { model: '模型', model_name: '模型', name: '名称', rank: '排名', username: '用户', email: '邮箱', user_id: '用户 ID', requests: '请求数', request_count: '请求数', input_tokens: '输入 Token', output_tokens: '输出 Token', cache_tokens: '缓存 Token', cache_read_tokens: '缓存读取 Token', cache_creation_tokens: '缓存写入 Token', tokens: 'Token', total_tokens: '总 Token', cost: '标准计费', total_cost: '费用（USD）', actual_cost: '实付', official_standard: '标准价', margin: '官方价结余', account_cost: '账号成本', percentage: '占比' };
+const MONEY_TITLES = {
+  actual_cost: '用户实际被扣除的金额', official_standard: '按参考单价（官方价，未收录时取补录价）× Token 用量算出的标准价',
+  margin: '实付 − 标准价，与价格统计页的实际结余同口径', cost: 'sub2api 按站点标准费率计算的金额', account_cost: 'sub2api 记录的上游账号成本，随账号倍率变化，只展示、不参与计算'
+};
 const METRIC_USAGE = {
-  models: ['requests', 'request_count', 'input_tokens', 'output_tokens', 'cache_read_tokens', 'cache_creation_tokens', 'cache_tokens', 'tokens', 'total_tokens', 'cost', 'total_cost', 'actual_cost', 'percentage'],
+  models: ['requests', 'request_count', 'input_tokens', 'output_tokens', 'cache_read_tokens', 'cache_creation_tokens', 'cache_tokens', 'tokens', 'total_tokens', 'actual_cost', 'official_standard', 'margin', 'cost', 'total_cost', 'account_cost', 'percentage'],
   ranking: ['requests', 'request_count', 'input_tokens', 'output_tokens', 'cache_tokens', 'tokens', 'total_tokens', 'cost', 'total_cost', 'actual_cost']
 };
 const METRIC_TOP = ['metric-top-1', 'metric-top-2', 'metric-top-3'];
@@ -771,7 +938,9 @@ const PAGE_SIZES = [10, 20, 50];
 // known columns take a fixed order, the rest sort by name, and the numeric user ID closes the ranking.
 function metricColumns(rows, kind) {
   const present = new Set();
-  for (const item of rows) if (item && typeof item === 'object') for (const [key, value] of Object.entries(item)) if (value !== null && typeof value !== 'object') present.add(key);
+  for (const item of rows) if (item && typeof item === 'object') for (const [key, value] of Object.entries(item)) {
+    if (value === null ? Object.hasOwn(MONEY_TITLES, key) : typeof value !== 'object') present.add(key);
+  }
   const ranking = kind === 'ranking';
   // Column 0 names the row: the model, or for the ranking the user's email (username when the data has none).
   const identity = (ranking ? ['email', 'username'] : ['model', 'model_name', 'name']).find(key => present.has(key));
@@ -780,22 +949,35 @@ function metricColumns(rows, kind) {
   const rest = [...present].filter(key => !known.includes(key) && !last.includes(key)).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
   return [...new Set(known), ...rest, ...last];
 }
-function modelCostTint({ cost, actual_cost }) {
-  if (!Number.isFinite(cost) || !Number.isFinite(actual_cost)) return '';
-  return actual_cost > cost ? 'metric-profit' : actual_cost < cost ? 'metric-loss' : '';
+function compactNumber(n) {
+  if (n >= 1e9) return (n / 1e9).toFixed(1) + 'B';
+  if (n >= 1e6) return (n / 1e6).toFixed(1) + 'M';
+  if (n >= 1e3) return (n / 1e3).toFixed(1) + 'K';
+  return String(n);
 }
 function metricCell(item, key, pinned, tint) {
   // A user without an email on file is still named in the pinned column, whose title keeps the full text on hover.
   const value = pinned && key === 'email' ? item.email || item.username : item[key];
+  if (value != null && Number.isFinite(Number(value))) {
+    if (key === 'requests' || key === 'request_count' || /(^|_)tokens$/.test(key)) return el('td', { title: String(value) }, compactNumber(Number(value)));
+    if (Object.hasOwn(MONEY_TITLES, key)) {
+      const amount = Number(value);
+      if (key === 'margin') {
+        const color = tint === 'metric-profit' ? 'text-red-600 dark:text-red-400' : tint === 'metric-loss' ? 'text-green-600 dark:text-green-400' : '';
+        return el('td', { class: color }, `${amount > 0 ? '+' : amount < 0 ? '−' : ''}$${Math.abs(amount).toFixed(4)}`);
+      }
+      return el('td', {}, `$${amount.toFixed(4)}`);
+    }
+  }
   const text = typeof value === 'number' ? (/cost/.test(key) ? `$${value.toFixed(4)}` : value.toLocaleString('zh-CN', { maximumFractionDigits: 2 })) : String(value ?? '—');
-  const color = (key === 'cost' || key === 'actual_cost') && tint ? (tint === 'metric-profit' ? 'text-red-600 dark:text-red-400' : 'text-green-600 dark:text-green-400') : '';
-  const cell = el('td', pinned ? { class: 'sticky-col', title: text } : {}, text);
-  if (color) cell.classList.add(...color.split(' '));
-  return cell;
+  return el('td', pinned ? { class: 'sticky-col', title: text } : {}, text);
 }
 function metricsTable(data, kind) {
   const source = extractRows(data, kind === 'ranking' ? ['ranking', 'users', 'items'] : ['models', 'items', 'stats']);
-  if (!source.length) return empty('暂无统计数据');
+  const pricing = kind === 'models' ? data?.pricing : null;
+  const captions = [pricing?.coverage === 'unavailable' && '价格库暂不可用，标准价与结余未计算', pricing?.unpriced > 0 && `${pricing.unpriced} 个模型缺少参考价`, pricing?.estimated > 0 && `${pricing.estimated} 个模型按已知单价估算`]
+    .filter(Boolean).map(message => el('p', { class: 'caption px-5 py-1' }, message));
+  if (!source.length) return [empty('暂无统计数据'), ...captions];
   // The admin dashboard may return an ordered list without rank. Keep its order across pages;
   // this is a usage list, not the monthly reward ranking whose ranks are assigned by the portal API.
   const rows = kind === 'ranking' ? source.map((item, index) => ({ ...item, rank: item.rank ?? index + 1 })) : source;
@@ -814,7 +996,7 @@ function metricsTable(data, kind) {
     view.page = Math.min(Math.max(view.page, 1), last);
     const from = (view.page - 1) * view.size, slice = rows.slice(from, from + view.size);
     tbody.replaceChildren(...slice.map(item => {
-      const tint = kind === 'models' ? modelCostTint(item) : '';
+      const tint = kind !== 'models' ? '' : item.margin > 0 ? 'metric-profit' : item.margin < 0 ? 'metric-loss' : '';
       const medal = kind === 'ranking' && !item.tentative ? METRIC_TOP[item.rank - 1] : '';
       return el('tr', { class: medal || tint }, columns.map(([key], index) => metricCell(item, key, index === 0, tint)));
     }));
@@ -835,7 +1017,7 @@ function metricsTable(data, kind) {
     if (refocus) numbers.querySelector('[aria-current="page"]')?.focus({ preventScroll: true });
   }
   paint();
-  return [el('div', { class: 'table-wrap' }, el('table', { class: kind === 'ranking' ? 'table metric-ranking' : 'table' }, el('thead', {}, el('tr', {}, columns.map(([, label], index) => el('th', index ? {} : { class: 'sticky-col' }, label)))), tbody)),
+  return [el('div', { class: 'table-wrap' }, el('table', { class: kind === 'ranking' ? 'table metric-ranking' : 'table' }, el('thead', {}, el('tr', {}, columns.map(([key, label], index) => el('th', { class: index ? undefined : 'sticky-col', title: Object.hasOwn(MONEY_TITLES, key) ? MONEY_TITLES[key] : undefined }, label)))), tbody)), ...captions,
     el('div', { class: 'table-pagination' }, el('div', { class: 'table-pagination-info' }, summary, el('label', { class: 'table-page-size' }, '每页条数', pageSize)),
       el('nav', { class: 'table-page-nav', 'aria-label': kind === 'ranking' ? '用户排名分页' : '模型统计分页' }, previous, numbers, next))];
 }
@@ -879,10 +1061,10 @@ async function rulesHubPage() {
     switcher(r.enabled, async enabled => {
       if (enabled && !confirm('确认启用？规则将自动发送邮件并执行配置的状态变更。')) throw new Error('已取消操作');
       await api(`/rules/${r.id}`, 'PUT', { name: r.name, days: r.days, subject: r.subject, body: r.body, disable_after_email: r.disable_after_email, enabled });
-      toast(enabled ? '规则已启用' : '规则已暂停');
+      r.enabled = enabled; toast(enabled ? '规则已启用' : '规则已暂停');
     }, r.enabled ? '已启用' : '已暂停'),
     el('div', { class: 'button-group' },
-      button('编辑', () => editRule(r), 'link'),
+      button('编辑', () => editRule(r), 'link'), button('测试邮件', () => reminderTestDialog({ rule: r }), 'link'),
       button('删除', () => { if (confirm(`确认删除规则「${r.name}」？`)) run(() => api(`/rules/${r.id}`, 'DELETE'), '规则已删除'); }, 'link danger'))
   ]));
   const templateRows = state.emailTemplates.map(t => row([

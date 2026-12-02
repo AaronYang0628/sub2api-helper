@@ -71,8 +71,8 @@ class FixtureUpstream(FakeUpstream):
 
     async def user_breakdown(self, start_date, end_date, timezone=None):
         # user_id, requests, input, output, cache, total, actual_cost; deliberately unsorted.
-        # Bob (8) has the most tokens of the eligible users but only the second-highest cost. Erin
-        # (disabled), the administrator and a removed id all outrank everyone and must never appear.
+        # Admin (99) leads on spend and tokens; Bob (8) uses more tokens than Alice (7) but spends less.
+        # Erin (disabled) and the removed id must never appear.
         usage = [
             (8, 6400, 31000000, 2000000, 1000000, 34000000, 180.24),
             (12, 9900, 90000000, 9000000, 0, 99000000, 999.99),
@@ -112,7 +112,7 @@ for group_id, name, model, effort, runs in [(3, '可见配置 A', 'fixture-loopb
                                             (3, '可见配置 B', 'fixture-peer-model', 'low', 3),
                                             (4, '禁止泄露分组', 'restricted-model', 'none', 1)]:
     created = app.state.gallery.create(group_id, {'name': name, 'model': model, 'key_id': group_id,
-                                                  'api_format': 'chat', 'prompt': f'Fixture executed prompt: {model}',
+                                                  'api_format': 'chat',
                                                   'enabled': False, 'interval_minutes': 30, 'reasoning_effort': effort})
     config_runs.extend([created['group']['config_id']] * runs)
 original_lifespan = app.router.lifespan_context
@@ -805,7 +805,7 @@ uvicorn.Server(uvicorn.Config(app, host='127.0.0.1', log_level='error', access_l
       assert(storage.every(value => value === 0 || value === 'blocked'), 'portal JWT/session stays in memory even when third-party storage is blocked');
       await peer.locator('.helper-gallery-thumb-mini').last().click();
       await menu().getByText('生成提示词', { exact: true }).waitFor();
-      assert.equal(await menu().locator('.helper-gallery-dialog .helper-gallery-prompt').textContent(), 'Fixture executed prompt: fixture-peer-model');
+      assert.equal(await menu().locator('.helper-gallery-dialog .helper-gallery-prompt').textContent(), '请生成一个精美、有创意、可交互的独立 HTML 或 SVG 作品。只输出完整代码，不使用外部资源。');
       assert(new URL(traffic.at(-1).url).pathname.startsWith(`/_helper/api/portal/gallery/configs/${await peer.getAttribute('data-config-id')}/works/`));
       await menu().getByRole('button', { name: '关闭', exact: true }).click();
     }
@@ -855,36 +855,37 @@ uvicorn.Server(uvicorn.Config(app, host='127.0.0.1', log_level='error', access_l
     assert.deepEqual(await menu().locator('thead th').evaluateAll(nodes => nodes.map(node => node.textContent.replace('↓', '').trim())),
       ['#', '用户', '请求数', '输入 Token', '输出 Token', '缓存 Token', '总 Token', '费用', '预计奖励'], 'the header copies upstream and appends the reward column');
     const official = await rankingRows(menu());
-    const masked = ['al***@example.test', 'bo***@example.test', 'ca***@example.test', 'da***@example.test', 'fr***@example.test'];
-    assert.deepEqual(official.map(row => row.user), [masked[0] + '我', ...masked.slice(1)], 'ordinary viewers see masked labels, with Alice (user 7) marked as me');
+    const masked = ['ad***@example.test', 'al***@example.test', 'bo***@example.test', 'ca***@example.test', 'da***@example.test', 'fr***@example.test'];
+    assert.deepEqual(official.map(row => row.user), [masked[0], masked[1] + '我', ...masked.slice(2)], 'ordinary viewers see masked labels, with Alice (user 7) marked as me');
     assert.deepEqual(await menu().locator('tbody .fv-rk-sticky-user').evaluateAll(cells => cells.map(cell => cell.title)), masked, 'the title preserves only the supplied masked label');
     assert.deepEqual(await menu().locator('tbody .rounded-full').evaluateAll(nodes => nodes.map(node => node.textContent.trim())), ['1', '2', '3'], 'only the top three carry medal badges');
-    assert.deepEqual(official.map(row => row.reward), ['$30.00', '$20.00', '$10.00', '—', '—'], 'reward badges belong to the official ranks');
+    assert.deepEqual(official.map(row => row.reward), ['$30.00', '$20.00', '$10.00', '—', '—', '—'], 'reward badges belong to the official ranks');
     assert.deepEqual(official.map(row => [row.numbers[0].replace(/\D/g, ''), ...row.numbers.slice(1)]), [
+      ['5000', '50.0M', '5.0M', '0', '55.0M', '$500.0000'],
       ['8200', '18.3M', '4.2M', '123.5K', '22.6M', '$245.8000'], ['6400', '31.0M', '2.0M', '1.0M', '34.0M', '$180.2400'], ['4100', '5.1M', '1.0M', '80.0K', '6.2M', '$128.6000'],
       ['900', '1.5M', '250.0K', '0', '1.8M', '$77.2500'], ['120', '300.0K', '20.0K', '0', '320.0K', '$12.5000']], 'numbers use the upstream formatting');
-    assert((await menu().locator('#feature-main').textContent()).includes('共 5 位用户'), 'only eligible ordinary users are counted');
+    assert((await menu().locator('#feature-main').textContent()).includes('共 6 位用户'), 'eligible users include the active administrator');
     assert.match(await menu().locator('#feature-main section.card > div > p').textContent(), /^\d{1,2} 月用量排行 · 统计至 \d{1,2}月\d{1,2}日 23:59:59，月结后自动发放$/, 'the cutoff ends the statistics without promising a payout at that second');
     const ordinary = JSON.parse(ordinaryBody);
     assert(ordinary.ranking.every(row => Object.keys(row).every(key => !/^(user_id|username|email|cost|account_cost|tokens)$/.test(key))), 'ordinary rows carry no id, name, email or standard cost');
     assert(!/Alice|Bob|Carol|Dave|Erin|Frank|Administrator|[\w.+-]+@example\.test/i.test(ordinaryBody + await menu().locator('table').textContent()), 'ordinary ranking exposes neither usernames nor complete fixture addresses');
     assert.match(ordinary.rewards.settlement_at, /^\d{4}-\d{2}-\d{2}T23:59:59[+-]\d{2}:\d{2}$/);
-    // Bob (rank 2) has the most tokens: sorting by tokens moves him up while rank and reward stay official.
+    // Bob (rank 3) overtakes Alice when sorted by tokens; rank and reward stay official.
     await menu().getByRole('button', { name: '总 Token', exact: true }).click();
     assert.deepEqual(await menu().locator('th[aria-sort="descending"]').evaluateAll(nodes => nodes.map(node => node.textContent.trim())), ['总 Token ↓']);
-    assert.deepEqual(await rankingRows(menu()), [official[1], official[0], official[2], official[3], official[4]], 'sorting only reorders rows: rank, reward and numbers stay official');
+    assert.deepEqual(await rankingRows(menu()), [official[0], official[2], official[1], official[3], official[4], official[5]], 'sorting only reorders rows: rank, reward and numbers stay official');
     await menu().getByRole('button', { name: '总 Token', exact: true }).click();
-    assert.deepEqual((await rankingRows(menu())).map(row => row.rank), ['2', '1', '3', '4', '5'], 'clicking the active column keeps the order');
+    assert.deepEqual((await rankingRows(menu())).map(row => row.rank), ['1', '3', '2', '4', '5', '6'], 'clicking the active column keeps the order');
 
     const admin = JSON.parse(await openRanking('admin'));
-    const fixtureUser = { 7: 'Alice', 8: 'Bob', 10: 'Carol', 11: 'Dave', 13: 'Frank' };
-    assert.deepEqual(admin.ranking.map(row => row.user_id), [7, 8, 10, 11, 13], 'administrators receive real user ids in the official order');
+    const fixtureEmails = ['admin@example.test', 'alice@example.test', 'bob@example.test', 'carol@example.test', 'dave@example.test', 'frank@example.test'];
+    assert.deepEqual(admin.ranking.map(row => row.user_id), [99, 7, 8, 10, 11, 13], 'administrators receive real user ids in the official order');
     assert(admin.ranking.every(row => Object.keys(row).every(key => !/^(username|email|cost|account_cost)$/.test(key))), 'labels come from the user list and usage never carries the standard cost');
     const named = await rankingRows(menu());
-    assert(named.every(row => { const [, label, id] = row.user.match(/^(.+)#(\d+)$/), name = fixtureUser[id] || ''; return label === `${name.toLowerCase()}@example.test`; }), 'the pinned identity shows the email to administrators even when the user has a name');
+    assert.deepEqual(named.map(row => row.user), admin.ranking.map((row, i) => `${fixtureEmails[i]}${row.user_id === 99 ? '我' : ''}#${row.user_id}`), 'the pinned identity shows the email to administrators even when the user has a name');
     assert.deepEqual(named.map(row => [row.rank, row.reward, ...row.numbers]), official.map(row => [row.rank, row.reward, ...row.numbers]), 'both viewers see the same ranks, rewards and numbers');
-    assert.equal(await menu().locator('tbody td:nth-child(2)').first().getAttribute('title'), named[0].user.slice(0, named[0].user.lastIndexOf('#')), 'a truncated label stays available as the cell title');
-    assert.equal(await menu().getByText('我', { exact: true }).count(), 0, 'an administrator is not a reward candidate');
+    assert.equal(await menu().locator('tbody td:nth-child(2)').first().getAttribute('title'), fixtureEmails[0], 'a truncated label stays available as the cell title');
+    assert.equal(await menu().getByText('我', { exact: true }).count(), 1, 'the administrator sees their own first-place row marked as me');
     // The catalog through the real portal API: only the viewer's active groups, names from the gateway,
     // facts from the public catalog, and never the ordinary key that read a listing.
     const openCatalogLive = async (auth, query = '') => {

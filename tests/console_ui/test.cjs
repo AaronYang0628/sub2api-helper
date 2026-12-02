@@ -21,14 +21,21 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
   const smtpSettings = () => ({ configured: mailReady(), source: legacyMail ? 'legacy' : 'upstream', problem: mailReady() ? null : 'password_missing', problem_text: mailReady() ? null : missingSecret, password_saved: smtpSaved });
   let schedules = [];
   let rules = [{ id: '1', name: '旧闲置提醒规则', days: 30, subject: '账户长期未使用提醒', body: '您好 {username}', disable_after_email: false, enabled: false }];
+  rules.push({ ...rules[0], id: '2', name: '启用中的提醒', enabled: true, subject: '提醒 · {username}' });
+  const reminderUsers = ['first', 'second', 'no-email'].map((username, i) => ({ id: i + 1, email: i === 2 ? '' : `${username}@example.test`, username, status: 'active', role: 'user' }));
+  const reminderAt = '2026-11-02T08:00:00Z';
+  const reminderMarks = { 1: { rule_id: 1, rule_name: rules[0].name, at: reminderAt } };
+  const previewToken = (userId, ruleId) => `preview-${userId}-${ruleId}`;
+  let rejectReminder = false;
   let emailTemplates = [];
   let automations = [
     { id: '1', name: '旧订阅倍率规则', type: 'subscription_multiplier', timezone: 'Europe/London', enabled: false, group_id: 88, expires_within_days: 2, remaining_fraction_gt: 0.5, quota_period: 'month', multiplier: 0.5, scope: 'user_group', restore_on_exit: false },
     { id: '2', name: '旧月度奖励规则', type: 'monthly_rewards', timezone: 'Europe/London', enabled: false, mode: 'approval', rewards: [{ rank: 1, amount: 50 }, { rank: 2, amount: 30 }, { rank: 3, amount: 10 }] }
   ];
   let delayPreviewMs = 0, holdMetrics = false, failSettlements = false, holdCompatibility = false;
-  let metricRows = 12;
+  let metricRows = 12, metricCoverage = 'ok';
   let pricingSettings = { cost_items: [], model_prices: {} }, pricingConflict = false;
+  let catalogCoverage = 'ok', catalogFailed = false;
   const metricFailure = {}, pendingCompatibility = [];
   // Twelve rows per metric: enough to page, and wide enough to scroll inside a phone. The JSON lists the
   // naming field last (models) or the numeric user_id first (ranking), so a table that inherited the server's
@@ -36,9 +43,12 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
   // second user has no email on file.
   const longEmail = 'fixture-ranking-user-03@sub.example.test';
   const metricReply = route => route === '/analytics/models'
-    ? { models: Array.from({ length: metricRows }, (_, index) => ({
-      requests: 12 + index, input_tokens: 30 + index, output_tokens: 10 + index, cache_read_tokens: 5 + index, ...(index === metricRows - 1 ? { cache_creation_tokens: 2 + index } : {}),
-      total_tokens: 40 + index, cost: 0.5 + index, actual_cost: index < 5 ? [0.6, 1.4, 2.5, null, '1.40'][index] : 0.4 + index, model: index ? `fixture-model-${index + 1}` : 'fixture-model'
+    ? { pricing: { coverage: metricCoverage, unpriced: metricCoverage === 'ok' ? 1 : 0, estimated: metricCoverage === 'ok' ? 2 : 0 }, models: Array.from({ length: metricRows }, (_, index) => ({
+      requests: 1250 + index, input_tokens: 1200000 + index, output_tokens: 1100000000 + index, cache_read_tokens: 5000 + index, ...(index === metricRows - 1 ? { cache_creation_tokens: 2000 + index } : {}),
+      total_tokens: 1101200000 + 2 * index, cost: 0.5 + index, actual_cost: index < 5 ? [0.4, 1.6, 2.5, null, '1.40'][index] : 0.4 + index,
+      official_standard: metricCoverage !== 'ok' || index === 4 ? null : (index < 2 ? ['0.30', '1.70'][index] : String(0.5 + index)),
+      margin: metricCoverage !== 'ok' ? null : index < 5 ? ['0.10', '-0.10', '0.00', null, null][index] : '-0.10',
+      ...(metricCoverage === 'ok' ? { account_cost: 0.3 + index } : {}), model: index ? `fixture-model-${index + 1}` : 'fixture-model'
     })) }
     : { ranking: Array.from({ length: metricRows }, (_, index) => {
       const name = index ? `fixture-user-${index + 1}` : 'fixture-user';
@@ -99,6 +109,11 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
       else if (route === '/gallery/options') result = { groups: [{ id: 1, name: '主力订阅分组' }], keys: [{ id: 14, group_id: 1, name: '画廊测试 Key' }], group_error: null, key_error: null };
       else if (route === '/gallery/comparison') result = { config: null, round: null };
       else if (route === '/settlements') { if (failSettlements) { code = 503; result = { detail: '结算记录暂不可用' }; } else result = settlements; }
+      else if (route === '/pricing-models') {
+        if (catalogFailed) { code = 503; result = { detail: '模型清单请求失败' }; }
+        else result = { coverage: catalogCoverage, incomplete: true, notes: ['测试分组暂不可用'], days: 366,
+          models: [...new Set(['fixture-empty', 'fixture-other', ...Object.keys(pricingSettings.model_prices)])].map(name => ({ name, used: name !== 'fixture-other', priced: Object.hasOwn(pricingSettings.model_prices, name) })) };
+      }
       else if (route === '/pricing-settings') {
         // The same contract as the server: a content-derived ETag on reads, If-Match on writes.
         const tag = () => `"${createHash('sha256').update(JSON.stringify(pricingSettings)).digest('hex').slice(0, 32)}"`;
@@ -145,7 +160,23 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
         else if (req.method === 'POST') { const created = { id: String(automations.length + 1), ...body }; automations.push(created); result = created; }
         else if (req.method === 'PUT') { const id = parts[2]; const idx = automations.findIndex(a => String(a.id) === id); automations[idx] = { ...automations[idx], ...body, id }; result = automations[idx]; }
       }
-      else if (['/users', '/audit'].includes(route)) result = [];
+      else if (route === '/users') result = reminderUsers;
+      else if (route === '/reminder-marks') result = { marks: reminderMarks };
+      else if (/^\/users\/\d+\/reminder-(preview|test)$/.test(route)) {
+        const user = reminderUsers.find(u => String(u.id) === route.split('/')[2]);
+        const rule = rules.find(r => r.id === String(body?.rule_id ?? url.searchParams.get('rule_id')));
+        if (!rule || !user) { code = 404; result = { detail: '未找到规则或用户' }; }
+        else {
+          const token = previewToken(user.id, rule.id);
+          if (req.method === 'GET' && route.endsWith('/reminder-preview')) result = { rule_id: Number(rule.id), rule_name: rule.name, rule_enabled: rule.enabled,
+            disable_after_email: rule.disable_after_email, recipient: user.email, subject: rule.subject.replace('{username}', user.username), body: rule.body.replace('{username}', user.username), idle: false, last_used_at: null, token };
+          else if (req.method === 'POST' && route.endsWith('/reminder-test')) {
+            if (rejectReminder || body.token !== token) { code = 409; result = { detail: '规则或用户资料在预览后发生了变化，请重新预览后再发送' }; }
+            else { reminderMarks[user.id] = { rule_id: body.rule_id, rule_name: rule.name, at: reminderAt }; result = { ok: true, at: reminderAt }; }
+          }
+        }
+      }
+      else if (route === '/audit') result = [];
       res.writeHead(code, { 'Content-Type': 'application/json', ...extraHeaders }); res.end(JSON.stringify(result)); return;
     }
     if (url.pathname === '/favicon.ico') { res.writeHead(204); res.end(); return; }
@@ -166,8 +197,10 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
     page.on('console', item => { if (item.type() === 'error' && !/Failed to load resource/.test(item.text())) errors.push(item.text()); });
     page.on('response', response => { if (response.url().includes('/_helper/static/')) resources.push({ status: response.status(), url: response.url() }); });
     page.on('request', request => assert.equal(new URL(request.url()).origin, origin, 'console assets never request placeholder/external images'));
-    page.on('dialog', dialog => dialog.accept());
+    let confirmDialogs = true;
+    page.on('dialog', dialog => confirmDialogs ? dialog.accept() : dialog.dismiss());
     await page.addInitScript(() => {
+      Object.defineProperty(navigator, 'clipboard', { value: { writeText: async text => { window.copiedText = text; } } });
       sessionStorage.setItem('helper_setup_session', 'fixture-only');
       sessionStorage.setItem('helper_native_console_session', 'fixture-native-only');
     });
@@ -201,6 +234,13 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
     assert.equal(await page.locator('img').count(), 0, 'console icons use real local inline SVG, never fake raster assets');
     assert(await page.locator('.module-icon svg path').evaluateAll(nodes => nodes.every(node => node.getAttribute('d') && node.getBBox().width > 0)));
     const originInput = page.locator('[name=public_origin]');
+    const rankingModule = page.locator('.module-card').filter({ has: page.getByRole('heading', { name: '用户用量排名' }) });
+    const catalogModule = page.locator('.module-card').filter({ has: page.getByRole('heading', { name: '可用模型' }) });
+    const adminSwitch = rankingModule.getByRole('checkbox', { name: '管理员参与排名' });
+    await originInput.fill('https://new.example.test/path');
+    await rankingModule.getByText('填写有效访问域名后显示预览地址', { exact: true }).waitFor();
+    assert.equal(await rankingModule.locator('.module-url button').isHidden(), true);
+    assert.equal(await adminSwitch.isDisabled(), true, 'the ranking option cannot save alongside a dirty origin');
     await originInput.fill('https://new.example.test');
     await page.getByText('https://new.example.test/_helper/features/benchmark', { exact: true }).waitFor();
     assert.equal(await page.getByRole('button', { name: '同步菜单', exact: true }).isDisabled(), true);
@@ -217,15 +257,36 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
     assert.deepEqual(await page.locator('.module-card h2').allTextContents(), ['智商检测', '模型价格统计', '用户用量排名', '可用模型']);
     assert.equal(await placements.count(), 4);
     assert.equal(await placements.locator('input[value="admin"]:checked').count(), 0, 'an existing deployment keeps every page on the user side');
-    assert.equal(await page.locator('.module-option input').getAttribute('aria-label'), '显示官方参考价');
+    assert.equal(await catalogModule.locator('.module-option input').getAttribute('aria-label'), '显示官方参考价');
     const moduleWrite = () => writes.filter(item => item.path.endsWith('/modules') && item.method === 'PUT').at(-1).body;
     await placements.nth(2).locator('input[value="admin"]').check(); await page.getByText('「用户用量排名」已移到管理员端，菜单已同步', { exact: true }).waitFor();
     assert.equal(moduleWrite().visibility.ranking, 'admin'); assert.equal(moduleWrite().pricing, true, 'the save states the whole module configuration');
     assert.deepEqual(modules.visibility, { benchmark: 'user', pricing: 'user', ranking: 'admin', catalog: 'user' });
     assert((await page.locator('.module-card').nth(2).locator('.module-url').textContent()).endsWith('/_helper/features/ranking（仅管理员侧栏）'), 'the menu preview says where upstream will list the page');
     assert.equal(await page.locator('.module-placement').nth(2).locator('input[value="admin"]').isChecked(), true);
+    const address = publicOrigin + '/_helper/features/ranking';
+    assert.equal(await rankingModule.locator('.module-url-text').getAttribute('title'), address + '（仅管理员侧栏）');
+    const copyLink = rankingModule.getByRole('button', { name: '复制链接', exact: true });
+    assert.equal(await copyLink.getAttribute('title'), '复制链接');
+    await copyLink.click(); await page.getByText('已复制链接', { exact: true }).waitFor();
+    assert.equal(await page.evaluate(() => window.copiedText), address);
+    assert.equal(await adminSwitch.isChecked(), true, 'older settings include administrators by default');
+    const exitRanking = page.waitForEvent('dialog');
+    await adminSwitch.uncheck(); await page.getByText('管理员已退出排名与奖励', { exact: true }).waitFor();
+    assert.equal((await exitRanking).message(), '确认让管理员退出排名与月度奖励？已冻结的结算不受影响。');
+    assert.equal(moduleWrite().ranking_admins, false);
+    const beforeCancel = writes.length;
+    confirmDialogs = false;
+    const enterRanking = page.waitForEvent('dialog');
+    await adminSwitch.click();
+    assert.equal((await enterRanking).message(), '确认让管理员参与排名与月度奖励？');
+    assert.equal(await adminSwitch.isChecked(), false, 'cancelling restores the saved setting');
+    assert.equal(writes.length, beforeCancel);
+    confirmDialogs = true;
+    await adminSwitch.check(); await page.getByText('管理员已参与排名与奖励', { exact: true }).waitFor();
+    assert.equal(moduleWrite().ranking_admins, true);
     await page.getByRole('button', { name: '关闭通知', exact: true }).click();
-    await page.locator('.module-option input').uncheck(); await page.getByText('已隐藏官方参考价', { exact: true }).waitFor();
+    await catalogModule.locator('.module-option input').uncheck(); await page.getByText('已隐藏官方参考价', { exact: true }).waitFor();
     assert.equal(modules.catalog_prices, false); assert.equal(moduleWrite().catalog, true, 'hiding prices leaves the page itself online');
     await page.getByRole('button', { name: '关闭通知', exact: true }).click();
     rejectModules = true; await page.locator('.module-placement').first().locator('input[value="admin"]').check();
@@ -242,11 +303,21 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
     // Every tab is named by the navigation only: no title row and no page-level refresh button.
     for (const [hash, ready] of [['rules', '#rules-schedules'], ['modules', '[name=public_origin]'], ['analytics', '.helper-gallery-admin-catalog'], ['rewards', '#rewards-settlements'], ['system', '.detail-grid']]) {
       await page.goto(`${origin}/_helper/setup#${hash}`); await page.locator(ready).waitFor();
+      if (['rules', 'analytics'].includes(hash)) await checkPhoneWidth(hash);
       const tab = (await page.locator('#navigation .nav-item[aria-current="page"]').textContent()).trim();
       assert.equal(await page.locator('.page-head, #main h1').count(), 0, `${hash} renders no page-head`);
       assert.equal(await page.locator('#main').getAttribute('aria-label'), tab, `${hash} names the main landmark after its tab`);
       // The gallery keeps its own 「刷新分组」 action; only the page-level refresh goes with the page-head.
       assert.equal(await page.locator('#main').getByRole('button', { name: /^(刷新|刷新状态|刷新核对)$/ }).count(), 0, `${hash} has no page-level refresh button`);
+    }
+    async function checkPhoneWidth(label) {
+      const previous = page.viewportSize();
+      for (const width of [320, 390]) {
+        await page.setViewportSize({ width, height: 844 });
+        assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), `${label}: page overflows at ${width}px`);
+        assert(await page.locator('dialog[open]').evaluateAll(ds => ds.every(d => d.scrollWidth <= d.clientWidth)), `${label}: dialog overflows at ${width}px`);
+      }
+      await page.setViewportSize(previous);
     }
     const facts = page.locator('.detail-grid');
     assert.deepEqual(await facts.locator('dt').allTextContents(), ['服务地址', '默认时区', '邮件服务', '外链域名', '版本', '调度引擎']);
@@ -385,6 +456,77 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
     await usersSection.getByText('节假日维护模板', { exact: true }).waitFor();
     assert.equal(emailTemplates.length, 1);
 
+    const reminderTitle = dialog.getByRole('heading', { name: '测试提醒', exact: true });
+    const reminderSend = dialog.getByRole('button', { name: '发送测试提醒', exact: true });
+    const reminderRule = dialog.getByRole('combobox', { name: '规则', exact: true });
+    const reminderUser = dialog.getByRole('combobox', { name: '用户', exact: true });
+    const userRow = name => page.locator('#main tbody tr').filter({ has: page.getByText(name, { exact: true }) });
+    await page.goto(origin + '/_helper/setup#users');
+    const firstUser = userRow('first@example.test'), secondUser = userRow('second@example.test');
+    await firstUser.locator('.pill.amber').getByText(/已发测试提醒 · /).waitFor();
+    await page.mouse.move(0, 0);
+    assert.equal(await firstUser.getAttribute('class'), 'reminded');
+    assert.equal(await firstUser.locator('td').first().evaluate(td => getComputedStyle(td).backgroundColor), 'rgb(255, 251, 235)');
+    assert.equal(await secondUser.locator('.pill.amber').count(), 0);
+    await checkPhoneWidth('用户维护');
+    // Hold the first preview while a different rule is selected. The late token must never replace the one being confirmed.
+    let releaseReminder;
+    const reminderGate = new Promise(resolve => { releaseReminder = resolve; });
+    const heldPreview = '**/users/2/reminder-preview?rule_id=1';
+    await page.route(heldPreview, async route => { await reminderGate; await route.continue(); }, { times: 1 });
+    await secondUser.getByRole('button', { name: '测试提醒' }).click(); await reminderTitle.waitFor();
+    assert.equal(await reminderUser.count(), 0); assert.equal(await reminderSend.isDisabled(), true);
+    await reminderRule.selectOption('2'); await dialog.getByText('提醒 · second', { exact: true }).waitFor();
+    const latePreview = page.waitForResponse(heldPreview); releaseReminder(); await latePreview; await page.waitForLoadState('networkidle');
+    await dialog.getByText('提醒 · second', { exact: true }).waitFor();
+    await dialog.getByText('您好 second', { exact: true }).waitFor();
+    for (const message of ['这是一封真实邮件，只用于检查模板与送达；不会计入自动提醒的发送记录，也不会触发禁用。', '该用户目前未达到闲置条件。', '该规则启用中，之后仍会按计划自动提醒。']) await dialog.getByText(message, { exact: true }).waitFor();
+    const reminderWrites = () => writes.filter(w => w.path.endsWith('/reminder-test'));
+    confirmDialogs = false; await reminderSend.click(); assert.equal(reminderWrites().length, 0);
+    confirmDialogs = true;
+    const confirmReminder = page.waitForEvent('dialog'); await reminderSend.click();
+    assert((await confirmReminder).message().includes('second@example.test'));
+    await page.getByText('测试提醒已发送给 second@example.test', { exact: true }).waitFor();
+    await secondUser.locator('.pill.amber').getByText(/已发测试提醒 · /).waitFor();
+    assert.equal(await secondUser.getAttribute('class'), 'reminded');
+    assert.equal(reminderWrites().length, 1);
+    assert.deepEqual(reminderWrites()[0].body, { rule_id: 2, token: previewToken(2, 2) });
+    assert.equal(reminderWrites()[0].path, '/_helper/api/admin/users/2/reminder-test');
+
+    await page.goto(origin + '/_helper/setup#rules');
+    await usersSection.getByRole('row').filter({ hasText: rules[0].name }).getByRole('button', { name: '测试邮件' }).click();
+    await reminderTitle.waitFor(); assert.equal(await reminderRule.inputValue(), '1');
+    assert.match(await reminderRule.locator('option:checked').textContent(), /已暂停/);
+    assert.equal(await reminderUser.getByRole('option', { name: '无邮箱 · #3' }).evaluate(option => option.matches(':disabled')), true);
+    await reminderUser.selectOption({ label: 'first@example.test · #1' }); await dialog.getByText('您好 first', { exact: true }).waitFor();
+    await reminderUser.selectOption('2'); await dialog.getByText('您好 second', { exact: true }).waitFor();
+    await checkPhoneWidth('闲置规则测试邮件');
+    rejectReminder = true; await reminderSend.click();
+    await dialog.getByRole('alert').getByText('规则或用户资料在预览后发生了变化，请重新预览后再发送').waitFor();
+    assert.deepEqual(reminderWrites().at(-1).body, { rule_id: 1, token: previewToken(2, 1) });
+    assert.equal(reminderMarks[2].rule_id, 2, 'a refused test does not overwrite the previous mark');
+    rejectReminder = false; await dialog.getByRole('button', { name: '重新预览', exact: true }).click();
+    await dialog.getByText('您好 second', { exact: true }).waitFor();
+    assert.equal(await reminderSend.isEnabled(), true); assert.equal(reminderWrites().length, 2, 'refreshing the preview never resends mail');
+    await dialog.getByRole('button', { name: '取消', exact: true }).click();
+
+    // A send is not cancelled by closing its dialog. A late success must not close the next editor.
+    let finishSend, sendStarted;
+    const delayedSend = new Promise(resolve => { finishSend = resolve; });
+    const inFlight = new Promise(resolve => { sendStarted = resolve; });
+    await page.route('**/users/1/reminder-test', async route => { sendStarted(); await delayedSend; await route.continue(); }, { times: 1 });
+    await usersSection.getByRole('row').filter({ hasText: rules[0].name }).getByRole('button', { name: '测试邮件' }).click();
+    await reminderUser.selectOption('1'); await dialog.getByText('您好 first', { exact: true }).waitFor();
+    await reminderSend.click(); await inFlight;
+    await dialog.getByRole('button', { name: '取消', exact: true }).click();
+    await usersSection.getByRole('button', { name: '新建邮件模板', exact: true }).click();
+    const draftName = dialog.locator('input[name="name"]'); await draftName.fill('保留未保存的草稿');
+    finishSend(); await page.getByText('测试提醒已发送给 first@example.test', { exact: true }).waitFor();
+    await page.waitForLoadState('networkidle');
+    assert(await dialog.isVisible(), 'late send completion preserves the new editor');
+    assert.equal(await draftName.inputValue(), '保留未保存的草稿');
+    await dialog.getByRole('button', { name: '取消', exact: true }).click();
+
     await page.goto(origin + '/_helper/setup#automations'); await automationsSection.getByText('旧订阅倍率规则', { exact: true }).waitFor();
     await automationsSection.getByRole('button', { name: '编辑', exact: true }).first().click();
     assert.equal(await dialog.locator('details.more-settings').evaluate(node => node.open), false);
@@ -483,19 +625,23 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
     assert.equal(await mainRegion.getByText('正在读取统计数据…', { exact: true }).count(), 0);
     assert.equal(await records.locator('tbody tr').count(), 4, 'settlement records remain available when a metric fails');
     await page.screenshot({ path: path.join(directory, 'rewards-metric-denied.png'), fullPage: true });
-    failSettlements = true;
+    failSettlements = true; metricCoverage = 'unavailable';
     await page.reload(); await records.getByText('结算记录读取失败：结算记录暂不可用', { exact: true }).waitFor();
     await mainRegion.getByText('fixture-model', { exact: true }).waitFor(); await mainRegion.getByText('fixture-user', { exact: true }).waitFor();
     assert.equal(await records.locator('table').count(), 0, 'failed records show an error instead of an empty history');
     assert.equal(await mainRegion.locator('table').count(), 2, 'metrics still render when the records request fails');
-    failSettlements = false;
+    await mainRegion.getByText('价格库暂不可用，标准价与结余未计算', { exact: true }).waitFor();
+    const uncoveredModels = mainRegion.locator('.card').filter({ has: page.getByRole('heading', { name: '模型维度价格统计' }) });
+    for (const name of ['标准价', '官方价结余']) assert.equal(await uncoveredModels.getByRole('columnheader', { name, exact: true }).count(), 1, 'all-null prices keep their header');
+    assert.equal(await uncoveredModels.getByRole('columnheader', { name: '账号成本', exact: true }).count(), 0, 'account cost is present only when supplied');
+    failSettlements = false; metricCoverage = 'ok';
     await page.reload(); await records.locator('table').waitFor(); await mainRegion.getByText('fixture-model', { exact: true }).waitFor(); await mainRegion.getByText('fixture-user', { exact: true }).waitFor();
     assert.equal(await mainRegion.locator('table').count(), 3); assert.equal(await mainRegion.locator('.notice.error').count(), 0);
     assert.equal(await page.getByRole('link', { name: '排名与奖励', exact: true }).getAttribute('aria-current'), 'page');
     // Metric tables: column 0 is pinned, the column order never follows the server's JSON field order, and rows page client-side.
     const [modelsCard, rankingCard] = [0, 1].map(index => mainRegion.locator('#rewards-pricing + .overview-grid > .card').nth(index));
-    assert.deepEqual(await modelsCard.locator('thead th').allTextContents(), ['模型', '请求数', '输入 Token', '输出 Token', '缓存读取 Token', '缓存写入 Token', '总 Token', '费用（USD）', '实际费用（USD）'], 'models lead with the model name, then usage and cost; a field only the last row carries still gets its column');
-    assert.deepEqual(await rankingCard.locator('thead th').allTextContents(), ['邮箱', '排名', '用户', '请求数', '输入 Token', '输出 Token', 'Token', '实际费用（USD）', '用户 ID'], 'ranking leads with the email and closes with the numeric user ID although the server listed user_id first');
+    assert.deepEqual(await modelsCard.locator('thead th').allTextContents(), ['模型', '请求数', '输入 Token', '输出 Token', '缓存读取 Token', '缓存写入 Token', '总 Token', '实付', '标准价', '官方价结余', '标准计费', '账号成本'], 'models lead with the model name, then usage and cost; a field only the last row carries still gets its column');
+    assert.deepEqual(await rankingCard.locator('thead th').allTextContents(), ['邮箱', '排名', '用户', '请求数', '输入 Token', '输出 Token', 'Token', '实付', '用户 ID'], 'ranking leads with the email and closes with the numeric user ID although the server listed user_id first');
     for (const [card, first] of [[modelsCard, 'fixture-model'], [rankingCard, 'fixture-user@example.test']]) {
       assert.equal(await card.locator('thead th.sticky-col').count(), 1, 'exactly the first header is pinned');
       assert.equal(await card.locator('thead th').first().evaluate(node => node.classList.contains('sticky-col')), true, 'the first header is the pinned one');
@@ -508,10 +654,18 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
       assert.equal(await card.locator('.table-page-nav [aria-current="page"]').textContent(), '1');
     }
     const modelRows = modelsCard.locator('tbody tr');
-    assert.deepEqual(await modelRows.evaluateAll(rows => rows.slice(0, 5).map(row => row.className)), ['metric-profit', 'metric-loss', '', '', ''], 'above, below, equal, missing and nonnumeric-type costs');
+    await modelsCard.getByText('1 个模型缺少参考价', { exact: true }).waitFor();
+    await modelsCard.getByText('2 个模型按已知单价估算', { exact: true }).waitFor();
+    const moneyHeaders = { '实付': '用户实际被扣除的金额', '标准价': '按参考单价（官方价，未收录时取补录价）× Token 用量算出的标准价', '官方价结余': '实付 − 标准价，与价格统计页的实际结余同口径', '标准计费': 'sub2api 按站点标准费率计算的金额', '账号成本': 'sub2api 记录的上游账号成本，随账号倍率变化，只展示、不参与计算' };
+    for (const [name, title] of Object.entries(moneyHeaders)) assert.equal(await modelsCard.getByRole('columnheader', { name, exact: true }).getAttribute('title'), title);
+    assert.equal(await rankingCard.getByRole('columnheader', { name: '实付', exact: true }).getAttribute('title'), moneyHeaders['实付']);
+    const firstCounts = await modelRows.first().locator('td').evaluateAll(cells => cells.slice(1, 7).map(cell => [cell.textContent, cell.title]));
+    assert.deepEqual(firstCounts, [['1.3K', '1250'], ['1.2M', '1200000'], ['1.1B', '1100000000'], ['5.0K', '5000'], ['—', ''], ['1.1B', '1101200000']]);
+    assert.deepEqual(await modelRows.evaluateAll(rows => rows.slice(0, 5).map(row => row.className)), ['metric-profit', 'metric-loss', '', '', ''], 'the sign of the official margin, not actual_cost minus cost, determines row tint');
+    assert.deepEqual(await modelRows.evaluateAll(rows => rows.slice(0, 5).map(row => row.cells[9].textContent)), ['+$0.1000', '−$0.1000', '$0.0000', '—', '—']);
     for (const [index, classes] of [[0, 'text-red-600 dark:text-red-400'], [1, 'text-green-600 dark:text-green-400']]) {
       const cells = modelRows.nth(index).locator('td');
-      assert.deepEqual((await cells.evaluateAll(nodes => nodes.map(n => n.className))).slice(-2), [classes, classes]);
+      assert.deepEqual((await cells.evaluateAll(nodes => nodes.map(n => n.className))).slice(-5), ['', '', classes, '', ''], 'only the margin has signed money ink');
       assert.equal(await cells.first().getAttribute('class'), 'sticky-col', 'the pinned cell gets its tint from the row');
     }
     const rankingRows = rankingCard.locator('tbody tr');
@@ -552,7 +706,7 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
           const [r, g] = backgrounds[0].match(/\d+/g).map(Number);
           assert(color === 'red' ? r > g : g > r);
           assert.equal(Math.max(r, g) < 150, dark, 'tints follow the active theme');
-          const ink = await metricRow.locator('td').last().evaluate(cell => getComputedStyle(cell).color);
+          const ink = await metricRow.locator('td').nth(9).evaluate(cell => getComputedStyle(cell).color);
           assert.equal(ink, color === 'red' ? (dark ? 'rgb(248, 113, 113)' : 'rgb(220, 38, 38)') : (dark ? 'rgb(74, 222, 128)' : 'rgb(22, 163, 74)'), 'the cost text overrides the default table ink');
         }
       }
@@ -642,7 +796,29 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
     const lastPricingPut = () => writes.filter(w => w.path.endsWith('/pricing-settings') && w.method === 'PUT').at(-1).body;
     const submitPricing = () => dialog.getByRole('button', { name: '保存', exact: true }).click();
     await costCard.getByRole('button', { name: '新增成本项' }).click();
-    const cost = { name: '机房', amount: '0.19', period: 'day' };
+    const cost = { name: '机房', amount: '0.19', period: 'day', payment_icon: 'wechat', payment_method: '公司微信', paid_at: '2026-11-01' };
+    const method = dialog.getByRole('combobox', { name: '支付方式', exact: true });
+    const paymentId = dialog.locator('[name=payment_icon]');
+    assert.equal(await method.getAttribute('maxlength'), '40');
+    const presetIds = await page.evaluate(() => PAYMENT_METHODS.map(m => {
+      const icon = paymentIcon(m.id, 'check-icon');
+      return icon instanceof SVGSVGElement && icon.classList.contains('check-icon') && icon.childElementCount === m.paths.length ? m.id : null;
+    }));
+    assert.deepEqual(presetIds, ['alipay', 'wechat', 'card', 'stripe', 'paypal', 'visa', 'mastercard', 'unionpay', 'usdt', 'bank', 'cash']);
+    await method.press('ArrowDown'); await dialog.getByRole('listbox').waitFor();
+    await checkPhoneWidth('成本项支付方式');
+    assert.equal(await method.getAttribute('aria-expanded'), 'true');
+    await method.press('ArrowDown'); await method.press('ArrowUp'); await method.press('Enter');
+    assert.equal(await paymentId.inputValue(), 'alipay'); assert.equal(await method.inputValue(), '支付宝');
+    await method.press('ArrowDown'); await method.press('Escape');
+    assert.equal(await method.getAttribute('aria-expanded'), 'false'); assert.equal(await dialog.isVisible(), true);
+    await method.fill('临时自定义'); assert.equal(await paymentId.inputValue(), 'alipay');
+    await method.fill(''); assert.equal(await paymentId.inputValue(), '');
+    await method.fill('微信'); assert.deepEqual(await dialog.getByRole('listbox').getByRole('option').allTextContents(), ['微信支付']);
+    await method.fill(''); await dialog.getByRole('option', { name: '微信支付' }).click();
+    assert.equal(await method.inputValue(), '微信支付');
+    await method.fill(cost.payment_method); assert.equal(await paymentId.inputValue(), cost.payment_icon);
+    await dialog.getByLabel('支付时间').fill(cost.paid_at);
     await dialog.getByLabel('名称', { exact: true }).fill(cost.name);
     assert.equal(await dialog.getByLabel('金额（站点额度）').getAttribute('step'), '0.01');
     await dialog.getByLabel('金额（站点额度）').fill(cost.amount);
@@ -653,8 +829,25 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
     await submitPricing(); await costCard.getByText(cost.name, { exact: true }).waitFor();
     assert.deepEqual(lastPricingPut(), { cost_items: [cost], model_prices: otherPrices });
     assert.deepEqual((await costCard.locator('tbody td').allTextContents()).slice(0, 4), ['机房', '日', '0.19', '5.70']);
+    const paidCells = costCard.locator('tbody td');
+    assert.equal(await paidCells.nth(4).textContent(), cost.payment_method);
+    assert.equal(await paidCells.nth(5).textContent(), cost.paid_at);
+    assert.equal(await paidCells.nth(4).locator('svg').evaluate(svg => svg.outerHTML === paymentIcon('wechat', 'h-5 w-5').outerHTML), true);
+    // The item's payment date alone can change between opening and saving, before ETag protection begins.
+    await costCard.locator('tbody tr').getByRole('button', { name: '编辑' }).click();
+    assert.equal(await method.inputValue(), cost.payment_method); assert.equal(await dialog.getByLabel('支付时间').inputValue(), cost.paid_at);
+    pricingSettings.cost_items[0].paid_at = '2026-11-02';
+    const writesBeforeStaleCost = writes.length;
+    await submitPricing(); await dialog.getByRole('alert').getByText('成本项已变更，请重新打开页面后重试。').waitFor();
+    assert.equal(writes.length, writesBeforeStaleCost, 'a payment-only edit is not overwritten');
+    await dialog.getByRole('button', { name: '取消', exact: true }).click();
+    pricingSettings.cost_items[0].paid_at = cost.paid_at;
     const alpha = priceCard.locator('tr').filter({ hasText: 'fixture-alpha' });
     await alpha.getByRole('button', { name: '编辑' }).click();
+    const editedModel = dialog.getByRole('textbox', { name: '模型', exact: true });
+    assert.equal(await editedModel.inputValue(), 'fixture-alpha');
+    assert.equal(await editedModel.evaluate(input => input.readOnly), true);
+    assert.equal(requests.filter(r => r.path === '/pricing-models').length, 0, 'editing needs no model list');
     await dialog.locator('[name=output]').fill('0');
     await dialog.locator('[name=input]').fill('');
     const annual = { name: '域名', period: 'year', amount: '10.00' };
@@ -663,8 +856,23 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
     const changedPrices = { ...otherPrices, 'fixture-alpha': { ...price, input: null, output: '0' } };
     assert.deepEqual(lastPricingPut(), { cost_items: [annual, cost], model_prices: changedPrices });
     await costCard.getByText('0.83333333', { exact: true }).waitFor();
-    await priceCard.getByRole('button', { name: '补录官方价' }).click();
-    await dialog.getByLabel('模型', { exact: true }).fill('fixture-empty');
+    const addPrice = priceCard.getByRole('button', { name: '补录官方价' });
+    const chooseModel = dialog.getByRole('combobox', { name: '模型', exact: true });
+    const savePrice = dialog.getByRole('button', { name: '保存', exact: true });
+    let releaseCatalog;
+    const catalogGate = new Promise(resolve => { releaseCatalog = resolve; });
+    await page.route('**/admin/pricing-models', async route => { await catalogGate; await route.continue(); }, { times: 1 });
+    await addPrice.click();
+    assert.equal(await savePrice.isDisabled(), true, 'an in-flight catalog does not allow saving');
+    releaseCatalog();
+    await dialog.getByText('部分分组的模型清单暂不可用', { exact: true }).waitFor();
+    await dialog.getByText('测试分组暂不可用', { exact: true }).waitFor();
+    assert.equal(await chooseModel.inputValue(), '');
+    assert.equal(await chooseModel.evaluate(select => select.required && select.options[0].text === '选择模型'), true);
+    assert.deepEqual(await chooseModel.locator('optgroup').evaluateAll(groups => groups.map(g => [g.label, [...g.children].map(o => [o.text, o.disabled])])), [
+      ['有用量', [['fixture-empty', false]]], ['其他', [['fixture-other', false]]], ['已补录', [['fixture-beta 已补录', true], ['fixture-alpha 已补录', true]]]
+    ]);
+    await chooseModel.selectOption('fixture-empty');
     assert.equal(await dialog.getByPlaceholder('未知', { exact: true }).count(), 4);
     const putsBeforeEmptyPrice = writes.filter(w => w.path.endsWith('/pricing-settings') && w.method === 'PUT').length;
     await submitPricing(); await dialog.getByRole('alert').getByText('至少填写一种单价').waitFor();
@@ -696,6 +904,17 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
     assert(!pricingSettings.cost_items.some(item => item.name === '并发冲突'), 'the refused edit never replaced the stored document');
     assert(pricingSettings.cost_items.some(item => item.name === '他人新增'), 'the other administrator\'s edit survives');
     await dialog.getByRole('button', { name: '取消', exact: true }).click();
+    await addPrice.click(); await chooseModel.selectOption('fixture-other'); await dialog.locator('[name=input]').fill('1.75');
+    await submitPricing(); await priceCard.getByText('fixture-other', { exact: true }).waitFor();
+    assert.deepEqual(lastPricingPut().model_prices, { ...changedPrices, 'fixture-other': { input: '1.75', output: null, cache_read: null, cache_write: null } }, 'saving uses the selected model name');
+    catalogCoverage = 'unavailable';
+    await addPrice.click(); await dialog.getByText('价格库暂不可用，暂时无法补录官方价', { exact: true }).waitFor();
+    assert.equal(await savePrice.isDisabled(), true);
+    await dialog.getByRole('button', { name: '取消', exact: true }).click();
+    catalogCoverage = 'ok'; catalogFailed = true;
+    await addPrice.click(); await dialog.getByText('模型清单读取失败：模型清单请求失败', { exact: true }).waitFor();
+    assert.equal(await savePrice.isDisabled(), true);
+    await dialog.getByRole('button', { name: '取消', exact: true }).click(); catalogFailed = false;
     await page.setViewportSize({ width: 390, height: 844 }); await page.evaluate(() => document.documentElement.classList.add('dark'));
     await page.goto(origin + '/_helper/setup#analytics'); await page.locator('.helper-gallery-admin-catalog').waitFor(); await page.waitForLoadState('networkidle');
     assert.equal(await page.locator('#main .benchmark-form, #main .secondary-analytics').count(), 0);

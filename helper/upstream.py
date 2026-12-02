@@ -266,10 +266,10 @@ class Upstream:
             raise UpstreamError("sub2api 未应用分组默认倍率，请检查上游存储及权限")
         return result
 
-    async def monthly_spending(self, start_date: str, end_date: str, timezone: str) -> list[dict[str, Any]]:
+    async def monthly_spending(self, start_date: str, end_date: str, timezone: str, include_admins: bool = False) -> list[dict[str, Any]]:
         """Complete current eligible-user ranking, not the truncated top-50 API.
 
-        One aggregate request per existing active ordinary user, with at most
+        One aggregate request per eligible active user, with at most
         four requests in flight. Any incomplete response aborts the snapshot.
         """
         params = {**self._dates(start_date, end_date), "timezone": timezone, "nocache": "true"}
@@ -277,7 +277,7 @@ class Upstream:
         users = await self.list_users()
         if any(user.get("role") not in {"admin", "user"} or user.get("status") not in {"active", "disabled"} for user in users):
             raise UpstreamError("sub2api 用户资格字段缺失或不兼容，已停止月度结算")
-        users = [user for user in users if user.get("role") == "user" and user.get("status") == "active"]
+        users = [user for user in users if user["status"] == "active" and (user["role"] == "user" or include_admins)]
         semaphore = asyncio.Semaphore(4)
 
         async def aggregate(user: dict[str, Any]) -> dict[str, Any]:

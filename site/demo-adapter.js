@@ -82,6 +82,7 @@
   const galleryStart = Date.now();
   let gallerySequence = 5000;
   let comparisonSequence = 9000;
+  const defaultGalleryPrompt = '请生成一个精美、有创意、可交互的独立 HTML 或 SVG 作品。只输出完整代码，不使用外部资源。';
   const sharedGalleryPrompt = '创作一幅白鹭与自行车经过河畔的原创场景。可用完整 HTML/CSS 或 SVG，体现白鹭、自行车、河岸与微风。只输出作品源码，不使用脚本、外部资源或字体。';
   // Original offline artwork, made only from HTML/CSS and vector primitives.
   function cyclingScene(variant = 0) {
@@ -116,15 +117,14 @@
   const galleryConfigs = galleryDirectory.slice(0, 4).map((group, i) => ({
     config_id: nextConfigId++, group_id: group.id, name: group.name, model: ['openai-fixture', 'anthropic-fixture', 'glm-fixture', 'kimi-fixture'][i], key_id: group.id + 10,
     api_format: i === 0 ? 'responses' : 'chat', reasoning_effort: ['high', 'medium', 'default', 'default'][i], enabled: false,
-    interval_minutes: 60, next_at: null, running: false, last_error: null, prompt: sharedGalleryPrompt, comparison_member: true,
+    interval_minutes: 60, next_at: null, running: false, last_error: null, comparison_member: true,
   }));
   galleryConfigs.push({ config_id: nextConfigId++, group_id: 1, name: '独立创作', model: 'independent-fixture', key_id: 11, api_format: 'chat', reasoning_effort: 'low', enabled: true,
-    interval_minutes: 90, next_at: new Date(galleryStart + 18 * 60000).toISOString(), running: false, last_error: null,
-    prompt: '用 SVG 创作一幅河畔晨风中的白鹭与自行车场景。只输出原创作品源码，不引用外部资源或脚本。', comparison_member: false });
+    interval_minutes: 90, next_at: new Date(galleryStart + 18 * 60000).toISOString(), running: false, last_error: null, comparison_member: false });
   const galleryWorks = new Map(galleryConfigs.map((config, i) => [config.config_id, Array.from({ length: 4 }, (_, index) => ({
     id: (i + 1) * 100 + 4 - index, config_id: config.config_id, group_id: config.group_id, round_id: index === 0 && config.comparison_member ? comparisonSequence : null,
     title: `${['河畔慢骑', '几何微风', '骑行线稿', '轻装上路', '独立场景 · 河岸晨风'][i]}${index ? ` · 历史 ${index}` : ''}`, model: config.model, reasoning_effort: config.reasoning_effort,
-    created_at: new Date(galleryStart - (index * config.interval_minutes + (config.comparison_member ? 12 : 5)) * 60000).toISOString(), finished_at: new Date(galleryStart - (index * config.interval_minutes + (config.comparison_member ? 12 : 5)) * 60000 + 2200).toISOString(), latency_ms: 1280 + i * 173 + index * 317, status: 'success', error: null, kind: 'html', content: comparisonScene(i + 1, index), mime: 'text/html', prompt: config.prompt,
+    created_at: new Date(galleryStart - (index * config.interval_minutes + (config.comparison_member ? 12 : 5)) * 60000).toISOString(), finished_at: new Date(galleryStart - (index * config.interval_minutes + (config.comparison_member ? 12 : 5)) * 60000 + 2200).toISOString(), latency_ms: 1280 + i * 173 + index * 317, status: 'success', error: null, kind: 'html', content: comparisonScene(i + 1, index), mime: 'text/html', prompt: sharedGalleryPrompt,
   }))]));
   const galleryStats = new Map(galleryConfigs.map((config, i) => [config.config_id, { success_24h: 12 + i, failed_24h: 0, total: 40 + i * 8 }]));
   let comparisonConfig = { config_ids: galleryConfigs.filter(config => config.comparison_member).map(config => config.config_id), prompt: sharedGalleryPrompt, enabled: true, interval_minutes: 60, next_at: new Date(galleryStart + 42 * 60000).toISOString(), running: false };
@@ -344,9 +344,10 @@
       if (create || (!gallery[2] && !gallery[3] && method === 'PUT')) {
         if ('config_id' in data || (!create && 'group_id' in data)) return bad('配置和分组编号不可修改。');
         if (!galleryKeys.some(key => key.id === data.key_id && key.group_id === groupId)) return bad('请为该示例分组选择有效 Key。');
-        if (!data.model?.trim() || !data.prompt?.trim() || !Number.isInteger(data.interval_minutes) || data.interval_minutes < 5 || data.interval_minutes > 1440) return bad('请输入示例模型、提示词和有效分钟数。');
+        if (!data.model?.trim() || !Number.isInteger(data.interval_minutes) || data.interval_minutes < 5 || data.interval_minutes > 1440) return bad('请输入示例模型和有效分钟数。');
         if (data.timeout_seconds != null && (!Number.isInteger(data.timeout_seconds) || data.timeout_seconds < 30 || data.timeout_seconds > 900)) return bad('生成超时应为 30～900 的整数秒。');
         const saved = { api_format: 'chat', reasoning_effort: 'default', ...clone(data) };
+        delete saved.prompt; // Older clients may still send an unused per-config prompt.
         if (galleryConfigs.some(row => row !== config && row.group_id === groupId && ['model', 'key_id', 'api_format', 'reasoning_effort'].every(key => row[key] === saved[key]))) return bad('该分组已有相同的模型配置。', 409);
         if (create) {
           if (galleryConfigs.length >= 32) return bad('最多保存 32 个配置。', 409);
@@ -369,7 +370,7 @@
         if (comparisonConfig?.config_ids.includes(configId)) return bad('此配置由共享同题计划管理，请从共享计划生成一轮。', 409);
         const stats = galleryStats.get(configId), created = new Date().toISOString();
         works.unshift({ id: ++gallerySequence, config_id: configId, group_id: groupId, title: '本页生成 · 原创场景示例', model: config.model, reasoning_effort: config.reasoning_effort,
-          created_at: created, finished_at: created, latency_ms: 1350, status: 'success', kind: 'html', content: comparisonScene(groupId, 0), mime: 'text/html', prompt: config.prompt });
+          created_at: created, finished_at: created, latency_ms: 1350, status: 'success', kind: 'html', content: comparisonScene(groupId, 0), mime: 'text/html', prompt: comparisonConfig?.prompt ?? defaultGalleryPrompt });
         stats.success_24h++; stats.total++;
         config.next_at = config.enabled ? new Date(Date.now() + config.interval_minutes * 60000).toISOString() : null;
         return { queued: true, already_running: false, id: works[0].id, config_id: configId, group_id: groupId, demo: true };

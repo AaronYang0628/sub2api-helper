@@ -17,3 +17,11 @@ The generated stylesheet is included in the Docker image with the corresponding
 upstream style source, adapters, build configuration, and license notices so it
 can be regenerated or replaced. Other third-party packages retain their own
 licenses in their installed distributions.
+
+## Payment method logos
+
+`helper/static/payment-icons.js` embeds SVG path data only; nothing is loaded from the network at run time.
+
+- Alipay, WeChat Pay, Stripe and the generic card come from `frontend/src/assets/icons/alipay.svg`, `wxpay.svg`, `stripe.svg` and `payment.svg` of [Wei-Shaw/sub2api](https://github.com/Wei-Shaw/sub2api) at commit `5c2982a81b46e2142d0143d2f83c1ce9c4da1d24`, licensed under GNU LGPL version 3 or later, like the styles above. The generic card also stands in for UnionPay.
+- PayPal, Visa, Mastercard and Tether (USDT) come from [Simple Icons](https://github.com/simple-icons/simple-icons), released under CC0 1.0 Universal.
+- 银行转账 reuses the `creditCard` path of the upstream `Icon.vue` already listed above. 现金 has no logo.

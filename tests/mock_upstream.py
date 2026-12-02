@@ -107,7 +107,7 @@ class Handler(BaseHTTPRequestHandler):
             data = {"id": 11, "expires_at": SUBSCRIPTION["expires_at"], "daily": quota, "weekly": quota, "monthly": quota}
         elif path == "/api/v1/admin/usage/stats":
             uid = int(query["user_id"][0])
-            data = {"total_actual_cost": {2: 100, 4: 80, 5: 60}[uid], "total_requests": 10, "total_tokens": 100}
+            data = {"total_actual_cost": {1: 120, 2: 100, 4: 80, 5: 60}[uid], "total_requests": 10, "total_tokens": 100}
         elif path.endswith("/compliance"):
             data = {"required": False, "acknowledgement": {"admin_user_id": 1}}
         elif path.endswith("/api-keys") or path == "/api/v1/keys":
@@ -163,7 +163,13 @@ class Handler(BaseHTTPRequestHandler):
             expected_key = "fixture-other-model-key" if body.get("model") == "fixture-other-model" else "fixture-model-key"
             if self.headers.get("Authorization") != f"Bearer {expected_key}":
                 return self.reply(401, {})
-            if "画廊验证" in json.dumps(body, ensure_ascii=False):
+            prompt = body["messages"][0]["content"] if "messages" in body else body["input"]
+            answers = {"计算 17 × 23。只输出整数答案。": "391", "字符串 SUB2API 中有多少个字母（数字不计）？只输出整数。": "6",
+                       "所有蓝球都是圆的。某个物体是蓝球。该物体是否一定是圆的？只输出 YES 或 NO。": "YES",
+                       "将列表 [9, 2, 11, -1] 从小到大排序，只输出 JSON 数组，不加解释。": "[-1,2,9,11]",
+                       "有 3 个盒子，每盒 4 个球，拿走 5 个球，还剩多少？只输出整数。": "7"}
+            answer = answers.get(prompt)
+            if answer is None:
                 # Like models that ignore "no Markdown": a preamble, a tagged fence and an XML prolog.
                 artwork = ('好的，这是您要的湖畔作品：\n\n```svg\n<?xml version="1.0" encoding="UTF-8"?>\n'
                            '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 60 40"><title>湖畔</title>'
@@ -171,9 +177,6 @@ class Handler(BaseHTTPRequestHandler):
                 if path.endswith("responses"):
                     return self.reply(200, {"status": "completed", "output": [{"type": "message", "content": [{"type": "output_text", "text": artwork}]}]})
                 return self.reply(200, {"choices": [{"message": {"content": artwork}}]})
-            prompt = body["messages"][0]["content"] if "messages" in body else body["input"]
-            answers = {"计算": "391", "字符串": "6", "所有": "YES", "将列表": "[-1,2,9,11]", "有 3": "7"}
-            answer = next(value for prefix, value in answers.items() if prompt.startswith(prefix))
             if path.endswith("responses"):
                 content = [{"type": "output_text", "text": answer}]
                 if prompt.startswith("计算"):

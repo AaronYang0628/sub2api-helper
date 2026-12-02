@@ -55,6 +55,12 @@ def _ordinary(user, active=True, user_id=None):
             and user.get("status") in ({"active"} if active else {"active", "disabled"}))
 
 
+def _reward_eligible(user, user_id, include_admins):
+    return (isinstance(user, dict) and type(user.get("id")) is int and type(user_id) is int and user["id"] == user_id
+            and user.get("status") == "active"
+            and (user.get("role") == "user" or (include_admins and user.get("role") == "admin")))
+
+
 def reward_amount_text(amount):
     # Keep the rule's full precision (up to six decimals) but always show cents.
     whole, _, fraction = format(_number(amount).normalize(), "f").partition(".")
@@ -359,7 +365,8 @@ class AutomationEngine:
             amounts = {_id(item.get("rank")): _number(item.get("amount")) for item in rewards}
             if len(rewards) != 3 or set(amounts) != {1, 2, 3}:
                 raise ValueError("Reward ranks must be exactly one, two and three")
-            rows = await self.upstream.monthly_spending(start, end, rule.get("timezone", "Asia/Shanghai"))
+            include = self.store.get_setting("modules", {}).get("ranking_admins", True) is True
+            rows = await self.upstream.monthly_spending(start, end, rule.get("timezone", "Asia/Shanghai"), include_admins=include)
             if not isinstance(rows, list):
                 raise ValueError("Monthly spending list is incomplete")
             eligible, seen = [], set()
@@ -372,7 +379,7 @@ class AutomationEngine:
                 if spending <= 0:
                     continue
                 user = await self.upstream.get_user(user_id)
-                if _ordinary(user, user_id=user_id):
+                if _reward_eligible(user, user_id, include):
                     eligible.append((spending, _number(row.get("tokens", 0)), user_id))
             eligible.sort(key=lambda item: (-item[0], -item[1], item[2]))
             winners = []
@@ -382,7 +389,7 @@ class AutomationEngine:
                                 "actual_cost": str(spending), "month": month, "status": "ready" if amounts[rank] else "skipped",
                                 "idempotency_key": "helper-monthly-" + hashlib.sha256(f"{key}:{user_id}".encode()).hexdigest()})
             snapshot = {"month": month, "start_date": start, "end_date": end, "timezone": rule.get("timezone", "Asia/Shanghai"),
-                        "settlement_at": boundary.isoformat(), "rule_id": rule.get("id"), "actions": winners}
+                        "settlement_at": boundary.isoformat(), "rule_id": rule.get("id"), "ranking_admins": include, "actions": winners}
         if not isinstance(snapshot, dict) or not isinstance(snapshot.get("actions"), list):
             raise ValueError("Settlement snapshot is invalid")
         return {"type": "monthly_rewards", "rule_id": rule.get("id"), "month": month,
@@ -408,8 +415,8 @@ class AutomationEngine:
                 continue
             try:
                 user = await self.upstream.get_user(award["user_id"])
-                if not _ordinary(user, user_id=award["user_id"]):
-                    award.update(status="skipped", reason="Winner is no longer an active ordinary user; no replacement")
+                if not _reward_eligible(user, award["user_id"], snapshot.get("ranking_admins") is True):
+                    award.update(status="skipped", reason="Winner is no longer an active eligible user; no replacement")
                     self.store.ledger_set(plan["ledger_key"], snapshot)
                     continue
             except Exception as exc:

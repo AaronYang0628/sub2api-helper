@@ -11,7 +11,7 @@ from unittest.mock import patch
 
 import httpx
 
-from helper.gallery import FAILED, INTERRUPTED, Gallery, GalleryError, _decode_diagnostic
+from helper.gallery import DEFAULT_PROMPT, FAILED, INTERRUPTED, Gallery, GalleryError, _decode_diagnostic
 from helper.gallery_generation import FAILURE_MESSAGES, GenerationFailure, GalleryGenerationError, UnsupportedReasoningEffort, generate_artwork
 from helper.store import Store
 
@@ -47,7 +47,7 @@ class GalleryTests(unittest.IsolatedAsyncioTestCase):
         self.store.close()
 
     def configure(self, group_id=1, **data):
-        data = {"name": "示例分组", "model": "example-model", "key_id": 7, "prompt": "生成星空", **data}
+        data = {"name": "示例分组", "model": "example-model", "key_id": 7, **data}
         if group_id in self.fixture_configs:
             return self.gallery.configure(self.fixture_configs[group_id], data)
         view = self.gallery.create(group_id, data)
@@ -111,7 +111,7 @@ class GalleryTests(unittest.IsolatedAsyncioTestCase):
         work = await self.complete()
         self.assertEqual(work["status"], "success")
         self.assertEqual(work["content"], self.result["content"])
-        self.assertEqual(work["prompt"], "生成星空")
+        self.assertEqual(work["prompt"], DEFAULT_PROMPT)
         self.assertEqual((work["title"], work["latency_ms"]), ("模型作品", 321))
         self.assertEqual(self.calls[0]["key_id"], 7)
         self.assertNotIn("api_key", self.calls[0])
@@ -408,12 +408,12 @@ class GalleryTests(unittest.IsolatedAsyncioTestCase):
     async def test_config_validation_no_raw_key_field_and_human_character_limits(self):
         for data in ({"api_key": "must-not-store"}, {"interval_minutes": 4}, {"interval_minutes": 1441},
                      {"enabled": 1}, {"key_id": True}, {"model": "m", "enabled": True},
-                     {"name": "x" * 101}, {"prompt": "x" * 8001}, {"api_format": "other"}, {"api_format": []}):
+                     {"name": "x" * 101}, {"api_format": "other"}, {"api_format": []}):
             with self.assertRaises(GalleryError):
                 self.gallery.create(1, data)
         self.assertIsNone(self.store._db.execute("SELECT * FROM gallery_jobs").fetchone())
         saved = self.configure(name="中" * 100, prompt="中" * 8000)
-        self.assertEqual(len(saved["group"]["prompt"]), 8000)
+        self.assertEqual(saved["group"]["prompt"], DEFAULT_PROMPT)
 
     async def test_group_limit_sorted_summaries_and_no_preview_in_catalog(self):
         with patch("helper.gallery.MAX_CONFIGS", 2):
@@ -567,7 +567,9 @@ class GalleryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.calls), 1)
 
     async def test_saving_while_running_keeps_executed_prompt_snapshot(self):
-        self.configure()
+        for group_id in (1, 2, 3):
+            self.configure(group_id)
+        self.gallery.configure_comparison({"config_ids": [2, 3], "prompt": "生成星空"})
         started, release = asyncio.Event(), asyncio.Event()
 
         async def generate(job):
@@ -579,13 +581,33 @@ class GalleryTests(unittest.IsolatedAsyncioTestCase):
         self.gallery.generate = generate
         pending = await self.gallery.start(1)
         await started.wait()
-        self.configure(prompt="新的提示词", model="new-model", enabled=False)
+        self.gallery.configure_comparison({"prompt": "新的提示词"})
+        self.configure(model="new-model", enabled=False)
         release.set()
         await asyncio.gather(*list(self.gallery._tasks.values()))
         work = self.gallery.work(1, pending["id"])
         self.assertEqual((work["prompt"], work["model"]), ("生成星空", "example-model"))
         self.assertEqual(self.calls[0]["prompt"], "生成星空")
-        self.assertEqual(self.gallery.view(1)["group"]["prompt"], "新的提示词")
+        self.assertEqual(self.gallery.comparison()["config"]["prompt"], "新的提示词")
+        self.gallery.clear_comparison()
+        self.assertEqual((await self.complete())["prompt"], DEFAULT_PROMPT)
+        self.assertEqual(self.calls[-1]["prompt"], DEFAULT_PROMPT)
+
+    async def test_scheduled_nonmember_uses_shared_prompt_without_rewriting_legacy_config(self):
+        self.store.set_setting("modules", {"benchmark": True})
+        for gid in (1, 2, 3):
+            self.configure(gid)
+        cfg = json.loads(self.store._db.execute("SELECT config FROM gallery_jobs WHERE config_id=1").fetchone()[0])
+        cfg["prompt"] = "旧版本保存的题目"
+        self.store._db.execute("UPDATE gallery_jobs SET config=? WHERE config_id=1", (json.dumps(cfg),))
+        view = self.configure(enabled=True, interval_minutes=5, prompt="忽略")
+        self.assertEqual(view["group"]["prompt"], cfg["prompt"])
+        self.gallery.configure_comparison({"config_ids": [2, 3], "prompt": "共享题目"})
+        self.clock.advance(minutes=5)
+        await self.gallery.tick()
+        await asyncio.gather(*self.gallery._tasks.values())
+        self.assertEqual([(job["config_id"], job["prompt"]) for job in self.calls], [(1, "共享题目")])
+        self.assertEqual(self.gallery.work(1, self.calls[0]["work_id"])["prompt"], "共享题目")
 
     async def test_close_before_task_enters_records_interrupted_attempt_once(self):
         self.configure()
@@ -645,7 +667,7 @@ class GalleryTests(unittest.IsolatedAsyncioTestCase):
             reopened.close()
 
     async def test_retention_caps_history_but_preserves_24_hour_counts(self):
-        self.configure(prompt="p")
+        self.configure()
         with patch("helper.gallery.MAX_WORKS_PER_CONFIG", 3):
             for _ in range(7):
                 await self.complete()
@@ -653,11 +675,13 @@ class GalleryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(view["works"]), 3)
         self.assertEqual(view["stats"], {"success_24h": 7, "failed_24h": 0, "total": 3})
         self.result = {"kind": "text", "content": "0123456789"}
-        with patch("helper.gallery.MAX_HISTORY_BYTES", 25):
-            await self.complete()
-            await self.complete()
+        budget = 2 * (len(DEFAULT_PROMPT.encode()) + 10)
+        with patch("helper.gallery.MAX_HISTORY_BYTES", budget):
+            first = await self.complete()
+            last = await self.complete()
+            self.assertEqual([w["id"] for w in self.gallery.view(1)["works"]], [last["id"], first["id"]])
             used = self.store._db.execute("SELECT COALESCE(SUM(storage_bytes),0) FROM gallery_runs").fetchone()[0]
-            self.assertLessEqual(used, 25)
+            self.assertLessEqual(used, budget)
         self.assertEqual(self.gallery.view(1)["stats"]["success_24h"], 9)
 
     async def test_24_hour_counts_expire_at_second_boundary(self):
@@ -709,8 +733,8 @@ class GalleryTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(member.exception.status, 409)
 
     async def test_same_round_uses_shared_prompt_and_frozen_model_key_per_group(self):
-        self.configure(key_id=11, model="anthropic", reasoning_effort="low", prompt="本地 Prompt A")
-        self.configure(2, key_id=22, model="kimi", api_format="responses", reasoning_effort="high", prompt="本地 Prompt B")
+        self.configure(key_id=11, model="anthropic", reasoning_effort="low")
+        self.configure(2, key_id=22, model="kimi", api_format="responses", reasoning_effort="high")
         self.gallery.configure_comparison({"config_ids": [1, 2], "prompt": "生成相同的海洋世界"})
         entered, release = asyncio.Event(), asyncio.Event()
 
@@ -726,7 +750,7 @@ class GalleryTests(unittest.IsolatedAsyncioTestCase):
         round_id = initial["round"]["id"]
         self.assertEqual([item["status"] for item in initial["round"]["items"]], ["queued", "queued"])
         await entered.wait()
-        self.configure(2, key_id=99, model="changed", api_format="chat", reasoning_effort="none", prompt="新的本地 Prompt")
+        self.configure(2, key_id=99, model="changed", api_format="chat", reasoning_effort="none")
         self.gallery.configure_comparison({"prompt": "下一轮的题目"})
         release.set()
         await asyncio.gather(*list(self.gallery._tasks.values()))
@@ -1065,7 +1089,7 @@ class GalleryTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_latest_comparison_round_is_kept_as_a_unit_during_retention(self):
         for group_id in (1, 2, 3):
-            self.configure(group_id, prompt="p")
+            self.configure(group_id)
         self.result = {"kind": "text", "content": "x" * 150}
         previous = await self.complete(3)
         self.gallery.configure_comparison({"config_ids": [1, 2], "prompt": "p"})

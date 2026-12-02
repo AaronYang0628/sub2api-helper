@@ -180,6 +180,8 @@ window.controller=helperGalleryAdmin(document.getElementById('admin'),{request})
     failLogs = false; await filter.selectOption(''); await failedRow.waitFor();
     await edit(1); const model = page.locator('[name=gallery_model]');
     assert.equal(await model.inputValue(), 'old-model'); assert.equal(await page.locator('[name=gallery_reasoning_effort]').inputValue(), 'default');
+    assert.equal(await page.locator('[name=gallery_prompt]').count(), 0);
+    await page.getByText('生成会实际调用所选模型并消耗该分组 Key 的额度。单独生成使用「同题对比」已保存的统一提示词，未保存过时用默认提示词。', { exact: true }).waitFor();
     await model.fill('new-model'); await page.locator('[name=gallery_api_format]').selectOption('responses'); await page.locator('[name=gallery_reasoning_effort]').selectOption('xhigh');
     const timeoutControl = page.getByLabel('生成超时（秒）', { exact: false });
     assert.equal(await timeoutControl.inputValue(), '', 'old groups inherit server timeout');
@@ -193,11 +195,12 @@ window.controller=helperGalleryAdmin(document.getElementById('admin'),{request})
     await capture(page, 'group-timeout-600.png');
     await page.locator('[name=gallery_interval_minutes]').fill('45'); await page.getByRole('button', { name: '保存配置', exact: true }).click();
     await page.getByText('配置已保存。', { exact: true }).waitFor(); assert.equal(await page.locator('[name=gallery_model]').count(), 0);
-    assert.deepEqual(writes[0].body, { name: malicious, model: 'new-model', key_id: 10, api_format: 'responses', reasoning_effort: 'xhigh', interval_minutes: 45, timeout_seconds: 600, enabled: false, prompt: '只返回完整 SVG 作品。' });
+    assert.deepEqual(writes[0].body, { name: malicious, model: 'new-model', key_id: 10, api_format: 'responses', reasoning_effort: 'xhigh', interval_minutes: 45, timeout_seconds: 600, enabled: false });
     assert.match(await row(1).innerText(), /new-model/); assert.match(await row(1).innerText(), /超高/); assert.equal(configs.get(2).model, 'kept-model', 'editing one row preserves other persisted jobs');
     await edit(1); assert.equal(await timeoutControl.inputValue(), '600');
     await page.locator('[name=gallery_enabled]').check(); await page.getByText('自动生成已开启。', { exact: true }).waitFor();
     assert.equal(writes.at(-1).body.timeout_seconds, 600, 'enabling preserves group timeout');
+    assert.equal('prompt' in writes.at(-1).body, false, 'enabling does not send legacy config prompts');
     const geometry = await page.locator('.helper-gallery-admin-form .helper-switch').evaluate(label => { const track=label.querySelector('.switch').getBoundingClientRect(),caption=label.lastElementChild.getBoundingClientRect();return {width:track.width,left:caption.left,right:track.right}; });
     assert(geometry.width >= 40 && geometry.left >= geometry.right, 'switch track and label must not overlap');
     await page.locator('[name=gallery_enabled]').uncheck(); await page.getByText('自动生成已暂停。', { exact: true }).waitFor();
@@ -254,14 +257,16 @@ window.controller=helperGalleryAdmin(document.getElementById('admin'),{request})
     assert.equal(writes.at(-1).path, '/_helper/api/admin/gallery/configs/52/run');
     const sharedPanel = page.locator('details.helper-gallery-comparison'); assert.equal(await sharedPanel.getAttribute('open'), null); await sharedPanel.locator(':scope > summary').click();
     await page.locator('[name=gallery_comparison_config_ids][value="1"]').check(); await page.locator('[name=gallery_comparison_config_ids][value="52"]').check(); assert.equal(await page.locator('[name=gallery_comparison_config_ids][value="2"]').isDisabled(), true);
-    const commonPrompt = '所有分组请用 SVG 创作相同主题：海边落日。'; const originalPrompts = [configs.get(1).prompt, configs.get(52).prompt];
+    const commonPrompt = '所有分组请用 SVG 创作相同主题：海边落日。';
+    assert.equal(await page.locator('[name=gallery_comparison_prompt]').inputValue(), '请生成一个精美、有创意、可交互的独立 HTML 或 SVG 作品。只输出完整代码，不使用外部资源。');
     await page.locator('[name=gallery_comparison_prompt]').fill(commonPrompt); await page.getByRole('button', { name: '保存同题设置', exact: true }).click(); await page.getByText('同题设置已保存。', { exact: true }).waitFor();
-    assert.deepEqual(writes.find(value=>value.path.endsWith('/comparison')&&value.method==='PUT').body, { config_ids: [1,52], prompt: commonPrompt, interval_minutes: 30, enabled: false }); assert.deepEqual([configs.get(1).prompt,configs.get(52).prompt],originalPrompts);
+    assert.deepEqual(writes.find(value=>value.path.endsWith('/comparison')&&value.method==='PUT').body, { config_ids: [1,52], prompt: commonPrompt, interval_minutes: 30, enabled: false });
     await sharedPanel.locator(':scope > summary').click(); await row(1).getByRole('button', { name: '同题已暂停', exact: true }).click(); assert.notEqual(await sharedPanel.getAttribute('open'), null, 'membership link opens shared settings');
-    await edit(52); assert.equal(await page.locator('[name=gallery_prompt]').isVisible(), false); assert.equal(await page.locator('[name=gallery_reasoning_effort]').inputValue(), 'default');
+    await edit(52); assert.equal(await page.locator('[name=gallery_prompt]').count(), 0); assert.equal(await page.locator('[name=gallery_reasoning_effort]').inputValue(), 'default');
     assert.equal(await timeoutControl.isVisible(), true, 'shared participants keep per-group timeout setting');
     await timeoutControl.fill('900'); await page.getByRole('button', { name: '保存配置', exact: true }).click(); await page.getByText('配置已保存。', { exact: true }).waitFor();
     assert.equal(configs.get(52).timeout_seconds, 900);
+    assert.equal('prompt' in writes.at(-1).body, false);
     await page.locator('[name=gallery_comparison_enabled]').check(); await page.getByText('同题定时已开启。', { exact: true }).waitFor(); await page.locator('[name=gallery_comparison_enabled]').uncheck(); await page.getByText('同题定时已暂停，当前一轮会继续完成。', { exact: true }).waitFor();
     // A run that finished while the panel was closed, with no client-visible running state to
     // invalidate the cache, must still appear on the next expansion.

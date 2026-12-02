@@ -1,8 +1,8 @@
 /* Group gallery administration. Browser receives selectable key IDs, never keys. */
 'use strict';
 (() => {
-  const DEFAULT_PROMPT = '请创作一幅完整的 SVG 作品。只输出 SVG 源码，不要解释或 Markdown 代码块。';
-  const fields = ['name', 'model', 'key_id', 'api_format', 'reasoning_effort', 'interval_minutes', 'timeout_seconds', 'enabled', 'prompt'];
+  const DEFAULT_PROMPT = '请生成一个精美、有创意、可交互的独立 HTML 或 SVG 作品。只输出完整代码，不使用外部资源。';
+  const fields = ['name', 'model', 'key_id', 'api_format', 'reasoning_effort', 'interval_minutes', 'timeout_seconds', 'enabled'];
   const EFFORTS = { default: '默认', none: '无', minimal: '最低', low: '低', medium: '中', high: '高', xhigh: '超高', max: '最高' };
   const id = value => (typeof value === 'number' || (typeof value === 'string' && /^[1-9][0-9]*$/.test(value)))
     && Number.isSafeInteger(Number(value)) && Number(value) > 0 ? Number(value) : null;
@@ -370,8 +370,8 @@
       const member = comparisonMember();
       controls.fieldset.disabled = busy;
       controls.save.disabled = busy || !liveKey(controls.key.value) || (state.adding && !canAdd(state.groupID));
-      controls.run.hidden = member; controls.switch.hidden = member; controls.promptField.hidden = member; controls.intervalField.hidden = member; controls.scheduleNote.hidden = member;
-      controls.costNote.textContent = member ? '此处可修改模型、Key 与生成超时；同题对比沿用各配置已保存的超时，提示词和生成间隔请在上方设置。' : '生成会实际调用所选模型并消耗该分组 Key 的额度。手动生成使用已保存的配置；暂停只停止后续定时生成。';
+      controls.run.hidden = member; controls.switch.hidden = member; controls.intervalField.hidden = member; controls.scheduleNote.hidden = member;
+      controls.costNote.textContent = member ? '此处可修改模型、Key 与生成超时；同题对比沿用各配置已保存的超时，提示词和生成间隔请在上方设置。' : '生成会实际调用所选模型并消耗该分组 Key 的额度。单独生成使用「同题对比」已保存的统一提示词，未保存过时用默认提示词。';
       controls.run.disabled = busy || member || !state.saved || state.dirty || generationActive() || !liveKey(state.saved.key_id);
       controls.toggle.disabled = busy || member || !state.saved || (!state.saved.enabled && (state.dirty || !liveKey(state.saved.key_id)));
       controls.toggle.checked = typeof state.pendingEnabled === 'boolean' ? state.pendingEnabled : state.saved?.enabled === true;
@@ -558,7 +558,7 @@
       const key = liveKeys(groupID)[0];
       const official = state.optionsGroups.find(group => id(group.id) === groupID);
       return { group_id: groupID, name: official?.name || key?.group_name || `分组 #${groupID}`, model: '', key_id: id(key?.id),
-        api_format: 'chat', reasoning_effort: 'default', interval_minutes: 30, timeout_seconds: null, enabled: false, prompt: DEFAULT_PROMPT };
+        api_format: 'chat', reasoning_effort: 'default', interval_minutes: 30, timeout_seconds: null, enabled: false };
     }
     function populateKeys(control, selected) {
       control.replaceChildren(...liveKeys().map(option => el('option', { value: id(option.id) }, `${option.name || 'API Key'} · #${id(option.id)}`)));
@@ -579,7 +579,6 @@
       effort.value = Object.hasOwn(EFFORTS, group.reasoning_effort) ? group.reasoning_effort : 'default';
       const interval = input('gallery_interval_minutes', group.interval_minutes ?? 30, { type: 'number', min: 5, max: 1440, step: 1, required: true });
       const timeout = input('gallery_timeout_seconds', group.timeout_seconds ?? '', { type: 'number', min: 30, max: 900, step: 1, placeholder: `默认 ${state.defaultTimeout} 秒` });
-      const prompt = el('textarea', { class: 'input', name: 'gallery_prompt', rows: 7, required: true, maxlength: 8000 }, group.prompt || '');
       const save = el('button', { type: 'submit', class: 'button primary' }, icon('checkCircle'), el('span', {}, '保存配置'));
       const cancel = button('取消', () => closeEditor(), 'button ghost');
       const run = button('生成一轮', () => runRow(state.saved), 'button', 'play');
@@ -590,13 +589,12 @@
       const status = el('div', { class: 'helper-gallery-admin-status', role: 'status' });
       const lastError = el('p', { class: 'helper-gallery-admin-error', role: 'status' });
       const intervalField = field('生成间隔（分钟）', interval, '默认 30 分钟，可设置 5～1440 分钟。');
-      const promptField = field('创作提示词', prompt, '可要求模型返回完整 HTML 或 SVG 源码。此提示词及生成作品会向该分组的用户展示，预览在隔离环境中打开。');
       const scheduleNote = el('p', { class: 'caption' }, '智商检测菜单上线后才执行定时生成。');
       const switchControl = toggleControl(toggle, toggleLabel), costNote = el('p', { class: 'caption' });
       const fieldset = el('fieldset', { class: 'helper-gallery-admin-fields' },
         el('div', { class: 'helper-gallery-admin-grid' }, field('展示名称', name), field('模型', model), field('调用 API Key', key),
           field('接口格式', format), field('思考强度', effort, '默认不发送额外参数。其他档位按模型与网关支持情况生效，可能被映射或忽略。'),
-          field('生成超时（秒）', timeout, `30～900 秒（最长 15 分钟）；留空使用服务端默认 ${state.defaultTimeout} 秒。同题对比沿用此设置；仅对保存后的新任务生效，超时不自动重试。上游可能有更短时限。`), intervalField), keyHint, promptField,
+          field('生成超时（秒）', timeout, `30～900 秒（最长 15 分钟）；留空使用服务端默认 ${state.defaultTimeout} 秒。同题对比沿用此设置；仅对保存后的新任务生效，超时不自动重试。上游可能有更短时限。`), intervalField), keyHint,
         el('div', { class: 'helper-gallery-admin-actions' }, el('div', { class: 'button-group' }, save, cancel, run), switchControl), scheduleNote, costNote);
       const form = el('form', { class: 'helper-gallery-admin-form' }, status, lastError, fieldset);
       form.addEventListener('input', event => { if (event.target !== toggle) { state.dirty = true; syncControls(); } });
@@ -607,21 +605,21 @@
         if (state.adding && state.catalogError) { say('暂时无法确认已有配置，请刷新后再新增分组。', 'error'); return; }
         if (state.adding && !canAdd(state.groupID)) return;
         const payload = { name: name.value.trim(), model: model.value.trim(), key_id: id(key.value), api_format: format.value,
-          reasoning_effort: effort.value, interval_minutes: Number(interval.value), timeout_seconds: timeout.value.trim() === '' ? null : Number(timeout.value), enabled: state.saved?.enabled === true, prompt: prompt.value.trim() };
-        if (!payload.name || !payload.model || !payload.prompt || !Number.isInteger(payload.interval_minutes) || payload.interval_minutes < 5 || payload.interval_minutes > 1440) {
-          say('请填写名称、模型、提示词，并将间隔设置为 5～1440 的整数分钟。', 'error'); return;
+          reasoning_effort: effort.value, interval_minutes: Number(interval.value), timeout_seconds: timeout.value.trim() === '' ? null : Number(timeout.value), enabled: state.saved?.enabled === true };
+        if (!payload.name || !payload.model || !Number.isInteger(payload.interval_minutes) || payload.interval_minutes < 5 || payload.interval_minutes > 1440) {
+          say('请填写名称、模型，并将间隔设置为 5～1440 的整数分钟。', 'error'); return;
         }
         if (payload.timeout_seconds !== null && (!Number.isInteger(payload.timeout_seconds) || payload.timeout_seconds < 30 || payload.timeout_seconds > 900)) {
           say('生成超时应为 30～900 的整数秒，或留空使用服务端默认值。', 'error'); return;
         }
         const bytes = new TextEncoder();
-        if (bytes.encode(payload.name).length > 120 || bytes.encode(payload.model).length > 150 || bytes.encode(payload.prompt).length > 16000) {
-          say('名称、模型名称或提示词过长，请缩短后保存。', 'error'); return;
+        if (bytes.encode(payload.name).length > 120 || bytes.encode(payload.model).length > 150) {
+          say('名称或模型名称过长，请缩短后保存。', 'error'); return;
         }
         if (await mutate(state.adding ? 'POST' : 'PUT', '', state.adding ? { ...payload, group_id: state.groupID } : payload, '配置已保存。')) { closeEditor(true); say('配置已保存。', 'success'); }
       });
-      state.controls = { fieldset, name, model, key, format, effort, interval, timeout, prompt, save, run, toggle, toggleLabel, status, lastError, keyHint,
-        intervalField, promptField, scheduleNote, switch: switchControl, costNote };
+      state.controls = { fieldset, name, model, key, format, effort, interval, timeout, save, run, toggle, toggleLabel, status, lastError, keyHint,
+        intervalField, scheduleNote, switch: switchControl, costNote };
       configuration.replaceChildren(form); syncControls();
     }
     async function readDetail(epoch, replaceForm = false) {

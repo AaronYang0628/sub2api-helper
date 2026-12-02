@@ -90,6 +90,11 @@ def render(template, user, rule):
     return template
 
 
+def reminder_mail(rule, user):
+    return (render(rule.get("subject", "账号长期未使用提醒"), user, rule),
+            render(rule.get("body", "您好 {username}，您的账号已超过 {days} 天未使用，请联系管理员。"), user, rule))
+
+
 class Engine:
     def __init__(self, store, upstream, mailer, interval=30):
         from .automation import AutomationEngine
@@ -290,11 +295,7 @@ class Engine:
                 raise ValueError("User has no email address")
             self.store.ledger_set(key, {"status": "sending", "at": now.isoformat()})
             try:
-                await self.mailer.send(
-                    recipient,
-                    render(rule.get("subject", "账号长期未使用提醒"), fresh, rule),
-                    render(rule.get("body", "您好 {username}，您的账号已超过 {days} 天未使用，请联系管理员。"), fresh, rule),
-                )
+                await self.mailer.send(recipient, *reminder_mail(rule, fresh))
             except Exception as exc:
                 retryable = getattr(exc, "retryable", False)
                 self.store.ledger_set(key, {

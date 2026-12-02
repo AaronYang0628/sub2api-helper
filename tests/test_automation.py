@@ -76,8 +76,8 @@ class FakeAutomationUpstream:
         if self.rate_write_error:
             raise self.rate_write_error
 
-    async def monthly_spending(self, start, end, timezone_name):
-        self.spending_calls.append((start, end, timezone_name))
+    async def monthly_spending(self, start, end, timezone_name, include_admins=False):
+        self.spending_calls.append((start, end, timezone_name, include_admins))
         return deepcopy(self.spending)
 
     async def add_balance(self, user_id, amount, idempotency_key, note=None):
@@ -317,9 +317,52 @@ class AutomationTests(unittest.IsolatedAsyncioTestCase):
         self.upstream.spending = [row for row in self.upstream.spending if row["user_id"] != 4 or row["actual_cost"] == 0]
         report = await self.engine.run(self.rewards(), NOW)
         self.assertEqual(report["executed"], 3)
-        self.assertEqual(self.upstream.spending_calls, [("2026-10-01", "2026-10-31", "Asia/Shanghai")])
-        self.assertEqual([(uid, amount) for uid, amount, _, _ in self.upstream.credit_writes], [(1, 30.5), (2, 20), (3, 10)])
-        self.assertNotIn(99, self.upstream.balances)
+        self.assertEqual(self.upstream.spending_calls, [("2026-10-01", "2026-10-31", "Asia/Shanghai", True)])
+        self.assertEqual([(uid, amount) for uid, amount, _, _ in self.upstream.credit_writes], [(99, 30.5), (1, 20), (2, 10)])
+        self.assertIs(report["snapshot"]["ranking_admins"], True)
+
+    async def test_rewards_opt_out_blocks_admin_even_if_adapter_returns_one(self):
+        self.store.set_setting("modules", {"ranking_admins": False})
+        self.upstream.spending = [{"user_id": 99, "actual_cost": 999}]
+        report = await self.engine.run(self.rewards(), NOW)
+        self.assertIs(self.upstream.spending_calls[0][-1], False)
+        self.assertIs(report["snapshot"]["ranking_admins"], False)
+        self.assertEqual(self.upstream.credit_writes, [])
+
+    async def test_untouched_admin_credit_uses_frozen_switch_after_restart(self):
+        self.upstream.spending.append({"user_id": 99, "actual_cost": 35})  # rank two
+        self.upstream.credit_error = asyncio.CancelledError()
+        with self.assertRaises(asyncio.CancelledError):
+            await self.engine.run(self.rewards(), NOW)
+        self.store.set_setting("modules", {"ranking_admins": False})
+        self.upstream.credit_error = None
+        report = await AutomationEngine(self.store, self.upstream).run(self.rewards(), NOW)
+        self.assertEqual([a["status"] for a in report["actions"]], ["pending", "done", "done"])
+        self.assertEqual(self.upstream.balances, {1: 30.5, 99: 20, 2: 10})
+        self.assertEqual(len(self.upstream.spending_calls), 1)
+
+    async def test_legacy_snapshot_does_not_credit_admin(self):
+        self.store.ledger_set(self.engine._reward_key("2026-10"), {
+            "start_date": "2026-10-01", "end_date": "2026-10-31", "actions": [
+                {"user_id": 99, "rank": 1, "amount": "30", "status": "ready", "idempotency_key": "legacy-credit"}]})
+        report = await self.engine.run(self.rewards(), NOW)
+        self.assertEqual(report["actions"][0]["status"], "skipped")
+        self.assertEqual((self.upstream.spending_calls, self.upstream.credit_writes), ([], []))
+
+    async def test_frozen_admin_losing_eligibility_is_not_replaced(self):
+        self.upstream.spending.append({"user_id": 99, "actual_cost": 999})
+        for month, changes in ((11, {"status": "disabled"}), (12, {"role": None})):
+            with self.subTest(changes=changes):
+                self.upstream.users[99].update(status="active", role="admin")
+                self.upstream.reads.clear()
+                self.upstream.credit_writes.clear()
+                def change_after_snapshot(uid, count):
+                    if uid == 99 and count == 2:
+                        self.upstream.users[uid].update(changes)
+                self.upstream.before_user_read = change_after_snapshot
+                report = await self.engine.run(self.rewards(), NOW.replace(month=month))
+                self.assertEqual([(a["user_id"], a["status"]) for a in report["actions"]], [(99, "skipped"), (1, "done"), (2, "done")])
+                self.assertEqual([u for u, *_ in self.upstream.credit_writes], [1, 2])
 
     async def test_monthly_activation_after_boundary_and_missing_enabled_at_do_not_backfill(self):
         for activation in (None, "2026-11-01T00:00:00Z"):

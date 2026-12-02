@@ -15,7 +15,7 @@ class GalleryJob(Input):
     name: str = Field(min_length=1, max_length=100)
     model: str = Field(min_length=1, max_length=150)
     key_id: int = Field(gt=0)
-    prompt: str = Field(min_length=1, max_length=8000)
+    prompt: str | None = Field(default=None, min_length=1, max_length=8000)
     api_format: Literal["chat", "responses"] = "chat"
     reasoning_effort: Literal["default", "none", "minimal", "low", "medium", "high", "xhigh", "max"] = "default"
     interval_minutes: int = Field(default=30, ge=5, le=1440)
@@ -224,7 +224,7 @@ def install_gallery_api(admin_api, portal_api, gallery, upstream, config_provide
     async def create_gallery_job(value: GalleryJobCreate, request: Request):
         limit(request, "gallery.configure", 15)
         await upstream.benchmark_key(value.key_id, value.group_id)
-        return gallery.create(value.group_id, value.model_dump(exclude={"group_id"}))
+        return gallery.create(value.group_id, value.model_dump(exclude={"group_id", "prompt"}))
 
     @admin_api.get("/gallery/configs/{config_id}", dependencies=[Depends(admin)])
     async def get_gallery_job(config_id: int = Path(gt=0)):
@@ -235,7 +235,7 @@ def install_gallery_api(admin_api, portal_api, gallery, upstream, config_provide
         limit(request, "gallery.configure", 15)
         group_id = gallery.group_id_for(config_id)
         await upstream.benchmark_key(value.key_id, group_id)
-        data = value.model_dump()
+        data = value.model_dump(exclude={"prompt"})
         # Older clients omit this field; only explicit null resets an override.
         if "timeout_seconds" not in value.model_fields_set:
             data.pop("timeout_seconds")

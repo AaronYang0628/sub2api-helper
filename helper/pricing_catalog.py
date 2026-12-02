@@ -232,6 +232,43 @@ def money_text(value: Decimal) -> str:
     return "0.00" if whole == "-0" and fraction == "00" else f"{whole}.{fraction}"
 
 
+def console_margin(stat, catalog, custom, available):
+    """The portal's per-model estimate, without changing the console's upstream fields."""
+    price, source = reference_price(stat, catalog, custom, available)
+    standard, incomplete, _ = admin_cost(stat, price)
+    if standard is None:
+        return None, None, source, incomplete
+    return money_text(standard), money_text(Decimal(str(stat["actual_cost"])) - standard), source, incomplete
+
+
+def _finite_json(value):
+    if isinstance(value, dict):
+        return {key: _finite_json(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_finite_json(item) for item in value]
+    return None if isinstance(value, float) and not math.isfinite(value) else value
+
+
+def console_analytics(payload, catalog, model_prices, available):
+    custom = CustomPrices(model_prices)
+    rows = []
+    unpriced = estimated = 0
+    for stat in payload["models"]:
+        if not isinstance(stat, dict):
+            continue
+        standard, margin, source, incomplete = console_margin(stat, catalog, custom, available)
+        row = {**stat, "official_standard": standard, "margin": margin}
+        if not _valid_actual(stat.get("actual_cost")):
+            row.update(actual_cost=None, invalid=True)
+        if available and source is None:
+            unpriced += 1
+        if incomplete:
+            estimated += 1
+        rows.append(row)
+    return _finite_json({**payload, "models": rows, "pricing": {"coverage": "ok" if available else "unavailable",
+                                                                "unpriced": unpriced, "estimated": estimated}})
+
+
 def proration(days, items):
     total, costs = Decimal(0), []
     for item in items:
@@ -240,7 +277,8 @@ def proration(days, items):
         share = monthly * days / 30
         total += share
         costs.append({"name": item["name"], "period": period, "amount": money_text(amount),
-                      "monthly": money_text(monthly), "share": money_text(share)})
+                      "monthly": money_text(monthly), "share": money_text(share), "paid_at": item.get("paid_at"),
+                      "payment_method": item.get("payment_method", ""), "payment_icon": item.get("payment_icon", "")})
     return total, costs
 
 

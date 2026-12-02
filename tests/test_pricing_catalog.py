@@ -8,7 +8,7 @@ from decimal import Decimal
 
 import httpx
 
-from helper.pricing_catalog import CustomPrices, PriceCatalog, admin_cost, admin_models, model_row, money_text, proration, reference_price
+from helper.pricing_catalog import CustomPrices, PriceCatalog, admin_cost, admin_models, console_margin, model_row, money_text, proration, reference_price
 
 CATALOG = {
     "gpt-sample": {"input_cost_per_token": 1e-06, "output_cost_per_token": 4e-06,
@@ -126,6 +126,24 @@ class PriceCatalogTests(unittest.TestCase):
             self.assertEqual(admin_cost({k: v for k, v in stat.items() if k != key}, price), (None, [], True))
         self.assertEqual(admin_cost(stat | {"input_tokens": 1.0}, price), (None, [], True))
 
+    def test_console_margin_uses_the_best_reference_and_valid_usage(self):
+        catalog = PriceCatalog("")
+        catalog.models = CATALOG
+        custom = CustomPrices({name: {"input": "1.00000001"} for name in ("gpt-sample", "local")})
+        stat = {"input_tokens": 1_000_000, "output_tokens": 0, "cache_read_tokens": 0, "cache_creation_tokens": 0,
+                "actual_cost": 0.5, "account_cost": 100}
+        for name, changes, available, expected in [
+            ("gpt-sample", {}, True, ("1.00", "-0.50", "catalog", [])),
+            ("local", {}, True, ("1.00000001", "-0.50000001", "custom", [])),
+            ("local", {"output_tokens": 1}, True, ("1.00000001", "-0.50000001", "custom", ["output"])),
+            ("other", {}, True, (None, None, None, [])),
+            ("local", {"cache_read_tokens": -1}, True, (None, None, "custom", [])),
+            ("gpt-sample", {"actual_cost": float("nan")}, True, (None, None, "catalog", [])),
+            ("local", {}, False, (None, None, None, [])),
+        ]:
+            with self.subTest(name=name, changes=changes, available=available):
+                self.assertEqual(console_margin(stat | {"model": name} | changes, catalog, custom, available), expected)
+
     def test_money_text_keeps_cents_and_rounds_only_beyond_eight_places(self):
         for value, expected in [("0", "0.00"), ("4.5", "4.50"), ("-0.000000001", "0.00"),
                                 ("-0.00000001", "-0.00000001"), ("1.023456789", "1.02345679")]:
@@ -139,7 +157,17 @@ class PriceCatalogTests(unittest.TestCase):
                 total, costs = proration(days, items)
                 self.assertEqual(total, days * Decimal("2.25"))
                 for cost, item, monthly, daily in zip(costs, items, ("15.00", "45.00", "7.50"), ("0.5", "1.5", "0.25")):
-                    self.assertEqual(cost, item | {"monthly": monthly, "share": format(days * Decimal(daily), ".2f")})
+                    self.assertEqual(cost, item | {"monthly": monthly, "share": format(days * Decimal(daily), ".2f"),
+                                                   "payment_icon": "", "payment_method": "", "paid_at": None})
+
+    def test_payment_details_are_display_only_for_proration(self):
+        item = {"name": "rent", "period": "month", "amount": "30"}
+        details = {"payment_icon": "bank", "payment_method": "转账", "paid_at": "2024-02-29"}
+        total, costs = proration(10, [item])
+        with_date, with_details = proration(10, [item | details])
+        self.assertEqual(total, Decimal("10"))
+        self.assertEqual(with_date, total)
+        self.assertEqual(with_details, [costs[0] | details])
 
     def test_effective_price_scales_official_price_by_observed_multiplier(self):
         catalog = PriceCatalog("")

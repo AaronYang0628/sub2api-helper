@@ -90,8 +90,8 @@
   .table .metric-profit > td[class~="text-red-600"] { @apply text-red-600 dark:text-red-400; }
   .table .metric-loss > td[class~="text-green-600"] { @apply text-green-600 dark:text-green-400; }
   .table.metric-ranking .sticky-col { @apply lg:max-w-[22rem]; }
-  .table tbody tr.metric-top-1 > td { @apply bg-amber-50 dark:bg-[#2b2726]; }
-  .table tbody tr.metric-top-1:hover > td { @apply bg-amber-100 dark:bg-[#403b33]; }
+  .table tbody tr.metric-top-1 > td, .table tbody tr.reminded > td { @apply bg-amber-50 dark:bg-[#2b2726]; }
+  .table tbody tr.metric-top-1:hover > td, .table tbody tr.reminded:hover > td { @apply bg-amber-100 dark:bg-[#403b33]; }
   .table .metric-top-1 > td.sticky-col { @apply shadow-[inset_3px_0_#f59e0b] dark:shadow-[inset_3px_0_#fbbf24]; }
   .table tbody tr.metric-top-2 > td { @apply bg-gray-100 dark:bg-[#20273b]; }
   .table tbody tr.metric-top-2:hover > td { @apply bg-gray-200 dark:bg-[#323d4d]; }
@@ -181,7 +181,10 @@
   .segmented .segment > input:focus-visible + span { @apply ring-2 ring-primary-500 ring-inset; }
   .segmented .segment > input:disabled { @apply cursor-not-allowed; }
   .segmented .segment > input:disabled + span { @apply opacity-60; }
-  .module-url { @apply mt-3 break-all text-xs text-gray-400 dark:text-dark-400; }
+  .module-url { @apply mt-3 flex min-w-0 items-center gap-1 text-xs text-gray-500 dark:text-dark-400; }
+  .module-url-text { @apply min-w-0 truncate; }
+  .module-url > button { @apply shrink-0 rounded p-1 hover:bg-gray-100 hover:text-gray-700 dark:hover:bg-dark-700 dark:hover:text-gray-200; }
+  .module-url > button svg { @apply h-4 w-4; }
   .menu-origin-form .field { @apply mb-3; }
   .menu-settings-status { @apply mt-4 grid gap-3; }
   .menu-settings-status .notice { @apply mb-0; }

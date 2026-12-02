@@ -479,6 +479,8 @@ class UpstreamTests(unittest.IsolatedAsyncioTestCase):
         rows = await adapter.monthly_spending("2026-10-01", "2026-10-31", "Asia/Shanghai")
         self.assertEqual(len(rows), 51)
         self.assertEqual({row["user_id"] for row in rows}, set(range(3, 54)))
+        rows = await adapter.monthly_spending("2026-10-01", "2026-10-31", "Asia/Shanghai", include_admins=True)
+        self.assertEqual({row["user_id"] for row in rows}, {1, *range(3, 54)})
         self.assertNotIn("/api/v1/admin/dashboard/users-ranking", paths)
 
     async def test_monthly_spending_refuses_partial_aggregate_or_unknown_eligibility(self):
@@ -493,6 +495,10 @@ class UpstreamTests(unittest.IsolatedAsyncioTestCase):
         adapter = await self.use_adapter(lambda request: success({"total": 1, "items": [{"id": 1}]}))
         with self.assertRaises(UpstreamError):
             await adapter.monthly_spending("2026-10-01", "2026-10-31", "Asia/Shanghai")
+
+        adapter = await self.use_adapter(lambda _: success({"total": 1, "items": [{"id": 1, "role": "unknown", "status": "active"}]}))
+        with self.assertRaises(UpstreamError):
+            await adapter.monthly_spending("2026-10-01", "2026-10-31", "Asia/Shanghai", include_admins=True)
 
     async def test_balance_credit_has_stable_payload_and_idempotency_key(self):
         captured = []

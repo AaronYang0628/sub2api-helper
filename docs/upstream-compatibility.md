@@ -23,7 +23,7 @@
 | 管理模型统计 | `GET /api/v1/admin/dashboard/models` | `data.models` |
 | 本人模型统计 | `GET /api/v1/usage/dashboard/models` | 使用用户 JWT，仅本人数据 |
 | 用量排名 | `GET /api/v1/admin/dashboard/users-ranking` | `data.ranking`、总成本、请求数与 token 数；最多 50 行，没有 token 拆分，只供管理端分析接口 `/_helper/api/admin/analytics/ranking` 读取 |
-| 用户用量明细 | `GET /api/v1/admin/dashboard/user-breakdown` | 传 `start_date,end_date,timezone,sort_by=actual_cost,limit=200`；Helper 只保留 `user_id,email,requests,input_tokens,output_tokens,cache_tokens,total_tokens,actual_cost`，`cost` 与 `account_cost` 绝不透出。门户排名页取规则时区的本自然月至今（日界使用规则时区，未启用规则时为配置时区），再用 `GET /api/v1/admin/users` 仅保留可参与评奖的正常普通用户，并按结算顺序在服务端固定名次；普通用户看到掩码邮箱（无邮箱则用掩码用户名，两者皆无则显示“用户 #名次”），这是去标识化而非匿名 |
+| 用户用量明细 | `GET /api/v1/admin/dashboard/user-breakdown` | 传 `start_date,end_date,timezone,sort_by=actual_cost,limit=200`；Helper 只保留 `user_id,email,requests,input_tokens,output_tokens,cache_tokens,total_tokens,actual_cost`，`cost` 与 `account_cost` 绝不透出。门户排名页取规则时区的本自然月至今（日界使用规则时区，未启用规则时为配置时区），再用 `GET /api/v1/admin/users` 筛选启用且符合当前评奖资格的用户（管理员默认参与），并按结算顺序在服务端固定名次；普通用户看到掩码邮箱（无邮箱则用掩码用户名，两者皆无则显示“用户 #名次”），这是去标识化而非匿名 |
 | 模型统计（含分组过滤） | `GET /api/v1/admin/dashboard/models`、`GET /api/v1/usage/dashboard/models` | 价格页传入 `group_id`；使用 `cost`（标准计费）与 `actual_cost` 推算实际倍率，实际单价 = 官方价 × 倍率；不使用 `account_cost`。仅管理员看到按各类 Token 和当前参考价估算的结余（不是账单）：优先用公开价，缺价的模型才用补录价，价格库不可用则不估算；仅「全部分组」按 30 天/月分摊并扣除固定成本 |
 | 官方模型价格 | 外部：`Wei-Shaw/model-price-repo` 的 `model_prices_and_context_window.json` 与同名 `.sha256` | 每 token 价格，Helper 换算为每百万 Token；先校验哈希再使用，6 小时内存缓存，失败时沿用旧缓存，不发送用户或部署信息 |
 | 默认模型单价 | `GET /api/v1/admin/channels/model-pricing?model=...` | `found,input_price,output_price,cache_write_price,cache_read_price` |
@@ -43,7 +43,12 @@
 
 统计日期为 `start_date`、`end_date`，格式 `YYYY-MM-DD`，结束日期含当天。显式传递 `timezone=Asia/Shanghai`（门户排名页传规则时区，未启用规则时为配置时区）。模型统计的 `cost` 为标准计费，`actual_cost` 为实际扣除，`account_cost` 为管理端成本；普通用户页面不应暴露管理端成本。默认模型定价为每 token，换算每百万 token 需乘以一百万，不能直接将累计消费称为单价。
 
-定价与成本设置由管理员通过 `GET/PUT /_helper/api/admin/pricing-settings` 读写，是 Helper 的本地文档，不调用上游设置接口，也不改变历史计费。
+以下接口均以 `/_helper/api/admin` 为前缀，只供管理会话：
+
+- `GET /analytics/models` 保留上游字段，在每行增加 `official_standard`（参考单价 × 对应 Token 用量）与 `margin`（实付减标准价）。两项均为十进制金额字符串；无可用价格库、参考价或有效用量时为 `null`。`account_cost` 标为「账号成本」，只展示，不计入结余。`pricing.coverage` 表示价格库可用性，`unpriced`、`estimated` 分别是缺参考价和部分 Token 缺单价的行数。无效实付返回 `actual_cost: null, invalid: true`；上游缺少 `models` 数组返回 502。
+- `GET /pricing-models` 合并近 366 天的全站模型用量、启用分组的网关清单与已有补录项，排除已有公开价的模型。每项只返回 `name,used,priced`，不返回 Key；分组超过 500、部分读取失败或使用旧清单时以 `incomplete,notes` 提示。价格库不可用时 `coverage=unavailable`，仅返回已有补录项。
+- `GET/PUT /pricing-settings` 读写本地文档，不依赖候选清单、不调用上游设置接口，也不改变历史计费。成本项的 `payment_icon`、`payment_method`（最多 40 字符，无控制字符）、`paid_at`（有效的 `YYYY-MM-DD` 或 `null`）只用于记录付款；老文档分别按 `""`、`""`、`null` 读取，不影响分摊。
+- `GET /users/{id}/reminder-preview?rule_id=N` 用已保存规则和新读的用户资料渲染，不发信、不写审计或台账；`POST /users/{id}/reminder-test` 提交 `rule_id,token`，重读资料并校验收件人及正文、主题，变化返回 409，需重新预览。停用规则、未闲置用户及管理员均可测试。仅 SMTP 确认发送后记录 `reminder-test:user:{id}`，`GET /reminder-marks` 提供各用户最后一次成功标记。测试不读写 `rule:` 台账、不修改用户状态；自动提醒不会因测试而取消或触发。
 
 ## 必须保留的行为与限制
 
@@ -51,6 +56,7 @@
 - 用户 `last_used_at` 是实际模型使用时间，`last_active_at` 是面板访问活动。上游 `admin_user.go` 在查询最后使用时间失败时可能只写日志、返回空值，因此空值不应自动当作长期未使用。自动禁用应排除管理员并在执行前重新读取用户状态和最后使用时间。
 - 上游没有发送自定义主题和正文的管理邮件接口。`/admin/settings/send-test-email` 使用写死的测试内容；读取 SMTP 设置只返回密码是否已配置。Helper 用管理 Key 读取上游 SMTP 的主机、端口、账号、发件人与 TLS 开关并在每次发信前重新解析，密码由管理员在 Helper 另行填写、加密保存并与主机和账号绑定，不能凭管理 Key 取得；只有成功读到上游主机和发件人均为空时才整体回退到 Helper 环境变量；读取失败不回退。Helper 对上游配置仅在 `smtp_use_tls=true` 且端口为 465 时使用隐式 TLS，其余均强制 STARTTLS，始终验证证书。
 - 智商检测作品画廊通过管理员凭证查找其所属账号已有的普通模型密钥，调用配置绑定的确切分组。每轮生成前重新验证密钥有效性，用量和费用记在所选模型 Key 上。浏览器只接收密钥名称和 ID，原始密钥只用于服务端请求。普通用户的画廊列表和作品详情均以当前 JWT 的可用分组为准。固定题检测后端保留原有调用方式与历史摘要，但「智商检测」管理页不再提供固定题自检入口。
+- 画廊单条配置的 `prompt` 仅为旧库兼容保留，旧客户端提交该字段会被忽略。独立配置的手动及定时任务启动时读取已保存的同题提示词（不限同题成员）；无同题设置时使用 `DEFAULT_PROMPT`。作品记录的是实际执行的提示词，编辑或清除设置不改历史，同题轮次仍使用本轮快照。
 - 画廊生成不会转发网关错误正文。读取错误体的唯一例外是非 2xx 的画廊生成响应：仅接受完整、未压缩且不超过 16 KiB 的 JSON 对象，从 `error.{type,code,message}` 或顶层 `code`、`message` 提取脱敏摘要；`error.param` 只用于判断是否拒绝了思考力度，不保存。管理员日志另附 HTTP 状态及合法的 `X-Client-Request-ID`，不向门户返回诊断字段，不跟随重定向或重试。
 - 内嵌普通用户通过本人 JWT 读取 `/api/v1/keys`，只能选择自己已有有效密钥绑定的分组，不能借用管理员密钥消费。
 - **分组名称有基础名与多语言译文**（`groups.name` 与 `groups.i18n`）。上游前端用界面语言发出每一项请求（`Accept-Language`），嵌入页 URL 也带同一个 `lang`。用户侧接口按该语言返回译文名并清空 `i18n`；管理端接口不翻译，返回基础名和译文表（`dto/group_localize.go`）。Helper 的用户门户（可用模型、价格页的分组、画廊）因此以嵌入页的 `lang` 为界面语言，经 `X-Locale` 传给接口：普通用户的请求带 `Accept-Language`，管理员则在本地按上游 `GroupI18n.Lookup` 的同一规则取名（先完整语言再主语言、不区分大小写、空译文保留基础名）。语言参数只接受单个语言代码，其余一律忽略；译文表不透出。否则配置了译名的分组在 Helper 页面上会显示成基础名，与用户在 sub2api 里看到的名称不一致。
@@ -84,9 +90,9 @@
 
 上游 `dashboard/users-ranking` 将 `limit` 强制限制为 50，也没有分页；它按 `actual_cost DESC, tokens DESC, user_id ASC` 排序。月度奖励不能将这个接口称为“完整普通用户排行榜”。
 
-门户排名页读取的是 `dashboard/user-breakdown`（`limit` 上限 200，含输入、输出、缓存 token 拆分）：取规则时区的本自然月至今数据，日界使用同一时区；Helper 仅保留可参与评奖的正常普通用户，按与结算相同的顺序（`actual_cost DESC, total_tokens DESC, user_id ASC`）在服务端固定名次，浏览器只能改变展示的排序。行内奖励是按当前名次与规则金额给出的预计值（零消费行与金额为零的名次没有奖励；金额按规则原值显示，至少两位、最多六位小数，不做四舍五入），响应中的 `settlement_at`（月末 23:59:59）只是统计截止时间，不是保证到账的时刻。上游结果达到 200 行时接口返回 `truncated=true`（按过滤前的上游行数判断），页面改为提示“已列出 N 位用户，榜单可能不完整”，即使截断出的行里没有可评奖用户也照常提示。上游只按 `actual_cost DESC` 截断、没有并列次序，因此被截断时与末行费用相同的行名次无法确定：接口对这些行返回 `tentative=true` 且不给奖励，页面不显示名次徽章，奖励一栏显示“暂定”。`user_id` 为 0 的无归属用量行（上游 `COALESCE(ul.user_id, 0)`）是合法数据，由资格过滤丢弃。该榜单只用于展示，不用于入账。
+门户排名页读取的是 `dashboard/user-breakdown`（`limit` 上限 200，含输入、输出、缓存 token 拆分）：取规则时区的本自然月至今数据，日界使用同一时区；Helper 仅保留符合当前 `ranking_admins` 开关的启用用户（默认包括管理员）。普通访客看到的行不含用户 ID 或角色，掩码避免与整个目录中的完整邮箱或用户名重合；管理员查看本人行时仍有 `is_me=true`。榜单按与结算相同的顺序（`actual_cost DESC, total_tokens DESC, user_id ASC`）在服务端固定名次，浏览器只能改变展示的排序。行内奖励是按当前名次与规则金额给出的预计值（零消费行与金额为零的名次没有奖励；金额按规则原值显示，至少两位、最多六位小数，不做四舍五入），响应中的 `settlement_at`（月末 23:59:59）只是统计截止时间，不是保证到账的时刻。上游结果达到 200 行时接口返回 `truncated=true`（按过滤前的上游行数判断），页面改为提示“已列出 N 位用户，榜单可能不完整”，即使截断出的行里没有可评奖用户也照常提示。上游只按 `actual_cost DESC` 截断、没有并列次序，因此被截断时与末行费用相同的行名次无法确定：接口对这些行返回 `tentative=true` 且不给奖励，页面不显示名次徽章，奖励一栏显示“暂定”。`user_id` 为 0 的无归属用量行（上游 `COALESCE(ul.user_id, 0)`）是合法数据，由资格过滤丢弃。该榜单只用于展示，不用于入账。
 
-月度结算不使用这两个榜单接口。助手完整分页读取当前用户后，对每个有效普通用户调用带月起止日期、时区的 `usage/stats` 汇总，并以实际扣除 `total_actual_cost` 生成完整候选列表，最多四个并发请求；缺失资格字段或任何汇总失败会中止整个快照。该方式每次结算需要约 N 个读取请求；不需要逐条下载可能很大的用量明细。已删除、禁用、管理员和零消费用户不属于当前候选。最终资格仍需在实际发奖前重新检查，最终同消费排序由助手规则统一确定。
+月度结算不使用这两个榜单接口。助手完整分页读取当前用户后，对每个启用的普通用户，以及 `ranking_admins=true` 时启用的管理员，调用带月起止日期、时区的 `usage/stats` 汇总，并以实际扣除 `total_actual_cost` 生成完整候选列表；不奖励零消费用户。每次结算需要约 N 个读取请求，最多四个并发；缺失资格字段或任何汇总失败会中止整个快照。首次入账前同时冻结开关、名单与金额；恢复未完成的结算只认快照，旧快照缺少该字段按关闭处理。每笔发放前按冻结的开关重读获奖者资格，不再符合条件则跳过，不递补。全局开关不影响订阅倍率或自动闲置提醒，也不写上游菜单。
 
 奖励使用 `operation:add`，不读取旧余额后使用 `set`，避免覆盖同时发生的真实计费扣款。`balance` 是增加额，`notes` 在首次入账前与名单和金额一起冻结；缺少备注的旧快照沿用旧的固定奖励标识，不重算备注；同一奖励的 payload、用户、金额和幂等 Key 必须保持不变。管理员加余额可能触发上游的 `admin_recharge_rebate_enabled` 邀请返利设置；当前接口没有单次禁止返利的参数。
 
@@ -94,7 +100,9 @@
 
 因此自动发奖必须先在助手持久化不可变月结快照及每笔唯一意图，再发送**一次**入账请求，成功后记录结果。超时、网络异常、非成功响应或助手在请求前后崩溃导致结果不明时，不得因为同一个幂等 Key 而自动重试；应保留“待人工核对”状态。上游余额流水 notes 的出现可辅助证明已发奖，但流水缺失不能证明未入账，因为上游记录流水失败可能被忽略。成功/不明奖励的永久本地台账不能随规则删除、修改奖励金额或重启而清除。适配器不实施任何自动重试。
 
-上游读取全站用量需要 `usage.read`，增加余额需要 `users.balance.write`。即使权限允许，助手也应保持普通用户资格、正金额和完整榜单快照检查。只有余额接口的成功状态并不授予读取用户余额/资料的额外权限。
+上游读取全站用量需要 `usage.read`，增加余额需要 `users.balance.write`。即使权限允许，助手也应保持冻结资格、正金额和完整榜单快照检查。只有余额接口的成功状态并不授予读取用户余额/资料的额外权限。
+
+旧版 Helper 不能读取含 `ranking_admins` 的模块设置或含付款字段的成本项。回滚前须停机、保留当前卷，恢复升级前的数据与密钥；恢复不会撤销上游操作，重开自动化前先核对期间的发奖及发送记录。详见[部署与回滚](deployment.md#升级与回滚)。
 
 ## 上游更新检查
 

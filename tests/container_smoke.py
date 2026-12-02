@@ -91,7 +91,7 @@ def main():
         assert request("/_helper/api/admin/accounts")[0]["schedulable"] is True, "Schedule did not reconcile on restart"
         flags = {"benchmark": True, "pricing": True, "ranking": True, "catalog": True}
         saved = request("/_helper/api/admin/modules", "PUT", flags)
-        assert saved == {**flags, "catalog_prices": True, "visibility": {key: "user" for key in flags}}
+        assert saved == {**flags, "catalog_prices": True, "ranking_admins": True, "visibility": {key: "user" for key in flags}}
         assert b"feature.js" in request("/_helper/features/catalog")
         assert b"feature.js" in request("/_helper/features/ranking?token=fixture-user-jwt")
         assert b"gallery-view.js" in request("/_helper/features/benchmark")
@@ -134,8 +134,7 @@ def main():
         first = result["results"][0]
         assert first["answer"] == "391" and first["scored"] is True
         assert first["media"][0]["src"].startswith("data:image/gif;base64,")
-        gallery_job = {"name": "湖畔作品", "model": "fixture-model", "key_id": 1,
-                       "prompt": "画廊验证：用 SVG 画湖畔。", "api_format": "chat"}
+        gallery_job = {"name": "湖畔作品", "model": "fixture-model", "key_id": 1, "api_format": "chat"}
         first_config = request("/_helper/api/admin/gallery/configs", "POST", {**gallery_job, "group_id": 3})["group"]
         assert first_config["enabled"] is False and first_config["group_id"] == 3
         first_id = first_config["config_id"]
@@ -147,7 +146,7 @@ def main():
                 break
             time.sleep(.1)
         assert artwork["status"] == "success" and artwork["kind"] == "html" and "<svg" in artwork["content"] and "<script" not in artwork["content"]
-        assert artwork["prompt"] == gallery_job["prompt"] and "fixture-model-key" not in json.dumps(artwork)
+        assert artwork["prompt"] == "请生成一个精美、有创意、可交互的独立 HTML 或 SVG 作品。只输出完整代码，不使用外部资源。" and "fixture-model-key" not in json.dumps(artwork)
         gallery = request(f"/_helper/api/portal/gallery/configs/{first_id}", headers=headers)
         assert gallery["stats"]["total"] == 1 and "key_id" not in gallery["group"]
         second_job = {**gallery_job, "name": "第二分组作品", "model": "fixture-other-model", "key_id": 9, "group_id": 4}
@@ -187,13 +186,14 @@ def main():
                    "rewards": [{"rank": 1, "amount": 30}, {"rank": 2, "amount": 20}, {"rank": 3, "amount": 10}]}
         reward_rule = request("/_helper/api/admin/automations", "POST", rewards)
         plan = request(f"/_helper/api/admin/automations/{reward_rule['id']}/preview", "POST")
-        assert [item["user_id"] for item in plan["actions"]] == [2, 4, 5]
+        assert [item["user_id"] for item in plan["actions"]] == [1, 2, 4]
         assert raw_get("/api/v1/admin/users/2")["balance"] == 0, "Preview changed a balance"
         result = request(f"/_helper/api/admin/automations/{reward_rule['id']}/run", "POST")
         assert result["executed"] == 3 and not result["errors"]
-        assert raw_get("/api/v1/admin/users/2")["balance"] == 30
-        assert raw_get("/api/v1/admin/users/4")["balance"] == 20
-        assert raw_get("/api/v1/admin/users/5")["balance"] == 10
+        assert raw_get("/api/v1/admin/users/1")["balance"] == 30
+        assert raw_get("/api/v1/admin/users/2")["balance"] == 20
+        assert raw_get("/api/v1/admin/users/4")["balance"] == 10
+        assert raw_get("/api/v1/admin/users/5")["balance"] == 0
         assert request(f"/_helper/api/admin/automations/{reward_rule['id']}/run", "POST")["executed"] == 0
         request(f"/_helper/api/admin/automations/{reward_rule['id']}", "DELETE")
         cloned = request("/_helper/api/admin/automations", "POST", rewards)

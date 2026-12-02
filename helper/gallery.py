@@ -113,13 +113,13 @@ class Gallery:
             raise GalleryError("生成配置包含不支持的字段")
         cfg = {"name": f"分组 #{group_id}", "model": "", "key_id": None, "api_format": "chat",
                "reasoning_effort": "default", "prompt": DEFAULT_PROMPT, "enabled": False, "interval_minutes": 30,
-               "timeout_seconds": None} | (previous or {}) | data
-        for field, limit in (("name", 100), ("model", 150), ("prompt", 8000)):
+               "timeout_seconds": None} | (previous or {}) | {k: v for k, v in data.items() if k != "prompt"}
+        for field, limit in (("name", 100), ("model", 150)):
             if not isinstance(cfg[field], str) or len(cfg[field]) > limit:
                 raise GalleryError("生成配置文本无效或过长")
             cfg[field] = cfg[field].strip()
-        if not cfg["name"] or not cfg["prompt"] or type(cfg["enabled"]) is not bool:
-            raise GalleryError("分组名称、提示词或开关配置无效")
+        if not cfg["name"] or type(cfg["enabled"]) is not bool:
+            raise GalleryError("分组名称或开关配置无效")
         if type(cfg["interval_minutes"]) is not int or not 5 <= cfg["interval_minutes"] <= 1440:
             raise GalleryError("自动生成间隔应为 5 至 1440 分钟")
         if cfg["timeout_seconds"] is not None and (type(cfg["timeout_seconds"]) is not int or not 30 <= cfg["timeout_seconds"] <= 900):
@@ -439,10 +439,11 @@ class Gallery:
                 raise GalleryError("生成服务正在停止", 503)
             config_id, now = _id(config_id), self._now(now)
             with self._lock, self._db:
-                if config_id in self._comparison_members():
+                shared = self._comparison_schedule()
+                if shared and config_id in shared["config_ids"]:
                     raise GalleryError("该分组参与共享 Prompt 对比，请从对比面板生成整轮作品", 409)
                 row = self._job(config_id)
-                cfg = json.loads(row["config"])
+                cfg = json.loads(row["config"]) | {"prompt": shared["prompt"] if shared else DEFAULT_PROMPT}
                 self._ready(cfg)
                 if self._tasks or self._db.execute("SELECT 1 FROM gallery_runs WHERE status='running' LIMIT 1").fetchone():
                     raise GalleryError("已有作品正在生成，请稍后再试", 409)

@@ -15,7 +15,8 @@ import httpx
 from helper.app import create_app, mask_identity
 from helper.config import Config
 from helper.credentials import SMTP_SETTING
-from helper.mailer import MailDeliveryError, MailNotSent, PROBLEM_TEXT
+from helper.engine import reminder_mail
+from helper.mailer import MailDeliveryError, MailNotSent, PROBLEM_TEXT, SEND_FAILED
 from helper.pricing_catalog import PriceCatalog
 from helper.store import Store
 from helper.upstream import UpstreamError
@@ -279,6 +280,157 @@ class AppTests(unittest.TestCase):
         self.assertNotIn("sensitive-smtp-password", response.text)
         self.assertNotIn("sensitive-smtp-password", str(self.store.audits()))
 
+    def reminder_rule(self, **changes):
+        return self.store.create("rules", {"name": "闲置通知", "subject": "{username} 的提醒", "body": "{email} 的余额 {balance}，已闲置 {days} 天",
+                                           "days": 3, "enabled": False, "disable_after_email": True} | changes)
+
+    def preview_reminder(self, rule, uid=7):
+        return self.client.get(f"/_helper/api/admin/users/{uid}/reminder-preview", params={"rule_id": rule["id"]}, headers=self.auth)
+
+    def send_reminder(self, preview, uid=7):
+        return self.client.post(f"/_helper/api/admin/users/{uid}/reminder-test", headers=self.auth,
+                                json={k: preview[k] for k in ("rule_id", "token")})
+
+    def test_reminder_preview_is_render_only_and_tolerates_unusable_activity(self):
+        rule = self.reminder_rule()
+        self.upstream.users[0].update(balance=1.25, last_used_at="2000-01-01T00:00:00Z")
+        with patch.object(self.mailer, "status", new_callable=AsyncMock) as mail_status:
+            preview = self.preview_reminder(rule).json()
+            token = preview.pop("token")
+            self.assertRegex(token, "^[0-9a-f]{64}$")
+            subject, body = reminder_mail(rule, self.upstream.users[0])
+            self.assertEqual(preview, {"rule_id": rule["id"], "rule_name": rule["name"], "rule_enabled": False,
+                                       "disable_after_email": True, "recipient": "alice@example.test", "subject": subject, "body": body,
+                                       "idle": True, "last_used_at": "2000-01-01T00:00:00Z"})
+            self.assertEqual(self.preview_reminder(rule).json()["token"], token)
+            self.upstream.users[0]["last_used_at"] = "invalid timestamp"
+            self.assertFalse(self.preview_reminder(rule).json()["idle"])
+            self.upstream.users[0]["last_used_at"] = float('nan')
+            malformed = self.preview_reminder(rule).json()
+            self.assertEqual((malformed['idle'], malformed['last_used_at']), (False, None))
+            with patch.object(self.upstream, "get_user", new_callable=AsyncMock, return_value=None):
+                self.assertFalse(self.preview_reminder(rule).json()["idle"])
+            mail_status.assert_not_awaited()
+        self.assertEqual((self.mailer.sent, self.store.ledger_list(""), self.store.audits()), ([], {}, []))
+
+    def test_reminder_test_checks_rule_mail_recipient_then_preview_and_redacts_failures(self):
+        rule = self.reminder_rule()
+        preview = self.preview_reminder(rule).json()
+        self.mailer.configured = False
+        response = self.send_reminder(preview)
+        self.assertEqual((response.status_code, response.json()), (409, {"detail": PROBLEM_TEXT["not_configured"]}))
+        self.mailer.configured = True
+        for invalid in (None, "", "not-an-address", "a@test.invalid,b@test.invalid"):
+            with self.subTest(invalid=invalid):
+                self.upstream.users[0]["email"] = invalid
+                response = self.send_reminder(self.preview_reminder(rule).json())
+                self.assertEqual(response.status_code, 409, response.text)
+        self.upstream.users[0].update(email=preview["recipient"], balance=2.50)
+        response = self.send_reminder(preview)
+        self.assertEqual(response.status_code, 409)
+        self.assertEqual(response.json()["detail"], "规则或用户资料在预览后发生了变化，请重新预览后再发送")
+        self.mailer.error = RuntimeError("unredacted diagnostic")
+        response = self.send_reminder(self.preview_reminder(rule).json())
+        self.assertEqual((response.status_code, response.json()), (502, {"detail": SEND_FAILED}))
+        audit = self.store.audits()
+        self.assertEqual((len(audit), audit[0]["status"], audit[0]["detail"]), (1, "error", SEND_FAILED))
+        self.assertNotIn("unredacted diagnostic", str(audit))
+        self.store.delete("rules", rule["id"])
+        self.mailer.configured = False
+        self.assertEqual(self.preview_reminder(rule).status_code, 404)
+        self.assertEqual(self.send_reminder(preview).status_code, 404)
+        self.assertEqual((self.mailer.sent, self.store.ledger_list(""), self.upstream.writes), ([], {}, []))
+
+    def test_reminder_rejects_header_addresses_with_invalid_smtp_domains_before_send(self):
+        rule = self.reminder_rule()
+        for address in ('user@#', 'user@-invalid.test', 'user@bad_.test', 'user@[not-an-ip]'):
+            with self.subTest(address=address):
+                self.upstream.users[0]['email'] = address
+                self.assertEqual(self.send_reminder(self.preview_reminder(rule).json()).status_code, 409)
+        self.assertEqual((self.mailer.sent, self.store.ledger_list(''), self.store.audits()), ([], {}, []))
+
+    def test_reminder_does_not_use_a_mismatched_user_detail(self):
+        rule = self.reminder_rule()
+        preview = self.preview_reminder(rule).json()
+        with patch.object(self.upstream, 'get_user', return_value=self.upstream.users[1]):
+            wrong = self.preview_reminder(rule).json()
+            self.assertEqual((wrong['recipient'], wrong['idle']), ('', False))
+            self.assertEqual(self.send_reminder(preview).status_code, 409)
+        self.assertEqual((self.mailer.sent, self.store.ledger_list(''), self.upstream.writes), ([], {}, []))
+
+    def test_reminder_for_paused_rule_and_nonidle_admin_only_writes_a_last_success_marker(self):
+        path = "/_helper/api/admin/reminder-marks"
+        self.assertEqual(self.client.get(path, headers=self.auth).json(), {"marks": {}})
+        for name in ("第一次", "第二次"):
+            rule = self.reminder_rule(name=name)
+            preview = self.preview_reminder(rule, 99).json()
+            self.assertFalse(preview["idle"])
+            self.assertFalse(preview["rule_enabled"])
+            # An empty rule ledger afterwards would not detect an accidental read (or a read of all keys).
+            with (patch.object(self.store, 'ledger_get', wraps=self.store.ledger_get) as get,
+                  patch.object(self.store, 'ledger_list', wraps=self.store.ledger_list) as scan,
+                  patch.object(self.store, 'ledger_set', wraps=self.store.ledger_set) as put):
+                sent = self.send_reminder(preview, 99)
+                get.assert_not_called()
+                scan.assert_not_called()
+                put.assert_called_once()
+                self.assertEqual(put.call_args.args[0], 'reminder-test:user:99')
+            self.assertEqual(sent.status_code, 200, sent.text)
+            at = sent.json()["at"]
+            self.assertEqual(sent.json(), {"ok": True, "at": at})
+            self.assertIsNotNone(datetime.fromisoformat(at).tzinfo)
+            self.assertEqual(self.mailer.sent[-1], (preview["recipient"], preview["subject"], preview["body"]))
+            self.assertEqual(self.store.audits()[0]["action"], "rule.test_email")
+            self.assertEqual(self.store.get("rules", rule["id"]), rule)
+            self.mailer.error = RuntimeError("failed resend")
+            self.assertEqual(self.send_reminder(preview, 99).status_code, 502)
+            self.mailer.error = None
+            self.assertEqual(self.client.delete(f"/_helper/api/admin/rules/{rule['id']}", headers=self.auth).status_code, 200)
+            self.assertEqual(self.client.get(path, headers=self.auth).json(), {
+                "marks": {"99": {"rule_id": rule["id"], "rule_name": name, "at": at}}})
+        self.assertEqual((self.store.ledger_list("rule:"), self.upstream.writes), ({}, []))
+        self.assertEqual(len(self.mailer.sent), 2)
+
+    def test_completed_test_and_tick_never_suppress_each_other(self):
+        rule = self.reminder_rule(enabled=True)
+        now = datetime.now(timezone.utc)
+        self.upstream.users[0]["last_used_at"] = (now - timedelta(days=4)).isoformat()
+        self.upstream.users[1]["last_used_at"] = now.isoformat()
+        # The scheduled tick must still act on the idle user after a completed test.
+        self.assertEqual(self.send_reminder(self.preview_reminder(rule).json()).status_code, 200)
+        self.client.portal.call(self.app.state.engine.tick, now)
+        self.assertEqual(self.upstream.writes, [("user", 7, "disabled")])
+        self.assertEqual(len(self.mailer.sent), 2)
+        scheduled = self.store.ledger_list("rule:")
+        self.assertEqual([v["status"] for v in scheduled.values()], ["done"])
+        # A finished scheduled send does not suppress a test, nor does the other user's recent activity.
+        for uid in (7, 8):
+            preview = self.preview_reminder(rule, uid).json()
+            if uid == 8:
+                self.assertFalse(preview["idle"])
+            self.assertEqual(self.send_reminder(preview, uid).status_code, 200)
+        self.assertEqual(len(self.mailer.sent), 4)
+        self.assertEqual(self.upstream.writes, [("user", 7, "disabled")])
+        self.assertEqual(self.store.ledger_list("rule:"), scheduled)
+
+    def test_reminder_routes_require_admin_and_validate_ids_fields_and_rate_limit(self):
+        rule = self.reminder_rule()
+        body = {"rule_id": rule["id"], "token": "old"}
+        portal = self.portal()
+        base = "/_helper/api/admin/users"
+        for method, url, kwargs in (("GET", f"{base}/7/reminder-preview?rule_id=1", {}),
+                                    ("POST", f"{base}/7/reminder-test", {"json": body}),
+                                    ("GET", "/_helper/api/admin/reminder-marks", {})):
+            self.assertEqual(self.client.request(method, url, headers=portal, **kwargs).status_code, 401)
+        for uid, rid in ((0, 1), (7, -1)):
+            self.assertEqual(self.client.get(f"{base}/{uid}/reminder-preview?rule_id={rid}", headers=self.auth).status_code, 422)
+            self.assertEqual(self.client.post(f"{base}/{uid}/reminder-test", json=body | {"rule_id": rid}, headers=self.auth).status_code, 422)
+        for invalid in ({"extra": 1}, {"token": ""}, {"token": "x" * 65}):
+            self.assertEqual(self.client.post(f"{base}/7/reminder-test", json=body | invalid, headers=self.auth).status_code, 422)
+        for _ in range(10):
+            self.assertEqual(self.send_reminder(body).status_code, 409)
+        self.assertEqual(self.send_reminder(body).status_code, 429)
+
     def smtp_client(self, *, host="smtp.example.test", sender="sender@example.test", username="smtp-account", **legacy):
         self.upstream.settings_data.update(smtp_host=host, smtp_from_email=sender, smtp_username=username,
                                            smtp_from_name="", smtp_use_tls=True, smtp_port=587)
@@ -541,8 +693,57 @@ class AppTests(unittest.TestCase):
                 self.assertEqual(body['summary'], {'scope': 'group' if group else 'all', 'days': 2, 'rows': 5,
                     'estimated': 1, 'unpriced': 2, 'actual_cost': '2.00', 'standard': '6.10', 'balance': '-4.10',
                     'fixed_cost': None if group else '2.00', 'net': None if group else '-6.10', 'coverage': 'ok',
-                    'costs': [] if group else [{'name': 'rent', 'period': 'month', 'amount': '30.00', 'monthly': '30.00', 'share': '2.00'}]})
+                    'costs': [] if group else [{'name': 'rent', 'period': 'month', 'amount': '30.00', 'monthly': '30.00', 'share': '2.00',
+                                                'payment_icon': '', 'payment_method': '', 'paid_at': None}]})
                 self.assertEqual(sum(row['price_source'] is None for row in rows.values()), body['summary']['unpriced'])
+
+    def test_console_estimations_match_the_portal_without_dropping_upstream_fields(self):
+        self.enable_modules(pricing=True)
+        self.catalog.ensure = AsyncMock(return_value=True)
+        self.store.set_setting('pricing_settings', {'model_prices': {'local': {'input': '1.50'}}})
+        stat = {'actual_cost': 7, 'cost': 10, 'account_cost': 99, 'input_tokens': 1_000_000, 'output_tokens': 100,
+                'cache_creation_tokens': 0, 'cache_read_tokens': 0, 'requests': 17, 'extra_field': {'future': [1]}}
+        stats = [stat | {'model': name} for name in ('gpt-sample', 'local', 'unknown')]
+        self.upstream.models = AsyncMock(return_value={'models': stats, 'scope': 'admin'})
+        portal = self.client.get('/_helper/api/portal/models', headers=self.portal('admin-jwt')).json()
+        body = self.client.get('/_helper/api/admin/analytics/models', headers=self.auth).json()
+        self.assertEqual(body['pricing'], {'coverage': 'ok', 'unpriced': 1, 'estimated': 1})
+        self.assertEqual(body['scope'], 'admin')
+        portal_by_name = {row['model']: row for row in portal['models']}
+        self.assertEqual(body['models'], [row | {'official_standard': portal_by_name[row['model']]['standard'],
+                                                 'margin': portal_by_name[row['model']]['balance']} for row in stats])
+        self.assertEqual(body['models'][1]['margin'], '5.50')  # uses actual_cost, never account_cost
+
+    def test_console_analytics_sanitizes_invalid_costs_and_nested_nonfinite_values(self):
+        stat = {'model': 'gpt-sample', 'input_tokens': 100, 'output_tokens': 0, 'cache_read_tokens': 0,
+                'cache_creation_tokens': 0, 'unknown': [1, {'a': float('-inf')}], 'account_cost': 99}
+        invalid = [float('nan'), float('inf'), -1, True, '0', None]
+        self.upstream.models = AsyncMock(return_value={'models': [None, 1, *[stat | {'actual_cost': v} for v in invalid], stat,
+                                                                  stat | {'actual_cost': 0}], 'extra': float('inf')})
+        for available in (False, True):
+            with self.subTest(available=available):
+                self.catalog.ensure = AsyncMock(return_value=available)
+                response = self.client.get('/_helper/api/admin/analytics/models', headers=self.auth)
+                self.assertEqual(response.status_code, 200, response.text)
+                body = response.json()
+                self.assertIsNone(body['extra'])
+                self.assertEqual(body['pricing']['coverage'], 'ok' if available else 'unavailable')
+                self.assertEqual(len(body['models']), len(invalid) + 2)
+                for row in body['models'][:-1]:
+                    self.assertIs(row['invalid'], True)
+                    self.assertEqual((row['actual_cost'], row['official_standard'], row['margin']), (None, None, None))
+                    self.assertEqual(row['unknown'], [1, {'a': None}])
+                valid = body['models'][-1]
+                self.assertNotIn('invalid', valid)
+                self.assertEqual((valid['actual_cost'], valid['margin']), (0, '-0.0001' if available else None))
+
+    def test_console_analytics_rejects_missing_null_and_nonlist_models(self):
+        for payload in (None, [], {}, {'models': None}, {'models': {}}, {'models': 'not a list'}):
+            with self.subTest(payload=payload):
+                self.upstream.models = AsyncMock(return_value=payload)
+                response = self.client.get('/_helper/api/admin/analytics/models', headers=self.auth)
+                self.assertEqual(response.status_code, 502, response.text)
+                self.assertEqual(response.json()['detail'], '上游用量统计响应不兼容，请稍后重试')
 
     def test_missing_actual_cost_is_not_a_zero_paid_unit_price(self):
         self.enable_modules(pricing=True)
@@ -578,7 +779,8 @@ class AppTests(unittest.TestCase):
         self.assertEqual(body['models'], [])
         self.assertEqual(body['summary'], {'scope': 'all', 'days': 366, 'rows': 0, 'unpriced': 0, 'estimated': 0,
             'actual_cost': '0.00', 'standard': '0.00', 'balance': '0.00', 'fixed_cost': '183.00', 'net': '-183.00',
-            'coverage': 'ok', 'costs': [{'name': 'rent', 'period': 'day', 'amount': '0.50', 'monthly': '15.00', 'share': '183.00'}]})
+            'coverage': 'ok', 'costs': [{'name': 'rent', 'period': 'day', 'amount': '0.50', 'monthly': '15.00', 'share': '183.00',
+                                         'payment_icon': '', 'payment_method': '', 'paid_at': None}]})
 
     def test_unavailable_catalog_does_not_price_admin_models_or_prorate(self):
         self.enable_modules(pricing=True)
@@ -626,7 +828,8 @@ class AppTests(unittest.TestCase):
 
     def test_pricing_settings_admin_only_round_trip_and_invalid_stored_document(self):
         path = '/_helper/api/admin/pricing-settings'
-        settings = {'cost_items': [{'name': 'rent', 'period': 'year', 'amount': '88.80'}],
+        settings = {'cost_items': [{'name': 'rent', 'period': 'year', 'amount': '88.80', 'payment_icon': 'wechat',
+                                    'payment_method': '微信支付', 'paid_at': '2024-02-29'}],
                     'model_prices': {'My-Model': {'input': '1.00000001', 'output': '0', 'cache_read': None, 'cache_write': None}}}
         self.assertEqual(self.client.get(path).status_code, 401)
         self.assertEqual(self.client.put(path, json=settings).status_code, 401)
@@ -649,7 +852,8 @@ class AppTests(unittest.TestCase):
 
     def test_pricing_settings_refuse_to_overwrite_a_replaced_version(self):
         path = '/_helper/api/admin/pricing-settings'
-        document = lambda name: {'cost_items': [{'name': name, 'period': 'month', 'amount': '1'}], 'model_prices': {}}
+        document = lambda name: {'cost_items': [{'name': name, 'period': 'month', 'amount': '1', 'payment_icon': '',
+                                                  'payment_method': '', 'paid_at': None}], 'model_prices': {}}
         first = self.client.get(path, headers=self.auth)
         stale = first.headers['etag']
         self.assertRegex(stale, r'^"[0-9a-f]{32}"$')
@@ -667,6 +871,22 @@ class AppTests(unittest.TestCase):
         # A client that sends no header keeps the unconditional write it always had.
         self.assertEqual(self.client.put(path, json=document('third'), headers=self.auth).status_code, 200)
         self.assertEqual(self.client.put(path, json=document('fourth'), headers=self.auth | {'If-Match': '"stale"'}).status_code, 412)
+
+    def test_cost_payment_fields_validate_and_legacy_items_keep_empty_defaults(self):
+        path = '/_helper/api/admin/pricing-settings'
+        item = {'name': 'host', 'period': 'month', 'amount': '10.00'}
+        legacy = {'cost_items': [item], 'model_prices': {'manual': {'input': '0.50'}}}
+        self.store.set_setting('pricing_settings', legacy)
+        saved = self.client.get(path, headers=self.auth).json()
+        self.assertEqual(saved['cost_items'], [item | {'paid_at': None, 'payment_icon': '', 'payment_method': ''}])
+        self.assertEqual(saved['model_prices'], {'manual': {'input': '0.50', 'output': None, 'cache_read': None, 'cache_write': None}})
+        for key, value in [('payment_icon', 'unknown'), ('payment_method', 'a' * 41), ('payment_method', 'x\u0081y'),
+                           ('payment_method', 'x\n'), *[('paid_at', v) for v in ('2026-02-30', '2026-13-01',
+                               '20261102', '2026-1-1', '2026-11-02T00:00:00Z', '')]]:
+            with self.subTest(key=key, value=value):
+                response = self.client.put(path, headers=self.auth, json={'cost_items': [item | {key: value}]})
+                self.assertEqual(response.status_code, 422, response.text)
+        self.assertEqual(self.store.get_setting('pricing_settings'), legacy)
 
     def test_pricing_settings_accepts_full_sized_price_list(self):
         path = '/_helper/api/admin/pricing-settings'
@@ -722,7 +942,7 @@ class AppTests(unittest.TestCase):
                 self.assertEqual(mask_identity(value), expected)
 
     def test_user_ranking_is_masked_projection_and_marks_self(self):
-        self.enable_modules(ranking=True)
+        self.enable_modules(ranking=True, ranking_admins=False)
         response = self.client.get("/_helper/api/portal/ranking", headers=self.portal())
         self.assertEqual(response.status_code, 200, response.text)
         body = response.json()
@@ -747,7 +967,7 @@ class AppTests(unittest.TestCase):
         self.assertTrue(start.endswith("-01") and start[:7] == end[:7])
 
     def test_ranking_lists_only_reward_eligible_users_and_exposes_reward_summary(self):
-        self.enable_modules(ranking=True)
+        self.enable_modules(ranking=True, ranking_admins=False)
         self.upstream.users[1]["status"] = "disabled"
         self.monthly_rewards()
         body = self.client.get("/_helper/api/portal/ranking", headers=self.portal()).json()
@@ -764,6 +984,30 @@ class AppTests(unittest.TestCase):
         self.assertEqual(self.upstream.breakdown_calls, [(body["start_date"], body["end_date"], "Asia/Shanghai")])
         self.assertNotIn("private", json_text(body))
         self.assertNotIn("enabled_at", json_text(body))
+
+    def test_admin_is_rewarded_by_default_with_no_extra_identity_fields(self):
+        self.enable_modules(ranking=True)
+        self.monthly_rewards()
+        path = "/_helper/api/portal/ranking"
+        ordinary = self.client.get(path, headers=self.portal())
+        row = ordinary.json()["ranking"][0]
+        self.assertEqual(list(row), self.ROW_KEYS)
+        self.assertEqual((row["label"], row["rank"], row["reward"], row["is_me"]), ("ad***@example.test", 1, "30.00", False))
+        self.assertNotIn("admin@example.test", ordinary.text)
+        row = self.client.get(path, headers=self.portal("admin-jwt")).json()["ranking"][0]
+        self.assertEqual(list(row), self.ROW_KEYS[:-1] + ["user_id", "reward"])
+        self.assertEqual((row["label"], row["user_id"], row["is_me"]), ("admin@example.test", 99, True))
+
+    def test_mask_collisions_include_unlisted_identities_and_advance_past_rank_labels(self):
+        self.enable_modules(ranking=True, ranking_admins=False)
+        path = "/_helper/api/portal/ranking"
+        ordinary = self.portal()
+        self.upstream.users[2].update(email="bo***@example.test", username="用户 #1")
+        rows = self.client.get(path, headers=ordinary).json()["ranking"]
+        self.assertEqual(rows[0]["label"], "***@example.test")
+        self.upstream.users.append({"role": "user", "status": "disabled", "email": "***@example.test", "username": "用户 #1-2"})
+        rows = self.client.get(path, headers=ordinary).json()["ranking"]
+        self.assertEqual(rows[0]["label"], "用户 #1-3")
 
     def test_ranking_cutoff_is_the_last_second_of_the_window_month_in_the_rule_timezone(self):
         self.enable_modules(ranking=True)
@@ -783,7 +1027,7 @@ class AppTests(unittest.TestCase):
                 self.assertTrue(date.fromisoformat(body["end_date"]) <= cutoff.date())
 
     def test_ranking_without_enabled_rule_has_no_rewards_and_uses_the_configured_timezone(self):
-        self.enable_modules(ranking=True)
+        self.enable_modules(ranking=True, ranking_admins=False)
         self.monthly_rewards(zone="Asia/Tokyo", enabled=False)
         body = self.client.get("/_helper/api/portal/ranking", headers=self.portal()).json()
         self.assertIsNone(body["rewards"])
@@ -845,7 +1089,7 @@ class AppTests(unittest.TestCase):
         self.assertIs(body["truncated"], False)
 
     def test_ranking_gives_a_rank_without_amount_no_reward(self):
-        self.enable_modules(ranking=True)
+        self.enable_modules(ranking=True, ranking_admins=False)
         self.upstream.users.append({"id": 9, "username": "Carol", "email": "carol@example.test", "role": "user", "status": "active"})
         self.upstream.usage.append({"user_id": 9, "requests": 1, "input_tokens": 100, "output_tokens": 10, "cache_tokens": 0, "total_tokens": 110, "actual_cost": 1.0})
         self.monthly_rewards(rewards=("30", "0", "10"))
@@ -908,7 +1152,7 @@ class AppTests(unittest.TestCase):
         self.assertEqual([list(row) for row in body["ranking"]], [self.ROW_KEYS] * 199)
 
     def test_admin_portal_ranking_shows_real_names_and_ids_only(self):
-        self.enable_modules(ranking=True)
+        self.enable_modules(ranking=True, ranking_admins=False)
         response = self.client.get("/_helper/api/portal/ranking", headers=self.portal("admin-jwt"))
         self.assertEqual(response.status_code, 200)
         rows = response.json()["ranking"]
@@ -921,7 +1165,7 @@ class AppTests(unittest.TestCase):
             self.assertNotIn(forbidden, response.text)
 
     def test_user_ranking_label_falls_back_to_masked_username_then_rank(self):
-        self.enable_modules(ranking=True)
+        self.enable_modules(ranking=True, ranking_admins=False)
         self.upstream.users[0].pop("email")
         self.upstream.users[1].update(username="", email=None)
         rows = self.client.get("/_helper/api/portal/ranking", headers=self.portal()).json()["ranking"]
@@ -929,7 +1173,7 @@ class AppTests(unittest.TestCase):
         self.assertEqual([list(row) for row in rows], [self.ROW_KEYS] * 2)
 
     def test_ranking_identity_projection_handles_unusual_stored_addresses(self):
-        self.enable_modules(ranking=True)
+        self.enable_modules(ranking=True, ranking_admins=False)
         path = "/_helper/api/portal/ranking"
         ordinary, admin = self.portal(), self.portal("admin-jwt")
         first, second = self.upstream.users[:2]
@@ -957,7 +1201,7 @@ class AppTests(unittest.TestCase):
                                  [(second["id"], second["email"]), (first["id"], email if email.strip() else first["username"])])
 
     def test_a_masked_label_never_equals_the_complete_address_of_another_listed_user(self):
-        self.enable_modules(ranking=True)
+        self.enable_modules(ranking=True, ranking_admins=False)
         first, second = self.upstream.users[:2]
         # abigail@example.test is masked to ab***@example.test, which is the real address of the other user.
         first["email"], second["email"] = "ab***@example.test", "abigail@example.test"
@@ -968,7 +1212,7 @@ class AppTests(unittest.TestCase):
             self.assertNotIn(complete, response.text)
 
     def test_admin_ranking_label_falls_back_to_username_then_user_id(self):
-        self.enable_modules(ranking=True)
+        self.enable_modules(ranking=True, ranking_admins=False)
         self.upstream.users[0].pop("email")
         self.upstream.users[1].update(username="", email=None)
         rows = self.client.get("/_helper/api/portal/ranking", headers=self.portal("admin-jwt")).json()["ranking"]
@@ -1051,6 +1295,55 @@ class AppTests(unittest.TestCase):
 
 
 class SchedulerConcurrencyTests(unittest.IsolatedAsyncioTestCase):
+    async def test_reminder_test_and_tick_are_independent_in_either_send_order(self):
+        for first in ("tick", "test"):
+            with self.subTest(first=first):
+                await self.exercise_overlapping_reminders(first)
+
+    async def exercise_overlapping_reminders(self, first):
+        store, upstream, mailer = Store(":memory:"), FakeUpstream(), FakeMailer()
+        config = Config(sub2api_url="https://sub2api.example.test", sub2api_admin_key="fixture-key", admin_token="fixture-token", db_path=":memory:")
+        app = create_app(config, upstream=upstream, store=store, mailer=mailer, background=False)
+        rule = store.create("rules", {"enabled": True, "disable_after_email": True, "name": "Idle", "days": 1})
+        entered = [asyncio.Event(), asyncio.Event()]
+        release = [asyncio.Event(), asyncio.Event()]
+
+        async def blocked_send(*message):
+            index = len(mailer.sent)
+            mailer.sent.append(message)
+            entered[index].set()
+            await release[index].wait()
+
+        mailer.send = blocked_send
+        async with app.router.lifespan_context(app), httpx.AsyncClient(transport=httpx.ASGITransport(app=app),
+                base_url="http://helper.test", headers={"Authorization": "Bearer " + config.admin_token}) as client:
+            path = "/_helper/api/admin/users/7/reminder-"
+            preview = (await client.get(path + "preview", params={"rule_id": rule["id"]})).json()
+            calls = {"tick": lambda: app.state.engine.tick(datetime(2026, 12, 1, tzinfo=timezone.utc)),
+                     "test": lambda: client.post(path + "test", json={"rule_id": rule["id"], "token": preview["token"]})}
+            other = "test" if first == "tick" else "tick"
+            async with asyncio.TaskGroup() as tasks:
+                try:
+                    active = {first: tasks.create_task(calls[first]())}
+                    await asyncio.wait_for(entered[0].wait(), 2)
+                    active[other] = tasks.create_task(calls[other]())
+                    await asyncio.wait_for(entered[1].wait(), 2)
+                    self.assertEqual(upstream.writes, [])
+                    self.assertEqual(store.ledger_list("reminder-test:"), {})
+                    self.assertEqual([s["status"] for s in store.ledger_list("rule:").values()], ["sending"])
+                    release[0].set()
+                    await asyncio.wait_for(active[first], 2)
+                    self.assertEqual(bool(store.ledger_list("reminder-test:")), first == "test")
+                    self.assertEqual(bool(upstream.writes), first == "tick")
+                finally:
+                    for gate in release:
+                        gate.set()
+            self.assertEqual(active["test"].result().status_code, 200)
+            self.assertEqual(mailer.sent, [(preview["recipient"], preview["subject"], preview["body"])] * 2)
+            self.assertEqual(upstream.writes, [("user", 7, "disabled")])
+            self.assertEqual([s["status"] for s in store.ledger_list("rule:").values()], ["done"])
+            self.assertEqual(list(store.ledger_list("reminder-test:")), ["reminder-test:user:7"])
+
     async def test_schedule_edit_waits_for_an_inflight_reconciliation(self):
         """A stop action cannot race a stale tick into writing after it completes."""
         store = Store(":memory:")

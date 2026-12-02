@@ -64,6 +64,11 @@ class Rule(Input):
         return value
 
 
+class ReminderTest(Input):
+    rule_id: int = Field(gt=0, strict=True)
+    token: str = Field(min_length=1, max_length=64)
+
+
 class Email(Input):
     subject: str = Field(min_length=1, max_length=200)
     body: str = Field(min_length=1, max_length=20000)
@@ -116,6 +121,7 @@ class Modules(Input):
     # Reference prices from the public model catalog on the 可用模型 page. This site never
     # computes, reads or sends its own prices there.
     catalog_prices: bool = True
+    ranking_admins: bool = Field(default=True, strict=True)
     visibility: ModuleVisibility = Field(default_factory=ModuleVisibility)
 
 
@@ -123,6 +129,24 @@ class CostItem(Input):
     name: str = Field(min_length=1, max_length=100)
     amount: Decimal = Field(ge=0, le=1000000000, decimal_places=6)
     period: Literal["day", "month", "year"]
+    payment_icon: Literal["", "alipay", "wechat", "card", "stripe", "paypal", "visa", "mastercard", "unionpay", "usdt", "bank", "cash"] = ""
+    payment_method: str = Field(default="", max_length=40)
+    paid_at: str | None = Field(default=None, pattern=r"^[0-9]{4}-[0-9]{2}-[0-9]{2}$")
+
+    @field_validator("payment_method", mode="before")
+    @classmethod
+    def printable_payment_method(cls, value):
+        if isinstance(value, str) and any(category(char) == "Cc" for char in value):
+            raise ValueError("付款方式不能包含控制字符")
+        return value
+
+    @field_validator("paid_at", mode="before")
+    @classmethod
+    def calendar_date(cls, value):
+        from datetime import date
+        if isinstance(value, str):
+            date.fromisoformat(value)
+        return value
 
 
 UnitPrice = Annotated[Decimal, Field(ge=0, le=1000000, decimal_places=8)]
