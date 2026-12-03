@@ -1,6 +1,6 @@
 {
-  "reviewed_tag": "v0.2.25",
-  "reviewed_commit": "348997267d756eab5729bb6b78a275a15d18796a",
+  "reviewed_tag": "v0.2.26",
+  "reviewed_commit": "9494105c7e350937a61bd78b3f913a5a10867f58",
   "files": {
     "backend/internal/handler/admin/payment_handler.go": "8dbeb9a295595db97a0c4bddc6ae8dc6b903257a985ee6341512ce7b89536cdd",
     "backend/internal/payment/currency.go": "0813c724612422908b8835930185cc55283bdf1726b5600b977a7306765e32f8",
