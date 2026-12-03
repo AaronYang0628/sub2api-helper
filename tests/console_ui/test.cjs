@@ -670,12 +670,12 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
     const modelRows = modelsCard.locator('tbody tr');
     await modelsCard.getByText('请选择可确认按量计费的分组，以比较本站与参考价。', { exact: true }).waitFor();
     await modelsCard.getByRole('combobox', { name: '模型统计分组' }).selectOption('1');
-    await modelsCard.getByText('比参考价便宜 ¥1.80（20%）', { exact: true }).waitFor();
+    await modelsCard.getByText('比官方参考价便宜 ¥1.80（20%）', { exact: true }).waitFor();
     const presented = ['用量扣费（额度）', '本站折算价', '参考用量价', '价格对比', '站内标准计费', '上游账号记账成本'];
     for (const name of presented) assert((await modelsCard.getByRole('columnheader', { name, exact: true }).getAttribute('title')).length > 4);
     const firstCounts = await modelRows.first().locator('td').evaluateAll(cells => cells.slice(1, 7).map(cell => [cell.textContent, cell.title]));
     assert.deepEqual(firstCounts, [['1.3K', '1250'], ['1.2M', '1200000'], ['1.1B', '1100000000'], ['5.0K', '5000'], ['—', ''], ['1.1B', '1101200000']]);
-    assert.deepEqual(await modelRows.evaluateAll(rows => rows.slice(0, 5).map(row => row.cells[10].textContent)), ['比参考价便宜 ¥1.80（20%）', '比参考价贵 ¥1.00（33.33%）', '与参考价持平', '—', '—']);
+    assert.deepEqual(await modelRows.evaluateAll(rows => rows.slice(0, 5).map(row => row.cells[10].textContent)), ['比官方参考价便宜 ¥1.80（20%）', '比官方参考价贵 ¥1.00（33.33%）', '与官方参考价持平', '—', '—']);
     assert.equal(await modelsCard.locator('.metric-profit,.metric-loss').count(), 0);
     const rankingRows = rankingCard.locator('tbody tr');
     assert.deepEqual(await rankingRows.evaluateAll(rows => rows.slice(0, 4).map(row => row.className)), ['metric-top-1', 'metric-top-2', 'metric-top-3', '']);
