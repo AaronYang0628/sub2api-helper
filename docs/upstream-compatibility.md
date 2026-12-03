@@ -54,7 +54,7 @@
 
 ## 支付订单契约
 
-核对版本为上游 `v0.2.24`。设置 DTO 的指纹在[正式基线](upstream-baseline.json)；支付路由、权限目录、分页、金额、币种、履约和退款实现的 SHA-256 单列在[支付契约清单](upstream-payment-contract.json)。**这份清单是独立的人工复核记录，不是正式发布基线或发布批准。** `sync_upstream_release.py` 使用正式基线和上游两棵完整源码树的差异；支付源码的变更仍会被列入运行时变更，但脚本不会读取、逐项核验或推进这份独立清单。跟版时须对照新标签逐项复核语义、核对指纹并跑 `tests/test_operations.py`；不能只看发布流程通过。
+当前已核对的精确标签和提交见[支付契约清单](upstream-payment-contract.json)。设置 DTO 的指纹在[正式基线](upstream-baseline.json)；支付路由、权限目录、分页、金额、币种、履约和退款实现的 SHA-256 单列在[支付契约清单](upstream-payment-contract.json)。**这份清单是独立的人工复核记录，不是正式发布基线或发布批准。** `sync_upstream_release.py` 使用正式基线和上游两棵完整源码树的差异；支付源码的变更仍会被列入运行时变更，但脚本不会读取、逐项核验或推进这份独立清单。跟版时须对照新标签逐项复核语义、核对指纹并跑 `tests/test_operations.py`；不能只看发布流程通过。
 
 | 上游事实 | Helper 记账规则 |
 | --- | --- |
