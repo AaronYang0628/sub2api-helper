@@ -1,6 +1,6 @@
 # Docker 部署与可回退接入
 
-默认部署不代理原站。原 sub2api 的页面、登录、管理 API、静态文件、模型请求、SSE 和 WebSocket 继续直达原服务；只有 `/_helper/` 交给 Helper。Helper 停止时，原站继续工作。定时、邮件、倍率规则和画廊先通过 `/_helper/setup`、`/_helper/console` 管理，原生行按钮属于可选 Beta。
+默认部署不代理原站。原 sub2api 的页面、登录、管理 API、静态文件、模型请求、SSE 和 WebSocket 继续直达原服务；只有 `/_helper/` 交给 Helper。Helper 停止时，原站继续工作。定时、邮件、倍率规则和画廊都在 `/_helper/setup` 管理台配置，原生行按钮属于可选 Beta。
 
 ```text
 浏览器 → 原有 HTTPS / Nginx ┬─ /_helper/* → Helper:8080 → 原管理 API
@@ -8,7 +8,15 @@
                                            Helper /data 持久化规则与凭据
 ```
 
-以下说明适用于当前 `v0.2.23` 基线源码与镜像。历史 `v0.2.22` 早期镜像是此前的完整代理实现；已发布的 `v0.2.23` Release 镜像仅包含该标签发布时的内容，若需验证或部署当前工作树中的未发布改动，请从当前审阅 checkout 本地构建镜像，并记录源码提交与镜像 ID。
+以下说明适用于路由隔离版源码与镜像，版本号以 [helper/VERSION](../helper/VERSION) 为准，与上游 sub2api 的正式 Release 同号。历史 `v0.2.22` 早期镜像属于此前的完整代理实现，不适用本文的隔离保证。
+
+镜像有三个来源，内容范围不同，上线前先确认用的是哪一个：
+
+- **Release 镜像**：同步 PR 合并后发布到 `ghcr.io/aaronyang0628/sub2api-helper`，公开可拉取，同时带 `v<版本>` 与 `<版本>` 两个标签，例如 `v0.2.24` 和 `0.2.24`。它只包含该版本发布时的内容。
+- **`main` 逐提交镜像**：每次推送 `main`，CI 在全部测试通过后，把测试过的同一个镜像推到 `ghcr.io/aaronyang0628/sub2api-helper:sha-<完整提交 SHA>`，只有 linux/amd64。已合并但尚未随新版本发布的改动用这一类。同一次运行还会生成保留 14 天的归档 `sub2api-helper-<版本>-<提交 SHA>-linux-amd64`，见 [CI 构建记录](https://github.com/AaronYang0628/sub2api-helper/actions/workflows/ci.yaml)。
+- **本地构建**：从已审阅的提交执行 `docker build`。
+
+无论哪一种，都记录源码提交与镜像 ID 或 digest。
 
 ## 1. 构建与配置
 
@@ -53,13 +61,37 @@ TZ=Asia/Shanghai
 
 管理 Key 可通过受保护环境变量提供，也可留空后在 `/_helper/setup` 绑定。推荐预设可信的 `SUB2API_URL`；服务地址也为空时，首次绑定前仅在受控网络开放 Helper。管理 Key 不加入统一 Nginx 请求头、网页链接或仓库。`HELPER_ADMIN_TOKEN` 仅用于可选自动化管理凭据，正常绑定不需要另设密码。
 
+### 画廊配置迁移
+
+升级前停掉旧 Helper，备份整个 `/data` 卷（含 `.key`），再用新版本挂载原卷启动一个实例。首次启动会把旧画廊的单组配置、作品历史、统计和同题成员迁移到配置 ID：旧配置的 `config_id` 等于原 `group_id`，新配置由服务端分配递增 ID。无需手工建表或重新生成作品。回滚时请恢复升级前的备份，不要让旧版本打开已迁移的数据库。
+
+自编脚本应从 `GET /gallery` 响应的 `groups` 读取配置摘要，不再根据上游分组号拼接详情 URL。`config_id` 标识一条模型配置及其作品，`group_id` 是不可修改的上游分组，仍决定可用 Key 和门户访问权限。以下路径相对于 `/_helper/api/admin`：
+
+| 操作 | 接口 |
+| --- | --- |
+| 选分组及普通 Key | `GET /gallery/options`（不变） |
+| 新增模型配置 | `POST /gallery/configs`，提交原配置字段及 `group_id`，从响应的 `group.config_id` 读取 ID |
+| 查看、编辑、删除配置 | `GET`、`PUT`、`DELETE /gallery/configs/{config_id}`；编辑不提交 `group_id` |
+| 暂停或手动生成 | `POST /gallery/configs/{config_id}/pause` 或 `/run` |
+| 读取作品 | `GET /gallery/configs/{config_id}/works/{work_id}` |
+| 保存同题成员 | `PUT /gallery/comparison` 使用 `config_ids`，不再使用 `group_ids` |
+| 终止本轮 | 管理端 `POST /gallery/comparison/rounds/{round_id}/stop`；仅针对所选轮次，停止完成后再编辑。不取消未来定时计划。 |
+
+创建、查看及编辑配置仍返回 `{group, stats, works}`。门户以 `/_helper/api/portal` 为前缀，配置和作品详情使用相同的只读路径；`GET /gallery/feed` 仍是作品总览。即使两条配置属于同组，作品也只能通过所属配置的路径读取。旧 `/gallery/{group_id}` 及其子路径不再提供，返回 404。重复的模型配置、删除生成中或仍参与同题对比的配置等冲突返回 409。
+
+单条配置不再设置创作提示词；旧客户端提交的 `prompt` 会被忽略。手动或定时单独生成时，即使配置不是同题成员，也使用「同题对比」已保存的统一提示词；未保存或清除同题设置后使用服务端默认提示词。任务启动时就把实际提示词记入作品，之后编辑不会改变进行中或历史作品。
+
+新建或编辑配置时不要提交 `reasoning_effort=none`。旧配置中的 `none` 在下次请求时按「默认」处理：Chat 不发 `reasoning_effort`，Responses 不发 `reasoning.effort`；不改过去作品记录的值。同组中若旧配置因此与另一配置的模型、Key、接口格式和档位完全相同，旧配置及包含它的同题轮次不会发出手动或定时请求。给旧配置选择不同档位，或将它移出同题成员以恢复其他成员的轮次；无需删除作品。
+
 ### 画廊生成等待时间与故障定位
 
-在「智商检测 → 已配置分组 → 编辑」设置**生成超时（秒）**，可填 `30`～`900`，例如 `600` 表示 10 分钟；留空继承服务端默认。各分组独立保存，同题对比沿用各组在本轮开始时的配置快照。修改只对之后的新任务生效，保存本身不会调用模型。
+在「智商检测 → 已配置分组 → 编辑」设置**生成超时（秒）**，可填 `30`～`900`，例如 `600` 表示 10 分钟；留空继承服务端默认。每条模型配置独立保存，同题对比使用本轮开始时各配置的快照。修改只对之后的新任务生效，保存本身不会调用模型。
 
-`HELPER_GALLERY_TIMEOUT_SECONDS` 控制未单独设置超时的分组默认总等待时限，默认 `240` 秒，可设为 `30`～`900`。高思考强度模型生成完整作品可能比简单模型测试慢得多；必要时可由部署者提高时限，并同步检查上游网关的等待时限。延长等待不保证模型能完成，不会重试已经超时的请求，也不会恢复旧的失败任务。
+`HELPER_GALLERY_TIMEOUT_SECONDS` 控制未单独设置超时的模型配置的总等待时限，默认 `240` 秒，可设为 `30`～`900`。高思考强度模型生成完整作品可能比简单模型测试慢得多；必要时可由部署者提高时限，并同步检查上游网关的等待时限。延长等待不保证模型能完成，不会重试已经超时的请求，也不会恢复旧的失败任务。
 
-画廊失败会保留固定的安全分类提示：网关不可用（503，可检查分组可调度账号）、鉴权或权限拒绝、限流、等待超时、响应格式不兼容、空正文或作品安全限制等，不保存上游错误正文和凭据。超时或连接中断表示结果未确认，模型端可能已消耗额度，不自动重发。普通模型测试成功不证明画廊选用的**同一模型、分组、接口格式、思考强度和输出长度**均可用。旧版本只保存了通用失败提示，升级后无法还原旧失败的具体原因。
+门户只显示固定的失败提示。管理员可在「智商检测 → 生成日志」按配置筛选失败记录，复制单条诊断或当前已加载的全部失败记录。遇到 HTTP 503，可先检查分组是否有可调度账号；需要网关侧排查时，用日志中的 Request ID 对照同一次请求。网关返回非 2xx 时，Helper 最多读取 16 KiB 未压缩错误体，仅从两种已识别的 JSON 格式提取错误类型、代码和消息。摘要先脱敏再截短，合计不超过 300 字符；不保存原始错误体。压缩、超限或不完整的响应没有消息摘要，但仍保留 HTTP 状态。升级不会给旧记录补出摘要或 Request ID。
+
+超时或连接中断表示结果未确认，模型端可能已消耗额度，不自动重发。普通模型测试成功不证明画廊选用的**同一模型、分组、接口格式、思考强度和输出长度**均可用。Chat 返回 `finish_reason=length` 且没有作品（如 `glm-5.4`）只能说明网关报告长度截断，不能从中确定实际用了多少 Token，也不能由 `thought=0` 判断没有思考。当前 Chat 发送 `max_tokens=8192`；需复测时，可选「中」或「默认」并缩短共享 SVG 提示词，手动试一次。共享提示词变更也影响之后的其他任务。
 
 ## 2. 启动 Helper
 
@@ -97,9 +129,29 @@ sudo systemctl reload nginx
 
 以上由部署者确认实际配置后执行；仓库测试不会修改现有 Nginx。
 
-访问 `https://sub2api.example.com/_helper/setup` 绑定 Key，再打开 `/_helper/console`。先对测试账号保存计划、向受控邮箱发测试邮件，再启用规则。管理 Key 权限决定可用操作，当前适配推荐 FullAccess 或原有全权限 Key；上游运营确认在原站完成。
+访问 `https://sub2api.example.com/_helper/setup` 绑定 Key，之后在同一个管理台的各标签页里操作。先对测试账号保存计划、向受控邮箱发测试邮件，再启用规则。管理 Key 权限决定可用操作，当前适配推荐 FullAccess 或原有全权限 Key；上游运营确认在原站完成。
 
 在「功能与菜单」确认或填写浏览器访问原 sub2api 的地址，例如 `https://sub2api.example.com`。先保存地址，再同步已启用菜单，旧地址与图标会一并更新。宿主机的 `127.0.0.1:18080` 用于 Nginx 转发，浏览器应通过原站的 `/_helper/` 路由访问。同步后刷新 sub2api，分别用普通用户和管理员打开菜单，确认登录与分组权限。
+
+「用户用量排名 → 管理员参与排名」默认开启。启用中的管理员与普通用户同榜、按相同名次拿月度奖励；如只想奖励普通用户，请在首次结算前关闭。此开关不写上游菜单；它立即改变门户榜单，只影响尚未冻结的结算。已冻结的名单按当时开关发放，旧快照无此字段按关闭处理；发放前失去资格的获奖者跳过，不递补。订阅倍率与自动闲置提醒仍只处理普通用户。
+
+### 设置价格比较基准
+
+在「排名与奖励 → 定价与成本 → 价格比较基准」填入**每元对应的站内额度**和**每美元对应的人民币金额**。两项均为正数，没有默认值，不抓取汇率。这两项用于用量比较和新录入的成本换算；美元流水使用入账时的美元汇率。它们不改变上游充值或历史扣费。价格页分别计算本站与参考金额；缺少一侧的数据不隐藏另一侧。只有双方都可比才给出人民币价差。
+
+验收时选一个按量分组：本站折算价 = `actual_cost` ÷ 每元额度；参考用量价 = 各类 Token 数乘对应的美元单价（每百万 Token），除以一百万后相加，再乘人民币/美元。本站折算减参考价为负表示比参考价便宜，不表示亏损。公开库与管理员补录的参考价分别汇总；某类已使用 Token 缺价或数据无效时整行不计入。全部分组、订阅分组或计费类型不明时不判贵便宜。`cost` 是站内计费基数，`account_cost` 是上游账号记账成本，都不是现金，不能拿来判断盈亏。
+
+新增补录价时，`GET /pricing-models` 的候选来自近 366 天用量、启用分组的模型清单和已有补录，排除已有公开价的模型。清单不完整时可从已读到的候选中选择；价格库不可用时不能在界面新增，仍可编辑原条目。新成本项输入实际原币金额与币种（人民币或美元），由 Helper 根据保存时的基准折合站点额度。按日成本必须有日期；未填付款日期的月/年成本只列为预算。填写实际付款日期后，同一成本项对应一笔流水，重复保存不会再次扣款。旧版仅有站点额度的成本项会列在运营流水的成本清单中：确认真实原币金额和付款日期后再入账，不用重新填写整条记录。
+
+### 记账和订单核对
+
+1. 绑定上游后打开 `/_helper/setup#operations`。新旧库均不会在启动时同步订单、导入预算或自动公开流水。先在管理台记账，核对无误后再到「功能与菜单」上线「运营流水」。默认关闭、位置预设为管理员端；切到用户端前确认愿意向登录用户展示每笔日期、分类和金额。两种嵌入位置都是只读的，管理员也须通过 Helper 管理台鉴权才能记账。
+2. 未开在线支付或收付款发生在线下，点「记一笔」，按实际收付款的当地日期填写人民币或美元原币金额。美元按当时设置的汇率四舍五入到人民币分；更改基准不会重算旧账。购买年订阅按付款日记一次支出，不拆成十二笔。开在线支付的站点可点「同步订单」；这是管理员触发的只读全表检查，不会充值、兑码、退款或更改上游余额。订单收款记用户支付毛额；实际手续费另记支出。预计会被同步的充值不要先记成无关联的手工收入，系统不能根据相似金额认出线下录入的同一笔。
+3. 在「待核对订单」处理币种、收款状态或金额无法确认的记录。用支付凭证核实**实际人民币金额**再关联原订单补记，不用到账额度或汇率猜测收入。退款保留原收款；仅在款项实际退回后按退款日登记支出，填本次退款的私有凭证编号（不是原订单号）。可分次登记，每次凭证不同，累计不超过已确认实收。请求退款或处理中并不等于已付款；确认无需入账时记录核对原因，不虚设一笔支出。
+4. 核对选定月/年的分类和已记账净现金流。图和合计取全期间的有效记录，不受明细翻页影响；「待核对」是全站订单状态，不是某个月的退款金额。同步失败时看最近**完整**同步日期，保留其后的手工账和原有实收，不把错误当作零收入。支付明确关闭后仍保留旧订单和截止日期。
+5. 填错的手工记录可填写原因更正或作废；作废后退出合计，但保留原记录和历史。自动收入不能直接改金额、日期或关联订单，要改时先核对关联退款，再作废并关联原单按实收重记。同期已记账净现金流反映的只是已记录的现金流入减流出，不等于利润，也不能据此判定站点的法律性质。
+
+**导入支付宝和微信账单：** 在「运营流水 → 导入账单」上传原始交易明细 CSV 或支持的单工作表 XLSX。预览本身不记账。先看预览状态，只勾选属于本站的收支，再点「确认入账」。点单助手按行读取「订单状态」：已完成行的收入为「商品金额（元）」（单价）乘「商品数量」，同单商品合计一次，不要求重填金额。未完成行不作收入。不支持的表头不会猜测解析，不保存原始文件。已导入的相同交易不能再次入账，跨来源同日同额的疑似重合记录需另行核对。单文件最多 4 MiB、2,000 行明细；超限请缩小导出期间。
 
 已保存的菜单地址优先于 `HELPER_PUBLIC_URL`。两者都为空时，使用配置的 `SUB2API_PUBLIC_URL` 或可公开访问的 `SUB2API_URL`。启用 IP/UA 会话绑定时，菜单的登录验证暂不可用。
 
@@ -111,7 +163,7 @@ sub2api 使用 History SPA。从 `/`、`/login` 或其他页面首次加载后�
 
 样例仅分流 GET、Accept 含 `text/html` 或 `application/xhtml+xml`、且不属于 API/网关/静态文件的请求。`Sec-Fetch-Dest` 必须为空、`document` 或 `iframe`；有 Upgrade 或 WebSocket Key 的请求直连原站。HTML 的 `q=0` 保守地禁用本次注入，即使另一个 HTML 类型权重非零。只有符合条件的文档 GET 的 `404/502/503/504` 会回原站；关闭 Helper 注入的 404 也回退。连接超时 1 秒、读取超时 10 秒。没有 HTML Accept 的老客户端直接获得原页面，不保证显示按钮。
 
-`/api/v1/`、模型 POST、SSE、WebSocket、上传与静态文件仍直连原站，不因 Helper 失败自动重试。原站认证和登出保持原路由。网关不只有 `/v1/`：样例也排除 `/v1beta/`、`/backend-api/`、`/antigravity/`、`/responses`、`/chat/completions`、`/images/*`、`/videos/*`、语音、搜索和视频任务根别名，按已审阅 v0.2.23 维护。上游增加路由时重新核对；保留流式、Upgrade 和 `proxy_next_upstream off`。
+`/api/v1/`、模型 POST、SSE、WebSocket、上传与静态文件仍直连原站，不因 Helper 失败自动重试。原站认证和登出保持原路由。网关不只有 `/v1/`：样例也排除 `/v1beta/`、`/backend-api/`、`/antigravity/`、`/responses`、`/chat/completions`、`/images/*`、`/videos/*`、语音、搜索和视频任务根别名，按已审阅的 v0.2.24 `routes/gateway.go` 维护。上游增加路由时重新核对；保留流式、Upgrade 和 `proxy_next_upstream off`。
 
 原生按钮在浏览器里给原站账号和用户表格操作列追加「定时」「邮件」按钮，沿用原表格的数据和现有操作。按钮以可确认的行 ID 为准，随切页和表格重绘更新，并验证当前原站管理员。当前要求 `session_binding_enabled` 明确关闭；启用或读不到时停止增强操作，不修改此设置、不强行验证可能撤销会话的 JWT。可继续用独立管理页面。注入保留上游 CSP 和 nonce；没有可靠行 ID 时不猜测目标。上游调整表格结构后，新增按钮可能暂时不显示，需要重新适配和验证。
 
@@ -143,7 +195,16 @@ location = /features/ranking   { proxy_pass $helper_origin$request_uri; }
 
 ## SMTP、数据与升级
 
-邮件使用独立 SMTP，管理 Key 不能替代凭据：
+邮件默认跟随 sub2api 后台的 SMTP 设置，Helper 自己的环境变量只在 sub2api 未配置 SMTP 时作为回退。管理 Key 不能替代凭据：sub2api 管理 API 不导出它保存的 SMTP 密码，需要账号登录的 SMTP 要由管理员在 Helper 再填一次密码。
+
+**跟随 sub2api（默认）**。每次发信前用管理 Key 读取 `smtp_host`、`smtp_port`、`smtp_username`、`smtp_from_email`、`smtp_from_name` 与 `smtp_use_tls`：
+
+- `smtp_username` 为空（无需登录）时直接可用，什么都不用填。
+- `smtp_username` 非空时，在管理台「运行与系统 → 邮件服务」填写 sub2api 后台使用的同一个 SMTP 密码。密码用数据卷中的主密钥加密保存，并与当前的主机和账号绑定；sub2api 后来改了主机或账号会提示「SMTP 密码与 sub2api 当前的 SMTP 账号不匹配」，需要重新填写。「清除」只删除 Helper 保存的这份密码。
+- 「保存并测试连接」先保存密码，再测试连接和登录，不发送邮件。输入框留空时只测试当前生效的配置（已保存的密码、遗留变量或无需登录的服务器）；仅端口改变不需要重新填写。
+- 读取上游设置失败，或设置不完整时，邮件暂停，**不会**改用 Helper 环境变量。
+
+**遗留回退变量**：仅当读到的 sub2api SMTP 主机与发件人都为空时（旧版 sub2api 不返回这些字段也算），整组使用以下配置，不与上游字段混用：
 
 ```dotenv
 SMTP_HOST=smtp.example.com
@@ -154,8 +215,206 @@ SMTP_FROM=
 SMTP_TLS=starttls
 ```
 
-仅支持 `starttls` 或 `ssl` 并验证证书；配置 host 必须提供 from。先向测试邮箱验证，SMTP 接受不等于最终送达。
+仅支持 `starttls` 或 `ssl` 并验证证书；配置 host 必须提供 from。环境变量只在容器启动时由 `Config.from_env()` 读取一次，之后不再重读：修改 Kubernetes ConfigMap/Secret 或 Docker Compose 的环境变量后，必须重新创建 Helper 容器才会生效，例如 `kubectl rollout restart deployment/sub2api-helper`；compose 部署执行 `docker compose up -d --force-recreate --no-deps helper`（`helper` 是 [compose.yaml](../compose.yaml) 中的服务名，带上服务名与 `--no-deps` 以免连带重建同一 compose 项目里的原站）；按第 2 节用 `docker run --env-file .env` 启动的容器不会读取 `.env` 的后续修改，需先 `docker rm -f sub2api-helper` 再重新运行。此回退沿用环境变量里的密码，管理台不能改写或绑定它；发件人名称为空。
 
-`/data` 保存计划、规则、审计、结算去重、画廊与加密凭据。主密钥在数据库旁 `.key` 文件中，备份整个卷和权限，并保护 `.env`。停 Helper 后可复制卷再启动，原站不受影响。恢复数据库与对应密钥，确保 UID/GID `10001:10001` 可读写、密钥 `0600`。密钥丢失不能通过重新生成恢复。
+**TLS 与投递结果**。使用上游设置时，仅 `smtp_use_tls=true` 且端口为 465 时使用隐式 TLS，其余组合均强制 STARTTLS。两种模式都校验证书，握手失败不会登录或发信。连接测试不投递邮件；要验证送达，请向测试邮箱发信。闲置提醒的规则预检失败不写用户台账；投递前确定失败时退避 15 分钟。邮件正文可能已被服务器接收而结果不确定时，保留待人工核对记录，不自动重发或禁用。
+
+**测试提醒不是自动提醒的试运行。** 从「用户维护 → 测试提醒」或「闲置用户提醒规则 → 测试邮件」先选已保存的规则与受控收件人，再确认发送。管理 API `GET /users/{id}/reminder-preview?rule_id=N` 仅预览；`POST /users/{id}/reminder-test` 发送与定时任务同模板的真实邮件。收件地址或邮件内容变化时须重新预览；投递失败不更新标记，结果不确定时先查收件箱或 SMTP 日志，不要直接重发。`GET /reminder-marks` 只列每位用户最后一次确认发送的测试记录；即使规则已暂停或用户未闲置也可测试。测试不读写自动规则台账、不触发禁用，也不阻止之后的自动提醒。
+
+**升级提示**。旧版本只读 Helper 环境变量。升级后，只要 sub2api 后台配置了带账号登录的 SMTP，发信就改为跟随 sub2api，旧的环境变量不再生效，邮件服务会显示「尚未在 Helper 填写 SMTP 密码」直到填好；期间闲置提醒只记录原因、不发信也不禁用。
+
+管理台「运行与系统」页的「邮件服务」显示当前来源（跟随 sub2api 或使用 Helper 环境变量）与固定的原因文案，不显示主机、发件人或凭据。
+
+`/data` 保存计划、规则、审计、结算去重、画廊、定价与成本设置、运营流水（含订单关联、私有备注、凭证编号和更正历史），以及分别加密的管理 Key 和 SMTP 密码。备份按私有账目保护，不要当作门户的脱敏数据分发。主密钥在数据库旁 `.key` 文件中，备份整个卷和权限，并保护 `.env`。停 Helper 后可复制卷再启动，原站不受影响。恢复数据库与对应密钥，确保 UID/GID `10001:10001` 可读写、密钥 `0600`。密钥丢失不能通过重新生成恢复。
 
 升级前记录源码 SHA、镜像 ID 并备份数据，使用同一网络、环境和卷重建单实例。切旧镜像前也备份，不假定旧版理解新版数据。发布与上游审阅见 [发布说明](releases.md)。
+
+## 6. 生产上线
+
+下面以 Kubernetes 为例。Helper 是旁路服务，与 sub2api 并列运行，不在模型转发链路上。上线顺序和验收标准同样适用于 Docker 部署。
+
+### Helper 故障时的影响
+
+入口只把 `/_helper/` 交给 Helper；开启网页注入后，再增加一类页面导航的 HTML 请求。其余流量始终直达 sub2api。
+
+| 场景 | Helper 不可用期间 |
+| --- | --- |
+| 模型请求、管理 API、SSE、WebSocket、上传、静态文件 | 不经过 Helper，停止或卡死都不受影响 |
+| 自定义菜单的三个页面、`/_helper/setup` | 打不开，恢复后即正常 |
+| 原生行按钮 | 按钮消失，原站页面照常使用 |
+| 账号时段规则 | 暂停核对，参与调度状态停留在最后一次设置：窗口结束不会自动关闭，窗口开始也不会自动开启。靠时段开启的账号在这段时间保持关闭，所属分组可能没有可用账号；靠时段关闭的账号则持续参与调度。恢复后约 30 秒内按当前时间纠正 |
+| 闲置提醒 | 暂停，恢复后继续检查 |
+| 订阅倍率 | 暂停，已写入的倍率保持不变，恢复后按当前条件决定是否恢复基线 |
+| 月度奖励 | 暂停。自动模式在结算月的次月内恢复时，首次核对即补结；审核模式需要手动执行。发放记录带幂等保护，不会重复入账；结果不确定的发放保留待人工核对，不会自动重发 |
+| 开启网页注入，且 Helper 无响应 | 首次加载页面外壳要等到 nginx 的读取超时（样例为 10 秒）才回到原站；连接不上时约为连接超时 1 秒。健康检查也失败时，存活探针约 30 秒内重启容器 |
+
+依赖账号时段、倍率或奖励规则的部署，应给 `/_helper/healthz` 配置告警。生产环境不需要原生行按钮时保持 `$helper_injection_enabled 0`，Helper 的任何故障都不会触及原站的页面加载。镜像更新采用 `Recreate`，期间有数秒不可用，影响同上表。
+
+### 作为 extraDeploy 部署
+
+sub2api Helm chart 的 `extraDeploy` 接受一组 manifest。Helper 需要一个 Deployment、一个 Service 和一个数据卷。`extraDeploy` 是一个列表，Helm 不会合并列表：下面的两项要追加到已有列表里，并保留其中已有的对象，否则它们会在升级时被删除。数据卷单独创建一次，不放进 `extraDeploy`。
+
+```sh
+kubectl -n SUB2API_NAMESPACE apply -f - <<'EOF'
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: sub2api-helper-data
+spec:
+  accessModes: [ReadWriteOnce]
+  resources:
+    requests:
+      storage: 1Gi
+EOF
+```
+
+把下面两项追加到 sub2api values 的 `extraDeploy` 列表，替换镜像、sub2api 的 Service 地址和公网域名：
+
+```yaml
+extraDeploy:
+  - apiVersion: v1
+    kind: Service
+    metadata:
+      name: sub2api-helper
+    spec:
+      selector:
+        app: sub2api-helper
+      ports:
+        - name: http
+          port: 8080
+          targetPort: http
+  - apiVersion: apps/v1
+    kind: Deployment
+    metadata:
+      name: sub2api-helper
+    spec:
+      replicas: 1
+      strategy:
+        type: Recreate
+      selector:
+        matchLabels:
+          app: sub2api-helper
+      template:
+        metadata:
+          labels:
+            app: sub2api-helper
+        spec:
+          automountServiceAccountToken: false
+          securityContext:
+            runAsUser: 10001
+            runAsGroup: 10001
+            fsGroup: 10001
+            fsGroupChangePolicy: OnRootMismatch
+            seccompProfile:
+              type: RuntimeDefault
+          containers:
+            - name: helper
+              image: ghcr.io/aaronyang0628/sub2api-helper:<标签> # 例如 v0.2.24，或 sha-<完整提交 SHA>
+              ports:
+                - name: http
+                  containerPort: 8080
+              env:
+                - name: SUB2API_URL
+                  value: http://sub2api.SUB2API_NAMESPACE.svc.cluster.local:8080
+                - name: SUB2API_PUBLIC_URL
+                  value: https://sub2api.example.com
+                - name: HELPER_PUBLIC_URL
+                  value: https://sub2api.example.com
+                - name: HELPER_NATIVE_UI
+                  value: "false"
+                - name: HELPER_LEGACY_ROUTES
+                  value: "false"
+                - name: TZ
+                  value: Asia/Shanghai
+                # 邮件默认跟随 sub2api；需要登录时在 Helper 管理台「运行与系统 → 邮件服务」填写密码。
+                # 以下是遗留回退变量，仅在成功读到上游主机和发件人都为空时整组使用。
+                # SMTP_USER 与 SMTP_PASSWORD 用 valueFrom.secretKeyRef 注入，不要写进 values。
+                # 环境变量仅在容器启动时读取，修改 Secret 或 values 后需重新创建 Pod（kubectl rollout restart deployment/sub2api-helper）。
+                # - name: SMTP_HOST
+                #   value: smtp.example.com
+                # - name: SMTP_PORT
+                #   value: "587"
+                # - name: SMTP_TLS
+                #   value: starttls
+                # - name: SMTP_FROM
+                #   value: helper@sub2api.example.com
+                # - name: SMTP_USER
+                #   valueFrom:
+                #     secretKeyRef:
+                #       name: sub2api-helper-smtp
+                #       key: username
+                # - name: SMTP_PASSWORD
+                #   valueFrom:
+                #     secretKeyRef:
+                #       name: sub2api-helper-smtp
+                #       key: password
+              resources:
+                requests:
+                  cpu: 50m
+                  memory: 96Mi
+                limits:
+                  cpu: 500m
+                  memory: 384Mi
+              readinessProbe:
+                httpGet:
+                  path: /_helper/healthz
+                  port: http
+                periodSeconds: 10
+                timeoutSeconds: 1
+              livenessProbe:
+                httpGet:
+                  path: /_helper/healthz
+                  port: http
+                initialDelaySeconds: 10
+                periodSeconds: 10
+                timeoutSeconds: 1
+              securityContext:
+                runAsNonRoot: true
+                allowPrivilegeEscalation: false
+                capabilities:
+                  drop: [ALL]
+              volumeMounts:
+                - name: data
+                  mountPath: /data
+          volumes:
+            - name: data
+              persistentVolumeClaim:
+                claimName: sub2api-helper-data
+```
+
+- 镜像标签只是占位。Release 镜像只包含发布该版本时的内容；要上线的改动如果还没有随新版本发布，就用对应提交的 `sha-<提交 SHA>` 镜像，把标签或 digest 写进 values。导入到某个节点的本地镜像（例如 `localhost/sub2api-helper:*`）只能在那个节点上使用。
+- `SUB2API_URL` 填 sub2api Service 的集群内地址（`<Service 名>.<命名空间>.svc.cluster.local:8080`），不带 `/api/v1`。两个公网地址填浏览器访问 sub2api 的域名。
+- 保持 `replicas: 1` 和 `Recreate`。SQLite 与后台任务只支持一个实例，滚动更新会让新旧 Pod 同时挂载数据卷。
+- 管理 Key 建议部署后在 `/_helper/setup` 绑定，加密保存在数据卷里。也可以用 `valueFrom.secretKeyRef` 注入 `SUB2API_ADMIN_KEY`；SMTP 的账号和密码同理，放进 Secret，不要写进 values。
+- 镜像写进 values 后执行 `helm upgrade`。`kubectl set image` 能临时生效，但下一次 `helm upgrade` 会改回 values 里的值。
+- `HELPER_NATIVE_UI=true` 只在同时开启入口注入时才有意义，见第 4 节。
+
+### 入口分流
+
+沿用第 3 节的 nginx 样例，改三处：
+
+- 两个 origin 改为集群内的 Service 地址，例如 `http://sub2api.SUB2API_NAMESPACE.svc.cluster.local:8080` 和 `http://sub2api-helper.SUB2API_NAMESPACE.svc.cluster.local:8080`。
+- 在 `http` 层加上 `resolver <集群 DNS 地址> valid=30s ipv6=off;`。配合变量形式的 `proxy_pass`，nginx 在 Helper Service 没有 endpoint 时也能启动和重载。
+- 其余保持不变：`location ^~ /_helper/` 指向 Helper，`proxy_next_upstream off`，`/_helper/` 不记录带 query 的访问日志，因为菜单链接里带有用户的 JWT。Helper 容器自身已关闭 access log。
+
+使用 Kubernetes Ingress 时，为同一个主机增加一条 `/_helper` 前缀路由到 Helper Service，其余路径保持原样。仓库的隔离冒烟只覆盖自带的 nginx 样例。
+
+### 上线顺序
+
+隔离验收安排在启用任何规则之前。有条件时先在预发环境完整走一遍。
+
+1. 按第 1 节确认镜像来源，记录提交和镜像 ID。
+2. 创建数据卷，把对象追加到 `extraDeploy` 并更新 values。执行 `helm template` 或 `helm diff upgrade`，确认只新增了上述对象、既有资源没有变化，再 `helm upgrade`。等 `/_helper/healthz` 返回 200；健康检查只说明进程在运行。
+3. 配置入口的 `/_helper/` 分流并重载。此时原站应与接入前完全一致。
+4. 验收隔离：此时还没有启用的规则。把 Helper 缩到 0 个副本，确认登录、用户管理、模型请求、SSE 和 WebSocket 仍可用，菜单页打不开属于预期；然后恢复副本。
+5. 打开 `https://sub2api.example.com/_helper/setup` 绑定管理 Key。
+6. 在「功能与菜单」确认访问域名并同步菜单。刷新 sub2api，分别用普通用户和管理员打开各菜单页。每个功能页可以选「用户端」或「管理员端」，改完位置要再同步一次菜单。
+   上线「可用模型」前，确认每个要展示的分组都有一个启用的管理员普通 API Key（画廊用的 Key 即可），订阅分组还需要管理员账号自己持有有效订阅；否则该分组显示「暂时无法读取」，管理员在页面上能看到原因。
+7. 保存规则并保持停用，先用「预览 / 执行」核对命中的对象，再启用。月度奖励的自动结算要求规则在月初之前已启用，审核模式需要手动执行。
+
+### 升级与回滚
+
+1. **升级前留一份旧卷。** 记录旧镜像 digest、绑定的上游地址、站点时区及原本启用的任务清单。在旧实例里暂停可能发奖、发信或触发付费请求的任务；再停 Helper（Kubernetes 缩到 0，可用临时 Pod 挂卷）。备份整个 `/data`，含 `helper.db`、存在的 `-wal`、`-shm` 及对应的 `helper.db.key`，保留文件属主、权限。用备份副本验证可恢复后，仅启动一个新实例。升级会增建本地流水表，不导入旧预算，不自动同步订单或开启流水菜单。确认新实例、数据和上游连接正常后，按升级前的清单恢复任务；先核对期间的投递和发奖记录，不手动补跑不确定的任务。
+2. **回滚前保留另一份新卷。** 先用新版下线并同步旧版不认识的菜单，暂停相关自动化，然后停实例并完整备份此刻的新版 `/data`。这份卷保留升级期间的手工收付款、退款凭证、更正历史、订单同步记录和发奖去重记录；不要覆盖它，也不要指望从上游订单重建手工流水。
+3. **旧镜像只挂升级前备份的副本。** 不让旧版打开新版数据库或修改新版设置（例如 `modules.operations`、`visibility.operations`；更早的版本也不认识 `ranking_admins` 和成本付款字段）。恢复匹配的镜像、数据及密钥，确认 UID/GID 与权限后再启动。恢复旧库不会撤销上游已发放的奖励、邮件或已付的款；重开任务前，用两份备份与上游流水、投递记录逐项核对，结果不确定的操作不要重放。
+4. 旧版没有现金账入口。回退期间单独记录新发生的实收实付；再次升级时先核对两段台账，保留升级后及回退期间的更正、凭证和去重记录，不把旧库直接覆盖到新版卷。

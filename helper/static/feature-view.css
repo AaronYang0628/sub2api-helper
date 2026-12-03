@@ -1,0 +1,215 @@
+/* Pricing page. Plain CSS (no Tailwind rebuild); light and dark.
+ * The ranking page reuses upstream's usage-table classes from style.css. */
+.fv { display: flex; flex-direction: column; gap: .75rem; min-width: 0; }
+.fv-toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem .75rem; }
+.fv-input { height: 2.25rem; padding: 0 .75rem; border: 1px solid #e2e8f0; border-radius: .75rem; background: #fff; color: #111827; font: inherit; font-size: .875rem; }
+.fv-input:focus-visible { outline: 2px solid #14b8a6; outline-offset: 1px; }
+.dark .fv-input { background: #0f172a; border-color: #334155; color: #f1f5f9; }
+.fv-muted { color: #6b7280; font-size: .8125rem; line-height: 1.25rem; margin: 0; overflow-wrap: anywhere; }
+.dark .fv-muted { color: #94a3b8; }
+.fv-foot { padding: 0 .25rem; }
+.fv-error { color: #dc2626; font-size: .875rem; }
+.dark .fv-error { color: #f87171; }
+.fv-table th, .fv-table td { padding: .5rem .75rem; white-space: nowrap; }
+.fv-table .fv-num, .fv-num { text-align: right; font-variant-numeric: tabular-nums; }
+/* The comparison cells are set apart by place and weight only: the direction is said in words, never in colour. */
+.fv-cmp-result { font-weight: 500; }
+.fv-cmp-source { display: block; margin-top: .125rem; font-size: .75rem; font-weight: 400; color: #6b7280; }
+.dark .fv-cmp-source { color: #94a3b8; }
+
+/* 模型价格统计: one merged table in the manner of upstream PlazaModelPricingTable.vue. It scrolls sideways
+ * inside the card with its model column pinned, and the page bar closes the card. */
+.fv-pricing-card { margin-bottom: 0; }
+.fv-table-scroll { overflow-x: auto; }
+/* Each column keeps a readable width, so the table scrolls sideways wherever it is shown. */
+.feature-shell .fv-pricing-table { min-width: max-content; }
+.feature-shell .fv-pricing-table th, .feature-shell .fv-pricing-table td { min-width: 6.5rem; padding: .5rem 1rem; vertical-align: middle; }
+.feature-shell .fv-pricing-table thead th { padding-top: .625rem; padding-bottom: .625rem; background: #f9fafb; color: #6b7280; font-size: .75rem; font-weight: 500; text-transform: uppercase; letter-spacing: .05em; }
+.dark .feature-shell .fv-pricing-table thead th { background: #1e293b; color: #94a3b8; }
+.feature-shell .fv-pricing-table .fv-group-head { text-align: center; }
+.feature-shell .fv-pricing-table tbody tr { background: #fff; }
+.dark .feature-shell .fv-pricing-table tbody tr { background: #0f172a; }
+.feature-shell .fv-pricing-table tbody tr:hover { background: #f9fafb; }
+.dark .feature-shell .fv-pricing-table tbody tr:hover { background: #1e293b; }
+.feature-shell .fv-pricing-table .fv-table-state { padding: 3rem 0; text-align: center; }
+.feature-shell .fv-pricing-table td.fv-model-cell { white-space: normal; overflow-wrap: anywhere; }
+.fv-model-name-wrap { display: flex; flex-wrap: wrap; align-items: center; gap: .25rem .375rem; }
+.fv-model-name { font-weight: 500; color: #111827; overflow-wrap: anywhere; }
+.dark .fv-model-name { color: #fff; }
+/* The pinned model column. The right edge is drawn inside the cell, so it follows the cell under border-collapse. */
+.fv-sticky-col { position: sticky; left: 0; z-index: 10; max-width: 10rem; background: #fff; box-shadow: inset -1px 0 0 #f3f4f6; }
+.feature-shell th.fv-sticky-col { z-index: 20; }
+.dark .fv-sticky-col { background: #0f172a; box-shadow: inset -1px 0 0 #1e293b; }
+.feature-shell .fv-pricing-table tbody tr:hover .fv-sticky-col { background: #f9fafb; }
+.dark .feature-shell .fv-pricing-table tbody tr:hover .fv-sticky-col { background: #1e293b; }
+@media (min-width: 640px) { .fv-sticky-col { max-width: 16rem; } }
+/* The three comparison cells follow the pinned model column on a quiet band, so they read first on any width. */
+.feature-shell .fv-pricing-table td.fv-cmp-cell { background: #f9fafb; }
+.feature-shell .fv-pricing-table tbody tr:hover td.fv-cmp-cell { background: #f3f4f6; }
+.dark .feature-shell .fv-pricing-table td.fv-cmp-cell { background: rgba(148, 163, 184, .07); }
+.dark .feature-shell .fv-pricing-table tbody tr:hover td.fv-cmp-cell { background: rgba(148, 163, 184, .12); }
+.feature-shell .fv-pricing-table td.fv-cmp-result { min-width: 10rem; max-width: 17rem; white-space: normal; overflow-wrap: anywhere; }
+
+/* 折算基准 and the comparison summary: label over value at the sizes of upstream's detail grid. The summary is
+ * neutral - public and supplied prices sit in their own blocks and no amount carries a colour. */
+.fv-basis { position: relative; z-index: 30; display: flex; flex-wrap: wrap; align-items: center; gap: .25rem .5rem; margin: 0; font-size: .75rem; line-height: 1.25rem; color: #4b5563; overflow-wrap: anywhere; }
+.dark .fv-basis { color: #cbd5e1; }
+.fv-basis-label { font-weight: 500; color: #111827; }
+.dark .fv-basis-label { color: #fff; }
+.fv-basis-note { color: #6b7280; }
+.dark .fv-basis-note { color: #94a3b8; }
+.fv-basis .fv-help-bubble { width: min(20rem, calc(100vw - 2rem)); }
+.fv-compare { margin-bottom: 0; padding: .875rem 1rem; }
+.fv-cmp-scope { margin: 0 0 .75rem; font-size: .75rem; line-height: 1.25rem; color: #6b7280; overflow-wrap: anywhere; }
+.dark .fv-cmp-scope { color: #94a3b8; }
+.fv-cmp-grid { display: grid; gap: .75rem 1.5rem; grid-template-columns: repeat(auto-fit, minmax(13rem, 1fr)); }
+.fv-cmp-label { margin: 0; font-size: .75rem; line-height: 1.25rem; color: #6b7280; }
+.dark .fv-cmp-label { color: #94a3b8; }
+.fv-cmp-line { margin: 0; font-size: .875rem; line-height: 1.25rem; color: #374151; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+.dark .fv-cmp-line { color: #d1d5db; }
+.fv-cmp-sep { color: #9ca3af; }
+.dark .fv-cmp-sep { color: #64748b; }
+.fv-cmp-verdict { font-weight: 500; color: #111827; }
+.dark .fv-cmp-verdict { color: #fff; }
+.fv-cmp-reason { color: #6b7280; }
+.dark .fv-cmp-reason { color: #94a3b8; }
+.fv-cmp-notice { margin: 0; font-size: .875rem; line-height: 1.25rem; color: #374151; }
+.dark .fv-cmp-notice { color: #d1d5db; }
+@media (min-width: 640px) { .fv-compare { padding: 1rem 1.5rem; } }
+
+/* Keep an open explanation above the sticky table header. On a phone the icon sits at the left edge of the
+ * basis line, so the bubble opens from there and stays inside the viewport. */
+
+/* Ranking: the # and 用户 columns stay put while the usage columns scroll. The rank column is pinned to one
+ * width so the user column can sit exactly beside it; its padding shrinks to keep the 24px medal inside. */
+:root { --rk-rank-width: 3.25rem; }
+.feature-shell { --rk-bg: #fff; --rk-hover: #f9fafb; }
+.dark .feature-shell { --rk-bg: #0f172a; --rk-hover: #1e293b; }
+.fv-rk-top-1 { --rk-bg: #fffbeb; --rk-hover: #fef3c7; --rk-accent: #f59e0b; }
+.fv-rk-top-2 { --rk-bg: #f3f4f6; --rk-hover: #e5e7eb; --rk-accent: #6b7280; }
+.fv-rk-top-3 { --rk-bg: #fff7ed; --rk-hover: #ffedd5; --rk-accent: #f97316; }
+.dark .fv-rk-top-1 { --rk-bg: #2b2726; --rk-hover: #403b33; --rk-accent: #fbbf24; }
+.dark .fv-rk-top-2 { --rk-bg: #20273b; --rk-hover: #323d4d; --rk-accent: #9ca3af; }
+.dark .fv-rk-top-3 { --rk-bg: #2b2227; --rk-hover: #403534; --rk-accent: #fb923c; }
+:is(.fv-rk-top-1, .fv-rk-top-2, .fv-rk-top-3) > td { background: var(--rk-bg); }
+:is(.fv-rk-top-1, .fv-rk-top-2, .fv-rk-top-3):hover > td { background: var(--rk-hover); }
+:is(.fv-rk-top-1, .fv-rk-top-2, .fv-rk-top-3) > .fv-rk-sticky-rank { box-shadow: inset 3px 0 0 var(--rk-accent); }
+.feature-shell .fv-rk-sticky-rank { position: sticky; left: 0; z-index: 10; width: var(--rk-rank-width); min-width: var(--rk-rank-width); max-width: var(--rk-rank-width); padding-left: .75rem; padding-right: .75rem; background: var(--rk-bg); }
+.feature-shell th.fv-rk-sticky-rank { z-index: 20; background: #f9fafb; }
+.feature-shell .fv-rk-sticky-user { position: sticky; left: var(--rk-rank-width); z-index: 10; max-width: 9.5rem; background: var(--rk-bg); box-shadow: inset -1px 0 0 #e5e7eb; }
+.feature-shell th.fv-rk-sticky-user { z-index: 20; background: #f9fafb; }
+.feature-shell tbody tr:hover :is(.fv-rk-sticky-rank, .fv-rk-sticky-user) { background: var(--rk-hover); }
+.dark .feature-shell .fv-rk-sticky-user { box-shadow: inset -1px 0 0 #334155; }
+.dark .feature-shell th.fv-rk-sticky-rank, .dark .feature-shell th.fv-rk-sticky-user { background: #1e293b; }
+@media (min-width: 640px) {
+  :root { --rk-rank-width: 4rem; }
+  .feature-shell .fv-rk-sticky-rank { padding-left: 1.25rem; padding-right: 1.25rem; }
+  .feature-shell .fv-rk-sticky-user { max-width: 260px; }
+}
+
+/* Page bar, mirroring upstream Pagination.vue: the range shown, the page size and the page buttons. Upstream
+ * swaps the row for prev / 第 x / y 页 / next under 640px; here the parts wrap instead, so the range and the page
+ * size stay on a phone, and the step buttons keep their words. */
+.fv-pagination { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: .5rem 1rem; padding: .75rem 1rem; border-top: 1px solid #e5e7eb; }
+.dark .fv-pagination { border-top-color: #334155; }
+.fv-page-info { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem 1rem; min-width: 0; }
+.fv-page-summary { margin: 0; font-size: .875rem; line-height: 1.25rem; color: #374151; }
+.dark .fv-page-summary { color: #d1d5db; }
+.fv-page-strong { font-weight: 500; }
+.fv-page-size-wrap { display: inline-flex; align-items: center; gap: .5rem; font-size: .875rem; color: #374151; }
+.dark .fv-page-size-wrap { color: #d1d5db; }
+.fv-page-size { width: auto; height: 2rem; padding: 0 .75rem; border-radius: .5rem; }
+.fv-page-nav { position: relative; z-index: 0; display: inline-flex; margin-left: auto; border-radius: .375rem; box-shadow: 0 1px 2px 0 rgba(0, 0, 0, .05); }
+.dark .fv-page-nav { box-shadow: 0 1px 2px 0 rgba(0, 0, 0, .4); }
+.fv-page-nav > :not([hidden]) ~ :not([hidden]) { margin-left: -1px; }
+.fv-page-btn, .fv-page-ellipsis { position: relative; display: inline-flex; align-items: center; justify-content: center; border: 1px solid #d1d5db; background: #fff; color: #374151; font-size: .875rem; font-weight: 500; line-height: 1.25rem; }
+.dark .fv-page-btn, .dark .fv-page-ellipsis { border-color: #475569; background: #1e293b; color: #d1d5db; }
+.fv-page-btn:hover:not(:disabled) { background: #f9fafb; }
+.dark .fv-page-btn:hover:not(:disabled) { background: #475569; }
+.fv-page-btn:disabled { cursor: not-allowed; opacity: .5; }
+.fv-page-step { padding: .5rem; color: #6b7280; }
+.dark .fv-page-step { color: #94a3b8; }
+.fv-page-step.is-prev { border-top-left-radius: .375rem; border-bottom-left-radius: .375rem; }
+.fv-page-step.is-next { border-top-right-radius: .375rem; border-bottom-right-radius: .375rem; }
+.fv-page-number { padding: .5rem 1rem; }
+.fv-page-number.is-active { z-index: 10; border-color: #14b8a6; background: #f0fdfa; color: #0d9488; }
+.dark .fv-page-number.is-active { background: rgba(19, 78, 74, .3); color: #2dd4bf; }
+.fv-page-ellipsis { padding: .5rem .75rem; color: #6b7280; cursor: default; }
+.dark .fv-page-ellipsis { color: #94a3b8; }
+.fv-page-icon { width: 1.25rem; height: 1.25rem; flex: none; }
+@media (max-width: 639px) {
+  .fv-page-icon, .fv-page-ellipsis, .fv-page-number:not(.is-active) { display: none; }
+  .fv-page-step { padding: .5rem 1rem; }
+  .fv-page-size-wrap > span { display: none; }
+}
+@media (min-width: 640px) {
+  .fv-pagination { padding: .75rem 1.5rem; }
+  .fv-page-text { display: none; }
+}
+
+/* 可用模型 page: one card per group, copy-first model names, the upstream table on wide screens
+ * and one grid per model on narrow ones. Plain CSS; nothing here is this site's pricing. */
+.fv-sr-only { position: absolute; width: 1px; height: 1px; margin: -1px; padding: 0; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; border: 0; }
+.fv-copy-source { position: fixed; top: 0; left: 0; width: 1px; height: 1px; opacity: 0; pointer-events: none; }
+.fv-cat-toolbar { justify-content: space-between; }
+.fv-cat-search { flex: 1 1 14rem; max-width: 22rem; }
+.fv-cat-groups { display: flex; flex-direction: column; gap: .75rem; }
+.fv-cat-head { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem .75rem; padding: .875rem 1.25rem .625rem; }
+.fv-cat-count { margin-right: auto; }
+.fv-cat-stale, .fv-cat-state { margin: 0; padding: 0 1.25rem .75rem; }
+.fv-cat-note { display: block; margin-top: .125rem; }
+.feature-shell .fv-cat-table th, .feature-shell .fv-cat-table td { padding: .625rem 1.25rem; white-space: normal; vertical-align: top; }
+.feature-shell .fv-cat-table tbody tr:last-child td { border-bottom: 0; }
+.fv-cat-model-cell { display: flex; align-items: center; gap: .375rem; }
+.fv-cat-name { display: flex; flex-wrap: wrap; align-items: center; gap: .375rem; min-width: 0; }
+.fv-cat-name code { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: .8125rem; color: inherit; overflow-wrap: anywhere; }
+.fv-cat-mode { flex: none; }
+.fv-copy { display: inline-flex; flex: none; align-items: center; justify-content: center; width: 1.75rem; height: 1.75rem; padding: 0; border: 0; border-radius: .5rem; background: transparent; color: #6b7280; cursor: pointer; transition: color .15s, background-color .15s; }
+.fv-copy:hover, .fv-copy:focus-visible { color: #0f766e; background: #f0fdfa; }
+.fv-copy:focus-visible { outline: 2px solid #14b8a6; outline-offset: 1px; }
+.fv-copy.is-copied, .fv-copy.is-copied:hover { color: #059669; background: transparent; }
+.fv-copy-icon { width: 1rem; height: 1rem; }
+.dark .fv-copy:hover, .dark .fv-copy:focus-visible { color: #5eead4; background: rgba(15, 118, 110, .25); }
+.dark .fv-copy.is-copied, .dark .fv-copy.is-copied:hover { color: #34d399; }
+.fv-cat-modal, .fv-cat-tokens, .fv-cat-reasoning { font-size: .8125rem; font-variant-numeric: tabular-nums; }
+.fv-cat-sep { color: #9ca3af; }
+.dark .fv-cat-sep { color: #64748b; }
+.fv-cat-efforts { display: inline-flex; flex-wrap: wrap; align-items: center; gap: .25rem; }
+.fv-cat-efforts .fv-muted { font-size: .75rem; }
+/* A level is a button that copies its raw value: the badge's look, plus a pointer and a focus ring. */
+.fv-cat-effort { display: inline-flex; align-items: center; height: 1.375rem; padding: 0 .5rem; border: 0; border-radius: .5rem; background: #f3f4f6; color: #374151; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: .75rem; font-weight: 500; line-height: 1; cursor: pointer; transition: color .15s, background-color .15s; }
+.fv-cat-effort:hover { background: #e5e7eb; color: #111827; }
+.fv-cat-effort:focus-visible { outline: 2px solid #14b8a6; outline-offset: 1px; }
+.fv-cat-effort.is-default { background: #f0fdfa; color: #0f766e; box-shadow: inset 0 0 0 1px #14b8a6; }
+.fv-cat-effort.is-default:hover { background: #ccfbf1; color: #0f766e; }
+.fv-cat-effort.is-copied { color: #059669; }
+.dark .fv-cat-effort { background: rgba(51, 65, 85, .6); color: #cbd5e1; }
+.dark .fv-cat-effort:hover { background: rgba(71, 85, 105, .8); color: #f1f5f9; }
+.dark .fv-cat-effort.is-default { background: rgba(15, 118, 110, .25); color: #5eead4; }
+.dark .fv-cat-effort.is-default:hover { background: rgba(15, 118, 110, .4); color: #5eead4; }
+.dark .fv-cat-effort.is-copied { color: #34d399; }
+.fv-cat-thinking { font-size: .8125rem; color: #6b7280; }
+.dark .fv-cat-thinking { color: #94a3b8; }
+.fv-cat-price { text-align: right; }
+.fv-cat-prices { display: inline-flex; flex-direction: column; align-items: flex-end; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.fv-cat-cache { font-size: .75rem; }
+/* An entered reference price says so under the amounts, in the warning badge a reader already knows. */
+.fv-cat-source { margin-top: .125rem; font-weight: 400; }
+.fv-cat-none { padding: 2rem .25rem; text-align: center; }
+.fv-cat-foot { padding-top: .25rem; }
+@media (max-width: 719px) {
+  .fv-cat-head { padding: .75rem 1rem .5rem; }
+  .fv-cat-stale, .fv-cat-state { padding: 0 1rem .75rem; }
+  .fv-cat-table thead { display: none; }
+  .fv-cat-table tbody { display: block; }
+  .fv-cat-table tr.fv-cat-row { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: .625rem 1rem; padding: .75rem 1rem; border-bottom: 1px solid #f3f4f6; }
+  .fv-cat-table tbody tr:last-child { border-bottom: 0; }
+  .dark .fv-cat-row { border-color: rgba(51, 65, 85, .6); }
+  .feature-shell .fv-cat-table td { display: block; padding: 0; border: 0; }
+  .fv-cat-table td[data-label]::before { content: attr(data-label); display: block; margin-bottom: .125rem; font-size: .75rem; line-height: 1rem; color: #6b7280; }
+  .dark .fv-cat-table td[data-label]::before { color: #94a3b8; }
+  .fv-cat-model, .fv-cat-price { grid-column: 1 / -1; }
+  .fv-cat-model-cell { justify-content: space-between; }
+  .fv-cat-price { text-align: left; }
+  .fv-cat-prices { align-items: flex-start; }
+}

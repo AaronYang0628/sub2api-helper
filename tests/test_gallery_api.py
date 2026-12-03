@@ -1,16 +1,21 @@
 """Group gallery configuration, generation and ordinary-user access contracts."""
 
+import asyncio
 from copy import deepcopy
+from dataclasses import replace
+import json
 import tempfile
 import time
 import unittest
 from unittest.mock import AsyncMock, patch
 
+import httpx
 from fastapi.testclient import TestClient
 
 from helper.app import create_app
 from helper.config import Config
-from helper.gallery_generation import FAILURE_MESSAGES
+from helper.gallery import DEFAULT_PROMPT
+from helper.gallery_generation import FAILURE_MESSAGES, GenerationFailure, generate_artwork
 from helper.store import Store
 from helper.upstream import UpstreamError
 try:
@@ -69,6 +74,10 @@ class GalleryUpstream(FakeUpstream):
             raise result
         return list(result)
 
+    async def available_group_rows(self, token, accept_language=None):
+        return [{"id": gid, "name": f"Group {gid}", "platform": "openai", "status": "active"}
+                for gid in await self.available_groups(token)]
+
 
 class GalleryApiTests(unittest.TestCase):
     def setUp(self):
@@ -79,6 +88,7 @@ class GalleryApiTests(unittest.TestCase):
         self.store = Store(self.config.db_path)
         self.upstream = GalleryUpstream()
         self.generated = []
+        self.config_ids = {}  # Primary fixture config for each upstream group, assigned by POST.
 
         async def generate(config, selection):
             self.generated.append({"model": selection.model, "api_format": selection.api_format,
@@ -106,13 +116,22 @@ class GalleryApiTests(unittest.TestCase):
     @staticmethod
     def job(**changes):
         return {"name": "Group three gallery", "model": "fixture-model", "key_id": 31,
-                "api_format": "chat", "prompt": CONFIG_PROMPT, "interval_minutes": 30, "enabled": False} | changes
+                "api_format": "chat", "interval_minutes": 30, "enabled": False} | changes
+
+    def create_config(self, group_id, **changes):
+        body = self.job(key_id=41 if group_id == 4 else 31) | changes | {"group_id": group_id}
+        response = self.client.post("/_helper/api/admin/gallery/configs", headers=self.auth, json=body)
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertNotIn(MODEL_KEY, response.text)
+        return response.json()
 
     def configure(self, group_id=3, **changes):
-        value = self.job(**changes)
-        if group_id == 4 and "key_id" not in changes:
-            value["key_id"] = 41
-        response = self.client.put(f"/_helper/api/admin/gallery/{group_id}", headers=self.auth, json=value)
+        if group_id not in self.config_ids:
+            view = self.create_config(group_id, **changes)
+            self.config_ids[group_id] = view["group"]["config_id"]
+            return view
+        value = self.job(key_id=41 if group_id == 4 else 31) | changes
+        response = self.client.put(f"/_helper/api/admin/gallery/configs/{self.config_ids[group_id]}", headers=self.auth, json=value)
         self.assertEqual(response.status_code, 200, response.text)
         self.assertNotIn(MODEL_KEY, response.text)
         return response.json()
@@ -123,34 +142,38 @@ class GalleryApiTests(unittest.TestCase):
         return {"X-Portal-Session": response.json()["session"]}
 
     def admin_view(self, group_id=3):
-        response = self.client.get(f"/_helper/api/admin/gallery/{group_id}", headers=self.auth)
+        response = self.client.get(f"/_helper/api/admin/gallery/configs/{self.config_ids[group_id]}", headers=self.auth)
         self.assertEqual(response.status_code, 200, response.text)
         return response.json()
 
-    def generate_one(self, group_id=3):
-        previous = len(self.admin_view(group_id)["works"])
-        response = self.client.post(f"/_helper/api/admin/gallery/{group_id}/run", headers=self.auth)
+    def generate_one(self, group_id=3, *, config_id=None):
+        work = self.settle_one(group_id, config_id=config_id)
+        self.assertEqual(work["status"], "success", work)
+        return work
+
+    def settle_one(self, group_id=3, *, config_id=None):
+        """Run once and wait for the work to settle, whatever its status."""
+        cid = self.config_ids[group_id] if config_id is None else config_id
+        path = f"/_helper/api/admin/gallery/configs/{cid}"
+        response = self.client.post(path + "/run", headers=self.auth)
         self.assertEqual(response.status_code, 202, response.text)
+        work_id = response.json()["id"]
         deadline = time.monotonic() + 3
         while time.monotonic() < deadline:
-            view = self.admin_view(group_id)
-            if len(view["works"]) > previous:
-                latest = view["works"][0]
-                if latest["status"] == "success":
-                    return latest
-                if latest["status"] == "failed":
-                    self.fail("The mocked gallery generation failed: " + str(latest.get("error")))
+            work = self.client.get(f"{path}/works/{work_id}", headers=self.auth)
+            self.assertEqual(work.status_code, 200, work.text)
+            if work.json()["status"] != "running":
+                return work.json()
             time.sleep(.01)
-        self.fail("The mocked background generation did not persist a work within three seconds")
+        self.fail("The mocked background generation did not settle within three seconds")
 
-    @staticmethod
-    def comparison(**changes):
-        return {"group_ids": [3, 4], "prompt": COMPARISON_PROMPT, "interval_minutes": 30, "enabled": False} | changes
+    def comparison(self, **changes):
+        return {"config_ids": [self.config_ids.get(3, 1), self.config_ids.get(4, 2)], "prompt": COMPARISON_PROMPT, "interval_minutes": 30, "enabled": False} | changes
 
     def configure_comparison(self, **changes):
         self.upstream.key_material = {31: "anthropic-key-server-only", 41: "kimi-key-server-only"}
-        self.configure(3, name="Anthropic gallery", model="fixture-claude", prompt="Private Anthropic standalone prompt", api_format="chat")
-        self.configure(4, name="Kimi gallery", model="fixture-kimi", prompt="Private Kimi standalone prompt", api_format="responses")
+        self.configure(3, name="Anthropic gallery", model="fixture-claude", api_format="chat")
+        self.configure(4, name="Kimi gallery", model="fixture-kimi", api_format="responses")
         response = self.client.put("/_helper/api/admin/gallery/comparison", headers=self.auth, json=self.comparison(**changes))
         self.assertEqual(response.status_code, 200, response.text)
         return response.json()
@@ -172,9 +195,11 @@ class GalleryApiTests(unittest.TestCase):
     def test_gallery_configuration_and_manual_generation_require_management_auth(self):
         self.configure()
         ordinary = self.portal()
-        requests = [("GET", "/_helper/api/admin/gallery", None), ("GET", "/_helper/api/admin/gallery/3", None),
-                    ("PUT", "/_helper/api/admin/gallery/3", self.job()), ("POST", "/_helper/api/admin/gallery/3/run", None),
-                    ("POST", "/_helper/api/admin/gallery/3/pause", None), ("GET", "/_helper/api/admin/gallery/3/works/1", None)]
+        requests = [("POST", "/_helper/api/admin/gallery/configs", self.job(group_id=3)),
+                    ("DELETE", f"/_helper/api/admin/gallery/configs/{self.config_ids[3]}", None),
+                    ("GET", "/_helper/api/admin/gallery", None), ("GET", f"/_helper/api/admin/gallery/configs/{self.config_ids[3]}", None),
+                    ("PUT", f"/_helper/api/admin/gallery/configs/{self.config_ids[3]}", self.job()), ("POST", f"/_helper/api/admin/gallery/configs/{self.config_ids[3]}/run", None),
+                    ("POST", f"/_helper/api/admin/gallery/configs/{self.config_ids[3]}/pause", None), ("GET", f"/_helper/api/admin/gallery/configs/{self.config_ids[3]}/works/1", None)]
         for method, path, value in requests:
             for headers in ({}, ordinary, {"Authorization": "Bearer " + self.config.sub2api_admin_key}):
                 with self.subTest(method=method, path=path, headers=list(headers)):
@@ -182,16 +207,82 @@ class GalleryApiTests(unittest.TestCase):
                     self.assertEqual(response.status_code, 401, response.text)
         self.generator.assert_not_awaited()
 
+    def test_targeted_stop_requires_admin_and_allows_edit_without_replacing_the_schedule(self):
+        path = "/_helper/api/admin/gallery/comparison"
+        self.configure_comparison(enabled=True)
+
+        async def blocked(*args):
+            await asyncio.Event().wait()
+
+        self.generator.side_effect = blocked
+        started = self.client.post(path + "/run", headers=self.auth)
+        self.assertEqual(started.status_code, 202, started.text)
+        rid = started.json()["round"]["id"]
+        stop = f"{path}/rounds/{rid}/stop"
+        for headers in ({}, self.portal()):
+            self.assertEqual(self.client.post(stop, headers=headers).status_code, 401)
+        self.assertEqual(self.client.post(f"{path}/rounds/{rid + 1}/stop", headers=self.auth).status_code, 409)
+        self.assertEqual(self.client.get(path, headers=self.auth).json()["round"]["status"], "running")
+        self.upstream.key_unavailable = True  # Stopping must not need a still-working model Key.
+        stopped = self.client.post(stop, headers=self.auth)
+        self.assertEqual(stopped.status_code, 200, stopped.text)
+        self.assertEqual(stopped.json()["round"]["status"], "interrupted")
+        self.assertTrue(stopped.json()["config"]["enabled"])
+        self.assertEqual(self.client.post(stop, headers=self.auth).json(), stopped.json())
+        self.upstream.key_unavailable = False
+        saved = self.client.put(path, headers=self.auth, json=self.comparison(prompt="修改后的题目", enabled=True))
+        self.assertEqual(saved.status_code, 200, saved.text)
+        self.assertEqual(saved.json()["config"]["prompt"], "修改后的题目")
+        self.generator.assert_awaited_once()
+
+    def test_targeted_stop_validates_id_and_has_separate_rate_limit(self):
+        path = "/_helper/api/admin/gallery/comparison/rounds/{}/stop"
+        for bad in (0, -1, 2**63, "invalid"):
+            self.assertEqual(self.client.post(path.format(bad), headers=self.auth).status_code, 422)
+        self.configure_comparison()
+        rid = self.generate_comparison()["id"]
+        for _ in range(15):
+            self.assertEqual(self.client.post(path.format(rid), headers=self.auth).status_code, 200)
+        self.assertEqual(self.client.post(path.format(rid), headers=self.auth).status_code, 429)
+        self.assertEqual(self.generate_comparison()["status"], "success")
+
+    def test_admin_log_auth_validation_filters_and_cursor(self):
+        path = '/_helper/api/admin/gallery/logs'
+        for headers in ({}, self.portal()):
+            self.assertEqual(self.client.get(path, headers=headers).status_code, 401)
+        for query in ('limit=101', 'limit=0', 'config_id=0', 'config_id=-1', 'before_id=nope', 'before_id=0', 'before_id=-1',
+                      'before_id=9223372036854775808', 'failures=nope'):
+            response = self.client.get(path + '?' + query, headers=self.auth)
+            self.assertEqual(response.status_code, 422, response.text)
+        cid = self.configure()['group']['config_id']
+        success = self.generate_one()
+        self.upstream.key_unavailable = True
+        failed = self.settle_one()
+        page = self.client.get(path, headers=self.auth).json()
+        self.assertEqual(set(page), {'items', 'timezone', 'next_before_id'})
+        self.assertEqual(page['timezone'], self.config.timezone)
+        self.assertIsNone(page['next_before_id'])
+        self.assertEqual([w['id'] for w in page['items']], [failed['id']])
+        params = {'config_id': cid, 'failures': 'false', 'limit': 1}
+        page = self.client.get(path, headers=self.auth, params=params).json()
+        self.assertEqual(page['next_before_id'], failed['id'])
+        page = self.client.get(path, headers=self.auth, params=params | {'before_id': page['next_before_id']}).json()
+        self.assertEqual([w['id'] for w in page['items']], [success['id']])
+        self.assertIsNone(page['next_before_id'])
+        self.assertEqual(self.client.get(path, headers=self.auth, params={'config_id': cid + 1}).json()['items'], [])
+
     def test_configuration_checks_owned_key_group_and_defaults_to_paused(self):
-        value = self.job()
+        value = self.job(prompt=CONFIG_PROMPT)  # Old clients may still submit a creative prompt.
         del value["enabled"]
-        response = self.client.put("/_helper/api/admin/gallery/3", headers=self.auth, json=value)
+        response = self.client.post("/_helper/api/admin/gallery/configs", headers=self.auth, json=value | {"group_id": 3})
         self.assertEqual(response.status_code, 200, response.text)
+        self.config_ids[3] = response.json()["group"]["config_id"]
         self.assertEqual(self.upstream.key_lookups, [(31, 3)])
         view = self.admin_view()
         self.assertEqual(view["group"]["group_id"], 3)
         self.assertFalse(view["group"]["enabled"])
-        self.assertEqual(view["group"]["prompt"], CONFIG_PROMPT)
+        self.assertEqual(view["group"]["prompt"], DEFAULT_PROMPT)
+        self.assertEqual(self.configure(prompt=CONFIG_PROMPT)["group"]["prompt"], DEFAULT_PROMPT)
         self.assertEqual(view["group"]["key_id"], 31)
         response = self.client.get("/_helper/api/admin/gallery", headers=self.auth)
         self.assertEqual(response.status_code, 200)
@@ -202,24 +293,107 @@ class GalleryApiTests(unittest.TestCase):
     def test_unusable_or_cross_group_model_key_cannot_replace_existing_config(self):
         self.configure()
         before = self.admin_view()["group"]
-        response = self.client.put("/_helper/api/admin/gallery/3", headers=self.auth, json=self.job(key_id=41, prompt="wrong group"))
+        response = self.client.put(f"/_helper/api/admin/gallery/configs/{self.config_ids[3]}", headers=self.auth, json=self.job(key_id=41))
         self.assertGreaterEqual(response.status_code, 400, response.text)
         self.assertEqual(self.admin_view()["group"], before)
         self.upstream.key_unavailable = True
-        response = self.client.put("/_helper/api/admin/gallery/3", headers=self.auth, json=self.job(enabled=True))
+        response = self.client.put(f"/_helper/api/admin/gallery/configs/{self.config_ids[3]}", headers=self.auth, json=self.job(enabled=True))
         self.assertGreaterEqual(response.status_code, 400, response.text)
         self.assertEqual(self.admin_view()["group"], before)
         self.generator.assert_not_awaited()
 
+    def test_old_numeric_gallery_routes_are_not_aliases(self):
+        cid = self.configure()["group"]["config_id"]
+        ordinary = self.portal()
+        for numeric_id in {3, cid}:
+            admin = f"/_helper/api/admin/gallery/{numeric_id}"
+            portal = f"/_helper/api/portal/gallery/{numeric_id}"
+            for method, path, headers in (("GET", admin, self.auth), ("PUT", admin, self.auth),
+                                          ("DELETE", admin, self.auth), ("POST", admin + "/run", self.auth),
+                                          ("POST", admin + "/pause", self.auth), ("GET", admin + "/works/1", self.auth),
+                                          ("GET", portal, ordinary), ("GET", portal + "/works/1", ordinary)):
+                with self.subTest(method=method, path=path):
+                    response = self.client.request(method, path, headers=headers, json=self.job() if method == "PUT" else None)
+                    self.assertEqual(response.status_code, 404, response.text)
+        self.generator.assert_not_awaited()
+
+    def test_same_group_configs_keep_separate_histories_and_delete_only_the_selected_config(self):
+        first = self.create_config(3)["group"]["config_id"]
+        second = self.create_config(3, reasoning_effort="high")["group"]["config_id"]
+        self.assertGreater(second, first)
+        ordinary = self.portal()
+        portal = "/_helper/api/portal/gallery"
+        admin = "/_helper/api/admin/gallery/configs"
+        self.assertEqual(self.client.put(f"{admin}/{first}", headers=self.auth, json=self.job(group_id=4)).status_code, 422)
+        self.assertEqual(self.client.post(admin, headers=self.auth, json=self.job(group_id=3)).status_code, 409)
+        self.assertEqual(self.client.put(f"{admin}/{second}", headers=self.auth, json=self.job()).status_code, 409)
+        a1 = self.generate_one(config_id=first)["id"]
+        b1 = self.generate_one(config_id=second)["id"]
+        a2 = self.generate_one(config_id=first)["id"]
+        b2 = self.generate_one(config_id=second)["id"]
+        feed = self.client.get(portal + "/feed", headers=ordinary).json()
+        self.assertEqual({(item["config_id"], item["group_id"], item["work"]["id"], tuple(w["id"] for w in item["history"]))
+                          for item in feed["items"]}, {(first, 3, a2, (a1,)), (second, 3, b2, (b1,))})
+        for cid, ids in ((first, [a2, a1]), (second, [b2, b1])):
+            view = self.client.get(f"{portal}/configs/{cid}", headers=ordinary).json()
+            self.assertEqual((view["group"]["config_id"], view["group"]["group_id"], view["stats"]["total"]), (cid, 3, 2))
+            self.assertEqual([(w["config_id"], w["group_id"], w["id"]) for w in view["works"]], [(cid, 3, i) for i in ids])
+        self.assertEqual(self.client.get(f"{portal}/configs/{first}/works/{b2}", headers=ordinary).status_code, 404)
+        comparison = "/_helper/api/admin/gallery/comparison"
+        saved = self.client.put(comparison, headers=self.auth, json=self.comparison(config_ids=[first, second]))
+        self.assertEqual(saved.status_code, 200, saved.text)
+        self.assertEqual(self.client.delete(f"{admin}/{first}", headers=self.auth).status_code, 409)
+        self.assertEqual(self.client.delete(comparison, headers=self.auth).status_code, 200)
+        self.assertEqual(self.client.delete(f"{admin}/{first}", headers=self.auth).status_code, 200)
+        self.assertEqual(self.client.get(f"{portal}/configs/{first}", headers=ordinary).status_code, 404)
+        self.assertEqual(self.client.get(f"{portal}/configs/{second}/works/{b1}", headers=ordinary).status_code, 200)
+
+    def test_config_id_matching_an_allowed_group_does_not_grant_access_or_leak_a_schedule(self):
+        visible = self.create_config(3)["group"]["config_id"]
+        other = self.create_config(4, model="other hidden model")["group"]["config_id"]
+        hidden = self.create_config(4, name="hidden config", enabled=True)["group"]["config_id"]
+        self.assertEqual(hidden, 3, "fixture: hidden config ID equals the viewer's authorized upstream group ID")
+        also_visible = self.create_config(3, model="another visible model")["group"]["config_id"]
+        self.assertEqual(also_visible, 4, "fixture: visible config ID equals the revoked upstream group ID")
+        ordinary = self.portal()
+        portal = "/_helper/api/portal/gallery"
+        hidden_path = f"{portal}/configs/{hidden}"
+        saved = self.client.put("/_helper/api/admin/gallery/comparison", headers=self.auth,
+                                json=self.comparison(config_ids=[hidden, other], enabled=True))
+        self.assertEqual(saved.status_code, 200, saved.text)
+        latest = self.generate_comparison()
+        work_id = next(item["work"]["id"] for item in latest["items"] if item["config_id"] == hidden)
+        for allowed in ([3, 4], [3]):  # Same session; revoke group 4 before the next request.
+            self.upstream.allowed["user-jwt"] = allowed
+            listed = self.client.get(portal, headers=ordinary).json()["groups"]
+            feed = self.client.get(portal + "/feed", headers=ordinary).json()
+            comparison = self.client.get(portal + "/comparison", headers=ordinary).json()
+            detail = self.client.get(hidden_path, headers=ordinary)
+            work = self.client.get(f"{hidden_path}/works/{work_id}", headers=ordinary)
+            if 4 in allowed:
+                self.assertEqual({row["config_id"] for row in listed}, {visible, also_visible, other, hidden})
+                self.assertIsNotNone(feed["next_at"])
+                self.assertEqual(set(comparison["config"]["config_ids"]), {other, hidden})
+                self.assertEqual((detail.status_code, work.status_code), (200, 200))
+            else:
+                self.assertEqual({row["config_id"] for row in listed}, {visible, also_visible})
+                self.assertEqual(self.client.get(f"{portal}/configs/{also_visible}", headers=ordinary).status_code, 200)
+                self.assertEqual((feed["items"], feed["next_at"]), ([], None))
+                self.assertEqual((comparison["config"], comparison["round"]), (None, None))
+                missing = self.client.get(f"{portal}/configs/999", headers=ordinary)
+                for response in (detail, work, missing):
+                    self.assertEqual(response.status_code, 404, response.text)
+                    self.assertEqual(response.json(), missing.json())
+
     def test_invalid_gallery_config_is_rejected_before_key_lookup(self):
-        invalid = [{"name": ""}, {"model": ""}, {"key_id": 0}, {"prompt": ""},
+        invalid = [{"name": ""}, {"model": ""}, {"key_id": 0}, {"prompt": ""}, {"prompt": "x" * 8001},
                    {"api_format": "unsupported"}, {"interval_minutes": 4}, {"interval_minutes": 1441}]
         for change in invalid:
             with self.subTest(change=change):
-                response = self.client.put("/_helper/api/admin/gallery/3", headers=self.auth, json=self.job(**change))
+                response = self.client.post("/_helper/api/admin/gallery/configs", headers=self.auth, json=self.job(**change) | {"group_id": 3})
                 self.assertEqual(response.status_code, 422, response.text)
         for group_id in (0, -1):
-            response = self.client.put(f"/_helper/api/admin/gallery/{group_id}", headers=self.auth, json=self.job())
+            response = self.client.post("/_helper/api/admin/gallery/configs", headers=self.auth, json=self.job() | {"group_id": group_id})
             self.assertEqual(response.status_code, 422, response.text)
         self.assertEqual(self.upstream.key_lookups, [])
         self.assertEqual(self.client.get("/_helper/api/admin/gallery", headers=self.auth).json()["groups"], [])
@@ -230,7 +404,7 @@ class GalleryApiTests(unittest.TestCase):
         self.assertEqual(self.client.get("/_helper/api/admin/gallery", headers=self.auth).json()["default_timeout_seconds"], 240)
         self.configure()  # Older client omitted the added field.
         self.assertEqual(self.admin_view()["group"]["timeout_seconds"], 600)
-        response = self.client.post("/_helper/api/admin/gallery/3/pause", headers=self.auth)
+        response = self.client.post(f"/_helper/api/admin/gallery/configs/{self.config_ids[3]}/pause", headers=self.auth)
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.json()["group"]["timeout_seconds"], 600)
         self.generate_one()
@@ -239,12 +413,12 @@ class GalleryApiTests(unittest.TestCase):
         self.assertIsNone(self.admin_view()["group"]["timeout_seconds"])
         for invalid in (29, 901, 600.5, True, "600", "bad-secret-value"):
             with self.subTest(invalid=invalid):
-                response = self.client.put("/_helper/api/admin/gallery/3", headers=self.auth, json=self.job(timeout_seconds=invalid))
+                response = self.client.put(f"/_helper/api/admin/gallery/configs/{self.config_ids[3]}", headers=self.auth, json=self.job(timeout_seconds=invalid))
                 self.assertEqual(response.status_code, 422)
                 self.assertNotIn("bad-secret-value", response.text)
         with self.store._db:
             self.store._db.execute("UPDATE gallery_jobs SET config=json_remove(config, '$.timeout_seconds') WHERE group_id=3")
-        response = self.client.post("/_helper/api/admin/gallery/3/pause", headers=self.auth)
+        response = self.client.post(f"/_helper/api/admin/gallery/configs/{self.config_ids[3]}/pause", headers=self.auth)
         self.assertEqual(response.status_code, 200)
         self.assertIsNone(response.json()["group"]["timeout_seconds"])
 
@@ -259,9 +433,9 @@ class GalleryApiTests(unittest.TestCase):
         summary = self.generate_one()
         self.assertEqual(self.generator.await_count, 1)
         self.assertEqual(self.generated[0], {"model": "fixture-model", "api_format": "responses",
-                                            "prompt": CONFIG_PROMPT, "api_key": MODEL_KEY, "reasoning_effort": "default"})
+                                            "prompt": DEFAULT_PROMPT, "api_key": MODEL_KEY, "reasoning_effort": "default"})
         self.assertGreaterEqual(self.upstream.key_lookups.count((31, 3)), 2, "The worker must resolve the key again at execution time")
-        response = self.client.get(f"/_helper/api/admin/gallery/3/works/{summary['id']}", headers=self.auth)
+        response = self.client.get(f"/_helper/api/admin/gallery/configs/{self.config_ids[3]}/works/{summary['id']}", headers=self.auth)
         self.assertEqual(response.status_code, 200, response.text)
         self.assertIn("Fixture artwork", response.text)
         self.assertEqual(response.json()["prompt"], self.generated[0]["prompt"])
@@ -271,7 +445,7 @@ class GalleryApiTests(unittest.TestCase):
     def test_key_revoked_before_execution_has_safe_diagnostic_and_no_model_call(self):
         self.configure()
         self.upstream.key_unavailable = True
-        response = self.client.post("/_helper/api/admin/gallery/3/run", headers=self.auth)
+        response = self.client.post(f"/_helper/api/admin/gallery/configs/{self.config_ids[3]}/run", headers=self.auth)
         self.assertEqual(response.status_code, 202, response.text)
         deadline = time.monotonic() + 3
         while time.monotonic() < deadline:
@@ -281,15 +455,143 @@ class GalleryApiTests(unittest.TestCase):
             time.sleep(.01)
         self.assertEqual(latest["status"], "failed")
         self.assertEqual(latest["error"], FAILURE_MESSAGES["key_lookup"])
+        self.assertEqual(latest["diagnostic"], "lookup status=403")
+        self.assertIsNone(latest["summary"], "a local key lookup has no model response to describe")
         self.assertNotIn("Selected model key", str(latest))
         self.assertNotIn(MODEL_KEY, str(latest))
         self.generator.assert_not_awaited()
+
+    def test_generation_diagnostics_reach_management_but_never_portal_responses(self):
+        self.configure()
+        diagnostic = "chat items=message parts=text thought=2 status=length reason=-"
+
+        async def fail(config, selection):
+            self.generated.append({"model": selection.model, "prompt": selection.prompt, "api_key": selection.api_key})
+            raise GenerationFailure("output_truncated", diagnostic)
+
+        self.generator.side_effect = fail
+        failed = self.settle_one()
+        self.assertEqual(self.generator.await_count, 1)
+        self.assertEqual((failed["status"], failed["error"], failed["diagnostic"]), ("failed", FAILURE_MESSAGES["output_truncated"], diagnostic))
+        # Management reads the diagnostic beside the public error, from every management view.
+        self.assertEqual(self.admin_view()["works"][0]["diagnostic"], diagnostic)
+        self.assertEqual(self.admin_view()["group"]["last_error"], FAILURE_MESSAGES["output_truncated"])
+        self.assertEqual(self.client.get("/_helper/api/admin/gallery", headers=self.auth).json()["groups"][0]["latest_work"]["diagnostic"], diagnostic)
+        detail = self.client.get(f"/_helper/api/admin/gallery/configs/{self.config_ids[3]}/works/{failed['id']}", headers=self.auth)
+        self.assertEqual((detail.status_code, detail.json()["diagnostic"], detail.json()["error"]), (200, diagnostic, FAILURE_MESSAGES["output_truncated"]))
+        # Ordinary users get the public error only: no diagnostic key and none of its tokens.
+        ordinary = self.portal()
+        for path in ("/_helper/api/portal/gallery", f"/_helper/api/portal/gallery/configs/{self.config_ids[3]}", f"/_helper/api/portal/gallery/configs/{self.config_ids[3]}/works/{failed['id']}",
+                     "/_helper/api/portal/gallery/feed", "/_helper/api/portal/gallery/comparison"):
+            with self.subTest(path=path):
+                response = self.client.get(path, headers=ordinary)
+                self.assertEqual(response.status_code, 200, response.text)
+                for hidden in ("diagnostic", "thought=2", "status=length", "reason=-"):
+                    self.assertNotIn(hidden, response.text)
+                self.assertNotIn(MODEL_KEY, response.text)
+        self.assertIn(FAILURE_MESSAGES["output_truncated"], self.client.get(f"/_helper/api/portal/gallery/configs/{self.config_ids[3]}", headers=ordinary).text)
+
+    def test_comparison_diagnostics_reach_management_but_never_portal_responses(self):
+        self.configure_comparison()
+        diagnostic = "responses items=reasoning,message parts=output_text thought=0 status=incomplete reason=max_output_tokens"
+
+        async def fail(config, selection):
+            self.generated.append({"api_format": selection.api_format})
+            raise GenerationFailure("artwork_incomplete", diagnostic)
+
+        self.generator.side_effect = fail
+        response = self.client.post("/_helper/api/admin/gallery/comparison/run", headers=self.auth)
+        self.assertEqual(response.status_code, 202, response.text)
+        deadline = time.monotonic() + 3
+        while time.monotonic() < deadline:
+            current = self.client.get("/_helper/api/admin/gallery/comparison", headers=self.auth).json()["round"]
+            if current["status"] != "running":
+                break
+            time.sleep(.01)
+        self.assertEqual(current["status"], "failed", current)
+        self.assertEqual([item["work"]["error"] for item in current["items"]], [FAILURE_MESSAGES["artwork_incomplete"]] * 2)
+        self.assertEqual([item["work"]["diagnostic"] for item in current["items"]], [diagnostic] * 2)
+        ordinary = self.portal()
+        response = self.client.get("/_helper/api/portal/gallery/comparison", headers=ordinary)
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertNotIn("diagnostic", response.text)
+        self.assertNotIn("max_output_tokens", response.text)
+        visible = response.json()["round"]["items"]
+        self.assertEqual([item["group_id"] for item in visible], [3])
+        work = self.client.get(f"/_helper/api/portal/gallery/configs/{self.config_ids[3]}/works/{visible[0]['work']['id']}", headers=ordinary)
+        self.assertEqual(work.status_code, 200, work.text)
+        self.assertEqual(work.json()["error"], FAILURE_MESSAGES["artwork_incomplete"])
+        self.assertNotIn("diagnostic", work.text)
+
+    def test_gateway_fields_are_scrubbed_before_storage_and_admin_log_response(self):
+        self.configure()
+        host = 'gallery-gateway'
+        email, url = 'operator@example.test', 'https://fixture.test/private'
+        opaque = 'a1' * 16
+        trace_id = 'b2' * 16
+        cases = [(MODEL_KEY, MODEL_KEY, MODEL_KEY), ('error.' + opaque, 'x' * 48, 'sk-' + opaque),
+                 (host, 'www.private.test', host), ('model', 'unknown', '12345678-1234-4321-abcd-123456789012'),
+                 ('model', 'unknown', trace_id)]
+        portal = self.portal()
+        for kind, code, request_id in cases:
+            async def generate(config, selection):
+                payload = {'error': {'type': kind, 'code': code, 'message': f'错误 {MODEL_KEY} {email} {url} {opaque} {host}'}}
+                transport = httpx.MockTransport(lambda _: httpx.Response(400, json=payload, headers={'X-Client-Request-ID': request_id}))
+                async with httpx.AsyncClient(transport=transport) as client:
+                    return await generate_artwork(replace(config, sub2api_url='https://' + host), selection, client)
+
+            self.generator.side_effect = generate
+            work = self.settle_one()
+            raw = self.store._db.execute('SELECT diagnostic FROM gallery_runs WHERE id=?', (work['id'],)).fetchone()[0]
+            response = self.client.get('/_helper/api/admin/gallery/logs?limit=1', headers=self.auth)
+            self.assertEqual(response.status_code, 200)
+            row = response.json()['items'][0]
+            self.assertEqual(row['id'], work['id'])
+            for field in ('prompt', 'title', 'content', 'preview', 'storage_bytes'):
+                self.assertNotIn(field, row)
+            self.assertEqual(row['summary'], json.loads(raw)['e'])
+            self.assertIn('错误', row['summary']['message'])
+            for private in (MODEL_KEY, email, url, opaque, 'x' * 48, host, 'www.private.test'):
+                self.assertNotIn(private, raw)
+                self.assertNotIn(private, response.text)
+            expected = (kind, code, request_id) if kind == 'model' else (None, None, None)
+            self.assertEqual(tuple(row['summary'][k] for k in ('type', 'code', 'request_id')), expected)
+            if expected[2]:
+                feed = self.client.get('/_helper/api/portal/gallery/feed', headers=portal)
+                self.assertEqual(feed.status_code, 200)
+                self.assertNotIn(request_id, feed.text)
+
+    def test_gateway_summary_is_admin_only_including_failed_round_and_feed_history(self):
+        self.configure_comparison()
+        cid = self.config_ids[3]
+        summary = {'status': 429, 'type': 'quota', 'code': None, 'message': 'gateway quota marker',
+                   'request_id': 'req-marker-123', 'retry_after': 5, 'elapsed_ms': 120}
+        self.generator.side_effect = GenerationFailure('rate_limited', 'http=429 effort=default format=chat', summary)
+        path = '/_helper/api/admin/gallery/comparison'
+        for _ in range(2):
+            self.assertEqual(self.client.post(path + '/run', headers=self.auth).status_code, 202)
+            deadline = time.monotonic() + 3
+            while time.monotonic() < deadline:
+                current = self.client.get(path, headers=self.auth).json()['round']
+                if current['status'] != 'running':
+                    break
+                time.sleep(.01)
+            self.assertEqual(current['status'], 'failed')
+        rows = self.client.get('/_helper/api/admin/gallery/logs', headers=self.auth, params={'config_id': cid}).json()['items']
+        self.assertEqual([row['summary'] for row in rows], [summary, summary])
+        for jwt in ('user-jwt', 'admin-jwt'):
+            auth = self.portal(jwt)
+            for suffix in ('', '/feed', '/comparison', f'/configs/{cid}', f'/configs/{cid}/works/{rows[0]["id"]}'):
+                response = self.client.get('/_helper/api/portal/gallery' + suffix, headers=auth)
+                self.assertEqual(response.status_code, 200, response.text)
+                for hidden in ('diagnostic', 'summary', 'request_id', summary['request_id'], summary['message']):
+                    self.assertNotIn(hidden, response.text)
 
     def test_pause_stops_future_generation_even_if_the_selected_key_was_revoked(self):
         self.configure(enabled=True)
         self.upstream.key_unavailable = True
         previous = list(self.upstream.key_lookups)
-        response = self.client.post("/_helper/api/admin/gallery/3/pause", headers=self.auth)
+        response = self.client.post(f"/_helper/api/admin/gallery/configs/{self.config_ids[3]}/pause", headers=self.auth)
         self.assertEqual(response.status_code, 200, response.text)
         self.assertFalse(self.admin_view()["group"]["enabled"])
         self.assertEqual(self.upstream.key_lookups, previous, "Pausing must not depend on a still-usable billing key")
@@ -298,10 +600,10 @@ class GalleryApiTests(unittest.TestCase):
     def test_portal_requires_session_and_enabled_benchmark_module(self):
         self.configure()
         self.assertEqual(self.client.get("/_helper/api/portal/gallery").status_code, 401)
-        self.assertEqual(self.client.get("/_helper/api/portal/gallery/3").status_code, 401)
+        self.assertEqual(self.client.get(f"/_helper/api/portal/gallery/configs/{self.config_ids[3]}").status_code, 401)
         ordinary = self.portal()
         self.store.set_setting("modules", {"benchmark": False, "pricing": False, "ranking": False})
-        for path in ("/_helper/api/portal/gallery", "/_helper/api/portal/gallery/3", "/_helper/api/portal/gallery/3/works/1"):
+        for path in ("/_helper/api/portal/gallery", f"/_helper/api/portal/gallery/configs/{self.config_ids[3]}", f"/_helper/api/portal/gallery/configs/{self.config_ids[3]}/works/1"):
             with self.subTest(path=path):
                 response = self.client.get(path, headers=ordinary)
                 self.assertEqual(response.status_code, 404, response.text)
@@ -309,7 +611,7 @@ class GalleryApiTests(unittest.TestCase):
 
     def test_ordinary_list_and_group_config_are_projected_to_current_accessible_groups(self):
         self.configure()
-        self.configure(4, name="Inaccessible gallery", prompt="Hidden group configuration")
+        self.configure(4, name="Inaccessible gallery")
         ordinary = self.portal()
         response = self.client.get("/_helper/api/portal/gallery", headers=ordinary)
         self.assertEqual(response.status_code, 200, response.text)
@@ -317,10 +619,10 @@ class GalleryApiTests(unittest.TestCase):
         self.assertEqual([group["group_id"] for group in groups], [3])
         self.assertNotIn("key_id", groups[0])
         self.assertNotIn("prompt", groups[0])
-        self.assertNotIn(CONFIG_PROMPT, response.text)
-        self.assertNotIn("Hidden group configuration", response.text)
+        self.assertNotIn(DEFAULT_PROMPT, response.text)
+        self.assertNotIn("Inaccessible gallery", response.text)
         self.assertNotIn(MODEL_KEY, response.text)
-        response = self.client.get("/_helper/api/portal/gallery/3", headers=ordinary)
+        response = self.client.get(f"/_helper/api/portal/gallery/configs/{self.config_ids[3]}", headers=ordinary)
         self.assertEqual(response.status_code, 200, response.text)
         self.assertNotIn("key_id", response.json()["group"])
         self.assertNotIn("prompt", response.json()["group"])
@@ -331,10 +633,10 @@ class GalleryApiTests(unittest.TestCase):
         self.configure()
         summary = self.generate_one()
         ordinary = self.portal()
-        listing = self.client.get("/_helper/api/portal/gallery/3", headers=ordinary)
+        listing = self.client.get(f"/_helper/api/portal/gallery/configs/{self.config_ids[3]}", headers=ordinary)
         self.assertEqual(listing.status_code, 200, listing.text)
-        self.assertNotIn(CONFIG_PROMPT, listing.text)
-        response = self.client.get(f"/_helper/api/portal/gallery/3/works/{summary['id']}", headers=ordinary)
+        self.assertNotIn(DEFAULT_PROMPT, listing.text)
+        response = self.client.get(f"/_helper/api/portal/gallery/configs/{self.config_ids[3]}/works/{summary['id']}", headers=ordinary)
         self.assertEqual(response.status_code, 200, response.text)
         self.assertEqual(response.json()["prompt"], self.generated[0]["prompt"])
         self.assertIn("Fixture artwork", response.text)
@@ -350,8 +652,8 @@ class GalleryApiTests(unittest.TestCase):
         self.configure()
         summary = self.generate_one()
         executed = self.generated[0]["prompt"]
-        self.configure(prompt="New private configuration for future work only")
-        response = self.client.get(f"/_helper/api/portal/gallery/3/works/{summary['id']}", headers=self.portal())
+        self.configure_comparison(prompt="New private configuration for future work only")
+        response = self.client.get(f"/_helper/api/portal/gallery/configs/{self.config_ids[3]}/works/{summary['id']}", headers=self.portal())
         self.assertEqual(response.status_code, 200, response.text)
         self.assertEqual(response.json()["prompt"], executed)
         self.assertNotIn("New private configuration for future work only", response.text)
@@ -361,8 +663,8 @@ class GalleryApiTests(unittest.TestCase):
         self.configure(4)
         summary = self.generate_one(4)
         ordinary = self.portal()
-        for path in ("/_helper/api/portal/gallery/4", f"/_helper/api/portal/gallery/4/works/{summary['id']}",
-                     f"/_helper/api/portal/gallery/3/works/{summary['id']}"):
+        for path in (f"/_helper/api/portal/gallery/configs/{self.config_ids[4]}", f"/_helper/api/portal/gallery/configs/{self.config_ids[4]}/works/{summary['id']}",
+                     f"/_helper/api/portal/gallery/configs/{self.config_ids[3]}/works/{summary['id']}"):
             with self.subTest(path=path):
                 response = self.client.get(path, headers=ordinary)
                 self.assertEqual(response.status_code, 404, response.text)
@@ -372,24 +674,24 @@ class GalleryApiTests(unittest.TestCase):
         self.configure()
         summary = self.generate_one()
         ordinary = self.portal()
-        self.assertEqual(self.client.get("/_helper/api/portal/gallery/3", headers=ordinary).status_code, 200)
+        self.assertEqual(self.client.get(f"/_helper/api/portal/gallery/configs/{self.config_ids[3]}", headers=ordinary).status_code, 200)
         self.upstream.allowed["user-jwt"] = []
         response = self.client.get("/_helper/api/portal/gallery", headers=ordinary)
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.json()["groups"], [])
-        for path in ("/_helper/api/portal/gallery/3", f"/_helper/api/portal/gallery/3/works/{summary['id']}"):
+        for path in (f"/_helper/api/portal/gallery/configs/{self.config_ids[3]}", f"/_helper/api/portal/gallery/configs/{self.config_ids[3]}/works/{summary['id']}"):
             self.assertEqual(self.client.get(path, headers=ordinary).status_code, 404)
 
     def test_group_lookup_failure_does_not_fall_back_to_the_admins_all_group_visibility(self):
         self.configure()
         ordinary = self.portal()
         self.upstream.allowed["user-jwt"] = UpstreamError("Group access lookup failed", 503)
-        for path in ("/_helper/api/portal/gallery", "/_helper/api/portal/gallery/3"):
+        for path in ("/_helper/api/portal/gallery", f"/_helper/api/portal/gallery/configs/{self.config_ids[3]}"):
             with self.subTest(path=path):
                 response = self.client.get(path, headers=ordinary)
                 self.assertGreaterEqual(response.status_code, 400)
                 self.assertNotIn("Group three gallery", response.text)
-                self.assertNotIn(CONFIG_PROMPT, response.text)
+                self.assertNotIn(DEFAULT_PROMPT, response.text)
 
     def test_administrator_portal_can_view_all_configured_groups(self):
         self.configure()
@@ -413,8 +715,8 @@ class GalleryApiTests(unittest.TestCase):
         self.generator.assert_not_awaited()
 
     def test_comparison_requires_distinct_configured_groups_and_valid_shared_settings(self):
-        invalid = [{"group_ids": [3]}, {"group_ids": [3, 3]}, {"group_ids": [0, 4]},
-                   {"group_ids": [-1, 4]}, {"group_ids": [3, 2**63]}, {"group_ids": list(range(1, 34))},
+        invalid = [{"config_ids": [3]}, {"config_ids": [3, 3]}, {"config_ids": [0, 4]},
+                   {"config_ids": [-1, 4]}, {"config_ids": [3, 2**63]}, {"config_ids": list(range(1, 34))},
                    {"prompt": ""}, {"interval_minutes": 4}, {"interval_minutes": 1441}]
         for changes in invalid:
             with self.subTest(changes=changes):
@@ -444,6 +746,22 @@ class GalleryApiTests(unittest.TestCase):
                 self.assertEqual(self.client.get("/_helper/api/admin/gallery/comparison", headers=self.auth).json()["config"], before)
         self.generator.assert_not_awaited()
 
+    def test_comparison_rejects_key_changed_while_reading_upstream_options(self):
+        before = self.configure_comparison()["config"]
+        cid = self.config_ids[3]
+
+        async def change_key_during_lookup():
+            options = deepcopy(self.upstream.keys)
+            self.app.state.gallery.configure(cid, {"key_id": 32})
+            return options
+
+        with patch.object(self.upstream, "benchmark_keys", side_effect=change_key_during_lookup):
+            response = self.client.put("/_helper/api/admin/gallery/comparison", headers=self.auth,
+                                       json=self.comparison(enabled=True))
+        self.assertEqual(response.status_code, 409, response.text)
+        self.assertEqual(self.client.get("/_helper/api/admin/gallery/comparison", headers=self.auth).json()["config"], before)
+        self.generator.assert_not_awaited()
+
     def test_comparison_runs_distinct_model_keys_with_one_identical_persisted_prompt(self):
         self.configure_comparison(enabled=True)
         latest = self.generate_comparison()
@@ -457,8 +775,8 @@ class GalleryApiTests(unittest.TestCase):
         for item in latest["items"]:
             self.assertEqual(item["status"], "success")
             self.assertEqual(item["work"]["round_id"], latest["id"])
-            self.assertEqual(item["work"]["group_id"], item["group_id"])
-            response = self.client.get(f"/_helper/api/admin/gallery/{item['group_id']}/works/{item['work']['id']}", headers=self.auth)
+            self.assertEqual((item["work"]["config_id"], item["work"]["group_id"]), (self.config_ids[item["group_id"]], item["group_id"]))
+            response = self.client.get(f"/_helper/api/admin/gallery/configs/{item['config_id']}/works/{item['work']['id']}", headers=self.auth)
             self.assertEqual(response.status_code, 200, response.text)
             self.assertEqual(response.json()["round_id"], latest["id"])
             self.assertEqual(response.json()["prompt"], COMPARISON_PROMPT)
@@ -468,7 +786,7 @@ class GalleryApiTests(unittest.TestCase):
     def test_individual_generation_cannot_use_a_different_prompt_for_a_shared_participant(self):
         self.configure_comparison(enabled=True)
         for group_id in (3, 4):
-            response = self.client.post(f"/_helper/api/admin/gallery/{group_id}/run", headers=self.auth)
+            response = self.client.post(f"/_helper/api/admin/gallery/configs/{self.config_ids[group_id]}/run", headers=self.auth)
             self.assertEqual(response.status_code, 409, response.text)
         self.generator.assert_not_awaited()
 
@@ -497,13 +815,13 @@ class GalleryApiTests(unittest.TestCase):
         response = self.client.get("/_helper/api/portal/gallery/comparison", headers=ordinary)
         self.assertEqual(response.status_code, 200, response.text)
         visible = response.json()
-        self.assertEqual(visible["config"]["group_ids"], [3])
+        self.assertEqual(visible["config"]["config_ids"], [self.config_ids[3]])
         self.assertNotIn("prompt", visible["config"])
         self.assertEqual(visible["round"]["id"], latest["id"])
         self.assertEqual(visible["round"]["prompt"], COMPARISON_PROMPT)
         self.assertEqual([item["group_id"] for item in visible["round"]["items"]], [3])
         self.assertEqual(visible["round"]["items"][0]["work"]["round_id"], latest["id"])
-        for hidden in ("Kimi gallery", "fixture-kimi", "Private Kimi standalone prompt", "Future private shared prompt",
+        for hidden in ("Kimi gallery", "fixture-kimi", DEFAULT_PROMPT, "Future private shared prompt",
                        "key_id", "anthropic-key-server-only", "kimi-key-server-only"):
             self.assertNotIn(hidden, response.text)
         self.upstream.allowed["user-jwt"] = []
@@ -513,23 +831,25 @@ class GalleryApiTests(unittest.TestCase):
         self.assertIsNone(response.json()["round"])
 
     def test_public_comparison_status_depends_only_on_visible_items_not_hidden_failures(self):
+        self.configure_comparison()
         ordinary = self.portal()
         hidden_state = {
-            "config": {"group_ids": [3, 4], "prompt": "Unexecuted private configuration", "enabled": True,
+            "config": {"config_ids": [self.config_ids[3], self.config_ids[4]], "prompt": "Unexecuted private configuration", "enabled": True,
                        "interval_minutes": 30, "next_at": None, "running": False},
             "round": {"id": 17, "prompt": COMPARISON_PROMPT, "status": "partial", "created_at": "2026-11-18T00:00:00Z", "finished_at": "2026-11-18T00:00:01Z",
                       "items": [
-                          {"group_id": 3, "name": "Anthropic gallery", "model": "fixture-claude", "status": "success",
-                           "work": {"id": 11, "group_id": 3, "round_id": 17, "status": "success", "kind": "html", "content": "<svg></svg>",
+                          {"config_id": 1, "group_id": 3, "name": "Anthropic gallery", "model": "fixture-claude", "status": "success",
+                           "work": {"id": 11, "config_id": 1, "group_id": 3, "round_id": 17, "status": "success", "kind": "html", "content": "<svg></svg>",
                                     "prompt": "Do not expose prompt in nested list metadata", "key_id": 31, "api_key": MODEL_KEY}},
-                          {"group_id": 4, "name": "Hidden failed Kimi", "model": "hidden-model", "status": "failed",
-                           "work": {"id": 12, "group_id": 4, "round_id": 17, "status": "failed", "error": "Hidden failure details"}},
+                          {"config_id": 2, "group_id": 4, "name": "Hidden failed Kimi", "model": "hidden-model", "status": "failed",
+                           "work": {"id": 12, "config_id": 2, "group_id": 4, "round_id": 17, "status": "failed", "error": "Hidden failure details"}},
                       ]},
         }
         with patch.object(self.app.state.gallery, "comparison", return_value=hidden_state):
             response = self.client.get("/_helper/api/portal/gallery/comparison", headers=ordinary)
         self.assertEqual(response.status_code, 200, response.text)
         self.assertEqual(response.json()["round"]["status"], "success")
+        self.assertIsNone(response.json()["round"]["finished_at"], "the hidden participant's finish time is not public")
         self.assertEqual(len(response.json()["round"]["items"]), 1)
         for hidden in ("Hidden failed Kimi", "hidden-model", "Hidden failure details", "Unexecuted private configuration",
                        "Do not expose prompt", "key_id", MODEL_KEY):
@@ -578,14 +898,15 @@ class GalleryApiTests(unittest.TestCase):
     def test_reasoning_effort_supports_the_documented_choices_and_defaults(self):
         self.configure()
         self.assertEqual(self.admin_view()["group"]["reasoning_effort"], "default")
-        for effort in ("default", "none", "minimal", "low", "medium", "high", "xhigh", "max"):
+        for effort in ("default", "minimal", "low", "medium", "high", "xhigh", "max"):
             with self.subTest(effort=effort):
                 self.configure(reasoning_effort=effort)
                 self.assertEqual(self.admin_view()["group"]["reasoning_effort"], effort)
-        for effort in ("auto", "HIGH", "very-high", None, 1):
+        # ``none`` is retired: it is refused like any other unknown level, before the model key is read.
+        for effort in ("none", "auto", "HIGH", "very-high", None, 1):
             with self.subTest(invalid=effort):
                 lookups = list(self.upstream.key_lookups)
-                response = self.client.put("/_helper/api/admin/gallery/3", headers=self.auth, json=self.job(reasoning_effort=effort))
+                response = self.client.put(f"/_helper/api/admin/gallery/configs/{self.config_ids[3]}", headers=self.auth, json=self.job(reasoning_effort=effort))
                 self.assertEqual(response.status_code, 422, response.text)
                 self.assertEqual(self.upstream.key_lookups, lookups)
 
@@ -593,29 +914,38 @@ class GalleryApiTests(unittest.TestCase):
         self.configure(reasoning_effort="high")
         summary = self.generate_one()
         self.assertEqual(self.generated[0]["reasoning_effort"], "high")
-        self.configure(reasoning_effort="low", prompt="Future prompt stays private")
+        self.configure(reasoning_effort="low")
         ordinary = self.portal()
         listing = self.client.get("/_helper/api/portal/gallery", headers=ordinary)
         self.assertEqual(listing.status_code, 200, listing.text)
         self.assertEqual(listing.json()["groups"][0]["reasoning_effort"], "low")
         self.assertNotIn("key_id", listing.text)
-        detail = self.client.get("/_helper/api/portal/gallery/3", headers=ordinary)
+        detail = self.client.get(f"/_helper/api/portal/gallery/configs/{self.config_ids[3]}", headers=ordinary)
         self.assertEqual(detail.status_code, 200, detail.text)
         self.assertEqual(detail.json()["group"]["reasoning_effort"], "low")
         self.assertEqual(detail.json()["works"][0]["reasoning_effort"], "high")
-        self.assertNotIn("Future prompt stays private", detail.text)
-        work = self.client.get(f"/_helper/api/portal/gallery/3/works/{summary['id']}", headers=ordinary)
+        self.assertNotIn(DEFAULT_PROMPT, detail.text)
+        work = self.client.get(f"/_helper/api/portal/gallery/configs/{self.config_ids[3]}/works/{summary['id']}", headers=ordinary)
         self.assertEqual(work.status_code, 200, work.text)
         self.assertEqual(work.json()["reasoning_effort"], "high")
-        self.assertEqual(work.json()["prompt"], CONFIG_PROMPT)
+        self.assertEqual(work.json()["prompt"], DEFAULT_PROMPT)
         self.assertNotIn(MODEL_KEY, work.text)
+
+    def stored_effort(self, config_id, effort):
+        """Write a stored level directly, the way a database saved by an older release holds it."""
+        with self.store._lock, self.store._db:
+            row = self.store._db.execute("SELECT config FROM gallery_jobs WHERE config_id=?", (config_id,)).fetchone()
+            self.store._db.execute("UPDATE gallery_jobs SET config=? WHERE config_id=?", (json.dumps(json.loads(row[0]) | {"reasoning_effort": effort}), config_id))
+
+    def legacy_effort(self, config_id):
+        self.stored_effort(config_id, "none")
 
     def test_public_comparison_retains_each_visible_models_requested_reasoning_setting(self):
         self.configure_comparison()
         self.configure(3, model="fixture-claude", reasoning_effort="xhigh")
-        self.configure(4, model="fixture-kimi", reasoning_effort="none")
+        self.configure(4, model="fixture-kimi", reasoning_effort="minimal")
         completed = self.generate_comparison()
-        self.assertEqual({item["group_id"]: item["reasoning_effort"] for item in completed["items"]}, {3: "xhigh", 4: "none"})
+        self.assertEqual({item["group_id"]: item["reasoning_effort"] for item in completed["items"]}, {3: "xhigh", 4: "minimal"})
         self.configure(3, reasoning_effort="low")
         response = self.client.get("/_helper/api/portal/gallery/comparison", headers=self.portal())
         self.assertEqual(response.status_code, 200, response.text)
@@ -625,6 +955,116 @@ class GalleryApiTests(unittest.TestCase):
         self.assertEqual(item["work"]["reasoning_effort"], "xhigh")
         self.assertNotIn("fixture-kimi", response.text)
         self.assertNotIn("key_id", response.text)
+
+    def test_legacy_none_effort_is_reported_and_sent_as_default_while_history_keeps_none(self):
+        self.configure(reasoning_effort="low")
+        old = self.generate_one()
+        # A work and a log row written by an older release keep the level they were sent with.
+        self.legacy_effort(self.config_ids[3])
+        with self.store._lock, self.store._db:
+            self.store._db.execute("UPDATE gallery_runs SET reasoning_effort='none' WHERE id=?", (old["id"],))
+        view = self.admin_view()
+        self.assertEqual((view["group"]["reasoning_effort"], view["group"]["conflicts"]), ("default", []))
+        listing = self.client.get("/_helper/api/admin/gallery", headers=self.auth).json()
+        self.assertEqual([(group["reasoning_effort"], group["conflicts"]) for group in listing["groups"]], [("default", [])])
+        # The portal sees the converted level and never the management-only conflict field.
+        ordinary = self.portal()
+        portal = self.client.get("/_helper/api/portal/gallery", headers=ordinary)
+        self.assertEqual([(group["reasoning_effort"], "conflicts" in group) for group in portal.json()["groups"]], [("default", False)])
+        detail = self.client.get(f"/_helper/api/portal/gallery/configs/{self.config_ids[3]}/works/{old['id']}", headers=ordinary).json()
+        self.assertEqual(detail["reasoning_effort"], "none")
+        logs = self.client.get("/_helper/api/admin/gallery/logs?failures=false", headers=self.auth).json()["items"]
+        self.assertEqual(next(row["reasoning_effort"] for row in logs if row["id"] == old["id"]), "none")
+        # A run sends ``default`` on both protocols: the generator receives the converted level.
+        for api_format in ("chat", "responses"):
+            self.configure(api_format=api_format)
+            work = self.generate_one()
+            self.assertEqual((self.generated[-1]["reasoning_effort"], self.generated[-1]["api_format"]), ("default", api_format))
+            self.assertEqual(work["reasoning_effort"], "default")
+        # ``none`` is no longer accepted, on create or on edit, and no model key is read for it.
+        lookups = list(self.upstream.key_lookups)
+        for method, path, body in (("POST", "/_helper/api/admin/gallery/configs", self.job(reasoning_effort="none") | {"group_id": 3}),
+                                   ("PUT", f"/_helper/api/admin/gallery/configs/{self.config_ids[3]}", self.job(reasoning_effort="none"))):
+            response = self.client.request(method, path, headers=self.auth, json=body)
+            self.assertEqual(response.status_code, 422, response.text)
+            self.assertEqual(self.upstream.key_lookups, lookups)
+            self.assertNotIn(MODEL_KEY, response.text)
+        self.assertEqual(self.admin_view()["group"]["reasoning_effort"], "default")
+        # Saving any other level replaces the stored marker.
+        self.configure(reasoning_effort="medium")
+        self.assertEqual(self.admin_view()["group"]["reasoning_effort"], "medium")
+
+    def test_converted_legacy_none_that_equals_a_sibling_is_blocked_with_a_fixed_message(self):
+        legacy = self.create_config(3, model="fixture-glm")["group"]["config_id"]
+        sibling = self.create_config(3, model="fixture-glm", reasoning_effort="high")["group"]["config_id"]
+        # A pair only an older release could have saved: ``none`` beside ``default`` on one setup.
+        self.legacy_effort(legacy)
+        self.stored_effort(sibling, "default")
+        configs, comparison = "/_helper/api/admin/gallery/configs", "/_helper/api/admin/gallery/comparison"
+        # Management views name the conflict; both configs are kept and report the converted level.
+        groups = self.client.get("/_helper/api/admin/gallery", headers=self.auth).json()["groups"]
+        self.assertEqual({group["config_id"]: (group["reasoning_effort"], group["conflicts"]) for group in groups},
+                         {legacy: ("default", [sibling]), sibling: ("default", [])})
+        detail = self.client.get(f"{configs}/{legacy}", headers=self.auth).json()
+        self.assertEqual((detail["group"]["conflicts"], detail["group"]["reasoning_effort"]), ([sibling], "default"))
+        # A manual run of the blocked config is refused with fixed wording; nothing is requested.
+        lookups = len(self.upstream.key_lookups)
+        response = self.client.post(f"{configs}/{legacy}/run", headers=self.auth)
+        self.assertEqual(response.status_code, 409, response.text)
+        self.assertEqual(response.json(), {"detail": f"旧的「关闭」思考强度现按「默认」使用，与同分组配置 #{sibling} 的模型、Key、接口格式和档位重复；请为其中一个配置选择不同思考强度后再生成"})
+        self.assertEqual(len(self.upstream.key_lookups), lookups)
+        self.generator.assert_not_awaited()
+        self.assertEqual(self.client.get(f"{configs}/{legacy}", headers=self.auth).json()["works"], [])
+        # The sibling it equals is not affected.
+        self.generate_one(config_id=sibling)
+        # A round containing the blocked config is refused before any work, by hand or when enabled.
+        saved = self.comparison(config_ids=[legacy, sibling])
+        response = self.client.put(comparison, headers=self.auth, json=saved)
+        self.assertEqual(response.status_code, 200, response.text)
+        response = self.client.post(comparison + "/run", headers=self.auth)
+        self.assertEqual(response.status_code, 409, response.text)
+        self.assertEqual(response.json(), {"detail": f"同题对比中的配置 #{legacy} 因旧的「关闭」思考强度按「默认」使用而与同分组配置重复；请调整参测配置，或为其选择不同思考强度后再生成"})
+        self.assertIsNone(self.client.get(comparison, headers=self.auth).json()["round"])
+        response = self.client.put(comparison, headers=self.auth, json=saved | {"enabled": True})
+        self.assertEqual(response.status_code, 409, response.text)
+        self.assertFalse(self.client.get(comparison, headers=self.auth).json()["config"]["enabled"])
+        # A timer saved before the conversion is refused as well, and no feed advertises its deadline.
+        with self.store._lock, self.store._db:
+            row = self.store._db.execute("SELECT config FROM gallery_comparison WHERE id=1").fetchone()
+            self.store._db.execute("UPDATE gallery_comparison SET config=?,next_at=? WHERE id=1", (json.dumps(json.loads(row[0]) | {"enabled": True}), time.time() + 180))
+        for path, headers in (("/_helper/api/admin/gallery/feed", self.auth), ("/_helper/api/portal/gallery/feed", self.portal())):
+            response = self.client.get(path, headers=headers)
+            self.assertEqual(response.status_code, 200, response.text)
+            self.assertIsNone(response.json()["next_at"])
+            self.assertTrue(all(item["config_id"] == sibling for item in response.json()["items"]))
+        # Every read path agrees: the saved switch stays on, but a refused round shows no next run.
+        shared = self.client.get(comparison, headers=self.auth).json()["config"]
+        self.assertEqual((shared["enabled"], shared["next_at"], shared["conflicts"]), (True, None, [legacy]))
+        groups = self.client.get("/_helper/api/admin/gallery", headers=self.auth).json()["groups"]
+        self.assertEqual([group["comparison_next_at"] for group in groups], [None, None])
+        portal_shared = self.client.get("/_helper/api/portal/gallery/comparison", headers=self.portal()).json()["config"]
+        self.assertEqual((portal_shared["enabled"], portal_shared["next_at"]), (True, None))
+        self.assertNotIn("conflicts", portal_shared)
+        self.generator.assert_awaited_once()
+        # Pausing still works; saving or adding the converted setup again is an ordinary duplicate.
+        response = self.client.post(f"{configs}/{legacy}/pause", headers=self.auth)
+        self.assertEqual(response.status_code, 200, response.text)
+        for response in (self.client.put(f"{configs}/{legacy}", headers=self.auth, json=self.job(model="fixture-glm")),
+                         self.client.post(configs, headers=self.auth, json=self.job(model="fixture-glm") | {"group_id": 3})):
+            self.assertEqual(response.status_code, 409, response.text)
+        # The portal never learns about the conflict.
+        ordinary = self.portal()
+        for path in ("/_helper/api/portal/gallery", "/_helper/api/portal/gallery/feed", "/_helper/api/portal/gallery/comparison"):
+            text = self.client.get(path, headers=ordinary).text
+            self.assertNotIn("conflicts", text)
+            self.assertNotIn("关闭", text)
+        # Choosing another level for the legacy config restores it.
+        response = self.client.put(f"{configs}/{legacy}", headers=self.auth, json=self.job(model="fixture-glm", reasoning_effort="low"))
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(self.client.get(f"{configs}/{legacy}", headers=self.auth).json()["group"]["conflicts"], [])
+        recovered = self.client.get(comparison, headers=self.auth).json()["config"]
+        self.assertEqual(recovered["conflicts"], [])
+        self.assertIsNotNone(recovered["next_at"])
 
     def test_feed_literal_routes_require_their_own_auth_and_return_an_empty_snapshot(self):
         ordinary = self.portal()
@@ -643,7 +1083,7 @@ class GalleryApiTests(unittest.TestCase):
 
     def test_feed_returns_recent_works_together_after_one_current_group_access_check(self):
         self.configure(3, name="Visible Anthropic", model="visible-claude", reasoning_effort="high")
-        self.configure(4, name="Private Kimi source", model="private-kimi", prompt="Hidden future instructions")
+        self.configure(4, name="Private Kimi source", model="private-kimi")
         first = self.generate_one(3)
         latest = self.generate_one(3)
         hidden = self.generate_one(4)
@@ -657,12 +1097,13 @@ class GalleryApiTests(unittest.TestCase):
         items = response.json()["items"]
         self.assertEqual([item["work"]["id"] for item in items], [latest["id"]])
         self.assertEqual([w["id"] for w in items[0]["history"]], [first["id"]])
-        self.assertEqual(items[0]["benchmark"]["verdict"], "no_baseline")
+        self.assertNotIn("benchmark", items[0])
+        self.assertEqual((items[0]["group_name"], items[0]["platform"]), ("Group 3", "openai"))
         self.assertTrue(all(item["group_id"] == 3 and item["name"] == "Visible Anthropic" for item in items))
         self.assertTrue(all(item["reasoning_effort"] == "high" and item["work"]["reasoning_effort"] == "high" for item in items))
         self.assertIn("preview", items[0]["work"])
         self.assertIn("preview", items[0]["history"][0])
-        for private in ("Private Kimi source", "private-kimi", "Hidden future instructions", CONFIG_PROMPT,
+        for private in ("Private Kimi source", "private-kimi", DEFAULT_PROMPT,
                         "key_id", "api_key", "content_bytes", MODEL_KEY, self.config.sub2api_admin_key):
             self.assertNotIn(private, response.text)
         self.assertIsNone(response.json()["next_at"])
@@ -704,13 +1145,13 @@ class GalleryApiTests(unittest.TestCase):
     def test_feed_projection_excludes_future_and_nested_internal_fields(self):
         ordinary = self.portal()
         data = {"items": [
-            {"group_id": 3, "name": "Visible source", "model": "visible-model", "reasoning_effort": "xhigh", "status": "success",
+            {"config_id": 1, "group_id": 3, "name": "Visible source", "model": "visible-model", "reasoning_effort": "xhigh", "status": "success",
              "created_at": "2026-11-18T00:00:00Z", "round_id": 12, "prompt": "Private future prompt", "key_id": 31,
-             "work": {"id": 123, "group_id": 3, "round_id": 12, "title": "Visible artwork", "model": "visible-model",
+             "work": {"id": 123, "config_id": 1, "group_id": 3, "round_id": 12, "title": "Visible artwork", "model": "visible-model",
                       "reasoning_effort": "xhigh", "status": "success", "kind": "html", "preview": "<p>Safe preview</p>",
                       "prompt": "Private executed prompt only belongs in detail", "api_key": MODEL_KEY, "key_id": 31,
                       "content_bytes": 10, "future_internal": "Do not expose future metadata"}},
-            {"group_id": 4, "name": "Unauthorized source", "model": "unauthorized-model", "status": "queued", "round_id": 12},
+            {"config_id": 2, "group_id": 4, "name": "Unauthorized source", "model": "unauthorized-model", "status": "queued", "round_id": 12},
         ], "next_at": None, "config": {"prompt": "Private future prompt"}}
         with patch.object(self.app.state.gallery, "feed", return_value=data) as snapshot:
             response = self.client.get("/_helper/api/portal/gallery/feed", headers=ordinary)
@@ -719,9 +1160,8 @@ class GalleryApiTests(unittest.TestCase):
         self.assertEqual(set(response.json()), {"items", "next_at", "timezone"})
         self.assertEqual(len(response.json()["items"]), 1)
         item = response.json()["items"][0]
-        self.assertEqual(set(item), {"group_id", "name", "model", "reasoning_effort", "status", "created_at", "round_id", "work", "history", "benchmark"})
+        self.assertEqual(set(item), {"config_id", "group_id", "name", "model", "reasoning_effort", "status", "created_at", "round_id", "work", "history", "group_name", "platform"})
         self.assertEqual(item["work"]["preview"], "<p>Safe preview</p>")
-        self.assertEqual(item["benchmark"], {"verdict": "no_baseline", "latest": None, "previous": None})
         for private in ("Unauthorized source", "unauthorized-model", "Private future prompt", "Private executed prompt", "key_id",
                         "api_key", "content_bytes", "future_internal", MODEL_KEY):
             self.assertNotIn(private, response.text)
@@ -758,7 +1198,7 @@ class GalleryApiTests(unittest.TestCase):
         self.assertEqual(item["round_id"], completed["id"])
         self.assertEqual(item["work"]["round_id"], completed["id"])
         self.assertEqual(item["model"], "fixture-claude")
-        for private in ("Kimi gallery", "fixture-kimi", COMPARISON_PROMPT, "Private Anthropic standalone prompt",
+        for private in ("Kimi gallery", "fixture-kimi", COMPARISON_PROMPT, DEFAULT_PROMPT,
                         "key_id", "anthropic-key-server-only", "kimi-key-server-only"):
             self.assertNotIn(private, response.text)
 

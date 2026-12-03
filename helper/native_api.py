@@ -5,12 +5,14 @@ Only the server's bound management credential reaches the upstream admin API.
 """
 
 from datetime import datetime, timezone
+import math
 from typing import Literal
 
 from fastapi import Depends, HTTPException, Path, Request
 from pydantic import Field, field_validator, model_validator
 
 from .engine import in_window
+from .mailer import SEND_FAILED
 from .schemas import Email, Input, Schedule
 
 
@@ -30,6 +32,17 @@ BUILTIN_EMAIL_TEMPLATES = (
         "builtin": True,
     },
 )
+
+
+def _wallet_balance(value):
+    """Upstream ``balance`` only when it is a plain finite number (bools are not amounts), else None."""
+    if type(value) not in (int, float):
+        return None
+    try:
+        return value if math.isfinite(value) else None
+    except OverflowError:
+        # An integer too large for a float is not a usable amount either.
+        return None
 
 
 class NativeSchedule(Input):
@@ -183,7 +196,9 @@ def install_native_api(app, store, upstream, mailer, engine, config_provider, na
 
     @app.get(prefix + "/status")
     async def native_status(actor=Depends(native_admin)):
-        return {"timezone": config_provider().timezone, "mail_configured": mailer.configured}
+        mail = await engine.mail_status()
+        return {"timezone": config_provider().timezone, "mail_configured": mail["configured"],
+                "mail_problem_text": mail["problem_text"]}
 
     @app.get(prefix + "/accounts/{account_id}/schedule")
     async def get_schedule(account_id: int = Path(gt=0), actor=Depends(native_admin)):
@@ -295,14 +310,20 @@ def install_native_api(app, store, upstream, mailer, engine, config_provider, na
             for item in store.list("email_templates")
         ]
         result = {key: row.get(key) for key in ("id", "username", "email", "status", "role", "last_used_at")}
+        # The wallet balance feeds the {balance} template variable in the mail dialog. Anything that is
+        # not a plain finite number is omitted, so the preview shows an empty value rather than a guess.
+        balance = _wallet_balance(row.get("balance"))
+        if balance is not None:
+            result["balance"] = balance
         result["templates"] = saved + list(BUILTIN_EMAIL_TEMPLATES)
         return result
 
     @app.post(prefix + "/users/{user_id}/email")
     async def send_email(value: Email, request: Request, user_id: int = Path(gt=0), actor=Depends(native_admin)):
         limit(request, "native.email", 10)
-        if not mailer.configured:
-            raise HTTPException(409, "请先配置 SMTP 环境变量")
+        mail = await engine.mail_status()
+        if not mail["configured"]:
+            raise HTTPException(409, mail["problem_text"])
         row = await user(user_id)
         if not isinstance(row.get("email"), str) or not row["email"]:
             raise HTTPException(409, "该用户尚未设置邮箱")
@@ -310,6 +331,6 @@ def install_native_api(app, store, upstream, mailer, engine, config_provider, na
             await mailer.send(row["email"], value.subject, value.body)
         except Exception:
             store.audit("native.user.email", user_id, "error", f"actor={actor['id']} SMTP delivery failed")
-            raise HTTPException(502, "SMTP 发送失败，请检查配置；未更改用户状态") from None
+            raise HTTPException(502, SEND_FAILED) from None
         store.audit("native.user.email", user_id, detail=f"actor={actor['id']}")
         return {"ok": True}

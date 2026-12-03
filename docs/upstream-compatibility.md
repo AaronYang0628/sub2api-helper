@@ -8,7 +8,7 @@
 
 原生列表增强依赖 `frontend/src/components/common/DataTable.vue` 的 `tr[data-row-id]`，以及 `views/admin/UsersView.vue`、`AccountsView.vue` 的 `row-key="id"` 和操作单元格。脚本只在 `/admin/users` 与 `/admin/accounts` 插入按钮，点击时重新读取当前行的数字 ID，兼容虚拟列表复用行节点。移动端没有可靠 ID 时不添加操作，不按姓名或顺序推断。上游目前没有可用的全局自定义脚本或行扩展接口，所以通过同源网页代理注入外部脚本与样式，保留上游 CSP，不修改官方镜像。
 
-默认接入只将 `/_helper/` 交给 Helper。原站 API、模型网关、SSE、WebSocket 及静态文件继续由入口直接转发到 sub2api。试点开启注入后，Helper 只接收网页导航 GET，核实返回内容是 SPA 入口后才注入脚本。网页代理独立于管理 API 客户端，使用配置的公网地址重写同源重定向，管理 Key 仅用于 Helper 自身的管理请求。原生身份验证要求 `session_binding_enabled` 明确为 `false`，并逐次核实启用中的管理员身份。
+默认接入只将 `/_helper/` 交给 Helper。原站 API、模型网关、SSE、WebSocket 及静态文件继续由入口直接转发到 sub2api。试点开启注入后，Helper 只接收网页导航 GET，核实返回内容是 SPA 入口后才注入脚本。网页代理独立于管理 API 客户端，使用配置的公网地址重写同源重定向，管理 Key 仅用于 Helper 自身的管理请求。原生身份验证要求 `session_binding_enabled` 明确为 `false`，并逐次核实启用中的管理员身份。入口排除清单已对照 v0.2.24 的 `backend/internal/server/routes/gateway.go` 复核（2026-11-30）：其全部 GET 路由均被排除。
 
 | 功能 | 方法及路径 | 关键字段 |
 | --- | --- | --- |
@@ -16,38 +16,75 @@
 | 调度开关 | `POST /api/v1/admin/accounts/:id/schedulable` | `{"schedulable":true/false}` |
 | 用户列表/详情 | `GET /api/v1/admin/users`、`GET /api/v1/admin/users/:id` | `id,email,role,status,created_at,last_used_at` |
 | 禁用/恢复用户 | `PUT /api/v1/admin/users/:id` | `{"status":"disabled"}` 或 `active` |
-| 读取设置 | `GET /api/v1/admin/settings` | `custom_menu_items,session_binding_enabled` |
+| 读取设置 | `GET /api/v1/admin/settings` | `custom_menu_items,session_binding_enabled`；`smtp_host,smtp_port,smtp_username,smtp_from_email,smtp_from_name,smtp_use_tls`，不会导出 SMTP 密码 |
+| 订单同步 | `GET /api/v1/admin/settings`、`GET /api/v1/admin/payment/orders` | 先读 `payment_enabled`，再按页读订单；受限 Key 读订单需 `payment.read`。设置开关不可读不代表关闭，仍可尝试读订单。不需要取消、重新履约或退款权限。见[支付订单契约](#支付订单契约)。 |
 | 更新菜单 | `PUT /api/v1/admin/settings` | 仅 `custom_menu_items` |
 | 用户身份 | `GET /api/v1/user/profile` | 使用用户 JWT，验证真实 `id` 和 `role` |
-| 作品画廊分组可见性 | `GET /api/v1/groups/available` | 使用当前用户 JWT，取有效分组 `id`，详情也重新验证 |
+| 作品画廊分组可见性 | `GET /api/v1/groups/available` | 使用当前用户 JWT，取有效分组 `id`，详情也重新验证；可用模型页与价格页同样以它限定普通用户可见的分组。带 `Accept-Language: <界面语言>`，上游据此返回该语言的分组名称并清空 `i18n` |
 | 管理模型统计 | `GET /api/v1/admin/dashboard/models` | `data.models` |
 | 本人模型统计 | `GET /api/v1/usage/dashboard/models` | 使用用户 JWT，仅本人数据 |
-| 用量排名 | `GET /api/v1/admin/dashboard/users-ranking` | `data.ranking`、总成本、请求数与 token 数 |
+| 用量排名 | `GET /api/v1/admin/dashboard/users-ranking` | `data.ranking`、总成本、请求数与 token 数；最多 50 行，没有 token 拆分，只供管理端分析接口 `/_helper/api/admin/analytics/ranking` 读取 |
+| 用户用量明细 | `GET /api/v1/admin/dashboard/user-breakdown` | 传 `start_date,end_date,timezone,sort_by=actual_cost,limit=200`；Helper 只保留 `user_id,email,requests,input_tokens,output_tokens,cache_tokens,total_tokens,actual_cost`，`cost` 与 `account_cost` 绝不透出。门户排名页取规则时区的本自然月至今（日界使用规则时区，未启用规则时为配置时区），再用 `GET /api/v1/admin/users` 筛选启用且符合当前评奖资格的用户（管理员默认参与），并按结算顺序在服务端固定名次；普通用户看到掩码邮箱（无邮箱则用掩码用户名，两者皆无则显示“用户 #名次”），这是去标识化而非匿名 |
+| 模型统计（含分组过滤） | `GET /api/v1/admin/dashboard/models`、`GET /api/v1/usage/dashboard/models` | 用 `group_id` 过滤；只对单个当前 `subscription_type=standard` 的分组比较人民币用量价，并传 `billing_type=0` 按用量记录筛选余额扣费；分组若曾改过计费类型，不混入历史订阅记录。普通用户用本人 JWT，越权分组返回 403。不把 `cost`、`account_cost` 或预算成本当现金或用于计算价差 |
+| 官方模型价格 | 外部：`Wei-Shaw/model-price-repo` 的 `model_prices_and_context_window.json` 与同名 `.sha256` | 每 token 价格，Helper 换算为每百万 Token；先校验哈希再使用，6 小时内存缓存，失败时沿用旧缓存，不发送用户或部署信息 |
 | 默认模型单价 | `GET /api/v1/admin/channels/model-pricing?model=...` | `found,input_price,output_price,cache_write_price,cache_read_price` |
 | 版本 | `GET /api/v1/admin/system/version` | `data.version` |
 | 模型检测 | `POST /v1/chat/completions` | 使用普通用户 API Key，OpenAI 兼容协议 |
+| 分组模型清单 | `GET /v1/models` | 使用该分组下管理员名下的普通 API Key；`{data:[{id}]}`，Grok 条目带 `reasoningEfforts`，固定的 Codex 清单为 `{models:[{slug,supported_reasoning_levels}]}`。Helper 只取模型名与网关自述的思考档位；响应包络不是 `code/data` |
 | 管理员归属 | `GET /api/v1/admin/compliance` | `acknowledgement.admin_user_id` 是当前管理凭证对应身份 |
 | 管理员模型密钥 | `GET /api/v1/admin/users/:id/api-keys` | 分页，包含原始 `key`、`user_id`、`group_id`、状态与额度，只在服务端使用 |
-| 分组列表/详情 | `GET /api/v1/admin/groups`、`GET /api/v1/admin/groups/:id` | 完整分页；`rate_multiplier` 和日/周/月额度上限 |
+| 分组列表/详情 | `GET /api/v1/admin/groups`、`GET /api/v1/admin/groups/:id` | 完整分页；`rate_multiplier` 和日/周/月额度上限；可用模型页取 active 分组的 `id,name,platform` |
 | 有效订阅列表/详情 | `GET /api/v1/admin/subscriptions?status=active&group_id=...`、`GET /api/v1/admin/subscriptions/:id` | `user_id,group_id,starts_at,expires_at,status` 和窗口用量 |
 | 订阅窗口进度 | `GET /api/v1/admin/subscriptions/:id/progress` | `daily/weekly/monthly`，含 `limit_usd,remaining_usd,resets_at` |
 | 用户专属分组倍率 | `PUT /api/v1/admin/users/:id` | `{"group_rates":{"<group_id>":0.5}}`；单项 `null` 清除 |
 | 可靠专属倍率读取 | `GET /api/v1/admin/groups/:id/rate-multipliers` | `user_id,rate_multiplier`，错误不会被吞掉 |
 | 分组默认倍率 | `PUT /api/v1/admin/groups/:id` | 仅 `{"rate_multiplier":0.5}`，影响全组默认计费 |
 | 完整用户月消费 | `GET /api/v1/admin/usage/stats?user_id=...` | 显式月起止日期、时区、`nocache=true`；`total_actual_cost,total_requests,total_tokens` |
-| 余额奖励 | `POST /api/v1/admin/users/:id/balance` | `balance` 为增加额、`operation:add`、固定 `notes` 和 `Idempotency-Key` |
+| 余额奖励 | `POST /api/v1/admin/users/:id/balance` | `balance` 为增加额、`operation:add`、月结快照中的备注 `notes`（年月、名次、奖励金额）和 `Idempotency-Key` |
 
-统计日期为 `start_date`、`end_date`，格式 `YYYY-MM-DD`，结束日期含当天。显式传递 `timezone=Asia/Shanghai`。模型统计的 `cost` 为标准计费，`actual_cost` 为实际扣除，`account_cost` 为管理端成本；普通用户页面不应暴露管理端成本。默认模型定价为每 token，换算每百万 token 需乘以一百万，不能直接将累计消费称为单价。
+统计日期为 `start_date`、`end_date`，格式 `YYYY-MM-DD`，结束日期含当天。显式传递 `timezone=Asia/Shanghai`（门户排名页传规则时区，未启用规则时为配置时区）。模型统计的 `cost` 为标准计费，`actual_cost` 为实际扣除，`account_cost` 为管理端成本；普通用户页面不应暴露管理端成本。默认模型定价为每 token，换算每百万 token 需乘以一百万，不能直接将累计消费称为单价。
+
+以下接口均以 `/_helper/api/admin` 为前缀，只供管理会话：
+
+- `GET /analytics/models` 保留上游行，并与门户 `/portal/models` 共用 `comparison`。每行标明参考来源和可比状态；可比时返回 `site_cny`、`reference_usd`、`reference_cny`、`difference_cny` 及 `percent`（参考价为零时为 `null`）。按当前基准用 Decimal 折算同一批用量：`site_cny = actual_cost / credits_per_cny`；`reference_cny = Σ(各类 Token × 对应美元单价 / 10⁶) × cny_per_usd`；价差为前者减后者。`comparison.official` 与 `.custom` 各自先加总可比行，再求百分比，不平均各行百分比；`excluded` 标明未计入的行数。订阅、混合或未知范围不比较，缺计数、无效扣费或已使用的 Token 缺单价整行排除。缺折算基准时保留可计算的额度和美元值。`pricing.coverage` 只说明公开库是否可用；`cost` 和 `account_cost` 不进入价差。旧门户管理员 `summary.net` 固定为 `null`，不再计算或返回旧口径的净盈亏金额。
+- `GET/PUT /price-comparison` 单独读写 `credits_per_cny` 和 `cny_per_usd`。两者默认未设置，提供时必须是有限正数。`effective_at` 为当前数值生效时间；可用 `GET` 返回的 `ETag` 做 `If-Match` 条件更新，过期返回 412。设置只在 Helper 生效，不修改上游历史计费。
+- `GET /pricing-models` 合并近 366 天的全站模型用量、启用分组的网关清单与已有补录项，排除已有公开价的模型。每项只返回 `name,used,priced`，不返回 Key；分组超过 500、部分读取失败或使用旧清单时以 `incomplete,notes` 提示。价格库不可用时 `coverage=unavailable`，仅返回已有补录项。
+- `GET/PUT /pricing-settings` 读写本地文档，不依赖候选清单、不调用上游设置接口，也不改变历史计费。新成本项使用 `currency`/`original_amount` 及服务端折算快照，填写 `paid_at` 后同事务生成或维护唯一关联的现金支出。旧额度预算不会自动入账；管理端可在 `/operations/cost-items` 核对并补记原币实付。
+- `GET /users/{id}/reminder-preview?rule_id=N` 用已保存规则和新读的用户资料渲染，不发信、不写审计或台账；`POST /users/{id}/reminder-test` 提交 `rule_id,token`，重读资料并校验收件人及正文、主题，变化返回 409，需重新预览。停用规则、未闲置用户及管理员均可测试。仅 SMTP 确认发送后记录 `reminder-test:user:{id}`，`GET /reminder-marks` 提供各用户最后一次成功标记。测试不读写 `rule:` 台账、不修改用户状态；自动提醒不会因测试而取消或触发。
+
+## 支付订单契约
+
+核对版本为上游 `v0.2.24`。设置 DTO 的指纹在[正式基线](upstream-baseline.json)；支付路由、权限目录、分页、金额、币种、履约和退款实现的 SHA-256 单列在[支付契约清单](upstream-payment-contract.json)。**这份清单是独立的人工复核记录，不是正式发布基线或发布批准。** `sync_upstream_release.py` 使用正式基线和上游两棵完整源码树的差异；支付源码的变更仍会被列入运行时变更，但脚本不会读取、逐项核验或推进这份独立清单。跟版时须对照新标签逐项复核语义、核对指纹并跑 `tests/test_operations.py`；不能只看发布流程通过。
+
+| 上游事实 | Helper 记账规则 |
+| --- | --- |
+| 订单列表按 `created_at` 倒序，最多 100 条/页，没有按支付日期过滤的参数。 | 一次只允许一个管理员同步；默认最多 200 页，读取阶段总时限 120 秒。校验总数、唯一 ID、返回的页码与可解析的创建时间顺序；遇到变化、超限或提前结束不提交部分账目。成功扫描才在本地事务中入账并推进截止时间。普通查看/翻页只读本地账本。上游没有跨页快照保证。 |
+| 确认支付时上游写 `pay_amount` 与 `paid_at`；`amount` 是订单额度口径，可含充值奖励。 | 仅 `order_type=balance`、状态为 `PAID`/`RECHARGING`/`COMPLETED`、付款时间有效、金额为正且精确到分、人民币币种可核实时自动入账。记的是毛收款，不是支付商结算净额。以付款时刻换算站点当地日期，按绑定上游地址和订单 ID 去重；改变绑定地址会切换账本范围。 |
+| 列表的 `currency` 在订单快照缺失或无效时也可能返回默认 `CNY`。`payment_type` 不等于提供商身份。 | 同时要求 `currency=CNY` 和已核对的 `provider_key`（`alipay`、`wxpay`、`easypay`）。Stripe、Airwallex、未知或缺失提供商即便显示 CNY 也不自动入账。外币、无法确认的已付款订单交管理员按人民币凭证处理，不自动换汇。 |
+| `refund_amount` 按订单金额口径记录，实际网关退款可另行按比例、币种精度计算。 | 不将该字段视为人民币或自动扣款。保留原实收，核实后按实际退款日、金额及私有凭证编号登记关联支出；部分退款可多笔但不能重复或超过实收。首次同步就已退款的订单也不反推原收款；先核实收入，再处理退款。 |
+
+Helper 仅从上游读取管理设置和订单列表，不请求支付凭证、订单详情、渠道配置、兑换码列表或执行任何支付操作。明确 `payment_enabled=false` 时转手工口径并保留最近完整同步时间；无权限、接口不可用、超时或分页失败都不等于零收入。处理待核对项时须绑定原订单，不要另记无关联收入。
+
+**本地权限**：`/_helper/api/admin/operations` 的管理会话可以记账、同步、核对和查更正历史。新增用 `Idempotency-Key`；编辑/作废提交当前 `revision` 与原因，旧值、新值与操作同事务保存。`GET /_helper/api/portal/operations` 受 `module_access` 保护：模块关闭返回 404，仅管理员端时普通用户返回 403。授权访客（包括管理员）只收到所选期间的分类、合计、同步覆盖信息及明细白名单 `date,direction,category,amount,person`；`person` 为脱敏名或空值，不传内部 ID、订单号、支付方式、凭证或备注。门户没有写入接口。
 
 ## 必须保留的行为与限制
 
 - 调度只修改账号 `schedulable`，不恢复错误状态、刷新凭证或覆盖账号 `status`。适用于每天跨午夜的免费额度时段。
 - 用户 `last_used_at` 是实际模型使用时间，`last_active_at` 是面板访问活动。上游 `admin_user.go` 在查询最后使用时间失败时可能只写日志、返回空值，因此空值不应自动当作长期未使用。自动禁用应排除管理员并在执行前重新读取用户状态和最后使用时间。
-- 上游没有发送自定义主题和正文的管理邮件接口。`/admin/settings/send-test-email` 使用写死的测试内容；读取 SMTP 设置只返回密码是否已配置。助手需要独立 SMTP 配置，不能凭管理 Key 取得上游 SMTP 密码。
+- 上游没有发送自定义主题和正文的管理邮件接口。`/admin/settings/send-test-email` 使用写死的测试内容；读取 SMTP 设置只返回密码是否已配置。Helper 用管理 Key 读取上游 SMTP 的主机、端口、账号、发件人与 TLS 开关并在每次发信前重新解析，密码由管理员在 Helper 另行填写、加密保存并与主机和账号绑定，不能凭管理 Key 取得；只有成功读到上游主机和发件人均为空时才整体回退到 Helper 环境变量；读取失败不回退。Helper 对上游配置仅在 `smtp_use_tls=true` 且端口为 465 时使用隐式 TLS，其余均强制 STARTTLS，始终验证证书。
 - 智商检测作品画廊通过管理员凭证查找其所属账号已有的普通模型密钥，调用配置绑定的确切分组。每轮生成前重新验证密钥有效性，用量和费用记在所选模型 Key 上。浏览器只接收密钥名称和 ID，原始密钥只用于服务端请求。普通用户的画廊列表和作品详情均以当前 JWT 的可用分组为准。固定题检测后端保留原有调用方式与历史摘要，但「智商检测」管理页不再提供固定题自检入口。
+- 画廊单条配置的 `prompt` 仅为旧库兼容保留，旧客户端提交该字段会被忽略。独立配置的手动及定时任务启动时读取已保存的同题提示词（不限同题成员）；无同题设置时使用 `DEFAULT_PROMPT`。作品记录的是实际执行的提示词，编辑或清除设置不改历史，同题轮次仍使用本轮快照。
+- 新配置不接受 `reasoning_effort=none`。旧 `none` 在执行和重复检查时等同 `default`，Chat/Responses 都省略思考强度字段；历史作品保留当时的值。若转换后同组有相同模型、Key、接口格式和档位，阻止冲突旧配置及包含它的同题轮次发出手动/定时请求，不删除配置、不自动重试。
+- 画廊生成不会转发网关错误正文。读取错误体的唯一例外是非 2xx 的画廊生成响应：仅接受完整、未压缩且不超过 16 KiB 的 JSON 对象，从 `error.{type,code,message}` 或顶层 `code`、`message` 提取脱敏摘要；`error.param` 只用于判断是否拒绝了思考力度，不保存。管理员日志另附 HTTP 状态及合法的 `X-Client-Request-ID`，不向门户返回诊断字段，不跟随重定向或重试。
 - 内嵌普通用户通过本人 JWT 读取 `/api/v1/keys`，只能选择自己已有有效密钥绑定的分组，不能借用管理员密钥消费。
+- **分组名称有基础名与多语言译文**（`groups.name` 与 `groups.i18n`）。上游前端用界面语言发出每一项请求（`Accept-Language`），嵌入页 URL 也带同一个 `lang`。用户侧接口按该语言返回译文名并清空 `i18n`；管理端接口不翻译，返回基础名和译文表（`dto/group_localize.go`）。Helper 的用户门户（可用模型、价格页的分组、画廊）因此以嵌入页的 `lang` 为界面语言，经 `X-Locale` 传给接口：普通用户的请求带 `Accept-Language`，管理员则在本地按上游 `GroupI18n.Lookup` 的同一规则取名（先完整语言再主语言、不区分大小写、空译文保留基础名）。语言参数只接受单个语言代码，其余一律忽略；译文表不透出。否则配置了译名的分组在 Helper 页面上会显示成基础名，与用户在 sub2api 里看到的名称不一致。
+- **可用模型页不使用 `GET /api/v1/channels/available`**（上游原生「可用渠道」，`available_channel_handler.go`）。该接口向用户返回渠道名与描述、每个模型的渠道单价/缓存价/分区间价、分组倍率与高峰规则，等于公开站点自己的定价结构。Helper 不开启该功能（默认关闭，opt-in），不读取也不写入渠道或定价设置，不发推理请求；页面与接口不出现本站价格、倍率、渠道名或 Key。
+- `GET /v1/models` 经过网关常规的 API Key 鉴权（`api_key_auth.go`）：订阅分组要求该 Key 的用户持有有效订阅（否则 `SUBSCRIPTION_NOT_FOUND`），标准分组要求余额高于阈值，Key 停用或额度耗尽同样被拒。因此清单用管理员名下的普通 Key 读取；**401/403 是网关当前的答复，不回落旧清单，也不借用其他用户的 Key**；超时、网络或 5xx 可沿用同一 Key 的上次清单并标记 `stale`。该鉴权会刷新 Key 的最后使用时间，订阅分组还可能维护用量窗口，所以不能声称“对上游零写入”。管理端的 `groups/:id/model-allowlist-candidates` 是配置白名单用的候选集（含平台默认模型），不等于网关实际公布的清单，不能用来补数。
+- 公开价格库同时提供模型能力：`supported_modalities`/`supported_output_modalities`（缺失时由 `supports_vision`、`supports_audio_input`、`supports_video_input` 说明输入模态，缺失不等于不支持）、`max_input_tokens`、`max_output_tokens`、`mode`。思考档位先取网关自述，否则沿用 LiteLLM `resolve_supported_reasoning_efforts` 的推导（非 Azure 规则）：`reasoning_effort_levels` 显式列表优先；有条目级档位字段时为 `medium`/`high`，加上未显式关闭的 `minimal`/`low` 与显式开启的 `xhigh`/`max`；只有 `supports_reasoning` 的条目不公布档位。无论网关还是公开库提供档位，都剔除 `none`（也不能作为默认标记），不为只列 `none` 的模型补造其他档位。点击某档复制英文枚举值，「复制全部」仍只复制模型名。
+- 可用模型页只给当前可见模型展示 USD/百万 Token 的四类单价：已验证的公开参考价整组优先，未读到公开价才使用该模型的管理员补录价，即使首次加载公开库失败也注明来源 `custom`，不把补录标为官方价。两种来源不逐列拼接；补录也不提供模态或思考能力。`catalog_prices=false` 时省略 `price` 和 `price_source`，不泄露价格设置或渠道费率。
+- 授权不进缓存：每次请求先以当前 JWT 计算访客可见的 active 分组，只读取或刷新这些分组的清单；清单按分组惰性缓存 5 分钟并与产生它的管理员 Key 绑定，Key 失效、分组停用或重新绑定上游后不再沿用。
 - 当前设置更新实现有 `omittedSettingKeys(sentFields)`：省略字段保持原值，因此菜单提交只写 `custom_menu_items`。更旧版本可能是整文档替换，助手不得声称任意旧版安全兼容。
-- 菜单列表最多 20 项，ID 最多 32 字符（字母、数字、`-`、`_`），`visibility` 为 `user` 或 `admin`。助手只管理固定前缀的菜单 ID，保留其他菜单。上游没有 ETag 条件写入，两个管理员同时修改菜单存在最后写入覆盖的竞争窗口。
+- 菜单列表最多 20 项，ID 最多 32 字符（字母、数字、`-`、`_`），`visibility` 为 `user` 或 `admin`（单值：`user` 项出现在普通用户侧栏和管理员「我的账户」区，`admin` 项只出现在管理员侧栏）。助手只管理 ID 为 `sub2api-helper-<key>` 的已知模块，保留其他菜单。已有项就地更新，保留数组位置、`sort_order`（包括缺省）与未知字段；新增项排在末尾，下线项与重复项删除，不重新编号。只调整上游菜单顺序不会触发写入。每个功能页的显示位置写入对应项的 `visibility`，菜单 ID 不变，切换位置后需重新同步菜单。服务端对全部 portal 数据路由按当前会话强制该位置，不只依赖菜单隐藏。上游没有 ETag 条件写入，两个管理员同时修改菜单存在最后写入覆盖的竞争窗口。
 - 上游 iframe URL 会自动附带 `token`（用户 JWT）、`user_id`、主题和语言等参数。助手必须通过用户 profile 验证，不能信任 URL 中的用户 ID。立即移除 URL 敏感参数，不在日志、页面外链或 Referer 中传播它们；反向代理也应对查询参数脱敏。
 - 上游启用 `session_binding_enabled` 后，服务器代理校验用户 JWT 若改变 IP 或 User-Agent，可能撤销原会话。未配置可信代理转发前应阻止这种校验并给出提示，不能随意信任客户端传来的 X-Forwarded-For。
 - 管理员 Key 不应发送给浏览器、用户接口、模型接口或重定向目的地。适配器关闭重定向并去除注入 HTTP 客户端的默认认证头和 Cookie。
@@ -70,15 +107,21 @@
 
 ## 月度奖励与不能重复入账的边界
 
-上游 `dashboard/users-ranking` 将 `limit` 强制限制为 50，也没有分页；它按 `actual_cost DESC, tokens DESC, user_id ASC` 排序。月度奖励不能将这个接口称为“完整普通用户排行榜”。助手完整分页读取当前用户后，对每个有效普通用户调用带月起止日期、时区的 `usage/stats` 汇总，并以实际扣除 `total_actual_cost` 生成完整候选列表，最多四个并发请求；缺失资格字段或任何汇总失败会中止整个快照。该方式每次结算需要约 N 个读取请求；不需要逐条下载可能很大的用量明细。已删除、禁用、管理员和零消费用户不属于当前候选。最终资格仍需在实际发奖前重新检查，最终同消费排序由助手规则统一确定。
+上游 `dashboard/users-ranking` 将 `limit` 强制限制为 50，也没有分页；它按 `actual_cost DESC, tokens DESC, user_id ASC` 排序。月度奖励不能将这个接口称为“完整普通用户排行榜”。
 
-奖励使用 `operation:add`，不读取旧余额后使用 `set`，避免覆盖同时发生的真实计费扣款。`balance` 是增加额，`notes` 只由固定奖励标识构造；同一奖励的 payload、用户、金额和幂等 Key 必须保持不变。管理员加余额可能触发上游的 `admin_recharge_rebate_enabled` 邀请返利设置；当前接口没有单次禁止返利的参数。
+门户排名页读取的是 `dashboard/user-breakdown`（`limit` 上限 200，含输入、输出、缓存 token 拆分）：取规则时区的本自然月至今数据，日界使用同一时区；Helper 仅保留符合当前 `ranking_admins` 开关的启用用户（默认包括管理员）。普通访客看到的行不含用户 ID 或角色，掩码避免与整个目录中的完整邮箱或用户名重合；管理员查看本人行时仍有 `is_me=true`。榜单按与结算相同的顺序（`actual_cost DESC, total_tokens DESC, user_id ASC`）在服务端固定名次，浏览器只能改变展示的排序。行内奖励是按当前名次与规则金额给出的预计值（零消费行与金额为零的名次没有奖励；金额按规则原值显示，至少两位、最多六位小数，不做四舍五入），响应中的 `settlement_at`（月末 23:59:59）只是统计截止时间，不是保证到账的时刻。上游结果达到 200 行时接口返回 `truncated=true`（按过滤前的上游行数判断），页面改为提示“已列出 N 位用户，榜单可能不完整”，即使截断出的行里没有可评奖用户也照常提示。上游只按 `actual_cost DESC` 截断、没有并列次序，因此被截断时与末行费用相同的行名次无法确定：接口对这些行返回 `tentative=true` 且不给奖励，页面不显示名次徽章，奖励一栏显示“暂定”。`user_id` 为 0 的无归属用量行（上游 `COALESCE(ul.user_id, 0)`）是合法数据，由资格过滤丢弃。该榜单只用于展示，不用于入账。
+
+月度结算不使用这两个榜单接口。助手完整分页读取当前用户后，对每个启用的普通用户，以及 `ranking_admins=true` 时启用的管理员，调用带月起止日期、时区的 `usage/stats` 汇总，并以实际扣除 `total_actual_cost` 生成完整候选列表；不奖励零消费用户。每次结算需要约 N 个读取请求，最多四个并发；缺失资格字段或任何汇总失败会中止整个快照。首次入账前同时冻结开关、名单与金额；恢复未完成的结算只认快照，旧快照缺少该字段按关闭处理。每笔发放前按冻结的开关重读获奖者资格，不再符合条件则跳过，不递补。全局开关不影响订阅倍率或自动闲置提醒，也不写上游菜单。
+
+奖励使用 `operation:add`，不读取旧余额后使用 `set`，避免覆盖同时发生的真实计费扣款。`balance` 是增加额，`notes` 在首次入账前与名单和金额一起冻结；缺少备注的旧快照沿用旧的固定奖励标识，不重算备注；同一奖励的 payload、用户、金额和幂等 Key 必须保持不变。管理员加余额可能触发上游的 `admin_recharge_rebate_enabled` 邀请返利设置；当前接口没有单次禁止返利的参数。
 
 **上游 Idempotency-Key 不能单独保证跨崩溃永不重复入账。** 默认写入幂等记录只保留 24 小时（可由上游配置改变），且余额原子增加与幂等成功记录是不同事务。余额增加后，获取用户、生成流水、保存幂等响应等步骤仍可能失败或进程崩溃。过期记录可以被重新执行，某些失败状态也允许再次执行；轮换管理身份或受限 Key 权限还可能改变请求指纹。旧 Key 对应 `admin:<id>`，受限 Key 对应 `admin-key:<keyid>:<policyhash>`。
 
 因此自动发奖必须先在助手持久化不可变月结快照及每笔唯一意图，再发送**一次**入账请求，成功后记录结果。超时、网络异常、非成功响应或助手在请求前后崩溃导致结果不明时，不得因为同一个幂等 Key 而自动重试；应保留“待人工核对”状态。上游余额流水 notes 的出现可辅助证明已发奖，但流水缺失不能证明未入账，因为上游记录流水失败可能被忽略。成功/不明奖励的永久本地台账不能随规则删除、修改奖励金额或重启而清除。适配器不实施任何自动重试。
 
-上游读取全站用量需要 `usage.read`，增加余额需要 `users.balance.write`。即使权限允许，助手也应保持普通用户资格、正金额和完整榜单快照检查。只有余额接口的成功状态并不授予读取用户余额/资料的额外权限。
+上游读取全站用量需要 `usage.read`，增加余额需要 `users.balance.write`。即使权限允许，助手也应保持冻结资格、正金额和完整榜单快照检查。只有余额接口的成功状态并不授予读取用户余额/资料的额外权限。
+
+旧版 Helper 不认识运营流水菜单及显示位置；更早的版本也不认识 `ranking_admins` 或成本付款字段。回滚前须停机并保留含新流水、订单关联、更正历史和密钥的当前卷，在另一卷恢复升级前的配套备份供旧镜像使用。恢复不会撤销上游操作，重开自动化前先核对期间的发奖及发送记录。详见[部署与回滚](deployment.md#升级与回滚)。
 
 ## 上游更新检查
 
@@ -89,6 +132,9 @@
 - `backend/internal/server/routes/admin.go`、`routes/user.go`
 - `backend/internal/server/middleware/admin_auth.go`、`jwt_auth.go`、`session_binding.go`
 - `backend/internal/handler/admin/account_handler.go`、`user_handler.go`、`setting_handler_update.go`、`setting_handler_email.go`
+- `backend/internal/domain/group_i18n.go`、`backend/internal/handler/dto/group_localize.go`（分组名称的多语言取法）、`frontend/src/api/client.ts`（`Accept-Language` 的来源）
+- `backend/internal/handler/gateway_handler.go`（`/v1/models` 的清单与包络）、`backend/internal/server/middleware/api_key_auth.go`、`backend/internal/handler/available_channel_handler.go`（仅用于确认不使用）
+- `frontend/src/components/layout/AppSidebar.vue`、`frontend/src/views/user/CustomPageView.vue`（菜单 `visibility` 的呈现与 iframe 的 `allow` 属性）
 - `backend/internal/handler/dto/settings.go`、`types.go`
 - `backend/internal/pkg/usagestats/usage_log_types.go`
 - `frontend/src/utils/embedded-url.ts`

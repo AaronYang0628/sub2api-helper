@@ -19,10 +19,18 @@ NOW = datetime.now(timezone.utc)
 SUBSCRIPTION = {"id": 11, "user_id": 2, "group_id": 3, "status": "active", "starts_at": (NOW-timedelta(days=10)).isoformat(),
                 "expires_at": (NOW+timedelta(hours=12)).isoformat(), "group": GROUP}
 BALANCES = {1: 0, 2: 0, 4: 0, 5: 0}
-SETTINGS = {"session_binding_enabled": False, "custom_menu_items": [
+BALANCE_NOTES = {}
+SETTINGS = {"smtp_host": "", "smtp_port": 587, "smtp_username": "", "smtp_from_email": "", "smtp_from_name": "",
+            "smtp_use_tls": True, "session_binding_enabled": False, "custom_menu_items": [
     {"id": "existing-docs", "label": "原有文档", "url": "https://example.invalid", "visibility": "user", "sort_order": 0, "icon_svg": ""}
 ]}
 GIF_RESPONSE = "data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7"
+# Gateway listings per ordinary key, in the gateway's own shape (no code/data envelope).
+MODEL_LISTS = {
+    "fixture-model-key": {"object": "list", "data": [{"id": "fixture-model", "object": "model", "owned_by": "openai"}, {"id": "fixture-model"}]},
+    "fixture-other-model-key": {"object": "list", "data": [{"id": "fixture-other-model", "reasoningEffort": "high",
+                                                            "reasoningEfforts": [{"value": "low"}, {"value": "high", "default": True}]}]},
+}
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -66,6 +74,7 @@ class Handler(BaseHTTPRequestHandler):
         elif re.fullmatch(r"/api/v1/admin/users/\d+/balance", path):
             uid = int(path.split("/")[-2])
             assert self.headers.get("Idempotency-Key") and body["operation"] == "add"
+            BALANCE_NOTES[self.headers["Idempotency-Key"]] = body.get("notes")
             BALANCES[uid] += body["balance"]
             data = {"id": uid, "balance": BALANCES[uid]}
         elif re.fullmatch(r"/api/v1/admin/users/\d+", path):
@@ -80,7 +89,8 @@ class Handler(BaseHTTPRequestHandler):
                 data.update({key: value for key, value in body.items() if key != "group_rates"})
             data = {**data, "balance": BALANCES[uid]}
         elif path == "/api/v1/admin/groups":
-            data = self.page([GROUP])
+            # The admin API returns base names together with their translations.
+            data = self.page([{**GROUP, "i18n": {"zh-CN": {"name": "订阅分组（中文）"}}}])
         elif path == "/api/v1/admin/groups/3":
             if self.command == "PUT":
                 GROUP.update(body)
@@ -97,7 +107,7 @@ class Handler(BaseHTTPRequestHandler):
             data = {"id": 11, "expires_at": SUBSCRIPTION["expires_at"], "daily": quota, "weekly": quota, "monthly": quota}
         elif path == "/api/v1/admin/usage/stats":
             uid = int(query["user_id"][0])
-            data = {"total_actual_cost": {2: 100, 4: 80, 5: 60}[uid], "total_requests": 10, "total_tokens": 100}
+            data = {"total_actual_cost": {1: 120, 2: 100, 4: 80, 5: 60}[uid], "total_requests": 10, "total_tokens": 100}
         elif path.endswith("/compliance"):
             data = {"required": False, "acknowledgement": {"admin_user_id": 1}}
         elif path.endswith("/api-keys") or path == "/api/v1/keys":
@@ -124,9 +134,28 @@ class Handler(BaseHTTPRequestHandler):
             if self.headers.get("Authorization") != "Bearer fixture-user-jwt":
                 return self.reply(401, {})
             data = [GROUP, {**GROUP, "id": 4, "name": "第二分组"}]
+            # Like sub2api's user API: names come back in the interface language that was asked for.
+            if self.headers.get("Accept-Language") == "en":
+                data = [{**group, "name": "Subscription group" if group["id"] == 3 else "Second group"} for group in data]
+        elif path == "/v1/models":
+            # Authenticated like any gateway call: the ordinary key only, never the management key.
+            key = self.headers.get("Authorization", "").removeprefix("Bearer ")
+            if key not in MODEL_LISTS:
+                return self.reply(401, {})
+            return self.reply(200, MODEL_LISTS[key])
         elif path.endswith("/models"):
             data = {"models": [{"model": "fixture-model", "requests": 10, "input_tokens": 100,
                                 "output_tokens": 20, "total_tokens": 120, "actual_cost": 0.01}]}
+        elif path == "/api/v1/admin/dashboard/user-breakdown":
+            # Upstream defines total_tokens = input + output + cache (creation + read), so the rows follow that.
+            data = {"users": [{"user_id": user_id, "email": email, "requests": requests, "input_tokens": input_tokens, "output_tokens": output_tokens,
+                               "cache_tokens": cache_tokens, "total_tokens": input_tokens + output_tokens + cache_tokens, "cost": actual_cost,
+                               "actual_cost": actual_cost, "account_cost": round(actual_cost / 2, 6)}
+                              for user_id, email, requests, input_tokens, output_tokens, cache_tokens, actual_cost in (
+                                  (1, "admin@example.invalid", 1, 10, 2, 4, 0.001),
+                                  (2, "private@example.invalid", 6, 60, 12, 30, 0.006),
+                                  (4, "second@example.invalid", 3, 30, 6, 15, 0.003))],
+                    "start_date": query.get("start_date", [""])[0], "end_date": query.get("end_date", [""])[0]}
         elif path.endswith("/users-ranking"):
             data = {"ranking": [{"user_id": 2, "username": "private-user", "email": "private@example.invalid",
                                  "requests": 10, "tokens": 120, "actual_cost": 0.01}]}
@@ -134,12 +163,20 @@ class Handler(BaseHTTPRequestHandler):
             expected_key = "fixture-other-model-key" if body.get("model") == "fixture-other-model" else "fixture-model-key"
             if self.headers.get("Authorization") != f"Bearer {expected_key}":
                 return self.reply(401, {})
-            if "画廊验证" in json.dumps(body, ensure_ascii=False):
-                artwork = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 60 40"><title>湖畔</title><rect width="60" height="40" fill="#1b766e"/><script>alert(1)</script></svg>'
-                return self.reply(200, {"choices": [{"message": {"content": artwork}}]})
             prompt = body["messages"][0]["content"] if "messages" in body else body["input"]
-            answers = {"计算": "391", "字符串": "6", "所有": "YES", "将列表": "[-1,2,9,11]", "有 3": "7"}
-            answer = next(value for prefix, value in answers.items() if prompt.startswith(prefix))
+            answers = {"计算 17 × 23。只输出整数答案。": "391", "字符串 SUB2API 中有多少个字母（数字不计）？只输出整数。": "6",
+                       "所有蓝球都是圆的。某个物体是蓝球。该物体是否一定是圆的？只输出 YES 或 NO。": "YES",
+                       "将列表 [9, 2, 11, -1] 从小到大排序，只输出 JSON 数组，不加解释。": "[-1,2,9,11]",
+                       "有 3 个盒子，每盒 4 个球，拿走 5 个球，还剩多少？只输出整数。": "7"}
+            answer = answers.get(prompt)
+            if answer is None:
+                # Like models that ignore "no Markdown": a preamble, a tagged fence and an XML prolog.
+                artwork = ('好的，这是您要的湖畔作品：\n\n```svg\n<?xml version="1.0" encoding="UTF-8"?>\n'
+                           '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 60 40"><title>湖畔</title>'
+                           '<rect width="60" height="40" fill="#1b766e"/><script>alert(1)</script></svg>\n```')
+                if path.endswith("responses"):
+                    return self.reply(200, {"status": "completed", "output": [{"type": "message", "content": [{"type": "output_text", "text": artwork}]}]})
+                return self.reply(200, {"choices": [{"message": {"content": artwork}}]})
             if path.endswith("responses"):
                 content = [{"type": "output_text", "text": answer}]
                 if prompt.startswith("计算"):

@@ -11,8 +11,6 @@
   const TABLE = '.table-page-layout .table-scroll-container';
   const BUTTON = 'helper-native-action shrink-0 whitespace-nowrap flex flex-col items-center gap-0.5 rounded-lg p-1.5 text-gray-500 transition-colors hover:bg-gray-100 hover:text-primary-600 dark:hover:bg-dark-700 dark:hover:text-primary-400';
   const DAYS = ['周一', '周二', '周三', '周四', '周五', '周六', '周日'];
-  const CONSOLE_SESSION_KEY = 'helper_native_console_session';
-  const ADVANCED = { rules: '规则管理', modules: '功能与菜单', analytics: '智商检测', rewards: '排名与奖励', system: '运行与系统' };
   const DEFAULT_TEMPLATES = [
     { id: 'builtin:inactive', name: '长期未使用提醒', subject: '账户长期未使用提醒', body: '您好 {username}，您的账户近期未使用，请及时登录查看。如有疑问请联系管理员。', builtin: true },
     { id: 'builtin:maintenance', name: '服务维护通知', subject: '服务维护通知', body: '您好 {username}，服务将进行维护，请留意管理员后续通知。', builtin: true },
@@ -79,7 +77,6 @@
       throw error;
     } finally { clearTimeout(timer); }
   }
-  function clearConsoleSession() { try { sessionStorage.removeItem(CONSOLE_SESSION_KEY); } catch (_) { /* Storage may be unavailable. */ } }
   function revokeNativeSession(credential) {
     // Logout remains entirely upstream-owned. This separate request only
     // invalidates Helper sessions associated with the previously observed JWT.
@@ -92,9 +89,9 @@
     const credential = token();
     if (state.observedToken !== credential) {
       if (state.observedToken) revokeNativeSession(state.observedToken);
-      clearConsoleSession(); closeDialog(); state.observedToken = credential; state.key = ''; state.phase = 'idle';
+      closeDialog(); state.observedToken = credential; state.key = ''; state.phase = 'idle';
     }
-    if (!currentKind()) { clearConsoleSession(); if (state.dialog) closeDialog(); }
+    if (!currentKind() && state.dialog) closeDialog();
     return credential;
   }
   function closeDialog() {
@@ -102,10 +99,10 @@
     const dialog = state.dialog; state.dialog = null;
     if (dialog) { if (dialog.open) dialog.close(); dialog.remove(); }
   }
-  function openDialog(title, wide = false) {
+  function openDialog(title) {
     closeDialog();
     const generation = state.generation;
-    const dialog = element('dialog', { class: `modal-content helper-native-dialog${wide ? ' helper-native-wide' : ''}`, 'aria-label': title });
+    const dialog = element('dialog', { class: 'modal-content helper-native-dialog', 'aria-label': title });
     const body = element('div', { class: 'modal-body helper-native-body' }, message('正在读取最新数据…'));
     const footer = element('div', { class: 'modal-footer helper-native-footer' });
     const heading = element('h3', { class: 'modal-title' }, title);
@@ -114,27 +111,6 @@
     dialog.addEventListener('cancel', () => closeDialog());
     document.body.append(dialog); state.dialog = dialog; dialog.showModal();
     return { dialog, body, footer, heading, current: () => state.dialog === dialog && generation === state.generation };
-  }
-  function advancedControls(view) {
-    const select = element('select', { class: 'input', 'aria-label': '高级功能' }, Object.entries(ADVANCED).map(([key, title]) => element('option', { value: key }, title)));
-    const feedback = message('', 'error'); feedback.hidden = true;
-    const open = button('打开', async () => {
-      open.disabled = true; feedback.hidden = true;
-      try {
-        const result = await request('/session', 'POST', {});
-        if (!view.current()) return;
-        if (typeof result.session !== 'string' || !result.session) throw new Error('助手未返回有效会话。');
-        try { sessionStorage.setItem(CONSOLE_SESSION_KEY, result.session); } catch (_) { throw new Error('浏览器阻止保存助手会话，暂时无法打开高级功能。'); }
-        const route = select.value;
-        const panel = openDialog(ADVANCED[route], true);
-        const url = new URL('/_helper/console', location.origin);
-        url.searchParams.set('theme', document.documentElement.classList.contains('dark') ? 'dark' : 'light'); url.hash = route;
-        panel.body.replaceChildren(element('iframe', { class: 'helper-native-console', src: url.href, title: ADVANCED[route] }));
-        panel.footer.replaceChildren(button('关闭', closeDialog));
-      } catch (error) { if (view.current()) { feedback.textContent = errorMessage(error); feedback.hidden = false; } }
-      finally { open.disabled = false; }
-    });
-    return element('details', { class: 'helper-native-advanced' }, element('summary', {}, '高级功能'), element('div', { class: 'helper-native-advanced-row' }, select, open), feedback);
   }
   function formatWeekdays(weekdays) {
     const list = Array.isArray(weekdays) ? weekdays : [];
@@ -145,10 +121,13 @@
     return `${formatWeekdays(weekdays)} ${start || '23:00'} 开启、${overnight ? '次日 ' : ''}${end || '09:00'} 关闭（${tz}）`;
   }
   function renderEmailTemplate(text, user) {
+    // The server only sends a balance that is a finite number; anything else previews as empty, never as 0.00.
+    const balance = typeof user.balance === 'number' && Number.isFinite(user.balance) ? user.balance.toFixed(2) : '';
     return String(text || '')
       .replaceAll('{username}', user.username || user.email || '')
       .replaceAll('{email}', user.email || '')
-      .replaceAll('{last_used_at}', user.last_used_at || '暂无记录');
+      .replaceAll('{last_used_at}', user.last_used_at || '暂无记录')
+      .replaceAll('{balance}', balance);
   }
   async function accountDialog(id) {
     const view = openDialog('账号定时调度');
@@ -185,7 +164,7 @@
       const updateRulePreview = () => {
         const chosen = availableSchedules.find(item => String(item.id) === ruleSelect.value && item.enabled);
         if (!chosen) {
-          rulePreview.textContent = '暂无已启用的时段规则，请先在「高级功能 → 规则管理」中创建并启用。';
+          rulePreview.textContent = '暂无已启用的时段规则，请先在 Helper 管理台（/_helper/setup）的「规则」页创建并启用。';
           return;
         }
         const actionText = chosen.in_window_now ? '开启调度' : '关闭调度';
@@ -229,7 +208,7 @@
             await request(`/accounts/${id}/schedule`, 'PUT', { mode: 'all_day', remove_from_schedule_id: shared.id });
             if (!view.current()) return;
             view.body.replaceChildren(message(`已将 ${accountLabel} 从「${shared.name}」移出并设为全天运行。原生列表将在下次刷新时同步。`, 'success'));
-            view.footer.replaceChildren(advancedControls(view), button('关闭', closeDialog));
+            view.footer.replaceChildren(button('关闭', closeDialog));
           } catch (error) {
             if (view.current()) { feedback.textContent = errorMessage(error); feedback.hidden = false; removeButton.disabled = false; }
           }
@@ -285,12 +264,12 @@
           await request(`/accounts/${id}/schedule`, 'PUT', value);
           if (!view.current()) return;
           view.body.replaceChildren(message('设置已保存。原生列表的调度状态将在下次刷新时同步。', 'success'));
-          view.footer.replaceChildren(advancedControls(view), button('关闭', closeDialog));
+          view.footer.replaceChildren(button('关闭', closeDialog));
         } catch (error) { if (view.current()) { feedback.textContent = errorMessage(error); feedback.hidden = false; } }
         finally { submit.disabled = readOnly || (useRule.checked && !enabledSchedules.length); }
       });
       view.body.replaceChildren(form);
-      view.footer.replaceChildren(advancedControls(view), button('取消', closeDialog), submit);
+      view.footer.replaceChildren(button('取消', closeDialog), submit);
     } catch (error) { if (view.current()) { view.body.replaceChildren(message(errorMessage(error), 'error')); view.footer.replaceChildren(button('关闭', closeDialog)); } }
   }
   async function userDialog(id) {
@@ -336,8 +315,8 @@
       const form = element('form', { id: formId, class: 'helper-native-form' },
         element('div', { class: 'helper-native-recipient' }, element('strong', {}, user.email), element('span', {}, `用户 #${id}${user.username ? ` · ${user.username}` : ''}`)),
         message('仅向当前选中的用户发信，不批量发送、不自动修改用户状态。'),
-        !state.status.mail_configured ? message('邮件服务尚未配置，请先配置 Helper 的 SMTP 环境变量。', 'warning') : null,
-        field('邮件模板', template, '可在「高级功能 → 规则管理」中新增或编辑可复用模板。'),
+        !state.status.mail_configured ? message('邮件服务尚未就绪：请在 Helper 管理台「运行与系统 → 邮件服务」确认 sub2api 的 SMTP 设置并填写 SMTP 密码' + (state.status.mail_problem_text ? `。${state.status.mail_problem_text}` : ''), 'warning') : null,
+        field('邮件模板', template, '可在 Helper 管理台（/_helper/setup）的「规则」页新增或编辑可复用模板。'),
         field('主题', subject),
         field('正文', body, '以纯文本邮件发送。'),
         previewBox,
@@ -349,11 +328,11 @@
           await request(`/users/${id}/email`, 'POST', { subject: subject.value, body: body.value });
           if (!view.current()) return;
           view.body.replaceChildren(message(`邮件已发送给用户 #${id}。`, 'success'));
-          view.footer.replaceChildren(advancedControls(view), button('关闭', closeDialog));
+          view.footer.replaceChildren(button('关闭', closeDialog));
         } catch (error) { if (view.current()) { feedback.textContent = errorMessage(error); feedback.hidden = false; } }
         finally { submit.disabled = !state.status.mail_configured; }
       });
-      view.body.replaceChildren(form); view.footer.replaceChildren(advancedControls(view), button('取消', closeDialog), submit);
+      view.body.replaceChildren(form); view.footer.replaceChildren(button('取消', closeDialog), submit);
     } catch (error) { if (view.current()) { view.body.replaceChildren(message(errorMessage(error), 'error')); view.footer.replaceChildren(button('关闭', closeDialog)); } }
   }
   function mobileInfo(card) {

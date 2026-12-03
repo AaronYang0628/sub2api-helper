@@ -2,18 +2,29 @@
 
 from copy import deepcopy
 import asyncio
-from datetime import datetime, timezone
+from dataclasses import replace
+from datetime import date, datetime, timedelta, timezone
+import logging
 import tempfile
 import unittest
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 
 from fastapi.testclient import TestClient
 import httpx
 
-from helper.app import create_app
+from helper.app import create_app, mask_identity
 from helper.config import Config
+from helper.credentials import SMTP_SETTING
+from helper.engine import reminder_mail
+from helper.mailer import MailDeliveryError, MailNotSent, PROBLEM_TEXT, SEND_FAILED
+from helper.pricing_catalog import PriceCatalog
 from helper.store import Store
 from helper.upstream import UpstreamError
+
+
+def json_text(value):
+    import json
+    return json.dumps(value, ensure_ascii=False)
 
 
 class FakeUpstream:
@@ -30,10 +41,25 @@ class FakeUpstream:
         self.settings_data = {"custom_menu_items": [{"id": "existing-docs", "label": "Docs", "url": "https://docs.example.test", "visibility": "user", "extra": "preserve"}], "session_binding_enabled": False}
         self.profile_tokens = []
         self.model_tokens = []
+        self.model_groups = []
+        self.group_language = None
+        self.breakdown_calls = []
         self.writes = []
         self.menu_write_applies = True
         self.menu_error = None
         self.closed = False
+        # user-breakdown rows as the adapter returns them, plus fields the portal API must never pass on.
+        # An administrator and a removed user id both out-spend the ordinary users.
+        self.usage = [
+            {"user_id": 8, "email": "bob@example.test", "requests": 200, "input_tokens": 5000, "output_tokens": 1000, "cache_tokens": 800,
+             "total_tokens": 6000, "actual_cost": 2.5, "cost": 3.0, "account_cost": 99.0, "private_future_field": "secret"},
+            {"user_id": 7, "email": "alice@example.test", "requests": 100, "input_tokens": 4000, "output_tokens": 500, "cache_tokens": 300,
+             "total_tokens": 4500, "actual_cost": 1.5, "cost": 2.0, "account_cost": 77.0, "private_future_field": "secret"},
+            {"user_id": 99, "email": "admin@example.test", "requests": 900, "input_tokens": 90000, "output_tokens": 9000, "cache_tokens": 900,
+             "total_tokens": 99000, "actual_cost": 90.0, "cost": 90.0, "account_cost": 9.0, "private_future_field": "secret"},
+            {"user_id": 6, "email": "removed@example.test", "requests": 50, "input_tokens": 600, "output_tokens": 60, "cache_tokens": 60,
+             "total_tokens": 660, "actual_cost": 6.0, "cost": 6.0, "account_cost": 0.6, "private_future_field": "secret"},
+        ]
 
     async def close(self):
         self.closed = True
@@ -77,19 +103,23 @@ class FakeUpstream:
             raise UpstreamError("Invalid user token", 401)
         return await self.get_user(identities[token])
 
-    async def models(self, start_date, end_date, token=None):
+    async def models(self, start_date, end_date, token=None, group_id=None, *, balance_only=False):
         self.model_tokens.append(token)
-        return {"models": [{"model": "sample", "requests": 5 if token else 500}], "scope": "user" if token else "admin"}
+        self.model_groups.append(group_id)
+        return {"models": [{"model": "gpt-sample", "requests": 5 if token else 500, "input_tokens": 1000, "output_tokens": 500,
+                            "cache_creation_tokens": 200, "cache_read_tokens": 4000, "total_tokens": 5700,
+                            "cost": 2.0, "actual_cost": 1.0, "account_cost": 99.0}], "scope": "user" if token else "admin"}
 
-    async def ranking(self, start_date, end_date):
-        return {
-            "ranking": [
-                {"user_id": 8, "username": "Bob", "email": "bob@example.test", "requests": 200, "tokens": 900, "actual_cost": 2.5, "private_future_field": "secret"},
-                {"user_id": 7, "username": "Alice", "email": "alice@example.test", "requests": 100, "tokens": 800, "actual_cost": 1.5},
-            ],
-            "total_cost": 999,
-            "admin_future_field": {"secret": "never expose"},
-        }
+    async def list_groups(self):
+        return [{"id": 3, "name": "OpenAI 主力", "platform": "openai", "status": "active", "subscription_type": "standard", "secret": "x"}]
+
+    async def available_group_rows(self, token, accept_language=None):
+        self.group_language = accept_language
+        return [{"id": 3, "name": "OpenAI 主力", "platform": "openai", "status": "active", "subscription_type": "standard"}]
+
+    async def user_breakdown(self, start_date, end_date, timezone=None):
+        self.breakdown_calls.append((start_date, end_date, timezone))
+        return deepcopy(self.usage)
 
 
 class FakeMailer:
@@ -98,6 +128,11 @@ class FakeMailer:
     def __init__(self):
         self.sent = []
         self.error = None
+
+    async def status(self):
+        problem = None if self.configured else "not_configured"
+        return {"configured": self.configured, "source": "legacy" if self.configured else None,
+                "problem": problem, "problem_text": PROBLEM_TEXT.get(problem)}
 
     async def send(self, to, subject, body):
         if self.error:
@@ -118,7 +153,13 @@ class AppTests(unittest.TestCase):
         self.store = Store(self.config.db_path)
         self.upstream = FakeUpstream()
         self.mailer = FakeMailer()
-        self.app = create_app(self.config, upstream=self.upstream, store=self.store, mailer=self.mailer, background=False)
+        # Loaded and fresh, so ensure() answers True without any request; an empty URL would mean no catalog at all.
+        self.catalog = PriceCatalog("https://prices.example.test/models.json")
+        self.catalog.models = {"gpt-sample": {"input_cost_per_token": 1e-06, "output_cost_per_token": 4e-06,
+                                              "cache_read_input_token_cost": 1e-07, "cache_creation_input_token_cost": 2e-06}}
+        self.catalog.loaded_at = 0.0
+        self.catalog.ttl = float("inf")
+        self.app = create_app(self.config, upstream=self.upstream, store=self.store, mailer=self.mailer, background=False, price_catalog=self.catalog)
         self.client = TestClient(self.app, raise_server_exceptions=False)
         self.client.__enter__()
         self.auth = {"Authorization": "Bearer " + self.config.admin_token}
@@ -151,6 +192,34 @@ class AppTests(unittest.TestCase):
                 self.assertNotIn(self.config.admin_token, response.text)
                 self.assertNotIn("never-expose", response.text)
                 self.assertNotIn("password_hash", response.text)
+
+    def test_operations_portal_is_read_only_and_placement_applies_to_existing_sessions(self):
+        root = '/_helper/api/admin/operations'
+        portal = '/_helper/api/portal/operations?period=2026-11'
+        user, embedded_admin = self.portal(), self.portal('admin-jwt')
+        entry = {'date': '2026-11-30', 'direction': 'income', 'category': 'recharge', 'amount': '300.00',
+                 'person': 'Alice', 'reference': 'private-slip', 'note': 'private-note'}
+        self.assertEqual(self.client.get(portal, headers=user).status_code, 404)
+        for identity in (user, embedded_admin):
+            self.assertEqual(self.client.post(root + '/entries', headers={**identity, 'Idempotency-Key': 'receipt'}, json=entry).status_code, 401)
+            self.assertEqual(self.client.post(root + '/sync', headers=identity).status_code, 401)
+        # The console works without publishing the module; the user-facing page is never a second admin API.
+        for key, fields in [('receipt', entry), ('payment', entry | {'direction': 'expense', 'category': 'subscription', 'amount': '500.00'})]:
+            response = self.client.post(root + '/entries', headers={**self.auth, 'Idempotency-Key': key}, json=fields)
+            self.assertEqual(response.status_code, 200, response.text)
+        self.enable_modules(operations=True)
+        self.assertEqual(self.client.get(portal, headers=user).status_code, 403)
+        masked = self.client.get(portal, headers=embedded_admin).json()
+        self.enable_modules(operations=True, visibility={'operations': 'user'})
+        body = self.client.get(portal, headers=user).json()
+        self.assertEqual(masked, body)
+        self.assertEqual(body['summary'], {'income': '300.00', 'expense': '500.00', 'net': '-200.00'})
+        self.assertTrue(all(set(row) == {'date', 'direction', 'category', 'amount', 'person'} for row in body['items']))
+        for private in ('Alice', 'private-note', 'private-slip', 'unresolved'):
+            self.assertNotIn(private, str(body))
+        self.assertEqual({row['reference'] for row in self.client.get(root + '?period=2026-11', headers=self.auth).json()['items']}, {'private-slip'})
+        self.enable_modules()
+        self.assertEqual(self.client.get(portal, headers=user).status_code, 404)
 
     def test_health_is_public_and_has_no_configuration(self):
         response = self.client.get("/_helper/healthz")
@@ -203,7 +272,9 @@ class AppTests(unittest.TestCase):
     def test_enabled_rule_requires_smtp_and_only_one_enabled_rule(self):
         self.mailer.configured = False
         rule = {"name": "Inactive users", "enabled": True, "days": 30, "disable_after_email": True}
-        self.assertEqual(self.client.post("/_helper/api/admin/rules", json=rule, headers=self.auth).status_code, 409)
+        rejected = self.client.post("/_helper/api/admin/rules", json=rule, headers=self.auth)
+        self.assertEqual(rejected.status_code, 409)
+        self.assertEqual(rejected.json(), {"detail": "启用自动提醒规则前必须先就绪邮件服务：" + PROBLEM_TEXT["not_configured"]})
         self.assertEqual(self.store.list("rules"), [])
         self.assertEqual(self.client.post("/_helper/api/admin/rules", json=rule | {"enabled": False}, headers=self.auth).status_code, 200)
         self.mailer.configured = True
@@ -238,6 +309,314 @@ class AppTests(unittest.TestCase):
         self.assertNotIn("sensitive-smtp-password", response.text)
         self.assertNotIn("sensitive-smtp-password", str(self.store.audits()))
 
+    def reminder_rule(self, **changes):
+        return self.store.create("rules", {"name": "闲置通知", "subject": "{username} 的提醒", "body": "{email} 的余额 {balance}，已闲置 {days} 天",
+                                           "days": 3, "enabled": False, "disable_after_email": True} | changes)
+
+    def preview_reminder(self, rule, uid=7):
+        return self.client.get(f"/_helper/api/admin/users/{uid}/reminder-preview", params={"rule_id": rule["id"]}, headers=self.auth)
+
+    def send_reminder(self, preview, uid=7):
+        return self.client.post(f"/_helper/api/admin/users/{uid}/reminder-test", headers=self.auth,
+                                json={k: preview[k] for k in ("rule_id", "token")})
+
+    def test_reminder_preview_is_render_only_and_tolerates_unusable_activity(self):
+        rule = self.reminder_rule()
+        self.upstream.users[0].update(balance=1.25, last_used_at="2000-01-01T00:00:00Z")
+        with patch.object(self.mailer, "status", new_callable=AsyncMock) as mail_status:
+            preview = self.preview_reminder(rule).json()
+            token = preview.pop("token")
+            self.assertRegex(token, "^[0-9a-f]{64}$")
+            subject, body = reminder_mail(rule, self.upstream.users[0])
+            self.assertEqual(preview, {"rule_id": rule["id"], "rule_name": rule["name"], "rule_enabled": False,
+                                       "disable_after_email": True, "recipient": "alice@example.test", "subject": subject, "body": body,
+                                       "idle": True, "last_used_at": "2000-01-01T00:00:00Z"})
+            self.assertEqual(self.preview_reminder(rule).json()["token"], token)
+            self.upstream.users[0]["last_used_at"] = "invalid timestamp"
+            self.assertFalse(self.preview_reminder(rule).json()["idle"])
+            self.upstream.users[0]["last_used_at"] = float('nan')
+            malformed = self.preview_reminder(rule).json()
+            self.assertEqual((malformed['idle'], malformed['last_used_at']), (False, None))
+            with patch.object(self.upstream, "get_user", new_callable=AsyncMock, return_value=None):
+                self.assertFalse(self.preview_reminder(rule).json()["idle"])
+            mail_status.assert_not_awaited()
+        self.assertEqual((self.mailer.sent, self.store.ledger_list(""), self.store.audits()), ([], {}, []))
+
+    def test_reminder_test_checks_rule_mail_recipient_then_preview_and_redacts_failures(self):
+        rule = self.reminder_rule()
+        preview = self.preview_reminder(rule).json()
+        self.mailer.configured = False
+        response = self.send_reminder(preview)
+        self.assertEqual((response.status_code, response.json()), (409, {"detail": PROBLEM_TEXT["not_configured"]}))
+        self.mailer.configured = True
+        for invalid in (None, "", "not-an-address", "a@test.invalid,b@test.invalid"):
+            with self.subTest(invalid=invalid):
+                self.upstream.users[0]["email"] = invalid
+                response = self.send_reminder(self.preview_reminder(rule).json())
+                self.assertEqual(response.status_code, 409, response.text)
+        self.upstream.users[0].update(email=preview["recipient"], balance=2.50)
+        response = self.send_reminder(preview)
+        self.assertEqual(response.status_code, 409)
+        self.assertEqual(response.json()["detail"], "规则或用户资料在预览后发生了变化，请重新预览后再发送")
+        self.mailer.error = RuntimeError("unredacted diagnostic")
+        response = self.send_reminder(self.preview_reminder(rule).json())
+        self.assertEqual((response.status_code, response.json()), (502, {"detail": SEND_FAILED}))
+        audit = self.store.audits()
+        self.assertEqual((len(audit), audit[0]["status"], audit[0]["detail"]), (1, "error", SEND_FAILED))
+        self.assertNotIn("unredacted diagnostic", str(audit))
+        self.store.delete("rules", rule["id"])
+        self.mailer.configured = False
+        self.assertEqual(self.preview_reminder(rule).status_code, 404)
+        self.assertEqual(self.send_reminder(preview).status_code, 404)
+        self.assertEqual((self.mailer.sent, self.store.ledger_list(""), self.upstream.writes), ([], {}, []))
+
+    def test_reminder_rejects_header_addresses_with_invalid_smtp_domains_before_send(self):
+        rule = self.reminder_rule()
+        for address in ('user@#', 'user@-invalid.test', 'user@bad_.test', 'user@[not-an-ip]'):
+            with self.subTest(address=address):
+                self.upstream.users[0]['email'] = address
+                self.assertEqual(self.send_reminder(self.preview_reminder(rule).json()).status_code, 409)
+        self.assertEqual((self.mailer.sent, self.store.ledger_list(''), self.store.audits()), ([], {}, []))
+
+    def test_reminder_does_not_use_a_mismatched_user_detail(self):
+        rule = self.reminder_rule()
+        preview = self.preview_reminder(rule).json()
+        with patch.object(self.upstream, 'get_user', return_value=self.upstream.users[1]):
+            wrong = self.preview_reminder(rule).json()
+            self.assertEqual((wrong['recipient'], wrong['idle']), ('', False))
+            self.assertEqual(self.send_reminder(preview).status_code, 409)
+        self.assertEqual((self.mailer.sent, self.store.ledger_list(''), self.upstream.writes), ([], {}, []))
+
+    def test_reminder_for_paused_rule_and_nonidle_admin_only_writes_a_last_success_marker(self):
+        path = "/_helper/api/admin/reminder-marks"
+        self.assertEqual(self.client.get(path, headers=self.auth).json(), {"marks": {}})
+        for name in ("第一次", "第二次"):
+            rule = self.reminder_rule(name=name)
+            preview = self.preview_reminder(rule, 99).json()
+            self.assertFalse(preview["idle"])
+            self.assertFalse(preview["rule_enabled"])
+            # An empty rule ledger afterwards would not detect an accidental read (or a read of all keys).
+            with (patch.object(self.store, 'ledger_get', wraps=self.store.ledger_get) as get,
+                  patch.object(self.store, 'ledger_list', wraps=self.store.ledger_list) as scan,
+                  patch.object(self.store, 'ledger_set', wraps=self.store.ledger_set) as put):
+                sent = self.send_reminder(preview, 99)
+                get.assert_not_called()
+                scan.assert_not_called()
+                put.assert_called_once()
+                self.assertEqual(put.call_args.args[0], 'reminder-test:user:99')
+            self.assertEqual(sent.status_code, 200, sent.text)
+            at = sent.json()["at"]
+            self.assertEqual(sent.json(), {"ok": True, "at": at})
+            self.assertIsNotNone(datetime.fromisoformat(at).tzinfo)
+            self.assertEqual(self.mailer.sent[-1], (preview["recipient"], preview["subject"], preview["body"]))
+            self.assertEqual(self.store.audits()[0]["action"], "rule.test_email")
+            self.assertEqual(self.store.get("rules", rule["id"]), rule)
+            self.mailer.error = RuntimeError("failed resend")
+            self.assertEqual(self.send_reminder(preview, 99).status_code, 502)
+            self.mailer.error = None
+            self.assertEqual(self.client.delete(f"/_helper/api/admin/rules/{rule['id']}", headers=self.auth).status_code, 200)
+            self.assertEqual(self.client.get(path, headers=self.auth).json(), {
+                "marks": {"99": {"rule_id": rule["id"], "rule_name": name, "at": at}}})
+        self.assertEqual((self.store.ledger_list("rule:"), self.upstream.writes), ({}, []))
+        self.assertEqual(len(self.mailer.sent), 2)
+
+    def test_completed_test_and_tick_never_suppress_each_other(self):
+        rule = self.reminder_rule(enabled=True)
+        now = datetime.now(timezone.utc)
+        self.upstream.users[0]["last_used_at"] = (now - timedelta(days=4)).isoformat()
+        self.upstream.users[1]["last_used_at"] = now.isoformat()
+        # The scheduled tick must still act on the idle user after a completed test.
+        self.assertEqual(self.send_reminder(self.preview_reminder(rule).json()).status_code, 200)
+        self.client.portal.call(self.app.state.engine.tick, now)
+        self.assertEqual(self.upstream.writes, [("user", 7, "disabled")])
+        self.assertEqual(len(self.mailer.sent), 2)
+        scheduled = self.store.ledger_list("rule:")
+        self.assertEqual([v["status"] for v in scheduled.values()], ["done"])
+        # A finished scheduled send does not suppress a test, nor does the other user's recent activity.
+        for uid in (7, 8):
+            preview = self.preview_reminder(rule, uid).json()
+            if uid == 8:
+                self.assertFalse(preview["idle"])
+            self.assertEqual(self.send_reminder(preview, uid).status_code, 200)
+        self.assertEqual(len(self.mailer.sent), 4)
+        self.assertEqual(self.upstream.writes, [("user", 7, "disabled")])
+        self.assertEqual(self.store.ledger_list("rule:"), scheduled)
+
+    def test_reminder_routes_require_admin_and_validate_ids_fields_and_rate_limit(self):
+        rule = self.reminder_rule()
+        body = {"rule_id": rule["id"], "token": "old"}
+        portal = self.portal()
+        base = "/_helper/api/admin/users"
+        for method, url, kwargs in (("GET", f"{base}/7/reminder-preview?rule_id=1", {}),
+                                    ("POST", f"{base}/7/reminder-test", {"json": body}),
+                                    ("GET", "/_helper/api/admin/reminder-marks", {})):
+            self.assertEqual(self.client.request(method, url, headers=portal, **kwargs).status_code, 401)
+        for uid, rid in ((0, 1), (7, -1)):
+            self.assertEqual(self.client.get(f"{base}/{uid}/reminder-preview?rule_id={rid}", headers=self.auth).status_code, 422)
+            self.assertEqual(self.client.post(f"{base}/{uid}/reminder-test", json=body | {"rule_id": rid}, headers=self.auth).status_code, 422)
+        for invalid in ({"extra": 1}, {"token": ""}, {"token": "x" * 65}):
+            self.assertEqual(self.client.post(f"{base}/7/reminder-test", json=body | invalid, headers=self.auth).status_code, 422)
+        for _ in range(10):
+            self.assertEqual(self.send_reminder(body).status_code, 409)
+        self.assertEqual(self.send_reminder(body).status_code, 429)
+
+    def smtp_client(self, *, host="smtp.example.test", sender="sender@example.test", username="smtp-account", **legacy):
+        self.upstream.settings_data.update(smtp_host=host, smtp_from_email=sender, smtp_username=username,
+                                           smtp_from_name="", smtp_use_tls=True, smtp_port=587)
+        app = create_app(replace(self.config, **legacy), upstream=self.upstream, store=Store(":memory:"), background=False)
+        return TestClient(app, headers=self.auth)
+
+    def test_status_reports_mail_source_and_problem_without_exposing_settings(self):
+        keys = ("mail_configured", "mail_source", "mail_problem", "mail_problem_text")
+        legacy = {"smtp_host": "legacy.example.test", "smtp_from_addr": "legacy@example.test",
+                  "smtp_user": "legacy-login", "smtp_password": "unit-test-only-value"}
+        for config, source, problem in [
+            ({"host": "", "sender": ""}, None, "not_configured"),
+            ({"host": "", "sender": "", "smtp_from_addr": "legacy@example.test"}, None, "not_configured"),
+            ({"host": "", "sender": "", **legacy}, "legacy", None),
+            ({"username": ""}, "upstream", None),
+        ]:
+            with self.subTest(source=source, problem=problem), self.smtp_client(**config) as client:
+                response = client.get("/_helper/api/admin/status")
+                self.assertEqual(response.status_code, 200)
+                data = response.json()
+                self.assertEqual(tuple(data[k] for k in keys), (problem is None, source, problem, PROBLEM_TEXT.get(problem)))
+                self.assertNotIn("smtp_host_set", data)
+                self.assertNotIn("smtp_from_set", data)
+                for value in (*legacy.values(), "smtp.example.test", "sender@example.test", "smtp-account"):
+                    self.assertNotIn(value, response.text)
+
+    def test_status_survives_settings_or_vault_failure(self):
+        path = "/_helper/api/admin/status"
+        with self.smtp_client() as client:
+            client.app.state.store.set_setting(SMTP_SETTING, "unreadable")
+            response = client.get(path)
+            self.assertEqual(response.status_code, 200)
+            self.assertFalse(response.json()["mail_configured"])
+            self.assertEqual(response.json()["mail_problem"], "vault_unavailable")
+            self.assertTrue(client.get("/_helper/api/admin/smtp-settings").json()["password_saved"])
+        with self.smtp_client() as client:
+            self.upstream.settings = AsyncMock(side_effect=RuntimeError("private configuration"))
+            response = client.get(path)
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(response.json()["mail_problem"], "settings_unavailable")
+            self.assertNotIn("private configuration", response.text)
+        self.mailer.status = AsyncMock(side_effect=RuntimeError("unexpected private detail"))
+        response = self.client.get(path, headers=self.auth)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["mail_problem_text"], PROBLEM_TEXT["settings_unavailable"])
+        self.assertNotIn("unexpected private detail", response.text)
+
+    def test_smtp_status_never_forwards_extra_or_malformed_adapter_fields(self):
+        leak = 'private-adapter-diagnostic'
+        for status, problem in (({'configured': False, 'source': 'upstream', 'problem': 'secret_mismatch',
+                                  'problem_text': leak, 'account': leak}, 'secret_mismatch'),
+                                ({'configured': False, 'source': leak, 'problem': leak}, 'settings_unavailable'),
+                                (None, 'settings_unavailable')):
+            with self.subTest(problem=problem):
+                self.mailer.status = AsyncMock(return_value=status)
+                for route, prefix in [('smtp-settings', ''), ('status', 'mail_')]:
+                    response = self.client.get('/_helper/api/admin/' + route, headers=self.auth)
+                    self.assertEqual(response.status_code, 200)
+                    self.assertEqual(response.json()[prefix + 'problem_text'], PROBLEM_TEXT[problem])
+                    self.assertNotIn(leak, response.text)
+
+    def test_smtp_routes_require_admin_and_redact_invalid_input(self):
+        path = "/_helper/api/admin/smtp-settings"
+        body = {"password": "invalid-private\nvalue"}
+        for method, url in [("GET", path), ("PUT", path), ("DELETE", path), ("POST", path + "/test")]:
+            with self.subTest(method=method):
+                response = self.client.request(method, url, json=body if method == "PUT" else None)
+                self.assertEqual(response.status_code, 401)
+        response = self.client.put(path, headers=self.auth, json=body)
+        self.assertEqual(response.status_code, 422)
+        self.assertNotIn("invalid-private", response.text)
+        response = self.client.put(path, headers=self.auth, json={"invalid-private-field-name": "bad"})
+        self.assertEqual(response.status_code, 422)
+        self.assertNotIn("invalid-private", response.text)
+        self.assertNotIn("invalid-private", str(self.store.audits()))
+        self.assertIsNone(self.store.get_setting(SMTP_SETTING))
+
+    def test_smtp_settings_save_test_and_delete(self):
+        path = "/_helper/api/admin/smtp-settings"
+        missing = {"configured": False, "source": "upstream", "problem": "password_missing",
+                   "problem_text": PROBLEM_TEXT["password_missing"], "password_saved": False}
+        ready = {"configured": True, "source": "upstream", "problem": None, "problem_text": None, "password_saved": True}
+        with self.smtp_client() as client, patch("helper.mailer.smtplib.SMTP") as smtp, \
+                patch("helper.mailer.smtplib.SMTP_SSL") as implicit, self.assertLogs(level=logging.DEBUG) as logs:
+            self.assertEqual(client.get(path).json(), missing)
+            rejected = client.post(path + "/test")
+            self.assertEqual(rejected.status_code, 409)
+            self.assertEqual(rejected.json(), {"detail": missing["problem_text"]})
+            smtp.assert_not_called()
+            saved = client.put(path, json={"password": "private-test-value"})
+            self.assertEqual(saved.status_code, 200)
+            self.assertEqual(saved.json(), ready)
+            self.assertEqual(client.get(path).json(), ready)
+            tested = client.post(path + "/test")
+            self.assertEqual(tested.status_code, 200)
+            self.assertEqual(tested.json(), {"ok": True, "problem": None, "problem_text": None})
+            implicit.assert_not_called()
+            connection = smtp.return_value.__enter__.return_value
+            connection.login.assert_called_once_with("smtp-account", "private-test-value")
+            connection.send_message.assert_not_called()
+            smtp.side_effect = OSError("private-test-value")
+            tested = client.post(path + "/test")
+            self.assertEqual(tested.status_code, 200)
+            self.assertEqual(tested.json(), {"ok": False, "problem": "connection_failed",
+                                             "problem_text": PROBLEM_TEXT["connection_failed"]})
+            self.upstream.settings_data["smtp_username"] = "different-account"
+            # Observe the next status refresh without actually waiting for the Mailer's 30s TTL.
+            with patch("helper.mailer.monotonic", return_value=float("inf")):
+                changed = client.get(path).json()
+            self.assertTrue(changed["password_saved"])
+            self.assertEqual(changed["problem"], "secret_mismatch")
+            # The test must resolve once, afresh, even if the status cache is stale.
+            with patch.object(self.upstream, 'settings', wraps=self.upstream.settings) as read:
+                refused = client.post(path + '/test')
+                self.assertEqual(refused.status_code, 409)
+                self.assertEqual(refused.json(), {'detail': PROBLEM_TEXT['secret_mismatch']})
+                read.assert_awaited_once()
+            deleted = client.delete(path)
+            self.assertEqual(deleted.status_code, 200)
+            self.assertEqual(deleted.json(), {"ok": True})
+            self.assertEqual(client.get(path).json(), missing)
+            history = client.app.state.store.audits()
+            self.assertEqual([a["detail"] for a in history], ["", ""])
+            for private in ("smtp.example.test", "smtp-account", "private-test-value", "different-account"):
+                self.assertNotIn(private, str(history))
+                self.assertNotIn(private, str(changed))
+                self.assertNotIn(private, '\n'.join(logs.output))
+
+    def test_smtp_save_refuses_unsigned_or_unavailable_configuration(self):
+        path = "/_helper/api/admin/smtp-settings"
+        with self.smtp_client(username="") as client:
+            response = client.put(path, json={"password": "unused-value"})
+            self.assertEqual(response.status_code, 409)
+            self.assertEqual(response.json(), {"detail": "sub2api 的 SMTP 未启用账号登录，无需填写密码"})
+            self.upstream.settings = AsyncMock(side_effect=RuntimeError("private upstream error"))
+            response = client.put(path, json={"password": "unused-value"})
+            self.assertEqual(response.status_code, 409)
+            self.assertEqual(response.json(), {"detail": PROBLEM_TEXT["settings_unavailable"]})
+            self.assertIsNone(client.app.state.store.get_setting(SMTP_SETTING))
+            self.assertEqual(client.app.state.store.audits(), [])
+
+    def test_manual_mail_failure_distinguishes_preflight_from_delivery(self):
+        path = "/_helper/api/admin/users/7/email"
+        message = {"subject": "Hi", "body": "Hello"}
+        self.mailer.configured = False
+        response = self.client.post(path, json=message, headers=self.auth)
+        self.assertEqual(response.status_code, 409)
+        self.assertEqual(response.json(), {"detail": PROBLEM_TEXT["not_configured"]})
+        self.mailer.configured = True
+        for failure in (MailNotSent("settings_unavailable"), MailDeliveryError(retryable=True), MailDeliveryError()):
+            self.mailer.error = failure
+            response = self.client.post(path, json=message, headers=self.auth)
+            self.assertEqual(response.status_code, 502)
+            self.assertEqual(response.json(), {"detail": "SMTP 发送失败，请检查配置；未更改用户状态"})
+        self.assertEqual(self.mailer.sent, [])
+        self.assertEqual(self.upstream.writes, [])
+
     def test_portal_token_does_not_authorize_admin_endpoints(self):
         portal = self.portal()
         self.assertEqual(self.client.get("/_helper/api/admin/status", headers=portal).status_code, 401)
@@ -262,32 +641,794 @@ class AppTests(unittest.TestCase):
                 self.assertEqual(response.status_code, 502)
                 self.assertNotIn("session", response.json())
 
-    def test_user_models_use_user_bearer_instead_of_admin_analytics(self):
+    def usage(self, model, paid, input_tokens=0, output_tokens=0, cache_read=0, cache_write=0, **changes):
+        return {"model": model, "requests": 3, "input_tokens": input_tokens, "output_tokens": output_tokens,
+                "cache_read_tokens": cache_read, "cache_creation_tokens": cache_write,
+                "total_tokens": input_tokens + output_tokens + cache_read + cache_write,
+                "cost": paid * 2, "actual_cost": paid, "account_cost": 99.0} | changes
+
+    def set_basis(self, credits="10", rate="7.2"):
+        response = self.client.put("/_helper/api/admin/price-comparison", headers=self.auth,
+                                   json={"credits_per_cny": credits, "cny_per_usd": rate})
+        self.assertEqual(response.status_code, 200, response.text)
+        return response.json()
+
+    def test_user_models_use_user_bearer_and_expose_official_vs_effective_prices(self):
         self.enable_modules(pricing=True)
-        portal = self.portal()
-        response = self.client.get("/_helper/api/portal/models?start_date=2026-11-01&end_date=2026-11-17", headers=portal)
-        self.assertEqual(response.status_code, 200)
-        self.assertEqual(response.json()["scope"], "user")
+        self.store.set_setting("pricing_settings", {"model_prices": {"gpt-sample": {"input": "9"}}})
+        response = self.client.get("/_helper/api/portal/models?start_date=2026-11-01&end_date=2026-11-17&group_id=3", headers=self.portal())
+        self.assertEqual(response.status_code, 200, response.text)
+        body = response.json()
         self.assertEqual(self.upstream.model_tokens, ["user-jwt"])
+        self.assertEqual(self.upstream.model_groups, [3])
+        self.assertEqual(body["groups"], [{"id": 3, "name": "OpenAI 主力", "platform": "openai", "subscription_type": "standard"}])
+        row, = body["models"]
+        self.assertEqual(row["model"], "gpt-sample")
+        self.assertEqual((row["cost"], row["actual_cost"], row["multiplier"]), (2.0, 1.0, 0.5))
+        self.assertEqual(row["official"], {"input": 1.0, "output": 4.0, "cache_read": 0.1, "cache_write": 2.0}, "the entered price yields to the public one")
+        self.assertEqual(row["actual"], {"input": 0.5, "output": 2.0, "cache_read": 0.05, "cache_write": 1.0})
+        raw = {"rows": 1, "actual_cost": "1.00", "reference_usd": "0.0038", "site_cny": None, "reference_cny": None,
+               "difference_cny": None, "percent": None}
+        self.assertEqual((row["price_source"], row["comparison"]), ("catalog", {
+            "source": "catalog", "status": "no_basis", "site_cny": None, "reference_usd": "0.0038", "reference_cny": None,
+            "difference_cny": None, "percent": None, "missing": {"site_cny": "未设额度兑换率", "reference_cny": "未设美元汇率"}}), "without a basis the raw deduction and the USD estimate remain")
+        self.assertEqual(body["comparison"], {"basis": None, "reference_at": None, "official": raw, "custom": None, "excluded": 0, "scope": "standard"})
+        self.assertNotIn("summary", body, "an ordinary user gets no administrator summary")
+        for hidden in ('"account_cost"', '"balance"', '"net"', '"invalid"', '"fixed_cost"'):
+            self.assertNotIn(hidden, response.text, "no profit, no account cost, no partial-zero flags")
         self.assertEqual(self.client.get("/_helper/api/admin/analytics/models", headers=self.auth).status_code, 200)
         self.assertEqual(self.upstream.model_tokens, ["user-jwt", None])
 
-    def test_user_ranking_is_anonymous_projection_and_marks_self(self):
-        self.enable_modules(ranking=True)
-        response = self.client.get("/_helper/api/portal/ranking", headers=self.portal())
+    def test_models_reject_groups_the_user_cannot_use_but_admin_may_query_any(self):
+        self.enable_modules(pricing=True)
+        self.assertEqual(self.client.get("/_helper/api/portal/models?group_id=4", headers=self.portal()).status_code, 403)
+        self.assertEqual(self.client.get("/_helper/api/portal/models?group_id=0", headers=self.portal()).status_code, 422)
+        self.assertEqual(self.upstream.model_tokens, [])
+        response = self.client.get("/_helper/api/portal/models?group_id=4", headers=self.portal("admin-jwt"))
         self.assertEqual(response.status_code, 200)
-        ranking = response.json()["ranking"]
-        self.assertEqual([row["is_me"] for row in ranking], [False, True])
-        self.assertEqual([row["username"] for row in ranking], ["用户 #1", "用户 #2"])
-        for forbidden in ("Alice", "Bob", "email", "user_id", "private_future_field", "total_cost", "admin_future_field"):
-            self.assertNotIn(forbidden, response.text)
-        self.assertEqual(set(response.json()), {"ranking"})
+        self.assertEqual(self.upstream.model_tokens, [None])
+        self.assertEqual(response.json()["comparison"]["scope"], "mixed", "a group sub2api does not list is not known to bill by usage")
 
-    def test_admin_portal_ranking_keeps_admin_visibility(self):
+    def test_models_without_catalog_entry_show_no_official_price(self):
+        self.enable_modules(pricing=True)
+        self.catalog.models = {}
+        row = self.client.get("/_helper/api/portal/models?group_id=3", headers=self.portal()).json()["models"][0]
+        self.assertIsNone(row["official"])
+        self.assertIsNone(row["actual"])
+        self.assertEqual(row["comparison"], {"source": None, "status": "unpriced", "site_cny": None, "reference_usd": None,
+                                             "reference_cny": None, "difference_cny": None, "percent": None,
+                                             "missing": {"reference_cny": "未收录参考价", "site_cny": "未设额度兑换率"}})
+
+    def test_the_same_usage_is_compared_in_cny_under_the_current_basis(self):
+        self.enable_modules(pricing=True)
+        basis = self.set_basis("10", "7.20")
+        self.upstream.models = AsyncMock(return_value={"models": [self.usage("gpt-sample", 72, input_tokens=1_000_000, output_tokens=62_500)]})
+        body = self.client.get("/_helper/api/portal/models?group_id=3", headers=self.portal()).json()
+        self.assertEqual(body["models"][0]["comparison"], {"source": "catalog", "status": "ok", "site_cny": "7.20", "reference_usd": "1.25",
+                                                           "reference_cny": "9.00", "difference_cny": "-1.80", "percent": "-20.00"})
+        self.assertEqual(body["comparison"]["basis"], basis, "the response names the basis it converted with, and when it took effect")
+        self.assertEqual(body["comparison"]["official"], {"rows": 1, "actual_cost": "72.00", "reference_usd": "1.25", "site_cny": "7.20",
+                                                          "reference_cny": "9.00", "difference_cny": "-1.80", "percent": "-20.00"})
+        self.assertEqual(self.upstream.models.await_args.kwargs, {"token": "user-jwt", "group_id": 3, "balance_only": True},
+                         "compare only this user's balance usage, not historical subscriptions on the same group")
+
+    def test_subscription_or_mixed_usage_is_not_compared(self):
+        self.enable_modules(pricing=True)
+        self.set_basis()
+        self.upstream.models = AsyncMock(return_value={"models": [self.usage("gpt-sample", 72, input_tokens=1_000_000)]})
+        # All groups: the per-model sums mix every billing type.
+        body = self.client.get("/_helper/api/portal/models", headers=self.portal()).json()
+        self.assertEqual((body["comparison"]["scope"], body["comparison"]["official"], body["comparison"]["excluded"]), ("mixed", None, 1))
+        self.assertEqual(body["models"][0]["comparison"], {"source": "catalog", "status": "scope", "site_cny": None, "reference_usd": "1.00",
+                                                           "reference_cny": "7.20", "difference_cny": None, "percent": None,
+                                                           "missing": {"site_cny": "请选择按量分组"}})
+        self.assertIsNone(body["models"][0]["actual"])
+        self.assertIsNone(self.upstream.models.await_args.kwargs["group_id"])
+        # A subscription group: its quota and its overage cannot be told apart in the sums.
+        self.upstream.available_group_rows = AsyncMock(return_value=[
+            {"id": 3, "name": "订阅", "platform": "openai", "status": "active", "subscription_type": "subscription"},
+            {"id": 4, "name": "按量", "platform": "openai", "status": "active", "subscription_type": "standard"},
+            {"id": 5, "name": "未说明", "platform": "openai", "status": "active"}])
+        for group_id, scope in ((3, "subscription"), (5, "unknown")):
+            body = self.client.get(f"/_helper/api/portal/models?group_id={group_id}", headers=self.portal()).json()
+            self.assertEqual((body["comparison"]["scope"], body["comparison"]["official"], body["models"][0]["comparison"]["status"]), (scope, None, "scope"))
+        paid = self.client.get("/_helper/api/portal/models?group_id=4", headers=self.portal()).json()
+        self.assertEqual((paid["comparison"]["scope"], paid["models"][0]["comparison"]["status"]), ("standard", "ok"))
+        self.assertEqual([(group["id"], group["subscription_type"]) for group in paid["groups"]], [(3, "subscription"), (4, "standard"), (5, None)],
+                         "the page can tell which groups are billed by usage")
+
+    def test_public_and_entered_prices_are_compared_apart_and_totals_sum_amounts(self):
+        self.enable_modules(pricing=True)
+        basis = self.set_basis()
+        self.catalog.ensure = AsyncMock(return_value=True)
+        self.catalog.reference_at = "2026-12-01T00:00:00+00:00"
+        self.store.set_setting("pricing_settings", {"model_prices": {"local": {"input": "1.5", "output": "2"}}})
+        self.upstream.models = AsyncMock(return_value={"models": [
+            self.usage("gpt-sample", 72, input_tokens=1_000_000, output_tokens=62_500), self.usage("local", 30, input_tokens=1_000_000, output_tokens=1_000_000),
+            self.usage("unknown", 5), self.usage("gpt-sample", 1, input_tokens=-1)]})
+        admin = self.client.get("/_helper/api/portal/models?group_id=3", headers=self.portal("admin-jwt"))
+        self.assertNotIn('"account_cost"', admin.text)
+        body = admin.json()
+        public, entered, unknown, broken = body["models"]
+        self.assertEqual((public["price_source"], public["official"], public["comparison"]["status"]), ("catalog", {"input": 1.0, "output": 4.0, "cache_read": 0.1, "cache_write": 2.0}, "ok"))
+        self.assertNotIn("custom", public)
+        self.assertEqual((entered["price_source"], entered["official"], entered["custom"], entered["actual"], entered["comparison"]["difference_cny"]),
+                         ("custom", None, {"input": 1.5, "output": 2.0, "cache_read": None, "cache_write": None},
+                          {"input": 0.75, "output": 1.0, "cache_read": None, "cache_write": None}, "-22.20"))
+        self.assertEqual((unknown["price_source"], unknown["comparison"]["status"]), (None, "unpriced"))
+        self.assertEqual(broken["comparison"], {"source": "catalog", "status": "invalid", "site_cny": "0.10", "reference_usd": None,
+                                                "reference_cny": None, "difference_cny": None, "percent": None,
+                                                "missing": {"reference_cny": "Token 用量不全或无效"}},
+                         "unreadable counts are not a free request and never a partial sum")
+        for row in body["models"]:
+            for retired in ("standard", "balance", "invalid", "incomplete"):
+                self.assertNotIn(retired, row)
+        self.assertEqual(body["summary"], {"rows": 4, "unpriced": 1, "estimated": 0, "actual_cost": "102.00", "net": None, "coverage": "ok"})
+        self.assertEqual(body["comparison"], {"basis": basis, "reference_at": "2026-12-01T00:00:00+00:00", "excluded": 2, "scope": "standard",
+                                              "official": {"rows": 1, "actual_cost": "72.00", "reference_usd": "1.25", "site_cny": "7.20", "reference_cny": "9.00",
+                                                           "difference_cny": "-1.80", "percent": "-20.00"},
+                                              "custom": {"rows": 1, "actual_cost": "30.00", "reference_usd": "3.50", "site_cny": "3.00", "reference_cny": "25.20",
+                                                         "difference_cny": "-22.20", "percent": "-88.10"}})
+        # The ordinary viewer's rows are compared the same way, without the administrator's summary.
+        user = self.client.get("/_helper/api/portal/models?group_id=3", headers=self.portal())
+        self.assertNotIn('"summary"', user.text)
+        self.assertEqual(user.json()["comparison"], body["comparison"])
+        self.assertEqual([row["comparison"] for row in user.json()["models"]], [row["comparison"] for row in body["models"]])
+
+    def test_a_used_category_without_a_reference_price_excludes_the_whole_row(self):
+        self.enable_modules(pricing=True)
+        self.set_basis()
+        self.catalog.ensure = AsyncMock(return_value=True)
+        self.store.set_setting("pricing_settings", {"model_prices": {"out-only": {"output": "2"}, "both": {"output": "2"}}})
+        self.upstream.models = AsyncMock(return_value={"models": [self.usage("out-only", 30, output_tokens=1_000_000),
+                                                                  self.usage("both", 30, input_tokens=1_000_000, output_tokens=1_000_000)]})
+        body = self.client.get("/_helper/api/portal/models?group_id=3", headers=self.portal("admin-jwt")).json()
+        rows = {row["model"]: row for row in body["models"]}
+        priced, unpriced_input = rows["out-only"], rows["both"]
+        self.assertEqual((priced["comparison"]["status"], priced["comparison"]["difference_cny"]), ("ok", "-11.40"))
+        self.assertEqual(unpriced_input["comparison"], {"source": "custom", "status": "incomplete", "site_cny": "3.00", "reference_usd": None,
+                                                        "reference_cny": None, "difference_cny": None, "percent": None,
+                                                        "missing": {"reference_cny": "缺少已用 Token 类别的单价"}}, "the priced output is not summed alone")
+        self.assertEqual(body["summary"], {"rows": 2, "unpriced": 0, "estimated": 1, "actual_cost": "30.00", "net": None, "coverage": "ok"})
+        self.assertEqual(body["comparison"]["custom"], {"rows": 1, "actual_cost": "30.00", "reference_usd": "2.00", "site_cny": "3.00",
+                                                        "reference_cny": "14.40", "difference_cny": "-11.40", "percent": "-79.17"})
+        self.assertEqual((body["comparison"]["official"], body["comparison"]["excluded"]), (None, 1))
+
+    def test_an_unreadable_catalog_falls_back_to_entered_prices_which_stay_apart(self):
+        self.enable_modules(pricing=True)
+        self.set_basis()
+        self.catalog.ensure = AsyncMock(return_value=False)
+        self.store.set_setting("pricing_settings", {"model_prices": {"local": {"input": "1.5", "output": "2"}}})
+        self.upstream.models = AsyncMock(return_value={"models": [self.usage("gpt-sample", 72, input_tokens=1_000_000), self.usage("LOCAL", 30, input_tokens=1_000_000, output_tokens=1_000_000),
+                                                                  self.usage("unknown", 5)]})
+        body = self.client.get("/_helper/api/portal/models?group_id=3", headers=self.portal("admin-jwt")).json()
+        self.assertFalse(body["catalog"])
+        public_model, local, unknown = body["models"]
+        self.assertEqual([row["price_source"] for row in body["models"]], [None, "custom", None])
+        self.assertEqual([row["comparison"]["status"] for row in body["models"]], ["unavailable", "ok", "unavailable"])
+        self.assertIsNone(public_model["official"])
+        self.assertEqual((local["comparison"]["difference_cny"], local["comparison"]["percent"]), ("-22.20", "-88.10"))
+        self.assertEqual(body["summary"], {"rows": 3, "unpriced": None, "estimated": 0, "actual_cost": "30.00", "net": None, "coverage": "unavailable"})
+        self.assertEqual(body["comparison"], {"basis": self.store.get_setting("price_basis"), "reference_at": None, "excluded": 2, "scope": "standard",
+                                              "official": None, "custom": {"rows": 1, "actual_cost": "30.00", "reference_usd": "3.50", "site_cny": "3.00",
+                                                                          "reference_cny": "25.20", "difference_cny": "-22.20", "percent": "-88.10"}})
+
+    def test_console_analytics_match_the_portal_and_keep_upstream_fields(self):
+        self.enable_modules(pricing=True)
+        self.set_basis()
+        self.catalog.ensure = AsyncMock(return_value=True)
+        self.store.set_setting("pricing_settings", {"model_prices": {"local": {"input": "1.50"}}})
+        stat = {"actual_cost": 7, "cost": 10, "account_cost": 99, "input_tokens": 1_000_000, "output_tokens": 100,
+                "cache_creation_tokens": 0, "cache_read_tokens": 0, "requests": 17, "extra_field": {"future": [1]}}
+        stats = [stat | {"model": name} for name in ("gpt-sample", "local", "unknown")]
+        self.upstream.models = AsyncMock(return_value={"models": stats, "scope": "admin"})
+        # Without a group the console names no scope that is billed by usage: nothing is judged.
+        mixed = self.client.get("/_helper/api/admin/analytics/models", headers=self.auth).json()
+        self.assertEqual(mixed["comparison"]["scope"], "mixed")
+        cmp = mixed["models"][0]["comparison"]
+        self.assertEqual((cmp["status"], cmp["reference_usd"], cmp["reference_cny"], cmp["site_cny"], cmp["difference_cny"]),
+                         ("scope", "1.0004", "7.20288", None, None))
+        self.assertEqual(mixed["groups"], [{"id": 3, "name": "OpenAI 主力", "subscription_type": "standard"}], "the console's group selector")
+        portal = self.client.get("/_helper/api/portal/models?group_id=3", headers=self.portal("admin-jwt")).json()
+        body = self.client.get("/_helper/api/admin/analytics/models?group_id=3", headers=self.auth).json()
+        self.assertEqual([(call.kwargs["group_id"], call.kwargs["balance_only"]) for call in self.upstream.models.await_args_list],
+                         [(None, False), (3, True), (3, True)])
+        self.assertEqual(body["scope"], "admin")
+        self.assertEqual(body["pricing"], {"coverage": "ok", "unpriced": 1, "estimated": 1})
+        by_name = {row["model"]: row for row in portal["models"]}
+        self.assertEqual([row["comparison"] for row in body["models"]], [by_name[row["model"]]["comparison"] for row in body["models"]])
+        self.assertEqual(body["comparison"], portal["comparison"])
+        self.assertEqual(body["models"][1], stat | {"model": "local", "price_source": "custom", "comparison": by_name["local"]["comparison"]})
+        self.assertEqual((body["models"][0]["cost"], body["models"][0]["account_cost"]), (10, 99), "secondary troubleshooting fields, as upstream sent them")
+        for retired in ("official_standard", "margin"):
+            self.assertNotIn(retired, body["models"][0])
+
+    def test_console_analytics_sanitizes_invalid_costs_and_nested_nonfinite_values(self):
+        stat = {"model": "gpt-sample", "input_tokens": 100, "output_tokens": 0, "cache_read_tokens": 0,
+                "cache_creation_tokens": 0, "unknown": [1, {"a": float("-inf")}], "account_cost": 99}
+        invalid = [float("nan"), float("inf"), -1, True, "0", None]
+        self.upstream.models = AsyncMock(return_value={"models": [None, 1, *[stat | {"actual_cost": v} for v in invalid], stat,
+                                                                  stat | {"actual_cost": 0}], "extra": float("inf")})
+        for available in (False, True):
+            with self.subTest(available=available):
+                self.catalog.ensure = AsyncMock(return_value=available)
+                response = self.client.get("/_helper/api/admin/analytics/models?group_id=3", headers=self.auth)
+                self.assertEqual(response.status_code, 200, response.text)
+                body = response.json()
+                self.assertIsNone(body["extra"])
+                self.assertEqual(body["pricing"], {"coverage": "ok" if available else "unavailable", "unpriced": 0, "estimated": 0})
+                self.assertEqual(len(body["models"]), len(invalid) + 2)
+                for row in body["models"][:-1]:
+                    self.assertIs(row["invalid"], True)
+                    self.assertEqual((row["actual_cost"], row["comparison"]), (None, {
+                        "source": "catalog" if available else None, "status": "invalid", "site_cny": None, "reference_usd": "0.0001" if available else None,
+                        "reference_cny": None, "difference_cny": None, "percent": None,
+                        "missing": {"site_cny": "扣费数据无效", "reference_cny": "未设美元汇率" if available else "参考价暂不可用"}}))
+                    self.assertEqual(row["unknown"], [1, {"a": None}])
+                valid = body["models"][-1]
+                self.assertNotIn("invalid", valid)
+                self.assertEqual((valid["actual_cost"], valid["comparison"]["status"], valid["comparison"]["reference_usd"]),
+                                 (0, "no_basis" if available else "unavailable", "0.0001" if available else None))
+
+    def test_console_analytics_rejects_missing_null_and_nonlist_models(self):
+        for payload in (None, [], {}, {"models": None}, {"models": {}}, {"models": "not a list"}):
+            with self.subTest(payload=payload):
+                self.upstream.models = AsyncMock(return_value=payload)
+                response = self.client.get("/_helper/api/admin/analytics/models", headers=self.auth)
+                self.assertEqual(response.status_code, 502, response.text)
+                self.assertEqual(response.json()["detail"], "上游用量统计响应不兼容，请稍后重试")
+        self.assertEqual(self.client.get("/_helper/api/admin/analytics/models?group_id=0", headers=self.auth).status_code, 422)
+
+    def test_admin_totals_use_unrounded_rows_across_display_pages(self):
+        self.enable_modules(pricing=True)
+        self.catalog.ensure = AsyncMock(return_value=True)
+        self.set_basis("1", "1")
+        self.catalog.models = {f"tiny-{i}": {"input_cost_per_token": 3.3e-09} for i in range(25)}
+        self.upstream.models = AsyncMock(return_value={"models": [self.usage(f"tiny-{i}", 1, input_tokens=1) for i in range(25)]})
+        body = self.client.get("/_helper/api/portal/models?group_id=3", headers=self.portal("admin-jwt")).json()
+        self.assertEqual([row["comparison"]["reference_usd"] for row in body["models"]], ["0.00"] * 25, "each row alone rounds to nothing")
+        self.assertEqual(body["comparison"]["official"], {"rows": 25, "actual_cost": "25.00", "reference_usd": "0.00000008", "site_cny": "25.00",
+                                                          "reference_cny": "0.00000008", "difference_cny": "24.99999992", "percent": "30303030203.03"})
+        self.assertEqual(body["summary"]["rows"], 25)
+
+    def test_empty_admin_models_have_no_net_even_with_cost_items(self):
+        self.enable_modules(pricing=True)
+        self.catalog.ensure = AsyncMock(return_value=True)
+        self.store.set_setting("pricing_settings", {"cost_items": [{"name": "rent", "amount": "0.50", "period": "day"}]})
+        self.upstream.models = AsyncMock(return_value={"models": []})
+        body = self.client.get("/_helper/api/portal/models?start_date=2024-01-01&end_date=2024-12-31", headers=self.portal("admin-jwt")).json()
+        self.assertEqual(body["models"], [])
+        self.assertEqual(body["summary"], {"rows": 0, "unpriced": 0, "estimated": 0, "actual_cost": "0.00", "net": None, "coverage": "ok"})
+        self.assertEqual(body["comparison"]["scope"], "mixed", "no group named")
+        # Budgeted cost items stay stored as they were: they are budgets, not payments, and enter no formula.
+        self.assertEqual(self.client.get("/_helper/api/admin/pricing-settings", headers=self.auth).json()["cost_items"],
+                         [{"name": "rent", "period": "day", "amount": "0.50", "payment_icon": "", "payment_method": "", "paid_at": None}])
+
+    def test_an_unreadable_catalog_without_entered_prices_compares_nothing(self):
+        self.enable_modules(pricing=True)
+        self.store.set_setting("pricing_settings", {"cost_items": [{"name": "rent", "amount": "1", "period": "day"}],
+                                                    "model_prices": {}})
+        self.catalog.ensure = AsyncMock(return_value=False)
+        body = self.client.get("/_helper/api/portal/models?group_id=3", headers=self.portal("admin-jwt")).json()
+        self.assertIs(body["catalog"], False)
+        row, = body["models"]
+        for key in ("actual", "official", "price_source"):
+            self.assertIsNone(row[key])
+        self.assertNotIn("custom", row)
+        self.assertEqual(row["comparison"], {"source": None, "status": "unavailable", "site_cny": None, "reference_usd": None,
+                                             "reference_cny": None, "difference_cny": None, "percent": None,
+                                             "missing": {"site_cny": "未设额度兑换率", "reference_cny": "参考价暂不可用"}})
+        self.assertEqual(body["summary"], {"rows": 1, "unpriced": None, "estimated": 0, "actual_cost": "0.00", "net": None, "coverage": "unavailable"})
+        self.assertEqual((body["comparison"]["official"], body["comparison"]["custom"], body["comparison"]["excluded"]), (None, None, 1))
+
+    def test_malformed_model_statistics_are_an_error_rather_than_a_priced_loss(self):
+        self.enable_modules(pricing=True)
+        self.catalog.ensure = AsyncMock(return_value=True)
+        self.store.set_setting("pricing_settings", {"cost_items": [{"name": "rent", "amount": "30", "period": "month"}]})
+        for payload in ({"code": 0, "data": {"models": []}}, {"models": {"model": "gpt-sample"}}, {"models": "none"}, [], None):
+            with self.subTest(payload=payload):
+                self.upstream.models = AsyncMock(return_value=payload)
+                admin = self.client.get("/_helper/api/portal/models", headers=self.portal("admin-jwt"))
+                self.assertEqual(admin.status_code, 502, admin.text)
+                self.assertNotIn("summary", admin.text)
+                ordinary = self.client.get("/_helper/api/portal/models", headers=self.portal())
+                self.assertEqual(ordinary.status_code, 200, ordinary.text)
+                self.assertEqual(ordinary.json()["models"], [])
+                self.assertNotIn("summary", ordinary.json())
+        # An explicit null is what a gateway emits for no rows at all: it is an empty list, not an outage.
+        for payload in ({"models": None}, {"models": []}):
+            with self.subTest(payload=payload):
+                self.upstream.models = AsyncMock(return_value=payload)
+                body = self.client.get("/_helper/api/portal/models", headers=self.portal("admin-jwt")).json()
+                self.assertEqual((body["models"], body["summary"]["rows"], body["summary"]["net"]), ([], 0, None))
+                self.assertEqual(body["comparison"]["excluded"], 0)
+
+    def test_smtp_save_explains_the_legacy_fallback_instead_of_denying_any_configuration(self):
+        path = "/_helper/api/admin/smtp-settings"
+        legacy = {"smtp_host": "legacy.example.test", "smtp_from_addr": "legacy@example.test"}
+        with self.smtp_client(host="", sender="", **legacy) as client:
+            response = client.put(path, json={"password": "unused-value"})
+            self.assertEqual(response.status_code, 409)
+            self.assertEqual(response.json(), {"detail": "sub2api 未配置 SMTP，当前使用 Helper 环境变量，无需填写密码"})
+            self.assertIsNone(client.app.state.store.get_setting(SMTP_SETTING))
+
+    def test_pricing_settings_admin_only_round_trip_and_invalid_stored_document(self):
+        path = '/_helper/api/admin/pricing-settings'
+        settings = {'cost_items': [{'name': 'rent', 'period': 'year', 'amount': '88.80', 'payment_icon': 'wechat',
+                                    'payment_method': '微信支付', 'paid_at': '2024-02-29'}],
+                    'model_prices': {'My-Model': {'input': '1.00000001', 'output': '0', 'cache_read': None, 'cache_write': None}}}
+        self.assertEqual(self.client.get(path).status_code, 401)
+        self.assertEqual(self.client.put(path, json=settings).status_code, 401)
+        self.assertEqual(self.client.get(path, headers=self.auth).json(), {'cost_items': [], 'model_prices': {}})
+        self.assertEqual(self.client.put(path, json=settings, headers=self.auth).json(), settings)
+        self.assertEqual(self.client.get(path, headers=self.auth).json(), settings)
+        self.assertEqual(self.store.get_setting('pricing_settings'), settings)
+        user = self.portal()
+        for headers in (user, {'Authorization': 'Bearer ' + user['X-Portal-Session']}):
+            denied = self.client.get(path, headers=headers)
+            self.assertEqual(denied.status_code, 401)
+            self.assertNotIn('My-Model', denied.text)
+            self.assertEqual(self.client.put(path, headers=headers, json={}).status_code, 401)
+        self.assertEqual(self.store.get_setting('pricing_settings'), settings)
+        audit, = self.store.audits()
+        self.assertEqual(audit['action'], 'pricing.update')
+        self.assertEqual(audit['detail'], 'cost_items=1, model_prices=1')
+        self.store.set_setting('pricing_settings', {'model_prices': {'bad': {}}, 'cost_items': settings['cost_items']})
+        self.assertEqual(self.client.get(path, headers=self.auth).json(), {'cost_items': [], 'model_prices': {}})
+
+    def test_pricing_settings_refuse_to_overwrite_a_replaced_version(self):
+        path = '/_helper/api/admin/pricing-settings'
+        document = lambda name: {'cost_items': [{'name': name, 'period': 'month', 'amount': '1', 'payment_icon': '',
+                                                  'payment_method': '', 'paid_at': None}], 'model_prices': {}}
+        first = self.client.get(path, headers=self.auth)
+        stale = first.headers['etag']
+        self.assertRegex(stale, r'^"[0-9a-f]{32}"$')
+        self.assertEqual(self.client.get(path, headers=self.auth).headers['etag'], stale, 'the same document has one tag')
+        # Two editors read the same version; the first write wins and the second is refused, not merged.
+        saved = self.client.put(path, json=document('first'), headers=self.auth | {'If-Match': stale})
+        self.assertEqual(saved.status_code, 200, saved.text)
+        self.assertNotEqual(saved.headers['etag'], stale)
+        self.assertEqual(self.client.get(path, headers=self.auth).json(), document('first'))
+        refused = self.client.put(path, json=document('second'), headers=self.auth | {'If-Match': stale})
+        self.assertEqual(refused.status_code, 412)
+        self.assertEqual(refused.json(), {'detail': '定价设置已被其他管理员修改，请重新打开页面后重试'})
+        self.assertEqual(self.store.get_setting('pricing_settings'), document('first'), 'the first edit survives')
+        self.assertEqual([a['action'] for a in self.store.audits()], ['pricing.update'], 'a refused write changes nothing')
+        # A client that sends no header keeps the unconditional write it always had.
+        self.assertEqual(self.client.put(path, json=document('third'), headers=self.auth).status_code, 200)
+        self.assertEqual(self.client.put(path, json=document('fourth'), headers=self.auth | {'If-Match': '"stale"'}).status_code, 412)
+
+    def test_cost_payment_fields_validate_and_legacy_items_keep_empty_defaults(self):
+        path = '/_helper/api/admin/pricing-settings'
+        item = {'name': 'host', 'period': 'month', 'amount': '10.00'}
+        legacy = {'cost_items': [item], 'model_prices': {'manual': {'input': '0.50'}}}
+        self.store.set_setting('pricing_settings', legacy)
+        saved = self.client.get(path, headers=self.auth).json()
+        self.assertEqual(saved['cost_items'], [item | {'paid_at': None, 'payment_icon': '', 'payment_method': ''}])
+        self.assertEqual(saved['model_prices'], {'manual': {'input': '0.50', 'output': None, 'cache_read': None, 'cache_write': None}})
+        for key, value in [('payment_icon', 'unknown'), ('payment_method', 'a' * 41), ('payment_method', 'x\u0081y'),
+                           ('payment_method', 'x\n'), *[('paid_at', v) for v in ('2026-02-30', '2026-13-01',
+                               '20261102', '2026-1-1', '2026-11-02T00:00:00Z', '')]]:
+            with self.subTest(key=key, value=value):
+                response = self.client.put(path, headers=self.auth, json={'cost_items': [item | {key: value}]})
+                self.assertEqual(response.status_code, 422, response.text)
+        self.assertEqual(self.store.get_setting('pricing_settings'), legacy)
+
+    def test_pricing_settings_accepts_full_sized_price_list(self):
+        path = '/_helper/api/admin/pricing-settings'
+        price = {'input': '1.00000001', 'output': '99.99', 'cache_read': '0.10', 'cache_write': '2.25'}
+        settings = {'cost_items': [], 'model_prices': {f'{i:03}-' + 'a' * 196: price for i in range(500)}}
+        response = self.client.put(path, json=settings, headers=self.auth)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(self.client.get(path, headers=self.auth).json(), settings)
+
+    def test_pricing_settings_reject_invalid_values_without_echoing_dynamic_keys(self):
+        path = '/_helper/api/admin/pricing-settings'
+        item = {'name': 'rent', 'period': 'day', 'amount': '1.00'}
+        for body in ([{'cost_items': [item | {k: v}]} for k, v in [('amount', '-1'), ('amount', 'one'), ('amount', '0.0000001'),
+                                                                       ('amount', '1000000001'), ('period', 'week'), ('name', '')]]
+                     + [{'model_prices': {'x': {k: v}}} for k, v in [('input', '-1'), ('output', 'NaN'), ('input', '1000001'),
+                                                                        ('input', '0.000000001'), ('input', None), ('input', True)]]
+                     + [{'model_prices': {key: {'input': '0'}}} for key in (' ', 'bad\n', 'a' * 201)]
+                     + [{'model_prices': {'AA': {'input': '0'}, ' aa ': {'output': '1'}}}, {'cost_items': [item] * 51},
+                        {'model_prices': {str(i): {'input': '1'} for i in range(501)}}]):
+            with self.subTest(fields=list(body)):
+                self.assertEqual(self.client.put(path, json=body, headers=self.auth).status_code, 422)
+        # A dynamic key can look exactly like a schema field; only the structural position matters.
+        for name in ('input', 'model_prices'):
+            response = self.client.put(path, json={'model_prices': {name: {'output': 'NaN'}}}, headers=self.auth)
+            self.assertEqual(response.status_code, 422)
+            self.assertEqual(response.json()['detail'][0]['loc'], ['body', 'model_prices', '...', 'output'])
+        for name in (self.config.admin_token, 'private_model'):
+            for price, suffix in [({'input': 'bad-number'}, 'input'), ({'private_field': 2}, '...')]:
+                response = self.client.put(path, json={'model_prices': {name: price}}, headers=self.auth)
+                self.assertEqual(response.status_code, 422)
+                self.assertNotIn(name, response.text)
+                self.assertNotIn('private_field', response.text)
+                self.assertNotIn('bad-number', response.text)
+                self.assertEqual(response.json()['detail'][0]['loc'], ['body', 'model_prices', '...', suffix])
+        self.assertFalse(self.store.audits())
+
+    def test_price_comparison_basis_is_an_independent_admin_setting(self):
+        path = "/_helper/api/admin/price-comparison"
+        self.assertEqual(self.client.get(path).status_code, 401)
+        self.assertEqual(self.client.put(path, json={}).status_code, 401)
+        first = self.client.get(path, headers=self.auth)
+        self.assertEqual(first.json(), {"credits_per_cny": None, "cny_per_usd": None, "effective_at": None}, "nothing is prefilled or fetched")
+        self.assertRegex(first.headers["etag"], r'^"[0-9a-f]{32}"$')
+        user = self.portal()
+        for headers in (user, {"Authorization": "Bearer " + user["X-Portal-Session"]}):
+            self.assertEqual(self.client.get(path, headers=headers).status_code, 401)
+            self.assertEqual(self.client.put(path, headers=headers, json={"credits_per_cny": "10"}).status_code, 401)
+        self.assertIsNone(self.store.get_setting("price_basis"))
+        with patch("helper.app.datetime") as clock:
+            clock.now.return_value.isoformat.side_effect = ["2026-12-01T00:00:00+00:00", "2026-12-03T00:00:00+00:00", "2026-12-05T00:00:00+00:00"]
+            saved = self.client.put(path, headers=self.auth | {"If-Match": first.headers["etag"]}, json={"credits_per_cny": "10", "cny_per_usd": "7.20"})
+            self.assertEqual(saved.status_code, 200, saved.text)
+            basis = {"credits_per_cny": "10", "cny_per_usd": "7.20", "effective_at": "2026-12-01T00:00:00+00:00"}
+            self.assertEqual(saved.json(), basis)
+            self.assertEqual(self.store.get_setting("price_basis"), basis)
+            again = self.client.get(path, headers=self.auth)
+            self.assertEqual((again.json(), again.headers["etag"]), (basis, saved.headers["etag"]), "the same document has one tag")
+            # The same values saved again keep the day they became effective; a change starts a new one.
+            self.assertEqual(self.client.put(path, headers=self.auth, json={"credits_per_cny": 10, "cny_per_usd": 7.2}).json(), basis)
+            changed = self.client.put(path, headers=self.auth, json={"credits_per_cny": "12.5", "cny_per_usd": "7.20"}).json()
+            self.assertEqual(changed, {"credits_per_cny": "12.5", "cny_per_usd": "7.20", "effective_at": "2026-12-03T00:00:00+00:00"})
+            # Either value may be left out; the comparison then waits. Clearing both resets the document.
+            half = self.client.put(path, headers=self.auth, json={"cny_per_usd": "7.2"}).json()
+            self.assertEqual(half, {"credits_per_cny": None, "cny_per_usd": "7.20", "effective_at": "2026-12-05T00:00:00+00:00"})
+            self.assertEqual(self.client.get(path, headers=self.auth).json(), half)
+            self.assertEqual(self.client.put(path, headers=self.auth, json={}).json(), {"credits_per_cny": None, "cny_per_usd": None, "effective_at": None})
+        self.assertEqual(self.client.get("/_helper/api/admin/pricing-settings", headers=self.auth).json(), {"cost_items": [], "model_prices": {}},
+                         "cost items and entered prices are another document and were not touched")
+        self.assertEqual([(audit["action"], audit["target"]) for audit in self.store.audits()], [("price_basis.update", "pricing")] * 5)
+
+    def test_price_comparison_rejects_values_that_are_not_finite_and_positive(self):
+        path = "/_helper/api/admin/price-comparison"
+        for body in ({"credits_per_cny": "0"}, {"credits_per_cny": "-1"}, {"credits_per_cny": "0.000000001"}, {"credits_per_cny": "1000000001"},
+                     {"cny_per_usd": "NaN"}, {"cny_per_usd": "Infinity"}, {"credits_per_cny": True}, {"credits_per_cny": "abc"}, {"credits_per_cny": ""},
+                     {"credits_per_cny": "private-rate-value", "cny_per_usd": "7.2"}, {"effective_at": "2025-01-01T00:00:00+00:00"}, {"rate": 7}):
+            with self.subTest(body=body):
+                response = self.client.put(path, headers=self.auth, json=body)
+                self.assertEqual(response.status_code, 422, response.text)
+                self.assertNotIn("private-rate-value", response.text)
+                self.assertNotIn("2025-01-01", response.text)
+        self.assertIsNone(self.store.get_setting("price_basis"))
+        refused = self.client.put(path, headers=self.auth, json={"credits_per_cny": "private-rate-value"})
+        self.assertEqual(refused.json()["detail"][0]["loc"], ["body", "credits_per_cny"], "the field is named, the value is not echoed")
+        self.assertEqual(self.client.put(path, headers=self.auth, json={"effective_at": "x"}).json()["detail"][0]["loc"], ["body", "..."],
+                         "a client cannot set the effective date")
+        self.assertFalse(self.store.audits())
+
+    def test_price_comparison_refuses_to_overwrite_a_replaced_version(self):
+        path = "/_helper/api/admin/price-comparison"
+        stale = self.client.get(path, headers=self.auth).headers["etag"]
+        saved = self.client.put(path, headers=self.auth | {"If-Match": stale}, json={"credits_per_cny": "10", "cny_per_usd": "7.2"})
+        self.assertEqual(saved.status_code, 200, saved.text)
+        self.assertNotEqual(saved.headers["etag"], stale)
+        refused = self.client.put(path, headers=self.auth | {"If-Match": stale}, json={"credits_per_cny": "20", "cny_per_usd": "7.2"})
+        self.assertEqual((refused.status_code, refused.json()), (412, {"detail": "价格比较基准已被其他管理员修改，请重新打开页面后重试"}))
+        self.assertEqual(self.client.get(path, headers=self.auth).json(), saved.json(), "the first edit survives")
+        self.assertEqual(len(self.store.audits()), 1, "a refused write changes nothing")
+        # A client that sends no header keeps the unconditional write; a header that matches nothing is refused.
+        self.assertEqual(self.client.put(path, headers=self.auth, json={}).status_code, 200)
+        self.assertEqual(self.client.put(path, headers=self.auth | {"If-Match": '"stale"'}, json={}).status_code, 412)
+
+    def test_an_unreadable_stored_basis_reads_as_unset(self):
+        path = "/_helper/api/admin/price-comparison"
+        for stored in ({"credits_per_cny": "abc", "cny_per_usd": "7.2", "effective_at": "2026-12-01T00:00:00+00:00"},
+                       {"credits_per_cny": "0", "cny_per_usd": "7.2", "effective_at": "2026-12-01T00:00:00+00:00"},
+                       {"credits_per_cny": "10", "cny_per_usd": "NaN"}):
+            with self.subTest(stored=stored):
+                self.store.set_setting("price_basis", stored)
+                self.assertEqual(self.client.get(path, headers=self.auth).json(), {"credits_per_cny": None, "cny_per_usd": None, "effective_at": None})
+        self.store.set_setting("price_basis", {"credits_per_cny": "10", "cny_per_usd": "7.2", "effective_at": ["not", "a", "time"]})
+        self.assertEqual(self.client.get(path, headers=self.auth).json(), {"credits_per_cny": "10", "cny_per_usd": "7.2", "effective_at": None})
+        # Under such a basis the page compares nothing.
+        self.enable_modules(pricing=True)
+        self.catalog.ensure = AsyncMock(return_value=True)
+        body = self.client.get("/_helper/api/portal/models?group_id=3", headers=self.portal()).json()
+        self.assertEqual((body["comparison"]["basis"], body["models"][0]["comparison"]["status"]),
+                         ({"credits_per_cny": "10", "cny_per_usd": "7.2", "effective_at": None}, "ok"))
+        self.store.set_setting("price_basis", {"credits_per_cny": "NaN", "cny_per_usd": "7.2"})
+        body = self.client.get("/_helper/api/portal/models?group_id=3", headers=self.portal()).json()
+        self.assertEqual((body["comparison"]["basis"], body["models"][0]["comparison"]["status"]), (None, "no_basis"))
+
+    ROW_KEYS = ["rank", "label", "requests", "input_tokens", "output_tokens", "cache_tokens", "total_tokens", "actual_cost", "is_me", "reward"]
+
+    def monthly_rewards(self, zone="Asia/Shanghai", enabled=True, rewards=("30", "20", "10"), **extra):
+        rule = {"type": "monthly_rewards", "enabled": enabled, "timezone": zone, "mode": "approval", "enabled_at": "2026-01-01T00:00:00+00:00",
+                "last_error": "private", "rewards": [{"rank": rank, "amount": amount} for rank, amount in zip((1, 2, 3), rewards)]} | extra
+        return self.store.create("automations", rule)
+
+    def test_mask_identity(self):
+        for value, expected in (
+            ("alice@example.com", "al***@example.com"), ("ab@x.com", "a***@x.com"), ("a@x.com", "a***@x.com"),
+            ("ab***@x.com", "***@x.com"), ("Alice", "Al***"), ("Bo", "B***"), ("用户甲@example.com", "用户***@example.com"),
+            ("alice@team@Example.COM", "al***@Example.COM"), ("ab***", "***"), ("", None), ("  ", None), (None, None), (123, None),
+            ("@", "***"), ("@x.com", "***@x.com"), ("alice@localhost", "***"), ("alice@x. com", "***"),
+            ("alice@x.com ", "***"), ("alice@x.\x00com", "***"), ("alice@" + "d" * 250 + ".com", "***"),
+        ):
+            with self.subTest(value=value):
+                self.assertEqual(mask_identity(value), expected)
+
+    def test_user_ranking_is_masked_projection_and_marks_self(self):
+        self.enable_modules(ranking=True, ranking_admins=False)
+        response = self.client.get("/_helper/api/portal/ranking", headers=self.portal())
+        self.assertEqual(response.status_code, 200, response.text)
+        body = response.json()
+        self.assertEqual(set(body), {"start_date", "end_date", "timezone", "ranking", "rewards", "truncated"})
+        self.assertIsNone(body["rewards"])
+        self.assertIs(body["truncated"], False)
+        rows = body["ranking"]
+        # Only the masked label identifies a user; raw identities and upstream-only fields stay private.
+        self.assertEqual([list(row) for row in rows], [self.ROW_KEYS, self.ROW_KEYS])
+        self.assertEqual(rows, [
+            {"rank": 1, "label": "bo***@example.test", "requests": 200, "input_tokens": 5000, "output_tokens": 1000, "cache_tokens": 800,
+             "total_tokens": 6000, "actual_cost": 2.5, "is_me": False, "reward": None},
+            {"rank": 2, "label": "al***@example.test", "requests": 100, "input_tokens": 4000, "output_tokens": 500, "cache_tokens": 300,
+             "total_tokens": 4500, "actual_cost": 1.5, "is_me": True, "reward": None},
+        ])
+        for forbidden in ("Alice", "Bob", "alice", "bob", "alice@example.test", "bob@example.test", "Administrator", "admin@example.test",
+                          "removed@example.test", "email", "username", "user_id", "private_future_field", "account_cost", "secret"):
+            self.assertNotIn(forbidden, response.text)
+        start, end, zone = self.upstream.breakdown_calls[0]
+        self.assertEqual((body["start_date"], body["end_date"], body["timezone"]), (start, end, zone))
+        self.assertEqual(zone, "Asia/Shanghai")
+        self.assertTrue(start.endswith("-01") and start[:7] == end[:7])
+
+    def test_ranking_lists_only_reward_eligible_users_and_exposes_reward_summary(self):
+        self.enable_modules(ranking=True, ranking_admins=False)
+        self.upstream.users[1]["status"] = "disabled"
+        self.monthly_rewards()
+        body = self.client.get("/_helper/api/portal/ranking", headers=self.portal()).json()
+        self.assertEqual([(row["rank"], row["label"], row["reward"]) for row in body["ranking"]], [(1, "al***@example.test", "30.00")])
+        rewards = body["rewards"]
+        self.assertEqual(set(rewards), {"rewards", "timezone", "mode", "settlement_at"})
+        self.assertEqual(rewards["rewards"], [{"rank": 1, "amount": "30"}, {"rank": 2, "amount": "20"}, {"rank": 3, "amount": "10"}])
+        self.assertEqual((rewards["mode"], rewards["timezone"]), ("approval", "Asia/Shanghai"))
+        # The last second of the ranking month is the statistics cutoff, never the first day of the next one.
+        self.assertRegex(rewards["settlement_at"], r"^[0-9]{4}-[0-9]{2}-[0-9]{2}T23:59:59[+]08:00$")
+        cutoff = date.fromisoformat(rewards["settlement_at"][:10])
+        self.assertEqual((cutoff + timedelta(days=1)).day, 1, "cutoff must be the last day of the month")
+        self.assertEqual(cutoff.replace(day=1).isoformat(), body["start_date"])
+        self.assertEqual(self.upstream.breakdown_calls, [(body["start_date"], body["end_date"], "Asia/Shanghai")])
+        self.assertNotIn("private", json_text(body))
+        self.assertNotIn("enabled_at", json_text(body))
+
+    def test_admin_is_rewarded_by_default_with_no_extra_identity_fields(self):
         self.enable_modules(ranking=True)
+        self.monthly_rewards()
+        path = "/_helper/api/portal/ranking"
+        ordinary = self.client.get(path, headers=self.portal())
+        row = ordinary.json()["ranking"][0]
+        self.assertEqual(list(row), self.ROW_KEYS)
+        self.assertEqual((row["label"], row["rank"], row["reward"], row["is_me"]), ("ad***@example.test", 1, "30.00", False))
+        self.assertNotIn("admin@example.test", ordinary.text)
+        row = self.client.get(path, headers=self.portal("admin-jwt")).json()["ranking"][0]
+        self.assertEqual(list(row), self.ROW_KEYS[:-1] + ["user_id", "reward"])
+        self.assertEqual((row["label"], row["user_id"], row["is_me"]), ("admin@example.test", 99, True))
+
+    def test_mask_collisions_include_unlisted_identities_and_advance_past_rank_labels(self):
+        self.enable_modules(ranking=True, ranking_admins=False)
+        path = "/_helper/api/portal/ranking"
+        ordinary = self.portal()
+        self.upstream.users[2].update(email="bo***@example.test", username="用户 #1")
+        rows = self.client.get(path, headers=ordinary).json()["ranking"]
+        self.assertEqual(rows[0]["label"], "***@example.test")
+        self.upstream.users.append({"role": "user", "status": "disabled", "email": "***@example.test", "username": "用户 #1-2"})
+        rows = self.client.get(path, headers=ordinary).json()["ranking"]
+        self.assertEqual(rows[0]["label"], "用户 #1-3")
+
+    def test_ranking_cutoff_is_the_last_second_of_the_window_month_in_the_rule_timezone(self):
+        self.enable_modules(ranking=True)
+        for zone in ("UTC", "America/New_York", "Pacific/Chatham"):
+            with self.subTest(zone=zone):
+                rule_id = self.monthly_rewards(zone)["id"]
+                body = self.client.get("/_helper/api/portal/ranking", headers=self.portal()).json()
+                self.store.delete("automations", rule_id)
+                self.assertEqual(self.upstream.breakdown_calls[-1], (body["start_date"], body["end_date"], zone))
+                settlement_at = body["rewards"]["settlement_at"]
+                self.assertRegex(settlement_at, r"^[0-9]{4}-[0-9]{2}-[0-9]{2}T23:59:59[+-][0-9]{2}:[0-9]{2}$")
+                cutoff = datetime.fromisoformat(settlement_at)
+                self.assertEqual(cutoff.strftime("%Y-%m"), body["start_date"][:7])
+                # The cutoff closes the month the window starts in: one second later is the next month's
+                # first midnight, the boundary the engine settles after.
+                self.assertEqual((cutoff + timedelta(seconds=1)).strftime("%dT%H:%M:%S"), "01T00:00:00")
+                self.assertTrue(date.fromisoformat(body["end_date"]) <= cutoff.date())
+
+    def test_ranking_without_enabled_rule_has_no_rewards_and_uses_the_configured_timezone(self):
+        self.enable_modules(ranking=True, ranking_admins=False)
+        self.monthly_rewards(zone="Asia/Tokyo", enabled=False)
+        body = self.client.get("/_helper/api/portal/ranking", headers=self.portal()).json()
+        self.assertIsNone(body["rewards"])
+        self.assertEqual([row["rank"] for row in body["ranking"]], [1, 2])
+        self.assertTrue(all(row["reward"] is None for row in body["ranking"]))
+        self.assertEqual(body["timezone"], "Asia/Shanghai")
+        self.assertEqual(self.upstream.breakdown_calls[-1][2], "Asia/Shanghai")
+
+    def test_ranking_orders_like_the_settlement_and_marks_provisional_rewards(self):
+        self.enable_modules(ranking=True)
+        self.upstream.users += [{"id": user_id, "username": name, "email": name.lower() + "@example.test", "role": "user", "status": "active"}
+                                for user_id, name in ((9, "Carol"), (10, "Dave"), (11, "Erin"), (12, "Frank"))]
+
+        def usage(user_id, cost, tokens):
+            return {"user_id": user_id, "email": "", "requests": 7, "input_tokens": tokens - 15, "output_tokens": 10, "cache_tokens": 5,
+                    "total_tokens": tokens, "actual_cost": cost, "cost": cost * 2, "account_cost": 1.0}
+
+        # Returned in an order that disagrees with every tie-break. The cost leader has the fewest tokens;
+        # 9 and 8 tie on cost and split by tokens against their user ids; 10 and 11 tie on both and split
+        # by user id; 12 spent nothing.
+        self.upstream.usage = [usage(12, 0, 50), usage(11, 1, 9000), usage(10, 1, 9000), usage(9, 3, 9000), usage(8, 3, 500), usage(7, 5, 100)]
+        self.monthly_rewards(zone="Asia/Tokyo", rewards=("30", "20.5", "10.000000"))
+        body = self.client.get("/_helper/api/portal/ranking", headers=self.portal("admin-jwt")).json()
+        self.assertEqual([(row["rank"], row["label"], row["user_id"], row["total_tokens"], row["is_me"], row["reward"]) for row in body["ranking"]], [
+            (1, "alice@example.test", 7, 100, False, "30.00"), (2, "carol@example.test", 9, 9000, False, "20.50"), (3, "bob@example.test", 8, 500, False, "10.00"),
+            (4, "dave@example.test", 10, 9000, False, None), (5, "erin@example.test", 11, 9000, False, None), (6, "frank@example.test", 12, 50, False, None)])
+        self.assertEqual(list(body["ranking"][0]), self.ROW_KEYS[:-1] + ["user_id", "reward"])
+        # Day boundaries use the rule timezone, the same zone the month window is computed in.
+        self.assertEqual(self.upstream.breakdown_calls, [(body["start_date"], body["end_date"], "Asia/Tokyo")])
+        self.assertEqual(body["timezone"], "Asia/Tokyo")
+        self.assertRegex(body["rewards"]["settlement_at"], r"^[0-9]{4}-[0-9]{2}-[0-9]{2}T23:59:59[+]09:00$")
+        ordinary = self.client.get("/_helper/api/portal/ranking", headers=self.portal()).json()
+        self.assertEqual([(row["rank"], row["label"], row["is_me"], row["reward"]) for row in ordinary["ranking"]], [
+            (1, "al***@example.test", True, "30.00"), (2, "ca***@example.test", False, "20.50"), (3, "bo***@example.test", False, "10.00"),
+            (4, "da***@example.test", False, None), (5, "er***@example.test", False, None), (6, "fr***@example.test", False, None)])
+        self.assertEqual([list(row) for row in ordinary["ranking"]], [self.ROW_KEYS] * 6)
+        for forbidden in ("Alice", "Bob", "Carol", "Dave", "Erin", "Frank", "alice", "bob", "carol", "dave", "erin", "frank", "user_id", "account_cost", "secret"):
+            self.assertNotIn(forbidden, json_text(ordinary))
+
+    def test_ranking_gives_zero_spend_rows_no_reward_even_in_the_top_three(self):
+        self.enable_modules(ranking=True)
+        self.upstream.usage = [{"user_id": 7, "requests": 9, "input_tokens": 90, "output_tokens": 10, "cache_tokens": 0, "total_tokens": 100, "actual_cost": 5},
+                               {"user_id": 8, "requests": 3, "input_tokens": 30, "output_tokens": 5, "cache_tokens": 0, "total_tokens": 35, "actual_cost": 0}]
+        self.monthly_rewards()
+        body = self.client.get("/_helper/api/portal/ranking", headers=self.portal()).json()
+        self.assertEqual([(row["rank"], row["is_me"], row["reward"]) for row in body["ranking"]], [(1, True, "30.00"), (2, False, None)])
+
+    def test_ranking_drops_usage_without_a_user_instead_of_failing(self):
+        self.enable_modules(ranking=True)
+        # Upstream reports usage that has no user as user_id 0 (COALESCE(ul.user_id, 0)). It spends the most,
+        # but it is nobody's reward: it must neither break the page nor take a rank.
+        self.upstream.usage = [{"user_id": 0, "email": "", "requests": 50, "input_tokens": 5000, "output_tokens": 500, "cache_tokens": 0, "total_tokens": 5500, "actual_cost": 99},
+                               {"user_id": 8, "requests": 3, "input_tokens": 30, "output_tokens": 5, "cache_tokens": 0, "total_tokens": 35, "actual_cost": 1},
+                               {"user_id": 7, "requests": 9, "input_tokens": 90, "output_tokens": 10, "cache_tokens": 0, "total_tokens": 100, "actual_cost": 5}]
+        self.monthly_rewards()
+        body = self.client.get("/_helper/api/portal/ranking", headers=self.portal("admin-jwt")).json()
+        self.assertEqual([(row["rank"], row["user_id"], row["label"], row["reward"]) for row in body["ranking"]],
+                         [(1, 7, "alice@example.test", "30.00"), (2, 8, "bob@example.test", "20.00")])
+        self.assertIs(body["truncated"], False)
+
+    def test_ranking_gives_a_rank_without_amount_no_reward(self):
+        self.enable_modules(ranking=True, ranking_admins=False)
+        self.upstream.users.append({"id": 9, "username": "Carol", "email": "carol@example.test", "role": "user", "status": "active"})
+        self.upstream.usage.append({"user_id": 9, "requests": 1, "input_tokens": 100, "output_tokens": 10, "cache_tokens": 0, "total_tokens": 110, "actual_cost": 1.0})
+        self.monthly_rewards(rewards=("30", "0", "10"))
+        # The engine skips a rank whose amount is zero instead of crediting it, so no reward is promised for it.
+        body = self.client.get("/_helper/api/portal/ranking", headers=self.portal()).json()
+        self.assertEqual([(row["rank"], row["reward"]) for row in body["ranking"]], [(1, "30.00"), (2, None), (3, "10.00")])
+        self.assertEqual(body["rewards"]["rewards"], [{"rank": 1, "amount": "30"}, {"rank": 2, "amount": "0"}, {"rank": 3, "amount": "10"}])
+
+    def test_ranking_reports_a_capped_upstream_list_even_after_ineligible_rows_are_dropped(self):
+        self.enable_modules(ranking=True)
+        self.upstream.users.append({"id": 1100, "username": "Zed", "email": "zed@example.test", "role": "user", "status": "active"})
+        self.upstream.usage = [{"user_id": user_id, "requests": 1, "input_tokens": 10, "output_tokens": 5, "cache_tokens": 0, "total_tokens": 15, "actual_cost": 0.5}
+                               for user_id in range(1000, 1200)]  # the cap; 199 of these ids belong to unlisted users
+        body = self.client.get("/_helper/api/portal/ranking", headers=self.portal()).json()
+        self.assertIs(body["truncated"], True)
+        self.assertEqual([row["label"] for row in body["ranking"]], ["ze***@example.test"])
+        self.upstream.usage.pop()
+        body = self.client.get("/_helper/api/portal/ranking", headers=self.portal()).json()
+        self.assertIs(body["truncated"], False)
+        self.assertEqual(len(body["ranking"]), 1)
+
+    def test_ranking_shows_the_rule_amount_without_rounding(self):
+        self.enable_modules(ranking=True)
+        self.upstream.users += [{"id": user_id, "username": name, "email": name.lower() + "@example.test", "role": "user", "status": "active"}
+                                for user_id, name in ((9, "Carol"), (10, "Dave"))]
+        self.upstream.usage = [{"user_id": user_id, "requests": 1, "input_tokens": 100, "output_tokens": 10, "cache_tokens": 0, "total_tokens": 110, "actual_cost": float(cost)}
+                               for user_id, cost in ((7, 5), (8, 3), (9, 2), (10, 1))]
+        self.monthly_rewards(rewards=("0.004", "12.345", "0.005"))
+        # The engine credits the exact amount, so a sub-cent prize must not read as $0.00.
+        body = self.client.get("/_helper/api/portal/ranking", headers=self.portal()).json()
+        self.assertEqual([row["reward"] for row in body["ranking"]], ["0.004", "12.345", "0.005", None])
+
+    def test_ranking_promises_no_reward_for_a_rank_the_capped_list_cannot_settle(self):
+        self.enable_modules(ranking=True)
+        self.upstream.users += [{"id": user_id, "username": f"user{user_id}", "email": f"user{user_id}@example.test", "role": "user", "status": "active"}
+                                for user_id in range(1000, 1200)]
+        self.upstream.usage = [{"user_id": user_id, "requests": 1, "input_tokens": 10, "output_tokens": 5, "cache_tokens": 0, "total_tokens": 15, "actual_cost": 1.0}
+                               for user_id in range(1000, 1200)]
+        self.monthly_rewards()
+        # Upstream cuts after ORDER BY actual_cost DESC without a tie-break. Every row shares the cut-off cost,
+        # so an omitted peer could take any of the top ranks: nothing is promised until the list is complete.
+        body = self.client.get("/_helper/api/portal/ranking", headers=self.portal("admin-jwt")).json()
+        self.assertIs(body["truncated"], True)
+        self.assertEqual([row["rank"] for row in body["ranking"][:3]], [1, 2, 3])
+        self.assertTrue(all(row["reward"] is None and row["tentative"] is True for row in body["ranking"]))
+        # Only the rows sharing the cut-off cost are provisional; rows safely above the cut keep their reward.
+        for user_id, cost in ((1000, 5), (1001, 4), (1002, 3)):
+            next(row for row in self.upstream.usage if row["user_id"] == user_id)["actual_cost"] = float(cost)
+        body = self.client.get("/_helper/api/portal/ranking", headers=self.portal("admin-jwt")).json()
+        self.assertEqual([(row["rank"], row["user_id"], row["reward"], row.get("tentative")) for row in body["ranking"][:4]],
+                         [(1, 1000, "30.00", None), (2, 1001, "20.00", None), (3, 1002, "10.00", None), (4, 1003, None, True)])
+        self.assertTrue(all(row.get("tentative") is True for row in body["ranking"][3:]))
+        self.assertEqual(list(body["ranking"][0]), self.ROW_KEYS[:-1] + ["user_id", "reward"])
+        self.assertEqual(list(body["ranking"][3]), self.ROW_KEYS[:-1] + ["user_id", "reward", "tentative"])
+        self.upstream.usage.pop()
+        body = self.client.get("/_helper/api/portal/ranking", headers=self.portal()).json()
+        self.assertIs(body["truncated"], False)
+        self.assertEqual([row["reward"] for row in body["ranking"][:3]], ["30.00", "20.00", "10.00"])
+        self.assertTrue(all("tentative" not in row for row in body["ranking"]))
+        self.assertEqual([list(row) for row in body["ranking"]], [self.ROW_KEYS] * 199)
+
+    def test_admin_portal_ranking_shows_real_names_and_ids_only(self):
+        self.enable_modules(ranking=True, ranking_admins=False)
         response = self.client.get("/_helper/api/portal/ranking", headers=self.portal("admin-jwt"))
         self.assertEqual(response.status_code, 200)
-        self.assertEqual(response.json()["ranking"][0]["email"], "bob@example.test")
+        rows = response.json()["ranking"]
+        self.assertEqual([(row["rank"], row["label"], row["user_id"], row["is_me"]) for row in rows],
+                         [(1, "bob@example.test", 8, False), (2, "alice@example.test", 7, False)])
+        self.assertEqual([list(row) for row in rows], [self.ROW_KEYS[:-1] + ["user_id", "reward"]] * 2)
+        self.assertEqual(rows[0], {"rank": 1, "label": "bob@example.test", "requests": 200, "input_tokens": 5000, "output_tokens": 1000, "cache_tokens": 800,
+                                   "total_tokens": 6000, "actual_cost": 2.5, "is_me": False, "user_id": 8, "reward": None})
+        for forbidden in ("private_future_field", "account_cost", "Administrator", "admin@example.test", "removed@example.test", "secret"):
+            self.assertNotIn(forbidden, response.text)
+
+    def test_user_ranking_label_falls_back_to_masked_username_then_rank(self):
+        self.enable_modules(ranking=True, ranking_admins=False)
+        self.upstream.users[0].pop("email")
+        self.upstream.users[1].update(username="", email=None)
+        rows = self.client.get("/_helper/api/portal/ranking", headers=self.portal()).json()["ranking"]
+        self.assertEqual([(row["label"], row["is_me"]) for row in rows], [("用户 #1", False), ("Al***", True)])
+        self.assertEqual([list(row) for row in rows], [self.ROW_KEYS] * 2)
+
+    def test_ranking_identity_projection_handles_unusual_stored_addresses(self):
+        self.enable_modules(ranking=True, ranking_admins=False)
+        path = "/_helper/api/portal/ranking"
+        ordinary, admin = self.portal(), self.portal("admin-jwt")
+        first, second = self.upstream.users[:2]
+        first["username"] = "PrivateHandle"
+        second["email"] = "alpha+other@EXAMPLE.test"
+        for email, expected in (
+            ("", "Pr***"), (" \t", "Pr***"), ("q@EXAMPLE.test", "q***@EXAMPLE.test"), ("qr@EXAMPLE.test", "q***@EXAMPLE.test"),
+            ("al" + "x" * 8192 + "@EXAMPLE.test", "al***@EXAMPLE.test"), ("alpha+private@EXAMPLE.test", "al***@EXAMPLE.test"),
+            ("ab***@x.test", "***@x.test"), ("***@x.test", "***"), ("\x00q@x.test", "***@x.test"), ("bad@x.\ntest", "***"),
+        ):
+            with self.subTest(label=expected):
+                first["email"] = email
+                response = self.client.get(path, headers=ordinary)
+                self.assertEqual(response.status_code, 200)
+                rows = response.json()["ranking"]
+                # Colliding labels must not merge rows or move the self marker to the other user.
+                self.assertEqual([(row["label"], row["is_me"]) for row in rows], [("al***@EXAMPLE.test", False), (expected, True)])
+                self.assertEqual([list(row) for row in rows], [self.ROW_KEYS] * 2)
+                for raw in ("PrivateHandle", second["username"], second["email"], '"user_id"', '"email"', '"username"'):
+                    self.assertNotIn(raw, response.text)
+                if email.strip():
+                    self.assertNotIn(email, response.text)
+                admin_rows = self.client.get(path, headers=admin).json()["ranking"]
+                self.assertEqual([(row["user_id"], row["label"]) for row in admin_rows],
+                                 [(second["id"], second["email"]), (first["id"], email if email.strip() else first["username"])])
+
+    def test_a_masked_label_never_equals_the_complete_address_of_another_listed_user(self):
+        self.enable_modules(ranking=True, ranking_admins=False)
+        first, second = self.upstream.users[:2]
+        # abigail@example.test is masked to ab***@example.test, which is the real address of the other user.
+        first["email"], second["email"] = "ab***@example.test", "abigail@example.test"
+        response = self.client.get("/_helper/api/portal/ranking", headers=self.portal())
+        rows = response.json()["ranking"]
+        self.assertEqual([row["label"] for row in rows], ["***@example.test"] * 2)
+        for complete in ("ab***@example.test", "abigail@example.test", "user_id"):
+            self.assertNotIn(complete, response.text)
+
+    def test_admin_ranking_label_falls_back_to_username_then_user_id(self):
+        self.enable_modules(ranking=True, ranking_admins=False)
+        self.upstream.users[0].pop("email")
+        self.upstream.users[1].update(username="", email=None)
+        rows = self.client.get("/_helper/api/portal/ranking", headers=self.portal("admin-jwt")).json()["ranking"]
+        self.assertEqual([(row["label"], row["user_id"]) for row in rows], [("用户 #8", 8), ("Alice", 7)])
+        self.assertEqual(all(list(row) == self.ROW_KEYS[:-1] + ["user_id", "reward"] for row in rows), True)
 
     def test_disabled_module_denies_portal_data_and_page(self):
         portal = self.portal()
@@ -302,8 +1443,10 @@ class AppTests(unittest.TestCase):
         menus = self.upstream.settings_data["custom_menu_items"]
         self.assertEqual(menus[0], original)
         self.assertEqual(menus[1]["id"], "sub2api-helper-pricing")
+        self.assertEqual(menus[1]["sort_order"], 1)
         self.assertEqual(menus[1]["url"], "https://helper.example.test/_helper/features/pricing")
-        self.assertEqual(self.store.get_setting("modules"), {"benchmark": False, "pricing": True, "ranking": False})
+        self.assertEqual({key: self.store.get_setting("modules")[key] for key in ("benchmark", "pricing", "ranking", "catalog")},
+                         {"benchmark": False, "pricing": True, "ranking": False, "catalog": False})
         response = self.client.put("/_helper/api/admin/modules", json={}, headers=self.auth)
         self.assertEqual(response.status_code, 200)
         self.assertEqual(self.upstream.settings_data["custom_menu_items"], [original])
@@ -363,6 +1506,55 @@ class AppTests(unittest.TestCase):
 
 
 class SchedulerConcurrencyTests(unittest.IsolatedAsyncioTestCase):
+    async def test_reminder_test_and_tick_are_independent_in_either_send_order(self):
+        for first in ("tick", "test"):
+            with self.subTest(first=first):
+                await self.exercise_overlapping_reminders(first)
+
+    async def exercise_overlapping_reminders(self, first):
+        store, upstream, mailer = Store(":memory:"), FakeUpstream(), FakeMailer()
+        config = Config(sub2api_url="https://sub2api.example.test", sub2api_admin_key="fixture-key", admin_token="fixture-token", db_path=":memory:")
+        app = create_app(config, upstream=upstream, store=store, mailer=mailer, background=False)
+        rule = store.create("rules", {"enabled": True, "disable_after_email": True, "name": "Idle", "days": 1})
+        entered = [asyncio.Event(), asyncio.Event()]
+        release = [asyncio.Event(), asyncio.Event()]
+
+        async def blocked_send(*message):
+            index = len(mailer.sent)
+            mailer.sent.append(message)
+            entered[index].set()
+            await release[index].wait()
+
+        mailer.send = blocked_send
+        async with app.router.lifespan_context(app), httpx.AsyncClient(transport=httpx.ASGITransport(app=app),
+                base_url="http://helper.test", headers={"Authorization": "Bearer " + config.admin_token}) as client:
+            path = "/_helper/api/admin/users/7/reminder-"
+            preview = (await client.get(path + "preview", params={"rule_id": rule["id"]})).json()
+            calls = {"tick": lambda: app.state.engine.tick(datetime(2026, 12, 1, tzinfo=timezone.utc)),
+                     "test": lambda: client.post(path + "test", json={"rule_id": rule["id"], "token": preview["token"]})}
+            other = "test" if first == "tick" else "tick"
+            async with asyncio.TaskGroup() as tasks:
+                try:
+                    active = {first: tasks.create_task(calls[first]())}
+                    await asyncio.wait_for(entered[0].wait(), 2)
+                    active[other] = tasks.create_task(calls[other]())
+                    await asyncio.wait_for(entered[1].wait(), 2)
+                    self.assertEqual(upstream.writes, [])
+                    self.assertEqual(store.ledger_list("reminder-test:"), {})
+                    self.assertEqual([s["status"] for s in store.ledger_list("rule:").values()], ["sending"])
+                    release[0].set()
+                    await asyncio.wait_for(active[first], 2)
+                    self.assertEqual(bool(store.ledger_list("reminder-test:")), first == "test")
+                    self.assertEqual(bool(upstream.writes), first == "tick")
+                finally:
+                    for gate in release:
+                        gate.set()
+            self.assertEqual(active["test"].result().status_code, 200)
+            self.assertEqual(mailer.sent, [(preview["recipient"], preview["subject"], preview["body"])] * 2)
+            self.assertEqual(upstream.writes, [("user", 7, "disabled")])
+            self.assertEqual([s["status"] for s in store.ledger_list("rule:").values()], ["done"])
+            self.assertEqual(list(store.ledger_list("reminder-test:")), ["reminder-test:user:7"])
+
     async def test_schedule_edit_waits_for_an_inflight_reconciliation(self):
         """A stop action cannot race a stale tick into writing after it completes."""
         store = Store(":memory:")

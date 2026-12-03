@@ -10,6 +10,7 @@ from fastapi import FastAPI, Header, HTTPException
 from fastapi.testclient import TestClient
 
 from helper.engine import Engine
+from helper.mailer import MailDeliveryError, PROBLEM_TEXT
 from helper.native_api import install_native_api
 from helper.store import Store
 
@@ -46,6 +47,11 @@ class Mailer:
     def __init__(self):
         self.sent = []
         self.error = None
+
+    async def status(self):
+        problem = None if self.configured else "not_configured"
+        return {"configured": self.configured, "source": "legacy" if self.configured else None,
+                "problem": problem, "problem_text": PROBLEM_TEXT.get(problem)}
 
     async def send(self, recipient, subject, body):
         if self.error:
@@ -117,7 +123,7 @@ class NativeApiTests(unittest.TestCase):
 
     def test_status_has_capabilities_without_credentials(self):
         self.assertEqual(self.client.get("/_helper/api/status").json(),
-                         {"timezone": "Asia/Shanghai", "mail_configured": True})
+                         {"timezone": "Asia/Shanghai", "mail_configured": True, "mail_problem_text": None})
 
     def test_friday_window_still_applies_on_saturday_in_shanghai(self):
         # Saturday 08:00 CST belongs to Friday's 23:00 opening day.
@@ -260,6 +266,8 @@ class NativeApiTests(unittest.TestCase):
     def test_user_data_filtered_and_mail_recipient_read_again_on_send(self):
         user = self.client.get("/_helper/api/users/7").json()
         self.assertNotIn("password_hash", user)
+        # Upstream returned no balance, so none is projected: the dialog previews {balance} as empty.
+        self.assertEqual(set(user), {"id", "username", "email", "status", "role", "last_used_at", "templates"})
         self.upstream.users[7]["email"] = "new@example.test"
         response = self.client.post("/_helper/api/users/7/email", json={"subject": "Notice", "body": "Hello"})
         self.assertEqual(response.status_code, 200)
@@ -278,7 +286,11 @@ class NativeApiTests(unittest.TestCase):
         payload = {"subject": "Hi", "body": "Hello"}
         before = deepcopy(self.upstream.users)
         self.mailer.configured = False
-        self.assertEqual(self.client.post("/_helper/api/users/7/email", json=payload).status_code, 409)
+        response = self.client.post("/_helper/api/users/7/email", json=payload)
+        self.assertEqual(response.status_code, 409)
+        self.assertEqual(response.json(), {"detail": PROBLEM_TEXT["not_configured"]})
+        self.assertEqual(self.client.get("/_helper/api/status").json()["mail_problem_text"], PROBLEM_TEXT["not_configured"])
+        self.assertEqual(self.upstream.user_reads, 0)
         self.mailer.configured = True
         self.upstream.users[7]["id"] = 8
         self.assertEqual(self.client.post("/_helper/api/users/7/email", json=payload).status_code, 502)
@@ -287,6 +299,11 @@ class NativeApiTests(unittest.TestCase):
         response = self.client.post("/_helper/api/users/7/email", json=payload)
         self.assertEqual(response.status_code, 502)
         self.assertNotIn("smtp-password-secret", response.text)
+        for failure in (MailDeliveryError(retryable=True), MailDeliveryError()):
+            self.mailer.error = failure
+            response = self.client.post("/_helper/api/users/7/email", json=payload)
+            self.assertEqual(response.status_code, 502)
+            self.assertEqual(response.json(), {"detail": "SMTP 发送失败，请检查配置；未更改用户状态"})
         self.assertEqual(self.upstream.users, before)
         self.assertEqual(self.mailer.sent, [])
 
@@ -353,6 +370,20 @@ class NativeApiTests(unittest.TestCase):
         self.assertGreaterEqual(len(builtin), 1)
         self.assertEqual(custom[0]["id"], str(tpl["id"]))
         self.assertEqual(custom[0]["name"], "维护预告")
+
+    def test_user_detail_returns_the_wallet_balance_only_as_a_finite_number(self):
+        # Go marshals whole float64 amounts without decimals, so integers are the common shape upstream.
+        for value in (12.5, 7, 0, -2):
+            with self.subTest(value=value):
+                self.upstream.users[7]["balance"] = value
+                self.assertEqual(self.client.get("/_helper/api/users/7").json()["balance"], value)
+        for value in (None, "n/a", "12.5", True, float("nan"), float("inf"), [1], 10 ** 400):
+            with self.subTest(value=value):
+                self.upstream.users[7]["balance"] = value
+                response = self.client.get("/_helper/api/users/7")
+                self.assertEqual(response.status_code, 200)
+                self.assertNotIn("balance", response.json())
+        self.assertEqual(self.upstream.writes, [])
 
 
 if __name__ == "__main__":

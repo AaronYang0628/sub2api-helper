@@ -211,6 +211,9 @@ def extract_content(payload, api_format, inline_budget=None):
                 raise ValueError("Invalid content part")
             kind = part.get("type")
             if kind in {"text", "output_text"}:
+                if part.get("thought") is True:
+                    # Reasoning is not the answer; some gateways flag it this way.
+                    continue
                 if not isinstance(part.get("text"), str):
                     raise ValueError("Invalid text content")
                 texts.append(part["text"])

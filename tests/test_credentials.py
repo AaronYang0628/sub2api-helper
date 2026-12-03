@@ -43,6 +43,65 @@ class CredentialVaultTests(unittest.TestCase):
             self.assertNotIn(self.key.encode(), raw)
             self.assertNotIn(self.url.encode(), raw)
 
+    def test_smtp_round_trip_restart_and_clear_only_the_smtp_record(self):
+        value = {"host": "smtp.example.test", "port": 587, "username": "service@example.test", "password": "private test value"}
+        self.assertIsNone(self.vault.read_smtp())
+        self.vault.clear_smtp()
+        self.assertFalse(self.key_path.exists())
+        self.vault.write_smtp(**value)
+        self.vault.write(self.url, self.key)
+        other = CredentialVault(self.store, str(self.path))
+        self.assertEqual(other.read_smtp(), value)
+        for file in self.path.parent.glob("helper.db*"):
+            raw = file.read_bytes()
+            for key in ("host", "username", "password"):
+                self.assertNotIn(value[key].encode(), raw)
+        sealed = self.store.get_setting("connection_sealed")
+        other.clear_smtp()
+        self.assertIsNone(self.vault.read_smtp())
+        self.assertEqual(self.store.get_setting("connection_sealed"), sealed)
+        self.assertEqual(self.vault.read()["admin_key"], self.key)
+
+    def test_either_binding_prevents_other_writes_with_a_missing_or_swapped_key(self):
+        operations = {"connection_sealed": lambda: self.vault.write(self.url, self.key),
+                      "smtp_sealed": lambda: self.vault.write_smtp("smtp.test", 465, "user", "saved secret")}
+        for setting, save in operations.items():
+            save()
+            original = self.key_path.read_bytes()
+            sealed = {s: self.store.get_setting(s) for s in operations}
+            for replacement in (None, Fernet.generate_key()):
+                with self.subTest(existing=setting, missing=replacement is None):
+                    if replacement is None:
+                        self.key_path.unlink()
+                    else:
+                        self.key_path.write_bytes(replacement)
+                        self.key_path.chmod(0o600)
+                    for write in operations.values():
+                        with self.assertRaises(RuntimeError):
+                            write()
+                    self.assertEqual({s: self.store.get_setting(s) for s in operations}, sealed)
+                    self.assertEqual(self.key_path.read_bytes() if self.key_path.exists() else None, replacement)
+            self.key_path.write_bytes(original)
+            self.store.delete_setting(setting)
+
+    def test_valid_target_does_not_mask_corrupt_other_binding(self):
+        self.vault.write(self.url, self.key)
+        self.vault.write_smtp("smtp.test", 465, "user", "saved secret")
+        for setting, write in (("smtp_sealed", lambda: self.vault.write(self.url, "changed")),
+                               ("connection_sealed", lambda: self.vault.write_smtp("smtp.test", 587, "new", "changed"))):
+            with self.subTest(setting=setting):
+                good = self.store.get_setting(setting)
+                self.store.set_setting(setting, "corrupt")
+                before = [self.store.get_setting(s) for s in ("smtp_sealed", "connection_sealed")]
+                with self.assertRaises(RuntimeError):
+                    write()
+                self.assertEqual([self.store.get_setting(s) for s in ("smtp_sealed", "connection_sealed")], before)
+                self.store.set_setting(setting, good)
+        # Even a valid SMTP blob must not be accepted in the connection slot.
+        self.store.set_setting("connection_sealed", self.store.get_setting("smtp_sealed"))
+        with self.assertRaises(RuntimeError):
+            self.vault.read()
+
     def test_restart_reuses_master_key_and_recovers_saved_binding(self):
         self.vault.write(self.url, self.key)
         original = self.key_path.read_bytes()

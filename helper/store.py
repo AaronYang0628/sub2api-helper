@@ -101,6 +101,10 @@ class Store:
         with self._lock, self._db:
             self._db.execute("INSERT INTO settings(key,value) VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", (key, json.dumps(value)))
 
+    def delete_setting(self, key):
+        with self._lock, self._db:
+            self._db.execute("DELETE FROM settings WHERE key=?", (key,))
+
     def audit(self, action, target, status="ok", detail=""):
         with self._lock, self._db:
             self._db.execute("INSERT INTO audit(at,action,target,status,detail) VALUES (?,?,?,?,?)", (utcnow(), action, str(target), status, str(detail)[:2000]))

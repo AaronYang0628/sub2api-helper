@@ -9,12 +9,29 @@ from __future__ import annotations
 import asyncio
 from datetime import date, datetime, timezone
 from decimal import Decimal
+import json
 import math
+import re
 from typing import Any
 from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
 
 import httpx
+
+# Upstream caps user-breakdown at this many rows; a capped list may be incomplete.
+USER_BREAKDOWN_LIMIT = 200
+USER_BREAKDOWN_COUNTS = ("requests", "input_tokens", "output_tokens", "cache_tokens", "total_tokens")
+# Admin payment orders come at most 100 a page, newest first, and ignore date filters. One
+# sync reads the whole list within these bounds. Only the fields the cash book needs are kept.
+ORDER_PAGE_SIZE = 100
+ORDER_MAX_PAGES = 200
+ORDER_FIELDS = ("status", "order_type", "currency", "pay_amount", "paid_at", "refund_at", "payment_type", "provider_key", "user_name")
+# Reasoning efforts in the order the public model catalog advertises them (LiteLLM's
+# REASONING_EFFORT). The gallery accepts the same vocabulary.
+REASONING_EFFORT_ORDER = ("none", "minimal", "low", "medium", "high", "xhigh", "max")
+MODEL_NAME_LIMIT = 200
+# One interface language tag (zh-CN, en), the same shape upstream accepts for a group translation.
+LOCALE_PATTERN = re.compile(r"[A-Za-z]{2,8}(-[A-Za-z0-9]{1,8})*")
 
 
 class UpstreamError(RuntimeError):
@@ -33,6 +50,66 @@ def _setting(config: Any, *names: str, default: Any = None) -> Any:
         if value is not None:
             return value.get_secret_value() if hasattr(value, "get_secret_value") else value
     return default
+
+
+def safe_locale(value: Any) -> str | None:
+    """An interface language as supplied by a request, or None unless it is one plain tag.
+    Sub2api uses it only to choose among the translations a group already has."""
+    return value if isinstance(value, str) and LOCALE_PATTERN.fullmatch(value) else None
+
+
+def canonical_locale(tag: str) -> str:
+    """BCP 47's conventional casing, exactly as upstream's domain.CanonicalLocale writes it
+    (zh-hant-tw -> zh-Hant-TW); it only adjusts case and validates nothing."""
+    subtags, extension = tag.split("-"), False
+    for index, subtag in enumerate(subtags):
+        subtag = subtag.lower()
+        if index and not extension:
+            if len(subtag) == 1:
+                extension = True
+            elif len(subtag) == 2:
+                subtag = subtag.upper()
+            elif len(subtag) == 4:
+                subtag = subtag[:1].upper() + subtag[1:]
+        subtags[index] = subtag
+    return "-".join(subtags)
+
+
+def localized_group_name(row: dict[str, Any], locale: str | None) -> Any:
+    """A group's name in one interface language, chosen exactly as upstream's GroupI18n.Lookup
+    chooses it: the whole language first, then the primary language, ignoring case; a
+    translation without a name keeps the group's own name. Sub2api localises names for its
+    user API but returns them unlocalised with their translations to the admin API, so the
+    helper does here what upstream does there."""
+    translations = row.get("i18n")
+    if not locale or not isinstance(translations, dict):
+        return row.get("name")
+    for candidate in (locale, locale.split("-")[0]):
+        canonical = canonical_locale(candidate)
+        entry = translations.get(canonical)
+        if not isinstance(entry, dict):
+            matched = sorted(key for key in translations if isinstance(key, str) and key.lower() == canonical.lower())
+            entry = translations.get(matched[0]) if matched else None
+        if isinstance(entry, dict):
+            name = entry.get("name")
+            return name if isinstance(name, str) and name else row.get("name")
+    return row.get("name")
+
+
+def _exact_json(text: str) -> Any:
+    """JSON with every number kept exactly as written. A float would already have rounded
+    an amount before the cash book could count it in fen."""
+    return json.loads(text, parse_float=Decimal)
+
+
+def _order_time(value: Any) -> datetime | None:
+    if not isinstance(value, str) or not 20 <= len(value) <= 64:
+        return None
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return parsed if parsed.tzinfo is not None else None
 
 
 class Upstream:
@@ -54,7 +131,11 @@ class Upstream:
         json: Any = None,
         token: str | None = None,
         headers: dict[str, str] | None = None,
+        accept_language: str | None = None,
+        exact: bool = False,
     ) -> Any:
+        if accept_language is not None and safe_locale(accept_language) is None:
+            raise ValueError("界面语言必须是单个语言代码")
         parsed = urlsplit(path)
         if not self.base_url:
             raise UpstreamError("请先在顶部连接 sub2api 服务", 503)
@@ -76,8 +157,11 @@ class Upstream:
             # A supplied client may have default credentials/cookies. Strip them
             # from the built request rather than relying on header merging.
             request = self.client.build_request(method, self.base_url + path, params=params, json=json)
-            for header in ("x-api-key", "authorization", "cookie", "x-goog-api-key", "proxy-authorization", "idempotency-key"):
+            for header in ("x-api-key", "authorization", "cookie", "x-goog-api-key", "proxy-authorization", "idempotency-key",
+                           "accept-language"):
                 request.headers.pop(header, None)
+            if accept_language is not None:
+                request.headers["accept-language"] = accept_language
             if admin_request:
                 request.headers["x-api-key"] = self.admin_key
             elif token is not None:
@@ -99,7 +183,7 @@ class Upstream:
             }
             raise UpstreamError(messages.get(response.status_code, f"sub2api 请求失败（HTTP {response.status_code}）"), response.status_code)
         try:
-            payload = response.json()
+            payload = _exact_json(response.text) if exact else response.json()
         except ValueError:
             raise UpstreamError("sub2api 返回了非 JSON 响应，请检查反向代理与接口版本") from None
         if not isinstance(payload, dict):
@@ -205,10 +289,10 @@ class Upstream:
             raise UpstreamError("sub2api 未应用分组默认倍率，请检查上游存储及权限")
         return result
 
-    async def monthly_spending(self, start_date: str, end_date: str, timezone: str) -> list[dict[str, Any]]:
+    async def monthly_spending(self, start_date: str, end_date: str, timezone: str, include_admins: bool = False) -> list[dict[str, Any]]:
         """Complete current eligible-user ranking, not the truncated top-50 API.
 
-        One aggregate request per existing active ordinary user, with at most
+        One aggregate request per eligible active user, with at most
         four requests in flight. Any incomplete response aborts the snapshot.
         """
         params = {**self._dates(start_date, end_date), "timezone": timezone, "nocache": "true"}
@@ -216,7 +300,7 @@ class Upstream:
         users = await self.list_users()
         if any(user.get("role") not in {"admin", "user"} or user.get("status") not in {"active", "disabled"} for user in users):
             raise UpstreamError("sub2api 用户资格字段缺失或不兼容，已停止月度结算")
-        users = [user for user in users if user.get("role") == "user" and user.get("status") == "active"]
+        users = [user for user in users if user["status"] == "active" and (user["role"] == "user" or include_admins)]
         semaphore = asyncio.Semaphore(4)
 
         async def aggregate(user: dict[str, Any]) -> dict[str, Any]:
@@ -236,7 +320,7 @@ class Upstream:
                 raise outcome
         return [row for row in outcomes if row["actual_cost"] > 0]
 
-    async def add_balance(self, user_id: int, amount: float, idempotency_key: str) -> Any:
+    async def add_balance(self, user_id: int, amount: float, idempotency_key: str, note: str | None = None) -> Any:
         """Issue one credit attempt. Callers must persist an intent BEFORE use.
 
         sub2api's idempotency record and credit are separate transactions. This
@@ -244,7 +328,11 @@ class Upstream:
         """
         value = self._positive_number(amount, "奖励金额")
         key = self._idempotency_key(idempotency_key)
-        return await self.request("POST", f"/api/v1/admin/users/{self._id(user_id)}/balance", json={"balance": value, "operation": "add", "notes": "Helper monthly reward " + key}, headers={"Idempotency-Key": key})
+        if note is None:
+            note = "Helper monthly reward " + key  # Preserve the request fingerprint of legacy settlements.
+        elif not isinstance(note, str) or not 1 <= len(note) <= 200 or re.search(r"[\x00-\x1f\x7f-\x9f]", note):
+            raise ValueError("奖励备注必须为 1 至 200 个字符，且不含控制字符")
+        return await self.request("POST", f"/api/v1/admin/users/{self._id(user_id)}/balance", json={"balance": value, "operation": "add", "notes": note}, headers={"Idempotency-Key": key})
 
     @staticmethod
     def _idempotency_key(value: str) -> str:
@@ -254,7 +342,11 @@ class Upstream:
 
     @staticmethod
     def _finite_number(value: Any) -> bool:
-        return isinstance(value, (int, float, Decimal)) and not isinstance(value, bool) and math.isfinite(value)
+        try:
+            return isinstance(value, (int, float, Decimal)) and not isinstance(value, bool) and math.isfinite(value)
+        except OverflowError:
+            # An integer too large for a float (e.g. a JSON integer of hundreds of digits) is not a usable amount.
+            return False
 
     @classmethod
     def _positive_number(cls, value: Any, label: str) -> float:
@@ -295,24 +387,121 @@ class Upstream:
             raise ValueError("开始日期不得晚于结束日期")
         return {"start_date": start_date, "end_date": end_date, "timezone": self.timezone}
 
-    async def models(self, start_date: str, end_date: str, token: str | None = None) -> dict[str, Any]:
+    async def models(self, start_date: str, end_date: str, token: str | None = None, group_id: int | None = None,
+                     *, balance_only: bool = False) -> dict[str, Any]:
         path = "/api/v1/usage/dashboard/models" if token is not None else "/api/v1/admin/dashboard/models"
-        return await self.request("GET", path, params=self._dates(start_date, end_date), token=token)
+        params = self._dates(start_date, end_date)
+        if group_id is not None:
+            params["group_id"] = self._id(group_id)
+        if balance_only:
+            # A group may have been a subscription group earlier in the selected period.
+            params["billing_type"] = 0  # sub2api BillingTypeBalance, on the usage record itself
+        return await self.request("GET", path, params=params, token=token)
 
     async def ranking(self, start_date: str, end_date: str, limit: int = 50) -> dict[str, Any]:
         if type(limit) is not int or not 1 <= limit <= 100:
             raise ValueError("排名数量必须在 1 至 100 之间")
         return await self.request("GET", "/api/v1/admin/dashboard/users-ranking", params={**self._dates(start_date, end_date), "limit": limit})
 
+    async def user_breakdown(self, start_date: str, end_date: str, timezone: str | None = None) -> list[dict[str, Any]]:
+        """Per-user usage with token splits for the portal ranking page.
+
+        One request whose result upstream caps at USER_BREAKDOWN_LIMIT rows, so
+        the caller must treat a capped list as possibly incomplete. Only
+        whitelisted fields leave this adapter: never cost or account_cost.
+        """
+        zone = timezone or self.timezone
+        ZoneInfo(zone)
+        params = {**self._dates(start_date, end_date), "timezone": zone, "sort_by": "actual_cost", "limit": USER_BREAKDOWN_LIMIT}
+        payload = await self.request("GET", "/api/v1/admin/dashboard/user-breakdown", params=params)
+        if not isinstance(payload, dict) or not isinstance(payload.get("users"), list):
+            raise UpstreamError("sub2api 用户用量明细响应不兼容")
+        rows = []
+        for item in payload["users"]:
+            # type() is exact on purpose: a bool is not a count, and NaN or inf is not a cost.
+            # Upstream reports usage without a user as user_id 0 (COALESCE(ul.user_id, 0)); the
+            # caller's eligibility filter drops it, so 0 is a valid row here and only negatives are not.
+            if (not isinstance(item, dict) or type(item.get("user_id")) is not int or item["user_id"] < 0
+                    or any(type(item.get(key)) is not int or item[key] < 0 for key in USER_BREAKDOWN_COUNTS)
+                    or not self._finite_number(item.get("actual_cost")) or item["actual_cost"] < 0):
+                raise UpstreamError("sub2api 用户用量明细响应不兼容")
+            email = item.get("email")
+            rows.append({"user_id": item["user_id"], "email": email if isinstance(email, str) else "",
+                         **{key: item[key] for key in USER_BREAKDOWN_COUNTS}, "actual_cost": float(item["actual_cost"])})
+        return rows
+
     async def profile(self, token: str) -> dict[str, Any]:
         return await self.request("GET", "/api/v1/user/profile", token=token)
 
-    async def available_groups(self, token: str) -> set[int]:
-        rows = await self.request("GET", "/api/v1/groups/available", token=token)
+    async def available_group_rows(self, token: str, accept_language: str | None = None) -> list[dict[str, Any]]:
+        # With an interface language sub2api answers with each group's name in that language,
+        # as its own frontend asks for it.
+        rows = await self.request("GET", "/api/v1/groups/available", token=token, accept_language=accept_language)
         if not isinstance(rows, list) or any(not isinstance(row, dict) or type(row.get("id")) is not int
                                              or row["id"] <= 0 for row in rows):
             raise UpstreamError("上游可用分组响应不兼容")
-        return {row["id"] for row in rows if row.get("status") == "active"}
+        return [{key: row.get(key) for key in ("id", "name", "platform", "status", "rate_multiplier", "subscription_type")}
+                for row in rows]
+
+    async def available_groups(self, token: str) -> set[int]:
+        return {row["id"] for row in await self.available_group_rows(token) if row.get("status") == "active"}
+
+    async def list_models(self, api_key: str) -> list[dict[str, Any]]:
+        """Model ids the gateway advertises to one ordinary key, exactly as clients of that
+        key's group see them (account mappings, group allowlist and platform defaults applied).
+
+        GET /v1/models passes the gateway's usual key authentication, so upstream may refresh
+        the key's last-used time, but it is not an inference request and books no usage. Only
+        names are returned, plus reasoning efforts where the gateway itself states them.
+        """
+        if not isinstance(api_key, str) or not api_key.strip():
+            raise UpstreamError("缺少分组模型 Key", 401)
+        payload = await self.request("GET", "/v1/models", token=api_key)
+        # An OpenAI-style list is {data: [{id}]}; a pinned Codex manifest is {models: [{slug}]}.
+        rows = next((payload.get(key) for key in ("data", "models") if isinstance(payload.get(key), list)), None)
+        if rows is None:
+            raise UpstreamError("sub2api 模型清单响应不兼容")
+        models: list[dict[str, Any]] = []
+        seen: set[str] = set()
+        for row in rows:
+            name = row.get("id") or row.get("slug") if isinstance(row, dict) else None
+            if not isinstance(name, str) or not name.strip() or len(name) > MODEL_NAME_LIMIT:
+                raise UpstreamError("sub2api 模型清单响应不兼容")
+            name = name.strip()
+            if name in seen:
+                continue
+            seen.add(name)
+            models.append({"name": name, **self.listed_efforts(row)})
+        return models
+
+    @staticmethod
+    def listed_efforts(row: dict[str, Any]) -> dict[str, Any]:
+        """Reasoning efforts the gateway states for one listed model. Grok lists carry
+        reasoningEfforts [{value, default}]; a Codex manifest carries supported_reasoning_levels
+        [{effort}] with default_reasoning_level. Anything else states nothing."""
+        levels: Any = row.get("supported_reasoning_efforts")
+        default: Any = None
+        for key, field in (("reasoningEfforts", "value"), ("supported_reasoning_levels", "effort")):
+            options = row.get(key)
+            if isinstance(options, list):
+                levels = [item.get(field) if isinstance(item, dict) else item for item in options]
+                default = next((item.get(field) for item in options if isinstance(item, dict) and item.get("default") is True), None)
+                break
+        manifest_default = row.get("default_reasoning_level")
+        if default is None and isinstance(manifest_default, dict):
+            default = manifest_default.get("effort")
+        if not isinstance(levels, list):
+            return {}
+        known = {level for level in levels if isinstance(level, str)}
+        efforts = [level for level in REASONING_EFFORT_ORDER if level in known]
+        if not efforts:
+            return {}
+        return {"efforts": efforts, **({"default": default} if default in efforts else {})}
+
+    async def admin_model_keys(self) -> list[dict[str, Any]]:
+        """Usable ordinary keys owned by the administrator, each bound to one group. For
+        server-side use only: a caller must never send them to a browser."""
+        return await self._benchmark_keys()
 
     async def benchmark_completion(self, api_key: str, model: str, prompt: str) -> dict[str, Any]:
         """One bounded OpenAI-compatible request, authenticated by a user key."""
@@ -415,3 +604,59 @@ class Upstream:
     async def close(self) -> None:
         if self._owns_client:
             await self.client.aclose()
+
+    async def payment_enabled(self) -> bool | None:
+        """Whether sub2api's own settings say online payment is on. None when the field is
+        missing or not a boolean: unknown is neither disabled nor zero income."""
+        enabled = (await self.settings()).get("payment_enabled")
+        return enabled if type(enabled) is bool else None
+
+    async def payment_orders(self, max_pages: int = ORDER_MAX_PAGES) -> list[dict[str, Any]]:
+        """Every payment order, newest first, from the read-only GET /api/v1/admin/payment/orders.
+
+        Upstream returns at most 100 rows a page, sorts by creation time and ignores date
+        filters, so the whole list is walked inside a page bound and refused when it changes,
+        repeats or ends early. Amounts keep the exact decimal text of the response. Only the
+        fields the cash book needs leave this method: no trade numbers, redeem codes, payment
+        URLs or payer details. The caller maps paid_at to the site's calendar.
+        A list that cannot be read completely is a conflict (409), telling it apart from an
+        unreachable upstream, which request() reports with 502."""
+        if type(max_pages) is not int or not 1 <= max_pages <= 1000:
+            raise ValueError("订单分页上限必须在 1 至 1000 之间")
+        orders: list[dict[str, Any]] = []
+        seen: set[int] = set()
+        expected_total: int | None = None
+        previous: datetime | None = None
+        for page in range(1, max_pages + 1):
+            payload = await self.request("GET", "/api/v1/admin/payment/orders", params={"page": page, "page_size": ORDER_PAGE_SIZE}, exact=True)
+            if (not isinstance(payload, dict) or not isinstance(payload.get("items"), list)
+                    or type(payload.get("total")) is not int or payload["total"] < 0 or len(payload["items"]) > ORDER_PAGE_SIZE):
+                raise UpstreamError("sub2api 订单分页响应不兼容，已停止同步", 409)
+            if expected_total is None:
+                expected_total = payload["total"]
+            if expected_total != payload["total"]:
+                raise UpstreamError("sub2api 订单列表在读取期间发生变化，请重试", 409)
+            pages = max(1, (expected_total + ORDER_PAGE_SIZE - 1) // ORDER_PAGE_SIZE)
+            if (type(payload.get("page")) is not int or payload["page"] != page
+                    or type(payload.get("page_size")) is not int or payload["page_size"] != ORDER_PAGE_SIZE
+                    or type(payload.get("pages")) is not int or payload["pages"] != pages or pages > max_pages
+                    or len(payload["items"]) != min(ORDER_PAGE_SIZE, expected_total - len(orders))):
+                raise UpstreamError("sub2api 订单分页不完整或超出上限，已停止同步", 409)
+            for item in payload["items"]:
+                if not isinstance(item, dict) or type(item.get("id")) is not int or not 0 < item["id"] < 2**63 or item["id"] in seen:
+                    raise UpstreamError("sub2api 订单缺少唯一 ID 或分页出现重复，请重试", 409)
+                seen.add(item["id"])
+                # Newest first: a newer order after an older one means rows shifted under the scan.
+                created = _order_time(item.get("created_at"))
+                if created is not None:
+                    if previous is not None and created > previous:
+                        raise UpstreamError("sub2api 订单列表在读取期间发生变化，请重试", 409)
+                    previous = created
+                orders.append({"id": item["id"], **{field: item.get(field) for field in ORDER_FIELDS}})
+            if len(orders) > expected_total:
+                raise UpstreamError("sub2api 订单分页对象数与总数不一致，请重试", 409)
+            if len(orders) == expected_total:
+                return orders
+            if not payload["items"]:
+                raise UpstreamError("sub2api 订单分页提前结束，已停止同步", 409)
+        raise UpstreamError("sub2api 订单数量超过安全上限，未返回完整列表", 409)

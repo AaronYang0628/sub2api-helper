@@ -65,7 +65,10 @@ class MenuSettingsTests(unittest.TestCase):
         self.assertTrue(view["ready"])
         self.assertEqual(view["origin_source"], "environment")
         self.assertEqual(view["sub2api_public_origin"], "https://sub2api.example.test")
-        self.assertEqual({item["key"] for item in view["menus"]}, {"benchmark", "pricing", "ranking"})
+        self.assertEqual({item["key"] for item in view["menus"]}, {"benchmark", "pricing", "ranking", "catalog", "operations"})
+        self.assertTrue(all(item["visibility"] == "user" for item in view["menus"] if item["key"] != "operations"))
+        operations = next(item for item in view["menus"] if item["key"] == "operations")
+        self.assertEqual((operations["enabled"], operations["visibility"]), (False, "admin"))
         for item in view["menus"]:
             self.assertEqual(item["url"], "https://helper.example.test/_helper/features/" + item["key"])
             self.assertEqual(urlsplit(item["url"]).scheme, "https")
@@ -182,6 +185,61 @@ class MenuSettingsTests(unittest.TestCase):
         self.assertFalse(second.json()["changed"])
         self.assertEqual(len(self.upstream.writes), writes, "verified no-op must not write upstream again")
 
+    def test_operator_reordering_is_in_sync_and_placement_changes_only_visibility(self):
+        flags = {"pricing": True, "ranking": True}
+        response = self.client.put(PREFIX + "/modules", headers=self.auth, json=flags)
+        self.assertEqual(response.status_code, 200, response.text)
+        foreign, pricing, ranking = self.upstream.settings_data["custom_menu_items"]
+        # The upstream editor reindexes on a move, interleaving its own rows with Helper's.
+        reordered = [row | {"sort_order": index} for index, row in enumerate((ranking, foreign, pricing))]
+        reordered[0]["page_slug"] = "my-ranking"
+        self.upstream.settings_data["custom_menu_items"] = deepcopy(reordered)
+        self.upstream.writes.clear()
+        preview = self.settings()
+        self.assertTrue(preview["in_sync"])
+        self.assertEqual({item["key"]: item["sort_order"] for item in preview["menus"] if item["enabled"]},
+                         {"ranking": 0, "pricing": 2})
+        response = self.client.post(PREFIX + "/menu-settings/sync", headers=self.auth)
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertFalse(response.json()["changed"])
+        response = self.client.put(PREFIX + "/modules", headers=self.auth, json=flags | {"catalog_prices": False})
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(self.upstream.writes, [])
+        self.assertEqual(self.upstream.settings_data["custom_menu_items"], reordered)
+
+        response = self.client.put(PREFIX + "/modules", headers=self.auth, json=flags | {"visibility": {"ranking": "admin"}})
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(len(self.upstream.writes), 1)
+        self.assertEqual(self.upstream.settings_data["custom_menu_items"], [reordered[0] | {"visibility": "admin"}, *reordered[1:]])
+
+    def test_changing_ranking_eligibility_never_writes_upstream_menus(self):
+        flags = {"ranking": True}
+        self.assertIs(self.client.put(PREFIX + "/modules", headers=self.auth, json=flags).json()["ranking_admins"], True)
+        self.upstream.writes.clear()
+        self.upstream.settings_data["custom_menu_items"].pop()  # Even a drifted menu is not a request to repair it.
+        saved = self.client.put(PREFIX + "/modules", headers=self.auth, json=flags | {"ranking_admins": False})
+        self.assertIs(saved.json()["ranking_admins"], False)
+        self.assertIs(self.store.get_setting("modules")["ranking_admins"], False)
+        self.assertEqual(self.upstream.writes, [])
+
+    def test_sync_keeps_first_owned_row_and_appends_after_original_maximum(self):
+        first = {"id": "sub2api-helper-ranking", "page_slug": "first"}  # No sort_order to overwrite.
+        foreign = {"id": ["unknown", "format"], "sort_order": 7}  # Not an owned ID; retain verbatim.
+        for last, new_order in ((41, 42), ("invalid", 8)):
+            with self.subTest(last=last):
+                self.upstream.settings_data["custom_menu_items"] = [deepcopy(first), foreign, first | {"page_slug": "duplicate"},
+                                                                  {"id": "sub2api-helper-catalog", "sort_order": last}]
+                response = self.client.put(PREFIX + "/modules", headers=self.auth,
+                                           json={"pricing": True, "ranking": True, "benchmark": True, "catalog": False})
+                self.assertEqual(response.status_code, 200, response.text)
+                ranking, kept, benchmark, pricing = self.upstream.settings_data["custom_menu_items"]
+                self.assertEqual((ranking["id"], ranking["page_slug"]), (first["id"], "first"))
+                self.assertNotIn("sort_order", ranking)
+                self.assertEqual(kept, foreign)
+                self.assertEqual([(row["id"], row["sort_order"]) for row in (benchmark, pricing)],
+                                 [("sub2api-helper-benchmark", new_order), ("sub2api-helper-pricing", new_order + 1)])
+                self.assertTrue(self.settings()["in_sync"])
+
     def test_wrong_existing_origin_blocks_sync_but_can_be_explicitly_repaired(self):
         self.store.set_setting("public_url", "http://localhost:8080")
         self.client.__exit__(None, None, None)
@@ -233,7 +291,7 @@ class MenuSettingsTests(unittest.TestCase):
         self.upstream.settings_data["session_binding_enabled"] = True
         response = self.client.put(PREFIX + "/modules", headers=self.auth, json={})
         self.assertEqual(response.status_code, 200, response.text)
-        self.assertFalse(any(self.store.get_setting("modules").values()))
+        self.assertFalse(any(self.store.get_setting("modules")[key] for key in ("benchmark", "pricing", "ranking", "catalog")))
         self.assertFalse(any(item["id"] == "sub2api-helper-benchmark" for item in self.upstream.settings_data["custom_menu_items"]))
 
     def test_unverified_write_and_readback_failures_never_change_local_modules(self):

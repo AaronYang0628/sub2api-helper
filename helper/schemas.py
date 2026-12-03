@@ -1,6 +1,7 @@
 from datetime import time
 from decimal import Decimal
-from typing import Literal
+from typing import Annotated, Literal
+from unicodedata import category
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
@@ -63,6 +64,11 @@ class Rule(Input):
         return value
 
 
+class ReminderTest(Input):
+    rule_id: int = Field(gt=0, strict=True)
+    token: str = Field(min_length=1, max_length=64)
+
+
 class Email(Input):
     subject: str = Field(min_length=1, max_length=200)
     body: str = Field(min_length=1, max_length=20000)
@@ -71,6 +77,12 @@ class Email(Input):
     @classmethod
     def safe_subject(cls, value):
         return Rule.no_header_injection(value)
+
+
+class SmtpPassword(Input):
+    model_config = ConfigDict(str_strip_whitespace=False)
+    password: str = Field(min_length=1, max_length=512, repr=False, strict=True,
+                          pattern=r"^[^\p{Cc}]+$")
 
 
 class EmailTemplate(Input):
@@ -92,10 +104,125 @@ class UserStatus(Input):
     status: Literal["active", "disabled"]
 
 
+class ModuleVisibility(Input):
+    # Upstream's custom menu item has a single visibility. A "user" item is listed for ordinary
+    # users and in an administrator's personal section; an "admin" item only in the admin sidebar.
+    benchmark: Literal["user", "admin"] = "user"
+    pricing: Literal["user", "admin"] = "user"
+    ranking: Literal["user", "admin"] = "user"
+    catalog: Literal["user", "admin"] = "user"
+    operations: Literal["user", "admin"] = "admin"
+
+
 class Modules(Input):
     benchmark: bool = False
     pricing: bool = False
     ranking: bool = False
+    catalog: bool = False
+    operations: bool = Field(default=False, strict=True)
+    # Show public or administrator-entered reference prices on 可用模型, never site billing rates.
+    catalog_prices: bool = True
+    ranking_admins: bool = Field(default=True, strict=True)
+    visibility: ModuleVisibility = Field(default_factory=ModuleVisibility)
+
+
+class CostItem(Input):
+    name: str = Field(min_length=1, max_length=100)
+    # Legacy rows hold only site credits. On currency rows all values except the
+    # original currency and amount are server projections (accepted on a round trip).
+    amount: Decimal | None = Field(default=None, ge=0, le=1000000000, decimal_places=6)
+    cost_id: str | None = Field(default=None, pattern=r"^[a-zA-Z0-9_-]{1,64}$")
+    currency: Literal["CNY", "USD"] | None = None
+    original_amount: Decimal | None = Field(default=None, gt=0, le=1000000000, decimal_places=2)
+    cny_amount: Decimal | None = Field(default=None, ge=0, le=1000000000, decimal_places=2)
+    credits_per_cny: Decimal | None = Field(default=None, gt=0, le=1000000000, decimal_places=8)
+    cny_per_usd: Decimal | None = Field(default=None, gt=0, le=1000000000, decimal_places=8)
+    entry_id: int | None = Field(default=None, gt=0, strict=True)
+    entry_state: Literal["valid", "voided"] | None = None
+    period: Literal["day", "month", "year"]
+    payment_icon: Literal["", "alipay", "wechat", "card", "stripe", "paypal", "visa", "mastercard", "unionpay", "usdt", "bank", "cash"] = ""
+    payment_method: str = Field(default="", max_length=40)
+    paid_at: str | None = Field(default=None, pattern=r"^[0-9]{4}-[0-9]{2}-[0-9]{2}$")
+
+    @model_validator(mode="after")
+    def monetary_input(self):
+        if self.currency is None and self.original_amount is None:
+            if self.amount is None:
+                raise ValueError("请填写成本金额")
+            return self
+        if self.currency is None or self.original_amount is None:
+            raise ValueError("请同时填写原币金额与币种")
+        if self.period == "day" and not self.paid_at:
+            raise ValueError("日成本必须填写支付日期")
+        if self.paid_at and not 2000 <= int(self.paid_at[:4]) <= 9998:
+            raise ValueError("支付日期年份须在 2000 至 9998 之间")
+        return self
+
+    @field_validator("payment_method", mode="before")
+    @classmethod
+    def printable_payment_method(cls, value):
+        if isinstance(value, str) and any(category(char) == "Cc" for char in value):
+            raise ValueError("付款方式不能包含控制字符")
+        return value
+
+    @field_validator("paid_at", mode="before")
+    @classmethod
+    def calendar_date(cls, value):
+        from datetime import date
+        if isinstance(value, str):
+            date.fromisoformat(value)
+        return value
+
+
+UnitPrice = Annotated[Decimal, Field(ge=0, le=1000000, decimal_places=8)]
+
+
+class ModelPrice(Input):
+    input: UnitPrice | None = None
+    output: UnitPrice | None = None
+    cache_read: UnitPrice | None = None
+    cache_write: UnitPrice | None = None
+
+    @model_validator(mode="after")
+    def has_price(self):
+        if all(price is None for price in (self.input, self.output, self.cache_read, self.cache_write)):
+            raise ValueError("至少填写一种单价")
+        return self
+
+
+class PricingSettings(Input):
+    cost_items: list[CostItem] = Field(default_factory=list, max_length=50)
+    model_prices: dict[str, ModelPrice] = Field(default_factory=dict, max_length=500)
+
+    @field_validator("model_prices", mode="before")
+    @classmethod
+    def valid_model_names(cls, value):
+        # Check before whitespace normalization can collapse two distinct JSON keys.
+        if isinstance(value, dict):
+            seen = set()
+            for key in value:
+                if (not isinstance(key, str) or not 1 <= len(key.strip()) <= 200
+                        or any(category(char) == "Cc" for char in key)):
+                    raise ValueError("模型名称格式无效")
+                name = key.strip().lower()
+                if name in seen:
+                    raise ValueError("模型名称不能重复")
+                seen.add(name)
+        return value
+
+
+class PriceBasis(Input):
+    # 价格比较基准, set by the administrator and prefilled with nothing: how many site credits
+    # one yuan buys (credits_per_cny) and what one US dollar costs in yuan (cny_per_usd). Each
+    # value is a finite Decimal above zero; either may be left out, and a comparison needs both.
+    credits_per_cny: Decimal | None = Field(default=None, gt=0, le=1_000_000_000, max_digits=20, decimal_places=8)
+    cny_per_usd: Decimal | None = Field(default=None, gt=0, le=1_000_000_000, max_digits=20, decimal_places=8)
+
+    @field_validator("credits_per_cny", "cny_per_usd")
+    @classmethod
+    def plain_notation(cls, value):
+        # "1e2" is stored and shown as 100, not as an exponent the page would print verbatim.
+        return Decimal(format(value, "f")) if value is not None else None
 
 
 class Session(Input):

@@ -82,6 +82,7 @@
   const galleryStart = Date.now();
   let gallerySequence = 5000;
   let comparisonSequence = 9000;
+  const defaultGalleryPrompt = '请生成一个精美、有创意、可交互的独立 HTML 或 SVG 作品。只输出完整代码，不使用外部资源。';
   const sharedGalleryPrompt = '创作一幅白鹭与自行车经过河畔的原创场景。可用完整 HTML/CSS 或 SVG，体现白鹭、自行车、河岸与微风。只输出作品源码，不使用脚本、外部资源或字体。';
   // Original offline artwork, made only from HTML/CSS and vector primitives.
   function cyclingScene(variant = 0) {
@@ -112,20 +113,21 @@
     id: i + 1, name: `${name} · 示例组`, platform: ['openai', 'anthropic', 'zhipu', 'kimi', 'openai', 'openai'][i], status: 'active',
   }));
   const galleryKeys = galleryDirectory.filter(group => group.id !== 6).map(group => ({ id: group.id + 10, name: `${group.name} Key`, group_id: group.id, group_name: group.name }));
-  const galleryGroups = galleryDirectory.slice(0, 4).map((group, i) => ({
-    group_id: group.id, name: group.name, model: ['openai-fixture', 'anthropic-fixture', 'glm-fixture', 'kimi-fixture'][i], key_id: group.id + 10,
+  let nextConfigId = 101;
+  const galleryConfigs = galleryDirectory.slice(0, 4).map((group, i) => ({
+    config_id: nextConfigId++, group_id: group.id, name: group.name, model: ['openai-fixture', 'anthropic-fixture', 'glm-fixture', 'kimi-fixture'][i], key_id: group.id + 10,
     api_format: i === 0 ? 'responses' : 'chat', reasoning_effort: ['high', 'medium', 'default', 'default'][i], enabled: false,
-    interval_minutes: 60, next_at: null, running: false, last_error: null, prompt: sharedGalleryPrompt, comparison_member: true,
+    interval_minutes: 60, next_at: null, running: false, last_error: null, comparison_member: true,
   }));
-  galleryGroups.push({ group_id: 5, name: galleryDirectory[4].name, model: 'independent-fixture', key_id: 15, api_format: 'chat', reasoning_effort: 'low', enabled: true,
-    interval_minutes: 90, next_at: new Date(galleryStart + 18 * 60000).toISOString(), running: false, last_error: null,
-    prompt: '用 SVG 创作一幅河畔晨风中的白鹭与自行车场景。只输出原创作品源码，不引用外部资源或脚本。', comparison_member: false });
-  const galleryWorks = new Map(galleryGroups.map(group => [group.group_id, Array.from({ length: 4 }, (_, index) => ({
-    id: group.group_id * 100 + 4 - index, group_id: group.group_id, round_id: index === 0 && group.group_id <= 4 ? comparisonSequence : null, title: `${['河畔慢骑', '几何微风', '骑行线稿', '轻装上路', '独立场景 · 河岸晨风'][group.group_id - 1]}${index ? ` · 历史 ${index}` : ''}`, model: group.model, reasoning_effort: group.reasoning_effort,
-    created_at: new Date(galleryStart - (index * group.interval_minutes + (group.group_id === 5 ? 5 : 12)) * 60000).toISOString(), finished_at: new Date(galleryStart - (index * group.interval_minutes + (group.group_id === 5 ? 5 : 12)) * 60000 + 2200).toISOString(), latency_ms: 1280 + group.group_id * 173 + index * 317, status: 'success', error: null, kind: 'html', content: comparisonScene(group.group_id, index), mime: 'text/html', prompt: group.prompt,
+  galleryConfigs.push({ config_id: nextConfigId++, group_id: 1, name: '独立创作', model: 'independent-fixture', key_id: 11, api_format: 'chat', reasoning_effort: 'low', enabled: true,
+    interval_minutes: 90, next_at: new Date(galleryStart + 18 * 60000).toISOString(), running: false, last_error: null, comparison_member: false });
+  const galleryWorks = new Map(galleryConfigs.map((config, i) => [config.config_id, Array.from({ length: 4 }, (_, index) => ({
+    id: (i + 1) * 100 + 4 - index, config_id: config.config_id, group_id: config.group_id, round_id: index === 0 && config.comparison_member ? comparisonSequence : null,
+    title: `${['河畔慢骑', '几何微风', '骑行线稿', '轻装上路', '独立场景 · 河岸晨风'][i]}${index ? ` · 历史 ${index}` : ''}`, model: config.model, reasoning_effort: config.reasoning_effort,
+    created_at: new Date(galleryStart - (index * config.interval_minutes + (config.comparison_member ? 12 : 5)) * 60000).toISOString(), finished_at: new Date(galleryStart - (index * config.interval_minutes + (config.comparison_member ? 12 : 5)) * 60000 + 2200).toISOString(), latency_ms: 1280 + i * 173 + index * 317, status: 'success', error: null, kind: 'html', content: comparisonScene(i + 1, index), mime: 'text/html', prompt: sharedGalleryPrompt,
   }))]));
-  const galleryStats = new Map(galleryGroups.map(group => [group.group_id, { success_24h: 12 + group.group_id, failed_24h: 0, total: 40 + group.group_id * 8 }]));
-  let comparisonConfig = { group_ids: [1, 2, 3, 4], prompt: sharedGalleryPrompt, enabled: true, interval_minutes: 60, next_at: new Date(galleryStart + 42 * 60000).toISOString(), running: false };
+  const galleryStats = new Map(galleryConfigs.map((config, i) => [config.config_id, { success_24h: 12 + i, failed_24h: 0, total: 40 + i * 8 }]));
+  let comparisonConfig = { config_ids: galleryConfigs.filter(config => config.comparison_member).map(config => config.config_id), prompt: sharedGalleryPrompt, enabled: true, interval_minutes: 60, next_at: new Date(galleryStart + 42 * 60000).toISOString(), running: false };
   let comparisonRound = savedComparisonRound(comparisonSequence);
   let menuOrigin = 'https://sub2api.example.test';
   let syncedMenuOrigin = '';
@@ -142,7 +144,7 @@
       { id: 1, name: '临期订阅个人倍率', type: 'subscription_multiplier', enabled: true, timezone: 'Asia/Shanghai', group_id: 1, expires_within_days: 2, remaining_fraction_gt: .5, quota_period: 'month', multiplier: .5, scope: 'user_group', restore_on_exit: true },
       { id: 2, name: '上月用量前三名奖励', type: 'monthly_rewards', enabled: true, timezone: 'Asia/Shanghai', mode: 'approval', rewards: [{ rank: 1, amount: 30 }, { rank: 2, amount: 20 }, { rank: 3, amount: 10 }] },
     ],
-    modules: { benchmark: true, pricing: true, ranking: false },
+    modules: { benchmark: true, pricing: true, ranking: false, catalog: false, catalog_prices: true, visibility: { benchmark: 'user', pricing: 'user', ranking: 'user', catalog: 'user' } },
     audit: [
       { at: '2026-11-17T09:00:00+08:00', action: 'account.schedule', target: '1, 2', status: 'ok', detail: '示例：夜间窗口结束，已关闭调度。' },
       { at: '2026-11-16T23:00:00+08:00', action: 'account.schedule', target: '1, 2', status: 'ok', detail: '示例：免费时段开始，已开启调度。' },
@@ -165,6 +167,29 @@
       { rank: 3, user_id: 103, username: '示例用户 C', requests: 4100, tokens: 7900000, actual_cost: 128.6 },
     ],
   };
+  // Portal ranking rows in the official order (actual_cost descending, ties by total tokens).
+  const portalRankingRows = [
+    { rank: 1, label: 'de***@example.invalid', requests: 8200, input_tokens: 18345000, output_tokens: 4210000, cache_tokens: 123456, total_tokens: 22555000, actual_cost: 245.8, is_me: false },
+    { rank: 2, label: 'de***@example.invalid', requests: 6400, input_tokens: 31000000, output_tokens: 2000000, cache_tokens: 1000000, total_tokens: 34000000, actual_cost: 180.24, is_me: true },
+    { rank: 3, label: 'de***@example.invalid', requests: 4100, input_tokens: 5120000, output_tokens: 1000000, cache_tokens: 80000, total_tokens: 6200000, actual_cost: 128.6, is_me: false },
+    { rank: 4, label: 'ch***@example.invalid', requests: 2380, input_tokens: 2400000, output_tokens: 640000, cache_tokens: 0, total_tokens: 3040000, actual_cost: 77.25, is_me: false },
+    { rank: 5, label: '示例***', requests: 1120, input_tokens: 980000, output_tokens: 150000, cache_tokens: 40000, total_tokens: 1170000, actual_cost: 42.1, is_me: false },
+    { rank: 6, label: '用户 #6', requests: 120, input_tokens: 300000, output_tokens: 20000, cache_tokens: 0, total_tokens: 320000, actual_cost: 12.5, is_me: false },
+  ];
+  function portalRanking() {
+    // Like the real portal API: the current calendar month, and the cutoff one second before it closes.
+    const rule = state.automations.find(item => item.enabled && item.type === 'monthly_rewards');
+    const parts = new Intl.DateTimeFormat('en-US', { timeZone: 'Asia/Shanghai', year: 'numeric', month: '2-digit', day: '2-digit' }).formatToParts(new Date());
+    const [year, month, today] = ['year', 'month', 'day'].map(type => parts.find(part => part.type === type).value);
+    const last = new Date(Date.UTC(Number(year), Number(month), 0)).getUTCDate();
+    const amounts = new Map((rule?.rewards || []).map(item => [Number(item.rank), Number(item.amount)]));
+    // Like the real portal API: a rank without an amount is skipped at settlement, so it has no provisional reward.
+    const amount = rank => amounts.get(rank) > 0 ? amounts.get(rank).toFixed(2) : null;
+    return { start_date: `${year}-${month}-01`, end_date: `${year}-${month}-${today}`, timezone: 'Asia/Shanghai', truncated: false,
+      ranking: portalRankingRows.map(row => ({ ...row, reward: amount(row.rank) })),
+      rewards: rule ? { rewards: [1, 2, 3].map(rank => ({ rank, amount: (amounts.get(rank) || 0).toFixed(2) })), timezone: 'Asia/Shanghai', mode: rule.mode || 'automatic',
+        settlement_at: `${year}-${month}-${String(last).padStart(2, '0')}T23:59:59+08:00` } : null };
+  }
   let compatibility = {
     checked_at: '2026-11-17T09:20:00+08:00', upstream_commit: 'b0fa9f3e6eeab1968a53e1289b69daa4bb40ca2b', latest_commit: 'b0fa9f3e6eeab1968a53e1289b69daa4bb40ca2b', update_available: false,
     checks: [
@@ -196,24 +221,33 @@
     if (includeUnscored) Object.assign(data.results[4], { question: '请用一张动图展示当前进度。', expected: '', answer: '', passed: false, scored: false });
     return data;
   }
-  function galleryDetail(groupId) {
-    const group = galleryGroups.find(item => item.group_id === groupId);
-    if (!group) return bad('示例分组不存在。', 404);
-    const works = galleryWorks.get(groupId).map(workPreview);
-    return { group: galleryGroup(group), stats: clone(galleryStats.get(groupId)), works };
+  function findConfig(id) { return galleryConfigs.find(item => item.config_id === id); }
+  // Like the real API (helper/gallery.py): the retired ``none`` is refused, a stored one is used and
+  // reported as ``default``, and setups are compared after that conversion. A converted config that
+  // equals a sibling is kept but never run, alone or in a round, until its level or the participants change.
+  const EFFORTS = ['default', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'];
+  const effortOf = config => config.reasoning_effort === 'none' ? 'default' : (config.reasoning_effort ?? 'default');
+  const conflictsOf = config => config.reasoning_effort !== 'none' ? [] : galleryConfigs
+    .filter(other => other !== config && other.group_id === config.group_id && ['model', 'key_id', 'api_format'].every(key => other[key] === config[key]) && effortOf(other) === effortOf(config))
+    .map(other => other.config_id);
+  const conflictMessage = conflicts => `旧的「关闭」思考强度现按「默认」使用，与同分组配置 ${conflicts.map(id => `#${id}`).join('、')} 的模型、Key、接口格式和档位重复；请为其中一个配置选择不同思考强度后再生成`;
+  const roundConflictMessage = configId => `同题对比中的配置 #${configId} 因旧的「关闭」思考强度按「默认」使用而与同分组配置重复；请调整参测配置，或为其选择不同思考强度后再生成`;
+  function galleryDetail(config) {
+    const works = galleryWorks.get(config.config_id).map(workPreview);
+    return { group: galleryGroup(config), stats: clone(galleryStats.get(config.config_id)), works };
   }
   function workPreview({ content, prompt, ...work }) {
     return { ...clone(work), preview: content };
   }
   function galleryGroup(group) {
-    const member = comparisonConfig?.group_ids.includes(group.group_id) || false;
-    return { ...clone(group), comparison_member: member, comparison_enabled: comparisonConfig?.enabled || false,
-      comparison_next_at: comparisonConfig?.next_at || null, next_at: member ? null : group.next_at };
+    const member = comparisonConfig?.config_ids.includes(group.config_id) || false, conflicts = conflictsOf(group);
+    return { ...clone(group), reasoning_effort: effortOf(group), conflicts, comparison_member: member, comparison_enabled: comparisonConfig?.enabled || false,
+      comparison_next_at: comparisonConfig?.next_at || null, next_at: member || conflicts.length ? null : group.next_at };
   }
   function savedComparisonRound(roundId) {
-    const items = comparisonConfig.group_ids.map(groupId => {
-      const group = galleryGroups.find(item => item.group_id === groupId), work = galleryWorks.get(groupId)[0];
-      return { group_id: groupId, name: group.name, model: work.model, reasoning_effort: work.reasoning_effort, status: work.status, work: workPreview(work) };
+    const items = comparisonConfig.config_ids.map(configId => {
+      const config = findConfig(configId), work = galleryWorks.get(configId)[0];
+      return { config_id: configId, group_id: config.group_id, name: config.name, model: work.model, reasoning_effort: work.reasoning_effort, status: work.status, work: workPreview(work) };
     });
     return { id: roundId, prompt: comparisonConfig.prompt, status: 'success', created_at: items[0].work.created_at,
       finished_at: items.map(item => item.work.finished_at).sort().at(-1), items };
@@ -221,33 +255,25 @@
   function comparisonDetail() {
     return { config: clone(comparisonConfig), round: clone(comparisonRound), timezone: 'Asia/Shanghai' };
   }
-  const demoBenchmarks = new Map([
-    [1, { verdict: 'stable', latest: { passed: 5, graded: 5, total: 5, error_count: 0, latency_ms: 920, status: 'ok', created_at: new Date(galleryStart - 10 * 60000).toISOString() }, previous: { passed: 5, graded: 5, total: 5, error_count: 0, latency_ms: 940, status: 'ok', created_at: new Date(galleryStart - 130 * 60000).toISOString() } }],
-    [2, { verdict: 'regressed', latest: { passed: 3, graded: 5, total: 5, error_count: 0, latency_ms: 1180, status: 'ok', created_at: new Date(galleryStart - 12 * 60000).toISOString() }, previous: { passed: 5, graded: 5, total: 5, error_count: 0, latency_ms: 1120, status: 'ok', created_at: new Date(galleryStart - 140 * 60000).toISOString() } }],
-    [3, { verdict: 'improved', latest: { passed: 5, graded: 5, total: 5, error_count: 0, latency_ms: 1050, status: 'ok', created_at: new Date(galleryStart - 14 * 60000).toISOString() }, previous: { passed: 4, graded: 5, total: 5, error_count: 0, latency_ms: 1080, status: 'ok', created_at: new Date(galleryStart - 150 * 60000).toISOString() } }],
-    [4, { verdict: 'no_baseline', latest: { passed: 4, graded: 5, total: 5, error_count: 0, latency_ms: 1210, status: 'ok', created_at: new Date(galleryStart - 16 * 60000).toISOString() }, previous: null }],
-    [5, { verdict: 'no_baseline', latest: null, previous: null }],
-  ]);
   function galleryFeed() {
-    const verdictRank = { regressed: 0, failed: 1, improved: 2, stable: 3, no_baseline: 4 };
-    const latest = galleryGroups.map(group => {
-      const works = galleryWorks.get(group.group_id) || [];
+    const latest = galleryConfigs.map(group => {
+      const works = galleryWorks.get(group.config_id) || [];
       if (!works.length) return null;
       const [head, ...rest] = works;
       return {
-        group_id: group.group_id, name: group.name, model: head.model, reasoning_effort: head.reasoning_effort,
+        config_id: group.config_id, group_id: group.group_id, name: group.name, model: head.model, reasoning_effort: head.reasoning_effort,
         status: head.status, created_at: head.created_at, round_id: head.round_id ?? null,
         work: workPreview(head),
         history: rest.slice(0, 4).map(workPreview),
-        benchmark: clone(demoBenchmarks.get(group.group_id) || { verdict: 'no_baseline', latest: null, previous: null }),
+        group_name: galleryDirectory.find(entry => entry.id === group.group_id)?.name || group.name,
+        platform: galleryDirectory.find(entry => entry.id === group.group_id)?.platform || null,
       };
     }).filter(Boolean).sort((left, right) =>
-      (verdictRank[left.benchmark.verdict] ?? 4) - (verdictRank[right.benchmark.verdict] ?? 4) ||
       Date.parse(right.created_at) - Date.parse(left.created_at) ||
       right.work.id - left.work.id
     );
     const due = [comparisonConfig?.enabled ? comparisonConfig.next_at : null,
-      ...galleryGroups.filter(group => group.enabled && !comparisonConfig?.group_ids.includes(group.group_id)).map(group => group.next_at)]
+      ...galleryConfigs.filter(group => group.enabled && !comparisonConfig?.config_ids.includes(group.config_id)).map(group => group.next_at)]
       .filter(value => value && Number.isFinite(Date.parse(value))).sort((left, right) => Date.parse(left) - Date.parse(right));
     return { items: latest, next_at: due[0] || null, timezone: 'Asia/Shanghai' };
   }
@@ -276,8 +302,13 @@
     if (path.startsWith('/_helper/api/portal/')) {
       const endpoint = path.slice('/_helper/api/portal/'.length);
       if (endpoint === 'session' && method === 'POST') return { session: 'demo-portal-session' };
-      if (endpoint === 'models' && method === 'GET') return { models: metrics.models };
-      if (endpoint === 'ranking' && method === 'GET') return { ranking: metrics.ranking.map(({ username, user_id, ...item }) => item) };
+      if (endpoint === 'models' && method === 'GET') return { groups: galleryDirectory.slice(0, 4).map(({ id, name, platform }) => ({ id, name, platform })), catalog: true,
+        models: metrics.models.map(row => ({ ...row, cache_read_tokens: 0, cache_write_tokens: 0, multiplier: row.cost ? row.actual_cost / row.cost : null,
+          official: { input: 1.25, output: 10, cache_read: 0.125, cache_write: null }, actual: row.cost ? { input: 1.25 * row.actual_cost / row.cost, output: 10 * row.actual_cost / row.cost, cache_read: null, cache_write: null } : null })) };
+      if (endpoint === 'ranking' && method === 'GET') return portalRanking();
+      // Like the real portal: module switches only; a page placed on the admin side reads as offline.
+      if (endpoint === 'modules' && method === 'GET') return Object.fromEntries(['benchmark', 'pricing', 'ranking', 'catalog'].map(key => [key, Boolean(state.modules[key]) && state.modules.visibility?.[key] !== 'admin']));
+      if (endpoint.startsWith('gallery') && (method !== 'GET' || !/^gallery(?:\/feed|\/comparison|\/configs\/\d+(?:\/works\/\d+)?)?$/.test(endpoint))) return bad('示例接口不存在。', 404);
       return route('/api/' + endpoint, method, data);
     }
     if (path === '/_helper/api/session/revoke' && method === 'POST') return { ok: true };
@@ -288,8 +319,10 @@
       if (!shared[1] && method === 'GET') return comparisonDetail();
       if (!shared[1] && method === 'DELETE') { comparisonConfig = null; return comparisonDetail(); }
       if (!shared[1] && method === 'PUT') {
-        if (!Array.isArray(data.group_ids) || data.group_ids.length < 2 || data.group_ids.length > 32 || new Set(data.group_ids).size !== data.group_ids.length || data.group_ids.some(groupId => !galleryGroups.some(group => group.group_id === groupId))) return bad('请选择至少两个不同的已配置分组。');
+        if (!Array.isArray(data.config_ids) || data.config_ids.length < 2 || data.config_ids.length > 32 || new Set(data.config_ids).size !== data.config_ids.length || data.config_ids.some(id => !findConfig(id))) return bad('请选择至少两个不同的模型配置。');
         if (!data.prompt?.trim() || data.prompt.length > 8000 || !Number.isInteger(data.interval_minutes) || data.interval_minutes < 5 || data.interval_minutes > 1440 || typeof data.enabled !== 'boolean') return bad('请填写共享提示词，并设置有效的生成间隔。');
+        const blocked = data.config_ids.filter(id => conflictsOf(findConfig(id)).length);
+        if (data.enabled && blocked.length) return bad(roundConflictMessage(blocked[0]), 409);
         comparisonConfig = { ...clone(data), running: false, next_at: data.enabled ? new Date(Date.now() + data.interval_minutes * 60000).toISOString() : null };
         return comparisonDetail();
       }
@@ -300,11 +333,13 @@
       }
       if (shared[1] === 'run' && method === 'POST') {
         if (!comparisonConfig) return bad('请先保存共享同题设置。', 409);
+        const blocked = comparisonConfig.config_ids.filter(id => conflictsOf(findConfig(id)).length);
+        if (blocked.length) return bad(roundConflictMessage(blocked[0]), 409);
         const roundId = ++comparisonSequence, created = new Date().toISOString();
-        for (const groupId of comparisonConfig.group_ids) {
-          const group = galleryGroups.find(item => item.group_id === groupId), stats = galleryStats.get(groupId), latency = 1200 + groupId * 193;
-          galleryWorks.get(groupId).unshift({ id: ++gallerySequence, group_id: groupId, round_id: roundId, title: `同题示例 · ${group.name}`, model: group.model, reasoning_effort: group.reasoning_effort, created_at: created,
-            finished_at: new Date(Date.parse(created) + latency).toISOString(), latency_ms: latency, status: 'success', error: null, kind: 'html', content: comparisonScene(groupId, 0), mime: 'text/html', prompt: comparisonConfig.prompt });
+        for (const configId of comparisonConfig.config_ids) {
+          const config = findConfig(configId), stats = galleryStats.get(configId), latency = 1200 + config.group_id * 193;
+          galleryWorks.get(configId).unshift({ id: ++gallerySequence, config_id: configId, group_id: config.group_id, round_id: roundId, title: `同题示例 · ${config.name}`, model: config.model, reasoning_effort: effortOf(config), created_at: created,
+            finished_at: new Date(Date.parse(created) + latency).toISOString(), latency_ms: latency, status: 'success', error: null, kind: 'html', content: comparisonScene(config.group_id, 0), mime: 'text/html', prompt: comparisonConfig.prompt });
           stats.success_24h++; stats.total++;
         }
         comparisonRound = savedComparisonRound(roundId);
@@ -313,44 +348,64 @@
       }
     }
     if (path === '/api/gallery/options' && method === 'GET') return { groups: galleryDirectory, keys: galleryKeys, group_error: null, key_error: null };
-    if (path === '/api/gallery' && method === 'GET') return { groups: galleryGroups.map(galleryGroup), timezone: 'Asia/Shanghai', default_timeout_seconds: 240 };
-    let gallery = path.match(/^\/api\/gallery\/(\d+)(?:\/(run|pause)|\/works\/(\d+))?$/);
-    if (gallery) {
-      const groupId = Number(gallery[1]);
-      let group = galleryGroups.find(item => item.group_id === groupId);
-      if (!gallery[2] && !gallery[3] && method === 'PUT') {
+    if (path === '/api/gallery' && method === 'GET') return { groups: galleryConfigs.map(galleryGroup), timezone: 'Asia/Shanghai', default_timeout_seconds: 240 };
+    const gallery = path.match(/^\/api\/gallery\/configs\/(\d+)(?:\/(run|pause)|\/works\/(\d+))?$/);
+    const create = path === '/api/gallery/configs' && method === 'POST';
+    if (create || gallery) {
+      let config = gallery && findConfig(Number(gallery[1]));
+      if (!create && !config) return bad('示例配置不存在。', 404);
+      const groupId = create ? data.group_id : config.group_id;
+      if (create || (!gallery[2] && !gallery[3] && method === 'PUT')) {
+        if ('config_id' in data || (!create && 'group_id' in data)) return bad('配置和分组编号不可修改。');
         if (!galleryKeys.some(key => key.id === data.key_id && key.group_id === groupId)) return bad('请为该示例分组选择有效 Key。');
-        if (!data.model?.trim() || !data.prompt?.trim() || !Number.isInteger(data.interval_minutes) || data.interval_minutes < 5 || data.interval_minutes > 1440) return bad('请输入示例模型、提示词和有效分钟数。');
+        if (!data.model?.trim() || !Number.isInteger(data.interval_minutes) || data.interval_minutes < 5 || data.interval_minutes > 1440) return bad('请输入示例模型和有效分钟数。');
         if (data.timeout_seconds != null && (!Number.isInteger(data.timeout_seconds) || data.timeout_seconds < 30 || data.timeout_seconds > 900)) return bad('生成超时应为 30～900 的整数秒。');
-        if (!group) {
-          group = { group_id: groupId };
-          galleryGroups.push(group);
-          galleryWorks.set(groupId, []);
-          galleryStats.set(groupId, { success_24h: 0, failed_24h: 0, total: 0 });
+        if (data.reasoning_effort !== undefined && !EFFORTS.includes(data.reasoning_effort)) return bad('思考强度配置无效。');
+        const saved = { api_format: 'chat', reasoning_effort: 'default', ...clone(data) };
+        delete saved.prompt; // Older clients may still send an unused per-config prompt.
+        if (galleryConfigs.some(row => row !== config && row.group_id === groupId && ['model', 'key_id', 'api_format'].every(key => row[key] === saved[key]) && effortOf(row) === effortOf(saved))) return bad('该分组已有相同的模型配置。', 409);
+        if (create) {
+          if (galleryConfigs.length >= 32) return bad('最多保存 32 个配置。', 409);
+          config = { config_id: nextConfigId++, group_id: groupId };
+          galleryConfigs.push(config);
+          galleryWorks.set(config.config_id, []);
+          galleryStats.set(config.config_id, { success_24h: 0, failed_24h: 0, total: 0 });
         }
-        Object.assign(group, clone(data), { group_id: groupId, running: false });
-        group.next_at = group.enabled ? new Date(Date.now() + group.interval_minutes * 60000).toISOString() : null;
-        return galleryDetail(groupId);
+        Object.assign(config, saved, { running: false });
+        config.next_at = config.enabled ? new Date(Date.now() + config.interval_minutes * 60000).toISOString() : null;
+        return galleryDetail(config);
       }
-      if (!group) return bad('示例分组尚未配置。', 404);
+      const configId = config.config_id, works = galleryWorks.get(configId);
       if (gallery[3] && method === 'GET') {
-        const work = galleryWorks.get(groupId).find(item => item.id === Number(gallery[3]));
-        return work ? { ...clone(work), group_name: group.name } : bad('示例作品不存在。', 404);
+        const work = works.find(item => item.id === Number(gallery[3]));
+        return work ? clone(work) : bad('示例作品不存在。', 404);
       }
-      if (gallery[2] === 'pause' && method === 'POST') { group.enabled = false; group.next_at = null; return galleryDetail(groupId); }
+      if (gallery[2] === 'pause' && method === 'POST') { config.enabled = false; config.next_at = null; return galleryDetail(config); }
       if (gallery[2] === 'run' && method === 'POST') {
-        if (comparisonConfig?.group_ids.includes(groupId)) return bad('此分组由共享同题计划管理，请从共享计划生成一轮。', 409);
-        const works = galleryWorks.get(groupId), stats = galleryStats.get(groupId);
-        const created = new Date().toISOString();
-        works.unshift({ id: ++gallerySequence, group_id: groupId, title: '本页生成 · 原创场景示例', model: group.model, reasoning_effort: group.reasoning_effort,
-          created_at: created, finished_at: created, latency_ms: 1350, status: 'success', kind: 'html', content: comparisonScene(groupId, 0), mime: 'text/html', prompt: group.prompt });
+        if (comparisonConfig?.config_ids.includes(configId)) return bad('此配置由共享同题计划管理，请从共享计划生成一轮。', 409);
+        if (conflictsOf(config).length) return bad(conflictMessage(conflictsOf(config)), 409);
+        const stats = galleryStats.get(configId), created = new Date().toISOString();
+        works.unshift({ id: ++gallerySequence, config_id: configId, group_id: groupId, title: '本页生成 · 原创场景示例', model: config.model, reasoning_effort: effortOf(config),
+          created_at: created, finished_at: created, latency_ms: 1350, status: 'success', kind: 'html', content: comparisonScene(groupId, 0), mime: 'text/html', prompt: comparisonConfig?.prompt ?? defaultGalleryPrompt });
         stats.success_24h++; stats.total++;
-        group.next_at = group.enabled ? new Date(Date.now() + group.interval_minutes * 60000).toISOString() : null;
-        return { queued: true, already_running: false, group_id: groupId, demo: true };
+        config.next_at = config.enabled ? new Date(Date.now() + config.interval_minutes * 60000).toISOString() : null;
+        return { queued: true, already_running: false, id: works[0].id, config_id: configId, group_id: groupId, demo: true };
       }
-      if (!gallery[2] && !gallery[3] && method === 'GET') return galleryDetail(groupId);
+      if (!gallery[2] && !gallery[3]) {
+        if (method === 'GET') return galleryDetail(config);
+        if (method === 'DELETE') {
+          if (config.running || comparisonConfig?.config_ids.includes(configId)) return bad('配置正在生成或参与同题对比。', 409);
+          galleryConfigs.splice(galleryConfigs.indexOf(config), 1);
+          galleryWorks.delete(configId); galleryStats.delete(configId);
+          if (comparisonRound) {
+            comparisonRound.items = comparisonRound.items.filter(item => item.config_id !== configId);
+            if (!comparisonRound.items.length) comparisonRound = null;
+          }
+          return { deleted: true };
+        }
+      }
     }
-    if (path === '/_helper/api/status') return { timezone: 'Asia/Shanghai', mail_configured: true };
+    if (path === '/_helper/api/status') return { timezone: 'Asia/Shanghai', mail_configured: true, mail_problem_text: null };
     if (path === '/_helper/api/session' && method === 'POST') return { session: 'demo-session' };
     let native = path.match(/^\/_helper\/api\/users\/(\d+)(\/email)?$/);
     if (native) {
@@ -422,7 +477,7 @@
       return { account_id: id, account_name: account.name, schedulable: account.schedulable, mode: shared_schedule ? 'rule' : plan ? 'window' : 'all_day', managed: !!(plan || shared_schedule), read_only: !!conflict, conflict: conflict ? `此账号当前由规则「${conflict.name}」管理（共 ${conflict.account_ids.length} 个账号）。` : null, schedule_id: shared_schedule?.id ?? null, shared_schedule, available_schedules, name: plan?.name || (account.name + ' · 运行时段'), start: plan?.start || '23:00', end: plan?.end || '09:00', timezone: plan?.timezone || 'Asia/Shanghai', weekdays: plan?.weekdays || [0, 1, 2, 3, 4, 5, 6], last_error: null };
     }
     if (path === '/api/connection') return { upstream_url: fixtureUrl, configured: true, public_url: base, timezone: 'Asia/Shanghai', session: 'demo-session' };
-    if (path === '/api/status') return { upstream_url: fixtureUrl, timezone: 'Asia/Shanghai', mail_configured: true, public_url: base, version: '演示', engine: { running: true, last_tick_at: '2026-11-17T09:20:00+08:00', last_error: null } };
+    if (path === '/api/status') return { upstream_url: fixtureUrl, timezone: 'Asia/Shanghai', mail_configured: true, mail_source: 'upstream', mail_problem: null, mail_problem_text: null, public_url: base, version: '演示', engine: { running: true, last_tick_at: '2026-11-17T09:20:00+08:00', last_error: null } };
     if (path === '/api/accounts' && method === 'GET') return accounts;
     if (path === '/api/users' && method === 'GET') return users;
     if (path === '/api/groups') return groups;
@@ -436,7 +491,9 @@
         ...(method === 'POST' ? { sync_status: 'verified', changed } : {}) };
     }
     if (path === '/api/modules') {
-      if (method === 'PUT') { state.modules = { benchmark: !!data.benchmark, pricing: !!data.pricing, ranking: !!data.ranking }; syncedMenuOrigin = menuOrigin; log('modules.sync', '示例菜单'); }
+      // Like the real API: the original switches are replaced as a set; newer settings change only when sent.
+      if (method === 'PUT') { state.modules = { benchmark: !!data.benchmark, pricing: !!data.pricing, ranking: !!data.ranking, catalog: data.catalog ?? state.modules.catalog ?? false,
+        catalog_prices: data.catalog_prices ?? state.modules.catalog_prices ?? true, visibility: { ...(state.modules.visibility || {}), ...(data.visibility || {}) } }; syncedMenuOrigin = menuOrigin; log('modules.sync', '示例菜单'); }
       return state.modules;
     }
     if (path === '/api/analytics/models') return { models: metrics.models };

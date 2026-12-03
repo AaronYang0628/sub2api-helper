@@ -15,6 +15,7 @@ async function startRealFeatureBackend(directory, parentOrigin) {
   await fs.writeFile(script, String.raw`
 import asyncio
 from contextlib import asynccontextmanager
+from copy import deepcopy
 from pathlib import Path
 import socket
 import sys
@@ -37,8 +38,55 @@ class FixtureUpstream(FakeUpstream):
     async def available_groups(self, token):
         return {3} if token == 'real-feature-user-jwt' else set()
 
+    async def available_group_rows(self, token, accept_language=None):
+        self.group_language = accept_language
+        # Like sub2api's user API: names come back in the interface language that was asked for.
+        name = 'OpenAI 主力' + (f'（{accept_language}）' if accept_language else '')
+        return [{'id': gid, 'name': name, 'platform': 'openai', 'status': 'active'} for gid in await self.available_groups(token)]
+
     async def benchmark_key(self, key_id, group_id):
         return 'fixture-model-key-never-rendered'
+
+    async def list_groups(self):
+        # Group four has no administrator model key: only an administrator's catalog says why.
+        rows = await super().list_groups()
+        rows[0] = {**rows[0], 'i18n': {'zh-CN': {'name': '中文主力分组'}}}  # a translated name the admin API returns unlocalised
+        return rows + [{'id': 4, 'name': '禁止泄露分组', 'platform': 'anthropic', 'status': 'active'}]
+
+    async def admin_model_keys(self):
+        return [{'id': 3, 'group_id': 3, 'key': 'fixture-model-key-never-rendered'}]
+
+    async def list_models(self, api_key):
+        assert api_key == 'fixture-model-key-never-rendered'
+        return [{'name': 'fixture-loopback-model'}, {'name': 'gpt-sample', 'efforts': ['low', 'high'], 'default': 'high'}]
+
+    async def list_users(self):
+        # Extra ordinary users keep the ranking fixture independent of the data in tests/test_app.py.
+        return await super().list_users() + [
+            {"id": 10, "username": "Carol", "email": "carol@example.test", "role": "user", "status": "active"},
+            {"id": 11, "username": "Dave", "email": "dave@example.test", "role": "user", "status": "active"},
+            {"id": 12, "username": "Erin", "email": "erin@example.test", "role": "user", "status": "disabled"},
+            {"id": 13, "username": "Frank", "email": "frank@example.test", "role": "user", "status": "active"},
+        ]
+
+    async def user_breakdown(self, start_date, end_date, timezone=None):
+        # user_id, requests, input, output, cache, total, actual_cost; deliberately unsorted.
+        # Admin (99) leads on spend and tokens; Bob (8) uses more tokens than Alice (7) but spends less.
+        # Erin (disabled) and the removed id must never appear.
+        usage = [
+            (8, 6400, 31000000, 2000000, 1000000, 34000000, 180.24),
+            (12, 9900, 90000000, 9000000, 0, 99000000, 999.99),
+            (7, 8200, 18345000, 4210000, 123456, 22555000, 245.8),
+            (99, 5000, 50000000, 5000000, 0, 55000000, 500.0),
+            (77, 100, 700000, 0, 0, 700000, 66.0),
+            (13, 120, 300000, 20000, 0, 320000, 12.5),
+            (10, 4100, 5120000, 1000000, 80000, 6200000, 128.6),
+            (11, 900, 1500000, 250000, 0, 1750000, 77.25),
+        ]
+        return [{"user_id": user_id, "email": "user%d@example.test" % user_id, "requests": requests, "input_tokens": input_tokens,
+                 "output_tokens": output_tokens, "cache_tokens": cache_tokens, "total_tokens": total_tokens, "actual_cost": cost,
+                 "cost": cost * 2, "account_cost": cost / 10}
+                for user_id, requests, input_tokens, output_tokens, cache_tokens, total_tokens, cost in usage]
 
 async def generate(config, selection):
     return {'kind': 'html', 'content': '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 120 80"><circle id="real-fixture-art" cx="60" cy="40" r="30" fill="#14b8a6"/></svg>', 'mime': 'text/html'}
@@ -48,19 +96,32 @@ store = Store(str(Path(__file__).with_name('real-feature.db')))
 config = Config(sub2api_url='http://127.0.0.1:9', sub2api_public_url=sys.argv[2],
                 sub2api_admin_key='fixture-bound-admin-key', admin_token='fixture-helper-admin-token',
                 native_ui=False, db_path=str(Path(__file__).with_name('real-feature.db')))
-app = app_module.create_app(config, store=store, upstream=FixtureUpstream(), mailer=FakeMailer(), background=False)
-store.set_setting('modules', {'benchmark': True, 'pricing': True, 'ranking': True})
-for group_id, name, model, effort in [(3, '实际菜单可见分组', 'fixture-loopback-model', 'high'), (4, '禁止泄露分组', 'restricted-model', 'none')]:
-    app.state.gallery.configure(group_id, {'name': name, 'model': model, 'key_id': group_id,
-                                         'api_format': 'chat', 'prompt': 'Fixture immutable executed prompt',
-                                         'enabled': False, 'interval_minutes': 30, 'reasoning_effort': effort})
+from helper.pricing_catalog import PriceCatalog
+# A loaded catalog with a URL: ensure() reports it available without fetching anything.
+catalog = PriceCatalog('https://prices.example.test/models.json')
+catalog.models = {'gpt-sample': {'input_cost_per_token': 1e-06, 'output_cost_per_token': 4e-06, 'cache_read_input_token_cost': 1e-07}}
+catalog.loaded_at = 0.0
+catalog.ttl = float('inf')
+app = app_module.create_app(config, store=store, upstream=FixtureUpstream(), mailer=FakeMailer(), background=False, price_catalog=catalog)
+store.set_setting('modules', {'benchmark': True, 'pricing': True, 'ranking': True, 'catalog': True})
+# An enabled reward rule gives the portal ranking its 预计奖励 column and statistics cutoff.
+store.create('automations', {'name': 'Fixture monthly rewards', 'type': 'monthly_rewards', 'enabled': True, 'timezone': 'Asia/Shanghai', 'mode': 'automatic',
+                             'rewards': [{'rank': 1, 'amount': 30}, {'rank': 2, 'amount': 20}, {'rank': 3, 'amount': 10}]})
+config_runs = []
+for group_id, name, model, effort, runs in [(3, '可见配置 A', 'fixture-loopback-model', 'high', 2),
+                                            (3, '可见配置 B', 'fixture-peer-model', 'low', 3),
+                                            (4, '禁止泄露分组', 'restricted-model', 'default', 1)]:
+    created = app.state.gallery.create(group_id, {'name': name, 'model': model, 'key_id': group_id,
+                                                  'api_format': 'chat',
+                                                  'enabled': False, 'interval_minutes': 30, 'reasoning_effort': effort})
+    config_runs.extend([created['group']['config_id']] * runs)
 original_lifespan = app.router.lifespan_context
 
 @asynccontextmanager
 async def ready_lifespan(application):
     async with original_lifespan(application):
-        for group_id in (3, 4):
-            await application.state.gallery.start(group_id)
+        for config_id in config_runs:
+            await application.state.gallery.start(config_id)
             await asyncio.gather(*list(application.state.gallery._tasks.values()))
         yield
 
@@ -98,11 +159,16 @@ uvicorn.Server(uvicorn.Config(app, host='127.0.0.1', log_level='error', access_l
   await fs.writeFile(cssInput, await fs.readFile(path.join(root, 'ui/upstream.css'), 'utf8') + '\n' + await fs.readFile(path.join(root, 'ui/adapters.css'), 'utf8'));
   const compiled = spawnSync(process.execPath, [path.join(root, 'ui/node_modules/tailwindcss/lib/cli.js'), '-i', cssInput, '-c', path.join(root, 'ui/tailwind.config.js'), '-o', cssFile, '--minify'], { encoding: 'utf8' });
   assert.equal(compiled.status, 0, compiled.stderr);
-  let empty = false, noWorks = false, fail = false, onlyFirst = false, leaks = 0;
-  const calls = [];
+  let empty = false, noWorks = false, fail = false, onlyFirst = false, rankingCutoff = 0, leaks = 0, pricingEmpty = false;
+  const calls = [], portalLocales = [], modelQueries = [];
   let realBackendOrigin = '', liveIngress = false, realBackend;
   const fixtureCreatedAt = Date.now();
-  const groups = [{ group_id: 1, name: '白鹭单车分组', model: 'fixture-html', reasoning_effort: 'high' }, { group_id: 2, name: '月夜纸船分组', model: 'fixture-svg', reasoning_effort: 'low' }, { group_id: 3, name: '失败示例分组', model: 'fixture-failed', reasoning_effort: 'default' }, { group_id: 4, name: '等待参与分组', model: 'fixture-queued', reasoning_effort: 'medium' }];
+  const configs = [
+    { config_id: 1, group_id: 11, name: '白鹭单车', model: 'fixture-html', reasoning_effort: 'high' },
+    { config_id: 2, group_id: 11, name: '月夜纸船', model: 'fixture-svg', reasoning_effort: 'low' },
+    { config_id: 3, group_id: 12, name: '失败示例', model: 'fixture-failed', reasoning_effort: 'default' },
+    { config_id: 4, group_id: 13, name: '等待参与', model: 'fixture-queued', reasoning_effort: 'medium' },
+  ];
   const sharedPrompt = '请用 HTML 或 SVG 生成一幅自然主题作品。\n<img src=x onerror=alert(1)> 仅为同轮提示词文本';
   const validInlineImage = 'data:image/gif;base64,' + Buffer.from('47494638396101000100800000000000ffffff21ff0b4e45545343415045322e30030100000021f904000a0000002c000000000100010000020244010021f904000a0000002c00000000010001000002024c01003b', 'hex').toString('base64');
   // This carries a PNG signature but is not decodable, exercising the actual
@@ -110,31 +176,185 @@ uvicorn.Server(uvicorn.Config(app, host='127.0.0.1', log_level='error', access_l
   const corruptInlineImage = 'data:image/png;base64,' + Buffer.from('89504e470d0a1a0a0000', 'hex').toString('base64');
   const html = '<style>@keyframes fly{from{transform:translateX(0)}to{transform:translateX(40px)}}body{background:#ecfeff}.scene{height:100vh;display:grid;place-items:center}#bird{width:70px;height:40px;background:#14b8a6;border-radius:50%;animation:fly .3s linear infinite alternate}</style><main class="scene"><div id="bird"></div></main><script>parent.PWNED=1;fetch("/leak")</script><img src="/leak" onerror="parent.PWNED=2"><img src="/old-asset.png" alt="旧图"><img src="' + corruptInlineImage + '" alt="损坏内嵌图"><picture><source srcset="/old-asset.png"><img id="valid-inline-image" src="' + validInlineImage + '" srcset="/old-asset.png 2x" alt="有效内嵌动图"></picture>';
   const svg = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 240"><rect width="320" height="240" fill="#0f172a"/><circle id="moon" cx="230" cy="60" r="30" fill="#fef3c7"/><path id="boat" d="M60 155L155 120L225 155Z" fill="#14b8a6"/><text x="25" y="210" fill="white">月夜纸船</text></svg>';
-  function work(group, n) { return { id: `${group === 1 ? 'html' : group === 2 ? 'svg' : 'failed'}-${n}`, group_id: group, round_id: n ? `past-round-${n}` : 'latest-round', title: group === 1 ? `白鹭单车 ${n + 1}` : group === 2 ? `月夜纸船 ${n + 1}` : '失败作品', model: groups[group - 1].model, status: group === 3 ? 'failed' : 'success', reasoning_effort: groups[group - 1].reasoning_effort, created_at: new Date(fixtureCreatedAt - n * 60000).toISOString(), latency_ms: group === 3 ? null : 1200 + n, kind: 'html', ...(group === 3 ? { error: 'Fixture generation failed.' } : { content: group === 1 ? n === 0 ? html : '<style>body{background:#ccfbf1}</style><h2>静态作品</h2>' : svg }) }; }
-  function previewWork(group, n) {
-    const item = work(group, n);
+  function work(configId, n) {
+    const { config_id, group_id, name, model, reasoning_effort } = configs[configId - 1];
+    const failed = configId === 3;
+    return { id: `${['html', 'svg', 'failed'][configId - 1]}-${n}`, config_id, group_id, round_id: n ? `past-round-${n}` : 'latest-round',
+      title: failed ? '失败作品' : `${name} ${n + 1}`, model, reasoning_effort, status: failed ? 'failed' : 'success',
+      created_at: new Date(fixtureCreatedAt - n * 60000).toISOString(), latency_ms: failed ? null : 1200 + n, kind: 'html',
+      ...(failed ? { error: 'Fixture generation failed.' } : { content: configId === 1 ? n === 0 ? html : '<style>body{background:#ccfbf1}</style><h2>静态作品</h2>' : svg }) };
+  }
+  function previewWork(configId, n) {
+    const item = work(configId, n);
     item.preview = item.content;
     delete item.content;
     return item;
   }
-  const fixtureBenchmarks = {
-    1: { verdict: 'stable', latest: { passed: 5, graded: 5, total: 5, error_count: 0, latency_ms: 920, status: 'ok', created_at: new Date(fixtureCreatedAt).toISOString() }, previous: { passed: 5, graded: 5, total: 5, error_count: 0, latency_ms: 940, status: 'ok', created_at: new Date(fixtureCreatedAt - 3600000).toISOString() } },
-    2: { verdict: 'regressed', latest: { passed: 3, graded: 5, total: 5, error_count: 0, latency_ms: 1180, status: 'ok', created_at: new Date(fixtureCreatedAt).toISOString() }, previous: { passed: 5, graded: 5, total: 5, error_count: 0, latency_ms: 1100, status: 'ok', created_at: new Date(fixtureCreatedAt - 3600000).toISOString() } },
-    3: { verdict: 'failed', latest: null, previous: null },
-    4: { verdict: 'no_baseline', latest: null, previous: null },
-  };
-  function feedItem(group) {
+  function feedItem(configId) {
+    const config = configs[configId - 1];
     const item = {
-      ...groups[group - 1],
-      status: group === 4 ? 'queued' : group === 3 ? 'failed' : 'success',
-      created_at: new Date(fixtureCreatedAt).toISOString(),
-      round_id: 'latest-round',
-      benchmark: fixtureBenchmarks[group],
-      history: group === 1 ? Array.from({ length: 6 }, (_, n) => previewWork(1, n + 1)) : group === 2 ? Array.from({ length: 3 }, (_, n) => previewWork(2, n + 1)) : [],
+      ...config,
+      status: configId === 4 ? 'queued' : configId === 3 ? 'failed' : 'success',
+      created_at: new Date(fixtureCreatedAt).toISOString(), round_id: 'latest-round',
+      group_name: ['OpenAI 主力', 'Gemini 备用', 'Antigravity'][config.group_id - 11],
+      platform: ['openai', 'gemini', 'antigravity'][config.group_id - 11],
+      history: configId === 1 ? Array.from({ length: 6 }, (_, n) => previewWork(1, n + 1)) : configId === 2 ? Array.from({ length: 3 }, (_, n) => previewWork(2, n + 1)) : [],
     };
-    if (group !== 4) item.work = previewWork(group, 0);
+    if (configId !== 4) item.work = previewWork(configId, 0);
+    // Even a malformed feed cannot splice a same-group sibling's work into this history.
+    if (configId === 2) item.history.unshift(previewWork(1, 1));
     return item;
   }
+  // The portal ranking contract: the current calendar month in the rule timezone. Rows 21-25 request
+  // most but spend least, so a column sort has to happen over the whole list before the page is cut.
+  const shanghaiNow = () => Object.fromEntries(new Intl.DateTimeFormat('en-US', { timeZone: 'Asia/Shanghai', year: 'numeric', month: '2-digit', day: '2-digit' }).formatToParts(new Date()).map(({ type, value }) => [type, value]));
+  function rankingContract({ year, month, day }, noRows, mode, cutoff) {
+    const last = new Date(Date.UTC(Number(year), Number(month), 0)).getUTCDate();
+    return { start_date: `${year}-${month}-01`, end_date: `${year}-${month}-${day}`, timezone: 'Asia/Shanghai', truncated: Boolean(cutoff),
+      ranking: noRows ? [] : Array.from({ length: cutoff || 25 }, (_, index) => { const rank = index + 1; return { rank, label: `${String.fromCharCode(97 + index)}a***@example.test`, is_me: rank === 7, requests: rank > 20 ? 9000 + rank : rank * 37,
+        input_tokens: (25 - rank) * 1000000, output_tokens: (25 - rank) * 100000, cache_tokens: 0, total_tokens: (25 - rank) * 1100000, actual_cost: 1000 - rank * 10, reward: rank <= 3 && rank !== cutoff ? ['30.00', '20.00', '10.00'][index] : null, ...(rank === cutoff ? { tentative: true } : {}) }; }),
+      rewards: mode ? { rewards: [{ rank: 1, amount: '30.00' }, { rank: 2, amount: '20.00' }, { rank: 3, amount: '10.00' }], timezone: 'Asia/Shanghai', mode,
+        settlement_at: `${year}-${month}-${String(last).padStart(2, '0')}T23:59:59+08:00` } : null };
+  }
+  // The server's money text: up to eight decimals, trailing zeros dropped, never fewer than two.
+  const moneyText = value => { const [whole, fraction] = Math.abs(value).toFixed(8).split('.'); const kept = fraction.replace(/0+$/, '').padEnd(2, '0'); return `${value < 0 ? '-' : ''}${whole}.${kept}`; };
+  // One judged row under the test basis of 10 credits per ¥1 and ¥7.20 per US$1: 72 credits against a US$1.25
+  // reference read 本站折算 ¥7.20 ｜ 官方参考估算 ¥9.00 ｜ 便宜 ¥1.80（20%）. Amounts are strings, the share is in
+  // percent with two decimals, and there is none against a zero reference.
+  function judged(paid, usd, source = 'catalog') {
+    const site = paid / 10, reference = usd * 7.2, difference = site - reference;
+    return { source, status: 'ok', site_cny: moneyText(site), reference_usd: moneyText(usd), reference_cny: moneyText(reference), difference_cny: moneyText(difference),
+      percent: reference ? (difference / reference * 100).toFixed(2) : null };
+  }
+  const unjudged = (status, source = null) => ({ source, status, site_cny: null, reference_usd: null, reference_cny: null, difference_cny: null, percent: null });
+  // The 模型价格统计 contract: one row per model with the reference unit prices (public, or the administrator's
+  // entered ones for a model the catalog lacks), the paid unit prices derived from the observed multiplier, and
+  // the server's comparison of the same usage. The totals are deliberately not the sum of the rows: the view
+  // formats the server's numbers and never adds up the page on screen. Without a named standard group the server
+  // judges nothing (scope), and a legacy answer carries no comparison at all.
+  function pricingContract(count, mode = 'standard') {
+    const price = (input, output, cacheRead = null, cacheWrite = null) => ({ input, output, cache_read: cacheRead, cache_write: cacheWrite });
+    const paidPrice = (units, multiplier) => units && Number.isFinite(multiplier) ? Object.fromEntries(Object.entries(units).map(([key, value]) => [key, value === null ? null : Number((value * multiplier).toFixed(6))])) : null;
+    const special = [
+      { model: 'gpt-sample', paid: 72, usd: 1.25, units: price(2, 8, 0.2), multiplier: 0.5 },
+      { model: 'fixture-model-01', paid: 125, usd: 1.25, units: price(2, 8, 0.2), multiplier: 1.5 },
+      { model: 'fixture-model-02', paid: 90, usd: 1.25, units: price(2, 8, 0.2), multiplier: 1 },
+      { model: 'fixture-model-03', paid: 20, usd: 0, units: price(0, 0, 0), multiplier: 0.5 },
+      { model: 'custom-model', paid: 15, usd: 2 / 7.2, units: price(8, 8), multiplier: 0.75, source: 'custom' },
+      { model: 'unpriced-model', status: 'unpriced', paid: 48, multiplier: 0.5 },
+      // Cache writes were used but the reference states no cache-write price: excluded whole, never partly summed.
+      { model: 'partial-model', status: 'incomplete', paid: 46, units: price(2, 8, 0.2), multiplier: 0.5, usage: { cache_write_tokens: 400000 } },
+      { model: 'broken-model', status: 'invalid', paid: null, usd: 1.25, units: price(2, 8, 0.2) },
+      { model: 'tiny-model', paid: 0.0022, usd: 0.000075, units: price(2, 8, 0.2), multiplier: 0.5 },
+    ];
+    const models = Array.from({ length: count }, (_, index) => {
+      const item = index === count - 1 ? { model: 'private-finetune', status: 'unpriced', paid: 30 } : special[index]
+        || { model: `fixture-model-${String(index).padStart(2, '0')}`, paid: 10 + index, usd: 1 + index / 10, units: price(2, 8, 0.2), multiplier: 0.25 + index * 0.05 };
+      const { model, status = 'ok', source = item.units ? 'catalog' : null, multiplier = null, usage = {} } = item;
+      // "scope": the request named no standard group, so the server judges nothing; "subscription" names a
+      // subscription group, which it also judges nothing of; "no-basis" keeps the USD estimate only.
+      const comparison = mode === 'scope' || mode === 'subscription' ? unjudged('scope', source)
+        : status === 'ok' && item.usd !== undefined ? judged(item.paid, item.usd, source) : unjudged(status, source);
+      if (comparison.status !== 'ok') {
+        const mixed = comparison.status === 'scope';
+        comparison.missing = {};
+        if (mixed || item.paid == null) comparison.missing.site_cny = mixed ? (mode === 'scope' ? '请选择按量分组' : '订阅额度不可折算') : '扣费数据无效';
+        else comparison.site_cny = moneyText(item.paid / 10);
+        if (item.usd != null) Object.assign(comparison, { reference_usd: moneyText(item.usd), reference_cny: moneyText(item.usd * 7.2) });
+        else comparison.missing.reference_cny = status === 'incomplete' ? '缺少已用 Token 类别的单价' : '未收录参考价';
+      }
+      const tokenUsage = { input_tokens: 1234567 - index * 1000, output_tokens: 234567, cache_read_tokens: 34567, cache_write_tokens: 0, ...usage };
+      return { model, requests: 1000 - index * 10, ...tokenUsage, total_tokens: Object.values(tokenUsage).reduce((sum, value) => sum + value, 0),
+        cost: item.units ? 100 : 0, actual_cost: item.paid, multiplier, official: source === 'custom' ? null : item.units, ...(source === 'custom' ? { custom: item.units } : {}),
+        actual: paidPrice(item.units, multiplier), price_source: source, comparison };
+    });
+    if (mode === 'legacy') return models.map(({ comparison, ...row }) => row);
+    const official = { rows: 20, actual_cost: '1000.00', reference_usd: '180.00', site_cny: '100.00', reference_cny: '1296.00', difference_cny: '-1196.00', percent: '-92.28' };
+    const custom = { rows: 1, actual_cost: '15.00', reference_usd: '0.2778', site_cny: '1.50', reference_cny: '2.00', difference_cny: '-0.50', percent: '-25.00' };
+    const scoped = mode === 'scope' || mode === 'subscription';
+    // Totals exist only for the sources that have a judged row, as on the server.
+    const comparison = { basis: { credits_per_cny: '10', cny_per_usd: '7.20', effective_at: '2026-12-01T08:00:00+08:00' }, reference_at: '2026-11-28T02:00:00+00:00',
+      official: scoped ? null : official, custom: scoped || !models.some(row => row.comparison.source === 'custom') ? null : custom,
+      excluded: scoped ? models.length : models.filter(row => row.comparison.status !== 'ok').length, scope: mode === 'subscription' ? 'subscription' : scoped ? 'mixed' : 'standard' };
+    if (mode === 'no-basis') {
+      comparison.basis = null;
+      for (const { comparison: cmp } of models) {
+        cmp.missing ??= {};
+        if (cmp.status === 'ok') cmp.status = 'no_basis';
+        if (cmp.site_cny != null) cmp.missing.site_cny = '未设额度兑换率';
+        if (cmp.reference_usd != null) cmp.missing.reference_cny = '未设美元汇率';
+        Object.assign(cmp, { site_cny: null, reference_cny: null, difference_cny: null, percent: null });
+      }
+      for (const totals of [comparison.official, comparison.custom].filter(Boolean)) Object.assign(totals, { site_cny: null, reference_cny: null, difference_cny: null, percent: null });
+    }
+    return { models, comparison };
+  }
+  // Deliberately fixed server results for an administrator: the same comparison over everyone's usage, read from
+  // inside the summary, plus the secondary troubleshooting fields (cost, account_cost) that enter no formula.
+  // No balance and no net: the old margin is gone.
+  function adminPricingContract(group) {
+    const price = input => ({ input, output: null, cache_read: null, cache_write: null });
+    const base = { requests: 1200, input_tokens: 1000000, output_tokens: 0, cache_read_tokens: 0, cache_write_tokens: 0, total_tokens: 1000000 };
+    const rows = [
+      { model: 'catalog-model', ...base, cache_write_tokens: 500000, total_tokens: 1500000, cost: 2, actual_cost: 6, multiplier: 3, official: price(2), actual: price(6), account_cost: 0.3,
+        price_source: 'catalog', comparison: unjudged('incomplete', 'catalog') },
+      { model: 'custom-model', ...base, cost: 8, actual_cost: 6, multiplier: 0.75, official: null, custom: price(8), actual: price(6), account_cost: 0.9,
+        price_source: 'custom', comparison: { source: 'custom', status: 'ok', site_cny: '0.60', reference_usd: '8.00', reference_cny: '57.60', difference_cny: '-57.00', percent: '-98.96' } },
+      { model: 'break-even', ...base, cost: 1.5, actual_cost: 1.5, multiplier: 1, official: price(1.5), actual: price(1.5), account_cost: 0.1,
+        price_source: 'catalog', comparison: { source: 'catalog', status: 'ok', site_cny: '0.15', reference_usd: '1.50', reference_cny: '10.80', difference_cny: '-10.65', percent: '-98.61' } },
+      // A free reference still compares: dear by the whole site price, with no share against zero.
+      { model: 'free-tier', ...base, cost: 1, actual_cost: 1, multiplier: 1, official: price(0), actual: price(0), account_cost: 0.05,
+        price_source: 'catalog', comparison: { source: 'catalog', status: 'ok', site_cny: '0.10', reference_usd: '0.00', reference_cny: '0.00', difference_cny: '0.10', percent: null } },
+      { model: 'unpriced', ...base, cost: 5, actual_cost: 0, multiplier: 0, official: null, actual: null, account_cost: 0, price_source: null, comparison: unjudged('unpriced') },
+      // Upstream usage fields were missing: no verdict, and never a zero payment.
+      { model: 'broken', ...base, cost: 3, actual_cost: null, multiplier: null, official: price(2), actual: null, account_cost: null, price_source: 'catalog', comparison: unjudged('invalid', 'catalog') },
+    ];
+    const custom = { rows: 1, actual_cost: '6.00', reference_usd: '8.00', site_cny: '0.60', reference_cny: '57.60', difference_cny: '-57.00', percent: '-98.96' };
+    rows[0].comparison = { ...rows[0].comparison, site_cny: '0.60', missing: { reference_cny: '缺少已用 Token 类别的单价' } };
+    rows[4].comparison = { ...rows[4].comparison, site_cny: '0.00', missing: { reference_cny: '未收录参考价' } };
+    rows[5].comparison = { ...rows[5].comparison, reference_usd: '2.00', reference_cny: '14.40', missing: { site_cny: '扣费数据无效' } };
+    const full = group === '1', subset = group === '2';
+    if (!group) for (const row of rows) {
+      Object.assign(row, { actual: null, multiplier: null });
+      Object.assign(row.comparison, { status: 'scope', site_cny: null, difference_cny: null, percent: null,
+        missing: { ...row.comparison.missing, site_cny: '请选择按量分组' } });
+    }
+    const comparison = { basis: { credits_per_cny: '10', cny_per_usd: '7.20', effective_at: '2026-12-01T08:00:00+08:00' }, reference_at: '2026-11-28T02:00:00+00:00',
+      official: full ? { rows: 2, actual_cost: '2.50', reference_usd: '1.50', site_cny: '0.25', reference_cny: '10.80', difference_cny: '-10.55', percent: '-97.69' } : null,
+      custom: full ? custom : null, excluded: full ? 3 : subset ? 1 : rows.length, scope: group ? 'standard' : 'mixed' };
+    return { models: subset ? rows.slice(0, 1) : rows, summary: { rows: subset ? 1 : rows.length, net: null, coverage: 'ok', comparison } };
+  }
+  // The 可用模型 contract: per-group gateway listings plus what the public catalog states, with the
+  // administrator's entered price where the catalog has none. Never a site price. The first model's levels still
+  // carry `none` and a default of `none`: the page must publish neither, whichever source states them.
+  const catalogContract = (changes = {}) => ({ catalog: true, prices: true, updated_at: new Date().toISOString(), groups: [
+    { id: 3, name: 'OpenAI 主力', platform: 'openai', status: 'ok', stale: false, models: [
+      { name: 'gpt-5.2', known: true, mode: 'responses', input_modalities: ['text', 'image'], output_modalities: ['text'],
+        reasoning: { supported: true, efforts: ['none', 'low', 'medium', 'high', 'xhigh'], default: 'high' }, context_tokens: 400000, max_output_tokens: 128000,
+        price: { input: 1.25, output: 10, cache_read: 0.125, cache_write: null }, price_source: 'catalog' },
+      { name: 'claude-opus-4-5', known: true, mode: 'chat', input_modalities: ['text', 'image'], output_modalities: [],
+        reasoning: { supported: true, efforts: null, default: null }, context_tokens: 200000, max_output_tokens: 64000,
+        price: { input: 5, output: 25, cache_read: 0.5, cache_write: 3.75 }, price_source: 'catalog' },
+      // Entered by the administrator because the public catalog has no price: labelled, and no capability guessed.
+      { name: 'enterprise-ft', known: false, mode: null, input_modalities: [], output_modalities: [], reasoning: null, context_tokens: null, max_output_tokens: null,
+        price: { input: 3, output: 12, cache_read: null, cache_write: null }, price_source: 'custom' },
+      { name: 'private-finetune', known: false, mode: null, input_modalities: [], output_modalities: [], reasoning: null, context_tokens: null, max_output_tokens: null,
+        price: null, price_source: null },
+    ] },
+    { id: 5, name: 'Gemini 备用', platform: 'gemini', status: 'empty', stale: false, models: [] },
+    { id: 4, name: 'Claude 专线', platform: 'anthropic', status: 'unavailable', stale: false, models: [] },
+  ], ...changes });
+  // The same groups while the public catalog cannot be read: no capability column, and only an entered price.
+  const catalogOutage = (withCustom = true) => ({ catalog: false, prices: true, updated_at: null, groups: [
+    { ...catalogContract().groups[0], models: catalogContract().groups[0].models.map(model => ({ ...model, known: false, mode: null, input_modalities: [], output_modalities: [], reasoning: null, context_tokens: null, max_output_tokens: null,
+      price: model.price_source === 'custom' && withCustom ? model.price : null, price_source: model.price_source === 'custom' && withCustom ? 'custom' : null })) },
+  ] });
+  let catalogBody = catalogContract();
+  let pricingMode = '';
+  const rankingRows = scope => scope.locator('tbody tr').evaluateAll(rows => rows.map(row => {
+    const cells = [...row.querySelectorAll('td')].map(cell => cell.textContent.trim());
+    return { rank: cells[0], user: cells[1], numbers: cells.slice(2, 8), reward: cells[8] };
+  }));
   const server = http.createServer(async (req, res) => {
     const url = new URL(req.url, 'http://localhost');
     if (url.pathname === '/real-menu') {
@@ -143,6 +363,7 @@ uvicorn.Server(uvicorn.Config(app, host='127.0.0.1', log_level='error', access_l
       const source = new URL('/_helper/features/' + (url.searchParams.get('feature') || 'benchmark'), childOrigin);
       if (token) source.searchParams.set('token', token);
       source.searchParams.set('user_id', '99');
+      if (url.searchParams.get('lang')) source.searchParams.set('lang', url.searchParams.get('lang'));
       const escaped = source.href.replaceAll('&', '&amp;').replaceAll('"', '&quot;');
       res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Content-Security-Policy': `default-src 'none'; frame-src 'self' ${realBackendOrigin}; style-src 'unsafe-inline'; img-src data:` });
       res.end(`<!doctype html><html><head><meta charset="UTF-8"><link rel="icon" href="data:,"></head><body><iframe id="feature-menu" title="真实菜单功能" src="${escaped}" style="width:100%;height:1000px;border:0"></iframe></body></html>`);
@@ -158,21 +379,42 @@ uvicorn.Server(uvicorn.Config(app, host='127.0.0.1', log_level='error', access_l
     if (url.pathname === '/favicon.ico') { res.writeHead(204); res.end(); return; }
     if (url.pathname.startsWith('/_helper/api/portal/')) {
       calls.push(url.pathname);
+      portalLocales.push([url.pathname, req.headers['x-locale']]);
       let body = ''; for await (const chunk of req) body += chunk; const input = body ? JSON.parse(body) : {};
       let value;
-      if (url.pathname.endsWith('/session')) value = { session: 'fixture-session', role: input.token === 'fixture-admin-jwt' ? 'admin' : 'user' };
-      else if (url.pathname.endsWith('/modules')) value = { benchmark: true };
+      if (url.pathname.endsWith('/session')) value = input.token === 'fixture-admin-jwt' ? { session: 'fixture-admin-session', role: 'admin' } : { session: 'fixture-session', role: 'user' };
+      else if (url.pathname.endsWith('/modules')) value = { benchmark: true, ranking: true, catalog: true, pricing: true };
+      else if (url.pathname === '/_helper/api/portal/catalog') value = catalogBody;
+      else if (url.pathname === '/_helper/api/portal/models') {
+        // Only the second group is narrower; an empty range answers with no models at all. Without a named
+        // group the server judges nothing; the third group is a subscription group, which it also judges nothing
+        // of; pricingMode swaps in the no-basis and legacy answers for the first group.
+        modelQueries.push(url.search);
+        const group = url.searchParams.get('group_id');
+        const base = { start_date: url.searchParams.get('start_date'), end_date: url.searchParams.get('end_date'), group_id: group, catalog: true,
+          groups: [{ id: 1, name: 'OpenAI 主力', platform: 'openai', subscription_type: 'standard' }, { id: 2, name: 'Claude 专线', platform: 'anthropic' },
+            { id: 3, name: 'Gemini 订阅', platform: 'gemini', subscription_type: 'subscription' }] };
+        if (req.headers['x-portal-session'] === 'fixture-admin-session') value = { ...base, ...adminPricingContract(group) };
+        else if (pricingEmpty) value = { ...base, models: [] };
+        else { const contract = pricingContract(group === '2' || group === '3' ? 3 : 25, group ? group === '3' ? 'subscription' : pricingMode || 'standard' : 'scope'); value = { ...base, ...(Array.isArray(contract) ? { models: contract } : contract) }; }
+      }
+      else if (url.pathname === '/_helper/api/portal/ranking') {
+        if (fail) { res.writeHead(503, { 'Content-Type': 'application/json' }); res.end(JSON.stringify({ detail: '示例服务暂时不可用' })); return; }
+        // empty: no usage and no reward rule; noWorks: usage table still empty under a rule.
+        value = rankingContract(shanghaiNow(), empty || noWorks, empty ? null : 'approval', rankingCutoff);
+      }
       else if (url.pathname === '/_helper/api/portal/gallery/feed') {
         if (fail) { res.writeHead(503, { 'Content-Type': 'application/json' }); res.end(JSON.stringify({ detail: '示例服务暂时不可用' })); return; }
         const available = empty || noWorks ? [] : onlyFirst ? [1] : [1, 2, 3, 4];
-        const latest = available.map(group => feedItem(group));
+        const latest = available.map(feedItem);
         value = { items: latest, next_at: empty ? null : new Date(Date.now() + 3600000).toISOString(), timezone: 'Asia/Shanghai' };
       }
       else {
-        const match = url.pathname.match(/\/gallery\/(\d+)(?:\/works\/([\w-]+))?$/), group = Number(match?.[1]);
-        if (!match || !groups[group - 1]) { res.writeHead(404); res.end(); return; }
-        if (match[2]) { const n = Number(match[2].split('-').at(-1)); value = { ...work(group, n), prompt: sharedPrompt }; }
-        else { res.writeHead(404); res.end(); return; }
+        const match = url.pathname.match(/\/gallery\/configs\/(\d+)\/works\/([\w-]+)$/), configId = Number(match?.[1]);
+        if (!match || !configs[configId - 1] || (onlyFirst && configId !== 1)) { res.writeHead(404); res.end(); return; }
+        const detail = work(configId, Number(match[2].split('-').at(-1)));
+        if (match[2] !== detail.id) { res.writeHead(404); res.end(); return; }
+        value = { ...detail, prompt: sharedPrompt };
       }
       res.writeHead(200, { 'Content-Type': 'application/json' }); res.end(JSON.stringify(value)); return;
     }
@@ -192,28 +434,40 @@ uvicorn.Server(uvicorn.Config(app, host='127.0.0.1', log_level='error', access_l
     assert.equal(await page.locator('#feature-main h1,.page-head,select,[role="tab"],[role="tablist"]').count(), 0, 'embedded feed has no duplicate title, source picker or tabs');
     assert.equal(await page.locator('.helper-gallery-stat,.helper-gallery-shared-prompt').count(), 0, 'the feed contains works and a next-run line, without summary blocks');
     assert.equal(await page.locator('.helper-gallery-work').count(), 4, 'compact feed renders one row per participant');
-    assert.deepEqual(await page.locator('.helper-gallery-work').evaluateAll(nodes => nodes.map(node => node.dataset.groupId)), ['2', '3', '1', '4'], 'anomaly-first order places regressed and failed models ahead of stable and no-baseline');
-    assert.equal(await page.locator('.helper-gallery-work[data-group-id="1"] .helper-gallery-thumb-mini').count(), 4, 'history strip caps at 4 thumbnails per model row');
-    assert.equal(await page.locator('.helper-gallery-work[data-group-id="2"] .helper-gallery-thumb-mini').count(), 3);
-    assert((await page.locator('.helper-gallery-work[data-group-id="2"] .helper-gallery-verdict').textContent()).includes('得分下降 · 5/5 → 3/5'));
-    assert((await page.locator('.helper-gallery-work[data-group-id="1"] .helper-gallery-verdict').textContent()).includes('正常 · 5/5'));
-    assert((await page.locator('.helper-gallery-work[data-group-id="1"]').first().locator('.helper-gallery-source').textContent()).includes('白鹭单车分组'));
-    assert((await page.locator('.helper-gallery-work[data-group-id="1"]').first().locator('.helper-gallery-model').textContent()).includes('思考强度：高'));
-    assert((await page.locator('.helper-gallery-work[data-group-id="3"]').textContent()).includes('检测失败'));
-    assert(!(await page.locator('.helper-gallery-work[data-group-id="3"]').textContent()).includes('得分下降'), 'failed generation is never mislabeled as regression');
-    assert((await page.locator('.helper-gallery-work[data-group-id="3"]').textContent()).includes('fixture-failed'));
-    const queued = page.locator('.helper-gallery-work[data-group-id="4"]');
-    assert.match(await queued.textContent(), /暂无基线/);
+    assert.deepEqual(await page.locator('.helper-gallery-work').evaluateAll(nodes => nodes.map(node => [node.dataset.configId, node.dataset.groupId])), [['1', '11'], ['2', '11'], ['3', '12'], ['4', '13']], 'same-group configurations keep separate rows in feed order');
+    assert.equal(await page.locator('.helper-gallery-work[data-config-id="1"] .helper-gallery-thumb-mini').count(), 4, 'history strip caps at 4 thumbnails per model row');
+    assert.equal(await page.locator('.helper-gallery-work[data-config-id="2"] .helper-gallery-thumb-mini').count(), 3);
+    assert.equal(await page.locator('.helper-gallery-verdict,[data-verdict]').count(), 0, 'no baseline or verdict badge exists');
+    assert.equal(await page.getByRole('button', { name: '刷新', exact: true }).count(), 0, 'no manual refresh button');
+    assert.equal(await page.getByText('暂无基线').count(), 0);
+    const badge = page.locator('.helper-gallery-work[data-config-id="1"] .helper-group-badge');
+    assert.equal((await badge.textContent()).trim(), 'OpenAI 主力', 'the official group name is shown');
+    assert(await badge.evaluate(node => node.classList.contains('helper-group-openai')));
+    assert.equal(await page.locator('.helper-gallery-work[data-config-id="2"] .helper-group-badge').textContent(), 'OpenAI 主力', 'two configurations share their upstream group badge');
+    assert.notEqual(await badge.evaluate(node => getComputedStyle(node).backgroundColor), await page.locator('.helper-gallery-work[data-config-id="3"] .helper-group-badge').evaluate(node => getComputedStyle(node).backgroundColor), 'platforms use distinct official colors');
+    // The model is the headline; its effort is quiet meta text beside the time and latency.
+    const firstWork = page.locator('.helper-gallery-work[data-config-id="1"]').first();
+    const headline = firstWork.locator('.helper-gallery-model'), effort = firstWork.locator('.helper-gallery-effort');
+    assert.equal((await headline.textContent()).trim(), 'fixture-html', 'model heading carries the model name only');
+    assert.equal(await headline.evaluate(node => getComputedStyle(node).fontWeight), '600', 'model heading stays the emphasised element');
+    assert.equal((await effort.textContent()).trim(), '思考强度：高');
+    const effortStyle = await effort.evaluate(node => ({ weight: getComputedStyle(node).fontWeight, size: getComputedStyle(node).fontSize, colour: getComputedStyle(node).color }));
+    assert.equal(effortStyle.weight, '400', 'effort is not bold');
+    assert.equal(effortStyle.size, '12px', 'effort uses the meta line size, below the 15px model heading');
+    assert.equal(effortStyle.colour, await firstWork.locator('.helper-gallery-meta').evaluate(node => getComputedStyle(node).color), 'effort shares the muted meta colour');
+    assert((await page.locator('.helper-gallery-work[data-config-id="3"]').textContent()).includes('失败'));
+    assert((await page.locator('.helper-gallery-work[data-config-id="3"]').textContent()).includes('fixture-failed'));
+    const queued = page.locator('.helper-gallery-work[data-config-id="4"]');
     assert.match(await queued.textContent(), /等待|排队/);
     assert.equal(await queued.locator('button').count(), 0, 'an intended participant without a work has no clickable thumb button');
     assert.equal(calls.filter(value => value === '/_helper/api/portal/gallery/feed').length, 1, 'initial gallery uses one aggregate feed request');
     assert.equal(calls.filter(value => value.includes('/works/')).length, 0, 'previews do not prefetch private work details');
-    assert.equal(calls.filter(value => value === '/_helper/api/portal/gallery' || value.endsWith('/gallery/comparison') || /\/gallery\/\d+$/.test(value)).length, 0, 'flat feed does not fan out into legacy group/comparison reads');
+    assert.equal(calls.filter(value => value === '/_helper/api/portal/gallery' || value.endsWith('/gallery/comparison') || /\/gallery\/(?:configs\/)?\d+$/.test(value)).length, 0, 'flat feed does not fan out into per-config group/comparison reads');
     assert.equal(await page.locator('header,aside,.brand,.benchmark-form').count(), 0);
     assert.equal(new URL(page.url()).search, '');
     await page.screenshot({ path: path.join(directory, 'gallery-feed.png'), fullPage: true });
 
-    const artwork = page.locator('.helper-gallery-work[data-group-id="1"] iframe').first();
+    const artwork = page.locator('.helper-gallery-work[data-config-id="1"] iframe').first();
     assert.equal(await artwork.getAttribute('sandbox'), ''); assert.equal(await artwork.getAttribute('inert'), ''); assert.equal(await artwork.getAttribute('allow'), null);
     const artworkHandle = await artwork.elementHandle();
     const frame = await artworkHandle.contentFrame(); await frame.locator('#bird').waitFor({ state: 'attached' });
@@ -226,17 +480,17 @@ uvicorn.Server(uvicorn.Config(app, host='127.0.0.1', log_level='error', access_l
     assert.equal(await frame.locator('body').evaluate(node => getComputedStyle(node).backgroundColor), 'rgb(236, 254, 255)', 'inline model CSS renders under inherited CSP');
     const transforms = new Set(); for (let n = 0; n < 4; n++) { transforms.add(await frame.locator('#bird').evaluate(node => getComputedStyle(node).transform)); await page.waitForTimeout(75); } assert(transforms.size > 1, 'CSS animation remains active');
     assert.equal(await page.evaluate(() => window.PWNED), undefined); assert.equal(leaks, 0, 'model scripts/images cannot contact parent or network');
-    const moonFrame = await page.locator('.helper-gallery-work[data-group-id="2"] iframe').first().elementHandle().then(handle => handle.contentFrame()); await moonFrame.locator('#moon').waitFor({ state: 'attached' }); assert.equal(await moonFrame.locator('#moon').evaluate(node => getComputedStyle(node).fill), 'rgb(254, 243, 199)');
+    const moonFrame = await page.locator('.helper-gallery-work[data-config-id="2"] iframe').first().elementHandle().then(handle => handle.contentFrame()); await moonFrame.locator('#moon').waitFor({ state: 'attached' }); assert.equal(await moonFrame.locator('#moon').evaluate(node => getComputedStyle(node).fill), 'rgb(254, 243, 199)');
     await page.getByRole('button', { name: '查看作品：月夜纸船 1', exact: true }).click();
     await page.getByRole('dialog', { name: '作品详情', exact: true }).waitFor();
     await page.getByText('生成提示词', { exact: true }).waitFor();
     assert.equal(await page.locator('.helper-gallery-switcher button').count(), 4, 'detail modal exposes latest plus history switcher');
     assert.equal(await page.locator('.helper-gallery-dialog .helper-gallery-prompt').textContent(), sharedPrompt);
     assert.equal(await page.locator('.helper-gallery-prompt img').count(), 0);
-    assert.equal(calls.filter(value => value.endsWith('/works/svg-0')).length, 1);
+    assert.equal(calls.filter(value => value.endsWith('/gallery/configs/2/works/svg-0')).length, 1);
     await page.locator('.helper-gallery-switcher button').nth(1).click();
     await page.waitForFunction(() => document.querySelector('.helper-gallery-dialog .modal-title')?.textContent?.includes('月夜纸船 2'));
-    assert.equal(calls.filter(value => value.endsWith('/works/svg-1')).length, 1, 'history switcher loads previous work on demand');
+    assert.equal(calls.filter(value => value.endsWith('/gallery/configs/2/works/svg-1')).length, 1, 'history switcher loads previous work on demand');
     const box = await page.locator('.helper-gallery-dialog').boundingBox(); assert(box.width <= 1152 && box.height <= 1012 && box.y >= 0); await page.screenshot({ path: path.join(directory, 'gallery-detail.png'), fullPage: true }); await page.getByRole('button', { name: '关闭', exact: true }).click();
     const beforePoll = calls.filter(value => value === '/_helper/api/portal/gallery/feed').length;
     await page.clock.fastForward(30000); await page.waitForTimeout(100);
@@ -249,12 +503,19 @@ uvicorn.Server(uvicorn.Config(app, host='127.0.0.1', log_level='error', access_l
     await page.getByRole('button', { name: '查看作品：月夜纸船 1', exact: true }).click(); await page.getByText('生成提示词', { exact: true }).waitFor();
     onlyFirst = true; await page.clock.fastForward(30000);
     await page.waitForFunction(() => document.querySelectorAll('.helper-gallery-work').length === 1);
-    assert.equal(await page.locator('.helper-gallery-work[data-group-id="2"],.helper-gallery-work[data-group-id="3"],.helper-gallery-work[data-group-id="4"]').count(), 0);
-    assert.equal(await page.locator('dialog').count(), 0, 'revoked source closes its stale detail and disappears on feed refresh');
+    assert.equal(await page.locator('.helper-gallery-work[data-config-id="2"],.helper-gallery-work[data-config-id="3"],.helper-gallery-work[data-config-id="4"]').count(), 0);
+    assert.equal(await page.locator('dialog').count(), 0, 'removing a configuration closes its detail even while a same-group sibling remains');
+    assert.equal(await artworkHandle.evaluate(node => node.isConnected), true, 'removing one configuration preserves the sibling preview');
+    await firstWork.locator('.helper-gallery-thumb-mini').first().click();
+    await page.getByText('生成提示词', { exact: true }).waitFor();
+    assert.equal(calls.at(-1), '/_helper/api/portal/gallery/configs/1/works/html-1', 'remaining sibling loads its own history');
+    empty = true; await page.clock.fastForward(30000);
+    await page.locator('.helper-gallery-empty', { hasText: '暂无参测结果' }).waitFor();
+    assert.equal(await page.locator('dialog,.helper-gallery-work').count(), 0, 'loss of group access removes the remaining row and its open detail');
     await page.evaluate(() => document.querySelector('.helper-gallery').parentElement.remove()); const afterDetach = calls.length; await page.clock.fastForward(60000); await page.waitForTimeout(80); assert.equal(calls.length, afterDetach, 'detached view stops timers/requests');
 
     empty = true; await page.goto(origin + '/_helper/features/benchmark?token=fixture-jwt');
-    await page.locator('.helper-gallery-empty').waitFor();
+    await page.locator('.helper-gallery-empty', { hasText: '暂无参测结果' }).waitFor();
     assert((await page.locator('.helper-gallery-empty').textContent()).trim());
     assert.equal(await page.locator('.helper-gallery-work,.helper-gallery-stat,select').count(), 0);
     assert((await page.locator('.helper-gallery-empty').boundingBox()).height <= 120, 'empty gallery stays compact inside its menu frame');
@@ -262,13 +523,473 @@ uvicorn.Server(uvicorn.Config(app, host='127.0.0.1', log_level='error', access_l
     await page.goto(origin + '/_helper/features/benchmark?token=fixture-admin-jwt');
     await page.getByRole('link', { name: '配置参测来源', exact: true }).waitFor();
     assert.equal(await page.getByRole('link', { name: '配置参测来源', exact: true }).getAttribute('href'), '/_helper/setup#analytics', 'fresh admin can enter setup with a visible connection form');
-    empty = false; fail = true; await page.goto(origin + '/_helper/features/benchmark?token=fixture-jwt'); await page.getByText('示例服务暂时不可用', { exact: true }).waitFor(); fail = false; await page.getByRole('button', { name: '刷新', exact: true }).click(); await page.getByRole('button', { name: '查看作品：白鹭单车 1', exact: true }).waitFor();
-    onlyFirst = false; noWorks = true; await page.goto(origin + '/_helper/features/benchmark?token=fixture-jwt'); await page.locator('.helper-gallery-empty').waitFor();
+    empty = false; fail = true; await page.goto(origin + '/_helper/features/benchmark?token=fixture-jwt'); await page.getByText('示例服务暂时不可用', { exact: true }).waitFor(); fail = false; await page.goto(origin + '/_helper/features/benchmark?token=fixture-jwt'); await page.getByRole('button', { name: '查看作品：白鹭单车 1', exact: true }).waitFor();
+    onlyFirst = false; noWorks = true; await page.goto(origin + '/_helper/features/benchmark?token=fixture-jwt'); await page.locator('.helper-gallery-empty', { hasText: '暂无参测结果' }).waitFor();
     assert.equal(await page.locator('.helper-gallery-work,.helper-gallery-stat,select').count(), 0, 'configured sources without work do not become invented participants or metric blocks');
     assert((await page.locator('.helper-gallery-empty').boundingBox()).height <= 120);
     noWorks = false;
+    // Ranking page against the portal contract: upstream's usage table plus one 预计奖励 column, with the
+    // # and 用户 columns pinned and the list paged instead of cut to a Top N.
+    const rankingUrl = theme => origin + `/_helper/features/ranking?token=x&theme=${theme}`;
+    const monthLabel = String(Number(shanghaiNow().month));
+    const rankingCard = page.locator('#feature-main section.card');
+    const rankingSubtitle = () => rankingCard.locator(':scope > div:first-child > p').textContent();
+    const rankingCount = () => rankingCard.locator(':scope > div:first-child > div > span').textContent();
+    const rankingPager = rankingCard.locator('.fv-pagination');
+    const pageSummary = () => rankingPager.locator('.fv-page-summary').textContent();
+    const nextButton = () => page.getByRole('button', { name: '下一页', exact: true });
+    // The sticky columns keep their place while a usage column moves, sit exactly beside each other, and
+    // stay opaque and on top so the scrolled columns do not show through.
+    const stickyColumns = async (card, selector, scrollName, stickyNames, extra) => {
+      const scroller = card.locator(scrollName);
+      await scroller.evaluate(el => el.scrollIntoView({ block: 'start', behavior: 'instant' }));
+      const geometry = () => scroller.evaluate((el, names) => {
+        const left = cell => Math.round(cell.getBoundingClientRect().left * 10) / 10;
+        return { scroll: el.scrollLeft, width: el.clientWidth, content: el.scrollWidth, pinned: names.map(name => [...el.querySelectorAll(name)].slice(0, 3).map(left)), moving: left(el.querySelector('tbody td:nth-child(3)')) };
+      }, stickyNames);
+      const start = await geometry();
+      assert(start.content > start.width, 'the table scrolls inside its card instead of the page');
+      await scroller.evaluate(el => { el.scrollLeft = 300; });
+      const scrolled = await geometry();
+      assert(scrolled.scroll > 0 && scrolled.moving < start.moving, 'the usage columns scroll underneath');
+      assert.deepEqual(scrolled.pinned, start.pinned, 'the sticky columns stay pinned');
+      if (extra) assert(extra(start.pinned), 'the second sticky column sits exactly beside the first');
+      const cover = await scroller.evaluate((el, names) => {
+        const opaque = cell => { const parts = getComputedStyle(cell).backgroundColor.match(/[\d.]+/g).map(Number); return parts.length === 3 || parts[3] === 1; };
+        const onTop = cell => { const box = cell.getBoundingClientRect(); return cell.contains(document.elementFromPoint(box.left + 3, box.top + box.height / 2)) && cell.contains(document.elementFromPoint(box.right - 3, box.top + box.height / 2)); };
+        return names.flatMap(name => [el.querySelector(`thead ${name}`), ...[...el.querySelectorAll(`tbody ${name}`)].slice(0, name.startsWith('.fv-rk-') ? 3 : 1)]
+          .map(cell => [opaque(cell), onTop(cell), getComputedStyle(cell).backgroundColor]));
+      }, stickyNames);
+      assert(cover.every(([opaque, onTop]) => opaque && onTop), 'the sticky cells are opaque and on top of the scrolled columns: ' + JSON.stringify(cover));
+      return cover.map(entry => entry[2]);
+    };
+    // Normal, hover and left accent, in settlement order (the fourth entry is a plain row).
+    const rankPalette = {
+      light: [ ['rgb(255, 251, 235)', 'rgb(254, 243, 199)', 'rgb(245, 158, 11)'], ['rgb(243, 244, 246)', 'rgb(229, 231, 235)', 'rgb(107, 114, 128)'],
+        ['rgb(255, 247, 237)', 'rgb(255, 237, 213)', 'rgb(249, 115, 22)'], ['rgb(255, 255, 255)', 'rgb(249, 250, 251)', null] ],
+      dark: [ ['rgb(43, 39, 38)', 'rgb(64, 59, 51)', 'rgb(251, 191, 36)'], ['rgb(32, 39, 59)', 'rgb(50, 61, 77)', 'rgb(156, 163, 175)'],
+        ['rgb(43, 34, 39)', 'rgb(64, 53, 52)', 'rgb(251, 146, 60)'], ['rgb(15, 23, 42)', 'rgb(30, 41, 59)', null] ],
+    };
+    const checkRankStyle = async (rank, [normal, hover, accent]) => {
+      const row = rankingCard.locator('tbody tr').nth(rank - 1);
+      assert.deepEqual(await row.evaluate(el => [...el.classList].filter(name => name.startsWith('fv-rk-top-'))), accent ? [`fv-rk-top-${rank}`] : []);
+      for (const color of [normal, hover]) {
+        if (color === normal) await page.mouse.move(0, 0);
+        else await row.locator('.fv-rk-sticky-rank').hover();
+        const cells = await row.locator('td').evaluateAll(nodes => nodes.map(node => {
+          const style = getComputedStyle(node);
+          return { bg: style.backgroundColor, shadow: style.boxShadow };
+        }));
+        assert.deepEqual(cells.map(cell => cell.bg), cells.map((_, i) => i < 2 || accent ? color : 'rgba(0, 0, 0, 0)'), `rank ${rank}: pinned and scrolling cell backgrounds`);
+        assert.equal(cells[0].shadow, accent ? `${accent} 3px 0px 0px 0px inset` : 'none', `rank ${rank}: left accent`);
+        assert(cells.slice(1).every(cell => !cell.shadow.includes(' 3px 0px')), 'only the pinned rank cell takes the accent');
+      }
+      await page.mouse.move(0, 0);
+    };
+    await page.setViewportSize({ width: 390, height: 844 });
+    empty = true; await page.goto(rankingUrl('light')); await page.getByText('暂无数据', { exact: true }).waitFor();
+    assert.equal(await page.locator('tbody tr').count(), 1, 'a month without usage shows the upstream empty row');
+    assert.equal(await rankingSubtitle(), `${monthLabel} 月用量排行`, 'without a reward rule nothing promises a payout');
+    assert.equal(await page.getByText('位用户').count(), 0, 'the user count stays hidden while empty');
+    assert.equal(await rankingPager.count(), 0, 'an empty month has no page bar');
+    fail = true; await page.goto(rankingUrl('light')); await page.getByRole('alert').waitFor();
+    assert.equal(await page.locator('#feature-main section.card').count(), 0, 'a failed load leaves only the error');
+    fail = false; empty = false; noWorks = true; await page.goto(rankingUrl('light')); await page.getByText('暂无数据', { exact: true }).waitFor();
+    assert.match(await rankingSubtitle(), new RegExp(`^${monthLabel} 月用量排行 · 统计至 ${monthLabel}月\\d{1,2}日 23:59:59，审核后发放$`), 'the cutoff is a statistics deadline and approval mode says so');
+    noWorks = false; await page.goto(rankingUrl('light')); await page.locator('tbody tr td:nth-child(2)').first().waitFor();
+    assert.equal(await rankingCount(), '共 25 位用户');
+    assert.equal(await page.locator('select[aria-label="显示数量"]').count(), 0, 'the Top N picker is gone');
+    assert.equal(await rankingPager.locator('select[aria-label="每页条数"]').inputValue(), '20');
+    assert.deepEqual(await rankingPager.locator('select[aria-label="每页条数"] option').evaluateAll(nodes => nodes.map(node => node.textContent)), ['10 条/页', '20 条/页', '50 条/页', '100 条/页']);
+    assert.deepEqual(await page.evaluate(() => [visiblePages(1, 2), visiblePages(1, 12), visiblePages(5, 12), visiblePages(11, 12), visiblePages(6, 7)]),
+      [[1, 2], [1, 2, 3, '…', 12], [1, '…', 3, 4, 5, 6, 7, '…', 12], [1, '…', 9, 10, 11, 12], [1, 2, 3, 4, 5, 6, 7]], 'page buttons follow upstream: the first, the last and the pages around the current one');
+    assert.equal(await pageSummary(), '显示第 1 到 20 条，共 25 条');
+    assert.equal(await rankingPager.locator('[aria-current="page"]').textContent(), '1');
+    assert.equal(await page.getByRole('button', { name: '上一页', exact: true }).isDisabled(), true);
+    let ranked = await rankingRows(page);
+    assert.equal(ranked.length, 20, 'the first page lists twenty users');
+    assert.deepEqual(ranked.map(row => row.user.endsWith('我')), Array.from({ length: 20 }, (_, index) => index === 6), 'only the viewer’s own row is marked');
+    assert.deepEqual(await page.locator('tbody .rounded-full').evaluateAll(nodes => nodes.map(node => node.textContent.trim())), ['1', '2', '3'], 'only the top three carry medal badges');
+    assert.deepEqual(ranked.map(row => row.reward), ['$30.00', '$20.00', '$10.00', ...Array(17).fill('—')], 'reward badges belong to the official ranks');
+    // 3.25rem on a phone: the rank column is exactly that wide, so the user column follows it without a gap.
+    const checkRankColumns = async theme => {
+      await page.mouse.move(0, 0);
+      const header = theme === 'dark' ? 'rgb(30, 41, 59)' : 'rgb(249, 250, 251)';
+      const column = [header, ...rankPalette[theme].slice(0, 3).map(([rest]) => rest)];
+      assert.deepEqual(await stickyColumns(rankingCard, '.fv-rk-sticky-user', '.overflow-x-auto', ['.fv-rk-sticky-rank', '.fv-rk-sticky-user'],
+        pinned => Math.abs(pinned[1][0] - pinned[0][0] - 52) < 0.5 && Math.abs(pinned[1][1] - pinned[0][1] - 52) < 0.5), [...column, ...column]);
+      for (const [i, colors] of rankPalette[theme].entries()) await checkRankStyle(i + 1, colors);
+    };
+    await checkRankColumns('light');
+    await rankingCard.locator('.overflow-x-auto').evaluate(node => { node.scrollLeft = 0; });
+    await page.screenshot({ path: path.join(directory, 'ranking-mobile.png'), fullPage: true });
+    // The next page continues the official order with the users who request most but spend least.
+    await nextButton().click();
+    ranked = await rankingRows(page);
+    assert.equal(await pageSummary(), '显示第 21 到 25 条，共 25 条');
+    assert.equal(await rankingPager.locator('[aria-current="page"]').textContent(), '2');
+    assert.deepEqual(ranked.map(row => Number(row.rank)), [21, 22, 23, 24, 25], 'the next page continues the official order');
+    assert.equal(await nextButton().isDisabled(), true);
+    // A column sort runs over all 25 rows first and starts again at page 1; ranks and rewards stay official.
+    await page.getByRole('button', { name: '请求数', exact: true }).click();
+    ranked = await rankingRows(page);
+    assert.equal(await pageSummary(), '显示第 1 到 20 条，共 25 条', 'a new sort column starts at the first page');
+    assert.deepEqual(ranked.map(row => Number(row.rank)), [25, 24, 23, 22, 21, ...Array.from({ length: 15 }, (_, index) => 20 - index)], 'rows are sorted by the column first and the page is cut afterwards');
+    assert.equal(await page.locator('tbody .rounded-full').count(), 0, 'no medal row remains on a page without the top three');
+    await page.getByRole('button', { name: '请求数', exact: true }).click();
+    assert.equal(Number((await rankingRows(page))[0].rank), 25, 'clicking the active column keeps the order');
+    await page.getByRole('button', { name: '费用', exact: true }).focus(); await page.keyboard.press('Enter');
+    assert.deepEqual((await rankingRows(page)).map(row => Number(row.rank)), Array.from({ length: 20 }, (_, index) => index + 1), 'Enter on a focused header sorts by cost');
+    await nextButton().click();
+    assert.equal(await pageSummary(), '显示第 21 到 25 条，共 25 条');
+    await rankingPager.locator('select[aria-label="每页条数"]').selectOption('50');
+    ranked = await rankingRows(page);
+    assert.equal(ranked.length, 25, 'a larger page shows the whole list');
+    assert.equal(await pageSummary(), '显示第 1 到 25 条，共 25 条', 'a new page size starts at the first page');
+    assert.equal(await rankingPager.locator('.fv-page-number').count(), 1, 'a single page has one page button');
+    assert.equal(await nextButton().isDisabled(), true);
+    rankingCutoff = 25; await page.goto(rankingUrl('dark')); await page.locator('tbody tr td:nth-child(2)').first().waitFor();
+    assert.equal(await rankingCount(), '已列出 25 位用户，榜单可能不完整', 'a capped list counts the listed rows and says the ranking may be incomplete');
+    assert.equal(await page.locator('tbody .rounded-full').count(), 3, 'rows above the cut keep their medals');
+    await checkRankColumns('dark');
+    await rankingCard.locator('.overflow-x-auto').evaluate(node => { node.scrollLeft = 0; });
+    // The real API marks a row tied at the cut-off cost as tentative: no medal, and the reward cell says so.
+    await nextButton().click();
+    const lastRow = page.locator('tbody tr').last();
+    assert.equal((await rankingRows(page)).at(-1).reward, '暂定', 'a tentative row says so instead of showing a prize');
+    assert.equal(await lastRow.locator('.rounded-full').count(), 0, 'a tentative row gets no rank medal');
+    assert.equal(await lastRow.locator('td').first().locator('span').getAttribute('title'), '榜单可能不完整，该名次暂定');
+    await page.screenshot({ path: path.join(directory, 'ranking-mobile-dark.png'), fullPage: true });
+    rankingCutoff = 3;
+    for (const theme of ['light', 'dark']) {
+      await page.goto(rankingUrl(theme));
+      await page.getByText('暂定', { exact: true }).waitFor();
+      await checkRankStyle(3, rankPalette[theme][3]); // No bronze when the cut falls at rank 3.
+    }
+    rankingCutoff = 0;
+    // Pricing page: the viewer's own usage next to its reference price. One merged wide table with a two-tier
+    // header, the comparison ahead of the usage columns, a pinned model column and pagination; above it the
+    // conversion basis and a neutral summary that only ever repeats the server's totals.
+    const text = async locator => (await locator.textContent()).replace(/\s+/g, ' ').trim();
+    const pricingCard = page.locator('.fv-pricing-card');
+    const pricingPager = pricingCard.locator('.fv-pagination');
+    const pricingRows = page.locator('.fv-pricing-row');
+    const compare = () => page.locator('.fv-compare');
+    const basis = () => page.locator('.fv-basis');
+    const groupSelect = () => page.locator('select[aria-label="分组"]');
+    // The basis line as its parts read, without its hidden explanation; the summary blocks as they read; one row's cells.
+    const basisText = () => basis().evaluate(node => [...node.childNodes].filter(child => !(child.nodeType === 1 && child.classList.contains('group'))).map(child => child.textContent.trim()).join(' '));
+    const readBlocks = () => compare().locator('.fv-cmp-grid > div').evaluateAll(nodes => nodes.map(node => [...node.children].map(p => p.textContent.replace(/\s+/g, ' ').trim())));
+    const rowCells = row => row.locator('td').evaluateAll(nodes => nodes.map(node => node.textContent.replace(/\s+/g, ' ').trim()));
+    const headRow = () => page.locator('.fv-pricing-table thead tr:first-child th').evaluateAll(nodes => nodes.map(node => [node.textContent.trim(), node.getAttribute('rowspan'), node.getAttribute('colspan')]));
+    const headLabels = () => page.locator('.fv-pricing-table thead tr:nth-child(2) th').evaluateAll(nodes => nodes.map(node => node.textContent.trim()));
+    const noteTitle = row => row.locator('.fv-cmp-result .fv-muted').getAttribute('title');
+    await page.setViewportSize({ width: 1280, height: 900 });
+    await page.goto(origin + '/_helper/features/pricing?token=x&theme=light');
+    await pricingRows.first().waitFor();
+    // No group named: the server judges none of a mixed scope, and the page says which kind of group to pick.
+    assert.equal(await basisText(), '折算基准 每 ¥1 = 10 额度 · 每 US$1 = ¥7.20 · 生效 2026-12-01 08:00 折算估算，非个人实付', 'both rates and their effective date are shown');
+    assert.deepEqual((await rowCells(pricingRows.first())).slice(1, 4), ['请选择按量分组', '¥9.00', '未选定按量分组，暂不可比'], 'the default scope can estimate reference usage, not a site price');
+    assert.equal(await noteTitle(pricingRows.first()), '只有选定一个按量计费的分组，才能确认这些用量都按量扣费；请选择按量计费的分组');
+    assert.match(await text(compare().locator('.fv-cmp-scope')), /^比较范围：全部分组 · \d{4}-\d{2}-\d{2} 至 \d{4}-\d{2}-\d{2} · 仅本人用量 · 参考价取价 2026-11-28 02:00$/);
+    assert.equal(await text(compare().locator('.fv-cmp-notice')), '只有选定一个按量计费的分组，才能确认这些用量都按量扣费；请选择按量计费的分组。');
+    assert.equal(await compare().locator('.fv-cmp-label').textContent(), '未计入 25 个模型');
+    await groupSelect().selectOption('1');
+    await page.waitForFunction(() => document.querySelector('.fv-pricing-row')?.textContent.includes('¥7.20'));
+    assert.deepEqual(await headRow(), [['模型', '2', null], ['价格比较（元）', null, '3'], ['用量统计', null, '3'], ['参考单价（$ / 1M）', null, '4'], ['实际单价（$ / 1M）', null, '4'], ['实际倍率', '2', null]]);
+    assert.deepEqual(await headLabels(), ['本站折算价', '官方参考估算', '与官方比较', '请求数', '总 Token', '站内扣费', '输入', '输出', '缓存读', '缓存写', '输入', '输出', '缓存读', '缓存写']);
+    assert.equal(await page.locator('.fv-pricing-stats,.grid > .card').count(), 0, 'no margin tiles for anyone');
+    for (const word of ['净盈亏', '实际结余', '盈利', '亏损']) assert.equal(await page.locator('#feature-main').getByText(word, { exact: false }).count(), 0, `the old margin vocabulary (${word}) is gone`);
+    // The acceptance example: 72 credits at 10 per ¥1 against a US$1.25 reference at ¥7.20.
+    const first = await rowCells(pricingRows.nth(0));
+    assert.deepEqual(first.slice(0, 7), ['gpt-sample', '¥7.20', '¥9.00', '比官方便宜 ¥1.80（20%）', '1.0K', '1.5M', '$72.0000']);
+    assert.deepEqual(first.slice(7), ['$2', '$8', '$0.2', '—', '$1', '$4', '$0.1', '—', '×0.5'], 'the reference and paid unit prices stay readable');
+    assert.equal(await pricingRows.nth(0).locator('td').nth(4).getAttribute('title'), '1,000');
+    assert.equal(await pricingRows.nth(0).locator('td').nth(5).getAttribute('title'), '总 Token 1,503,701 · 输入 1,234,567 · 输出 234,567 · 缓存读 34,567 · 缓存写 0');
+    assert.deepEqual((await rowCells(pricingRows.nth(1))).slice(1, 4), ['¥12.50', '¥9.00', '比官方贵 ¥3.50（38.89%）']);
+    assert.deepEqual((await rowCells(pricingRows.nth(2))).slice(1, 4), ['¥9.00', '¥9.00', '与官方持平']);
+    assert.deepEqual((await rowCells(pricingRows.nth(3))).slice(1, 4), ['¥2.00', '¥0.00', '比官方贵 ¥2.00'], 'no share against a zero reference');
+    // An entered price is labelled wherever it appears and is only compared with itself.
+    const customRow = pricingRows.nth(4);
+    assert.deepEqual((await rowCells(customRow)).slice(0, 4), ['custom-model补录参考价', '¥1.50', '¥2.00管理员补录 · 未核验为官方价', '相对补录参考价便宜 ¥0.50（25%）']);
+    assert.equal(await customRow.locator('.pill.amber').getAttribute('title'), '管理员补录 · 未核验为官方价');
+    assert.deepEqual(await pricingRows.evaluateAll(rows => rows.slice(0, 5).map(r => r.className)),
+      ['fv-pricing-row price-cheaper', 'fv-pricing-row price-dearer', 'fv-pricing-row', 'fv-pricing-row price-dearer', 'fv-pricing-row']);
+    for (const dark of [false, true]) {
+      await page.evaluate(d => document.documentElement.classList.toggle('dark', d), dark);
+      for (const i of [0, 1]) {
+        const target = pricingRows.nth(i), colors = async () => target.locator('td').evaluateAll(cells => [...new Set(cells.map(c => getComputedStyle(c).backgroundColor))]);
+        await page.mouse.move(0, 0);
+        assert.deepEqual(await colors(), [dark ? ['rgb(16, 51, 41)', 'rgb(59, 32, 40)'][i] : ['rgb(236, 253, 245)', 'rgb(254, 242, 242)'][i]]);
+        await target.locator('td').first().hover();
+        assert.deepEqual(await colors(), [dark ? ['rgb(22, 69, 54)', 'rgb(76, 40, 49)'][i] : ['rgb(209, 250, 229)', 'rgb(254, 226, 226)'][i]]);
+      }
+    }
+    await page.evaluate(() => document.documentElement.classList.remove('dark'));
+    await page.mouse.move(0, 0);
+    assert.equal(await pricingRows.nth(0).locator('.fv-cmp-source').count(), 0, 'a public price needs no mark');
+    // Rows without a verdict keep their usage and say why; a missing price is never read as zero.
+    assert.equal((await rowCells(pricingRows.nth(5)))[3], '未收录参考价');
+    assert.equal(await pricingRows.nth(5).locator('.pill.gray').textContent(), '未收录参考价');
+    const partial = await rowCells(pricingRows.nth(6));
+    assert.deepEqual([partial[3], partial[6], partial[10]], ['无法完整比较', '$46.0000', '—'], 'the raw deduction stays and the missing cache-write price stays missing');
+    assert.equal(await noteTitle(pricingRows.nth(6)), '有 Token 用量的类别缺少参考单价，不按 0 计，未计入汇总');
+    assert.deepEqual(await (async () => { const cells = await rowCells(pricingRows.nth(7)); return [cells[3], cells[6], cells[15]]; })(), ['数据不全', '—', '—'], 'a missing payment is not a zero payment');
+    assert.equal(await noteTitle(pricingRows.nth(7)), '上游返回的用量或费用字段缺失或无效，未计入汇总');
+    assert.deepEqual((await rowCells(pricingRows.nth(8))).slice(1, 4), ['¥0.00022', '¥0.00054', '比官方便宜 ¥0.00032（59.26%）'], 'a sub-cent amount keeps the digits that make it visible');
+    assert.match(await text(compare().locator('.fv-cmp-scope')), /^比较范围：OpenAI 主力 · \d{4}-\d{2}-\d{2} 至 \d{4}-\d{2}-\d{2} · 仅本人用量 · 参考价取价 2026-11-28 02:00$/);
+    const judgedBlocks = [
+      ['公开参考价 · 20 个模型', '本站折算 ¥100.00 ｜ 官方参考估算 ¥1,296.00', '比官方便宜 ¥1,196.00（92.28%）'],
+      ['管理员补录 · 未核验为官方价 · 1 个模型', '本站折算 ¥1.50 ｜ 补录参考估算 ¥2.00', '相对补录参考价便宜 ¥0.50（25%）'],
+      ['未计入 4 个模型', '2 个未收录参考价', '1 个无法完整比较', '1 个数据不全']];
+    assert.deepEqual(await readBlocks(), judgedBlocks, 'public and entered totals stay apart, next to the rows the server left out');
+    assert.equal(await text(page.locator('.fv-foot')), '参考单价与实际单价单位为 USD / 百万 Token；实际单价 = 参考单价 × 实际倍率（站内扣费 ÷ 站内标准计费）。');
+    assert.equal(await pricingRows.count(), 20, 'first page shows 20 models');
+    assert.equal(await pricingPager.locator('.fv-page-summary').textContent(), '显示第 1 到 20 条，共 25 条');
+    // Exercise the widest navigation window inside a real phone-width card, not just the two-page fixture.
+    await page.setViewportSize({ width: 320, height: 844 });
+    await page.evaluate(() => document.querySelector('.fv-pricing-card').append(pagination({ total: 120, page: 5, pageSize: 10, onPage: n => { document.body.dataset.selectedPage = n; }, onPageSize() {} })));
+    const longPager = pricingPager.last();
+    assert(await longPager.evaluate(bar => [...bar.querySelectorAll('.fv-page-step')].every(step => step.getBoundingClientRect().left >= bar.getBoundingClientRect().left && step.getBoundingClientRect().right <= bar.getBoundingClientRect().right)), 'both step buttons fit even in the middle of twelve pages');
+    await longPager.getByRole('button', { name: '下一页' }).click();
+    assert.equal(await page.locator('body').getAttribute('data-selected-page'), '6');
+    await longPager.evaluate(bar => { bar.remove(); window.scrollTo(0, 0); });
+    await page.setViewportSize({ width: 390, height: 844 });
+    assert.deepEqual(await stickyColumns(pricingCard, '.fv-sticky-col', '.fv-table-scroll', ['.fv-sticky-col']), ['rgb(249, 250, 251)', 'rgb(236, 253, 245)']);
+    await page.getByRole('button', { name: '下一页', exact: true }).click();
+    assert.equal(await pricingRows.count(), 5, 'second page shows remaining 5 models');
+    assert.equal(await pricingPager.locator('.fv-page-summary').textContent(), '显示第 21 到 25 条，共 25 条');
+    assert((await pricingRows.last().textContent()).includes('未收录参考价'));
+    // The summary is the server's total over every comparable row: it does not follow the page on screen.
+    assert.deepEqual(await readBlocks(), judgedBlocks);
+    // The units and the comparison are explained under one icon, which opens on hover or focus and fits a phone.
+    const helpButton = basis().getByRole('button', { name: '说明', exact: true }), bubble = basis().locator('[role="tooltip"]');
+    assert.equal(await bubble.isVisible(), false);
+    await helpButton.hover(); await bubble.waitFor();
+    const helpBox = await bubble.boundingBox(); assert(helpBox.x >= 0 && helpBox.x + helpBox.width <= 390, 'the explanation fits the phone width');
+    const lines = await bubble.locator(':scope > div').allTextContents();
+    assert.equal(lines.length, 5);
+    assert.match(lines[0], /^本站折算价 = 站内扣费额度 ÷ 每 ¥1 对应的站内额度；官方参考估算 = 各类 Token 用量 × 参考单价（USD \/ 百万 Token）× 每 US\$1 对应的人民币。$/);
+    assert.match(lines[2], /^折算估算，非个人实付：不从优惠充值、赠送额度或订阅推算实际现金成本；/);
+    assert.match(lines[4], /仅统计实际记为余额扣费的用量，不含历史订阅记录。/);
+    assert.match(lines[4], /有用量但缺单价的行不按 0 计。$/);
+    await page.mouse.move(0, 0); await bubble.waitFor({ state: 'hidden' });
+    await helpButton.focus(); await bubble.waitFor();
+    await page.screenshot({ path: path.join(directory, 'pricing-mobile-light.png'), fullPage: true });
+    await helpButton.blur(); await bubble.waitFor({ state: 'hidden' });
+    await groupSelect().selectOption('2');
+    await page.waitForFunction(() => document.querySelectorAll('.fv-pricing-row').length === 3);
+    assert.equal(await pricingPager.locator('.fv-page-summary').textContent(), '显示第 1 到 3 条，共 3 条', 'changing group resets pagination to page 1');
+    assert.deepEqual(await readBlocks(), [['公开参考价 · 20 个模型', '本站折算 ¥100.00 ｜ 官方参考估算 ¥1,296.00', '比官方便宜 ¥1,196.00（92.28%）'], ['未计入 1 个模型', '1 个未收录参考价']], 'a source without a judged row gets no block');
+    // Without a basis nothing is converted: the raw deduction and the USD estimate stand in, and no verdict is drawn.
+    pricingMode = 'no-basis';
+    await groupSelect().selectOption('1');
+    await page.waitForFunction(() => document.querySelector('.fv-basis')?.textContent.includes('未设置完整折算基准') && document.querySelectorAll('.fv-pricing-row').length === 20);
+    assert.equal(await basisText(), '未设置完整折算基准，暂无法比较 未设额度兑换率 · 未设美元汇率');
+    assert.deepEqual(await headRow(), [['模型', '2', null], ['价格比较', null, '3'], ['用量统计', null, '3'], ['参考单价（$ / 1M）', null, '4'], ['实际单价（$ / 1M）', null, '4'], ['实际倍率', '2', null]]);
+    assert.deepEqual((await headLabels()).slice(0, 3), ['本站折算价', '官方参考估算', '与官方比较']);
+    assert.deepEqual((await rowCells(pricingRows.nth(0))).slice(1, 4), ['未设额度兑换率', 'US$1.2500（未设美元汇率）', '未设置折算基准，暂无法比较']);
+    assert.deepEqual((await rowCells(pricingRows.nth(5))).slice(1, 4), ['未设额度兑换率', '未收录参考价', '未收录参考价']);
+    assert.equal(await compare().locator('.fv-cmp-verdict').count(), 0, 'no verdict without a basis');
+    assert.deepEqual(await readBlocks(), [
+      ['公开参考价 · 20 个模型', '本站扣费 $1,000.00 ｜ 官方参考估算 $180.00（USD）'],
+      ['管理员补录 · 未核验为官方价 · 1 个模型', '本站扣费 $15.00 ｜ 补录参考估算 $0.28（USD）'],
+      ['未计入 4 个模型', '2 个未收录参考价', '1 个无法完整比较', '1 个数据不全']], 'the raw totals are still the server\'s own');
+    // An answer without any comparison shows no amounts and no verdict, and never a zero.
+    pricingMode = 'legacy';
+    await groupSelect().selectOption('2');
+    await page.waitForFunction(() => !document.querySelector('.fv-basis') && document.querySelectorAll('.fv-pricing-row').length === 3);
+    assert.equal(await compare().count(), 0); assert.equal(await basis().isVisible(), false);
+    assert.deepEqual((await headLabels()).slice(0, 3), ['本站折算价', '官方参考估算', '与官方比较']);
+    assert.deepEqual((await rowCells(pricingRows.first())).slice(1, 4), ['无折算数据', '无折算数据', '暂无法比较']);
+    pricingMode = ''; pricingEmpty = true;
+    await groupSelect().selectOption('');
+    await page.getByText('当前条件下暂无使用记录', { exact: true }).waitFor();
+    pricingEmpty = false;
+    await page.goto(origin + '/_helper/features/pricing?token=x&theme=dark');
+    await pricingRows.first().waitFor();
+    assert.deepEqual(await stickyColumns(pricingCard, '.fv-sticky-col', '.fv-table-scroll', ['.fv-sticky-col']), ['rgb(30, 41, 59)', 'rgb(15, 23, 42)']);
+    // A subscription group is named in the picker and judged nothing of: its quota and overage cannot be told apart.
+    assert.deepEqual(await groupSelect().locator('option').evaluateAll(nodes => nodes.map(node => node.textContent)), ['全部分组', 'OpenAI 主力', 'Claude 专线', 'Gemini 订阅（订阅，暂不可比）']);
+    await groupSelect().selectOption('3');
+    await page.waitForFunction(() => document.querySelectorAll('.fv-pricing-row').length === 3 && document.querySelector('.fv-pricing-row').textContent.includes('订阅分组'));
+    assert.deepEqual((await rowCells(pricingRows.first())).slice(1, 4), ['订阅额度不可折算', '¥9.00', '订阅分组，暂不可比']);
+    assert.equal(await noteTitle(pricingRows.first()), '订阅分组的额度与超量部分无法区分，不与官方单价比较；请选择按量计费的分组');
+    assert.equal(await text(compare().locator('.fv-cmp-notice')), '订阅分组的额度与超量部分无法区分，不与官方单价比较；请选择按量计费的分组。');
+    assert.match(await text(compare().locator('.fv-cmp-scope')), /^比较范围：Gemini 订阅 · /);
+    assert.equal(await compare().locator('.fv-cmp-verdict').count(), 0);
+    // The administrator sees everyone's usage through the same comparison plus the secondary troubleshooting
+    // fields; the old balance, net and profit colours are gone for them too.
+    await page.goto(origin + '/_helper/features/pricing?token=fixture-admin-jwt&theme=light');
+    await pricingRows.first().waitFor();
+    assert.deepEqual(await headRow(), [['模型', '2', null], ['价格比较（元）', null, '3'], ['用量统计', null, '3'], ['参考单价（$ / 1M）', null, '4'], ['实际单价（$ / 1M）', null, '4'], ['实际倍率', '2', null], ['站内标准计费', '2', null], ['上游账号记账成本', '2', null]]);
+    assert.equal(await page.locator('.fv-pricing-stats,.grid > .card').count(), 0);
+    for (const word of ['净盈亏', '实际结余', '盈利', '亏损']) assert.equal(await page.locator('#feature-main').getByText(word, { exact: false }).count(), 0, `the old margin vocabulary (${word}) is gone`);
+    assert.match(await text(compare().locator('.fv-cmp-scope')), /^比较范围：全部分组 · \d{4}-\d{2}-\d{2} 至 \d{4}-\d{2}-\d{2} · 全部用量 · 参考价取价 2026-11-28 02:00$/);
+    assert.deepEqual((await rowCells(pricingRows.nth(1))).slice(1, 4), ['请选择按量分组', '¥57.60管理员补录 · 未核验为官方价', '未选定按量分组，暂不可比']);
+    await groupSelect().selectOption('1');
+    await compare().locator('.fv-cmp-grid').waitFor();
+    assert.deepEqual(await readBlocks(), [
+      ['公开参考价 · 2 个模型', '本站折算 ¥0.25 ｜ 官方参考估算 ¥10.80', '比官方便宜 ¥10.55（97.69%）'],
+      ['管理员补录 · 未核验为官方价 · 1 个模型', '本站折算 ¥0.60 ｜ 补录参考估算 ¥57.60', '相对补录参考价便宜 ¥57.00（98.96%）'],
+      ['未计入 3 个模型', '1 个无法完整比较', '1 个未收录参考价', '1 个数据不全']], 'a comparison inside an administrator summary is read the same way');
+    const verdicts = pricingRows.locator('.fv-cmp-result');
+    assert.deepEqual(await verdicts.allTextContents(), ['无法完整比较', '相对补录参考价便宜 ¥57.00（98.96%）', '比官方便宜 ¥10.65（98.61%）', '比官方贵 ¥0.10', '未收录参考价', '数据不全']);
+    assert.deepEqual((await rowCells(pricingRows.nth(3))).slice(1, 4), ['¥0.10', '¥0.00', '比官方贵 ¥0.10'], 'a free reference is still compared, with no share against zero');
+    // cost and account_cost are shown as what they are: secondary fields, never a recharge or an invoice.
+    assert.deepEqual(await pricingRows.evaluateAll(rows => rows.map(row => { const cells = [...row.querySelectorAll('td')]; return [cells[6].textContent.trim(), cells.at(-2).textContent.trim(), cells.at(-1).textContent.trim()]; })),
+      [['$6.0000', '$2.0000', '$0.3000'], ['$6.0000', '$8.0000', '$0.9000'], ['$1.5000', '$1.5000', '$0.1000'], ['$1.0000', '$1.0000', '$0.0500'], ['$0.0000', '$5.0000', '$0.0000'], ['—', '$3.0000', '—']]);
+    assert.equal(await pricingCard.getByRole('columnheader', { name: '站内标准计费', exact: true }).getAttribute('title'), '按站点标准价计算的计费额度；仅作管理员排查字段，不进入比较');
+    assert.equal(await pricingCard.getByRole('columnheader', { name: '上游账号记账成本', exact: true }).getAttribute('title'), '上游账号的记账成本；不是充值金额或采购发票');
+    // The direction is carried by the words alone: a verdict has the colour of any other cell, in both themes.
+    const styles = (locator, key) => locator.evaluateAll((nodes, key) => nodes.map(node => getComputedStyle(node)[key]), key);
+    for (const dark of [false, true]) {
+      await page.evaluate(dark => document.documentElement.classList.toggle('dark', dark), dark);
+      const plain = await pricingRows.first().locator('td').nth(6).evaluate(node => getComputedStyle(node).color);
+      assert((await styles(verdicts, 'color')).every(value => value === plain), 'a verdict is plain text whichever way it goes');
+      assert.equal(await pricingRows.evaluateAll(rows => rows.some(row => /fv-profit|fv-loss/.test(row.className))), false, 'legacy profit/loss colors are not used');
+    }
+    await page.getByRole('combobox', { name: '分组', exact: true }).selectOption('2');
+    await compare().getByText('未计入 1 个模型', { exact: true }).waitFor();
+    assert.equal(await text(compare().locator('.fv-cmp-notice')), '所选范围内没有可完整比较的模型（无法完整比较），未按 0 计。');
+    assert.match(await text(compare().locator('.fv-cmp-scope')), /^比较范围：Claude 专线 · /);
     assert.equal(leaks, 0); assert.equal(await page.evaluate(() => localStorage.length + sessionStorage.length), 0); assert.deepEqual(errors, []);
     await page.close();
+
+    // 可用模型 is display only and copy-first: names as the gateway lists them, the facts the public
+    // catalog states, reference prices that are never this site's, and no admin or picker chrome.
+    const models = await browser.newPage({ viewport: { width: 1280, height: 1000 }, locale: 'zh-CN' });
+    models.on('pageerror', error => errors.push(error.message));
+    const openCatalog = async (body, theme = 'light', width = 1280) => {
+      catalogBody = body;
+      await models.setViewportSize({ width, height: 900 });
+      await models.goto(origin + `/_helper/features/catalog?token=fixture-jwt&theme=${theme}`);
+      await models.locator(body.groups.some(group => group.models.length) ? '.fv-cat-row' : '.fv-cat-group').first().waitFor();
+    };
+    await openCatalog(catalogContract());
+    assert.equal(new URL(models.url()).search, '');
+    assert((await models.title()).includes('可用模型'));
+    assert.equal(await models.locator('#feature-main h1,.page-head,select,[role="tablist"],#feature-main a').count(), 0, 'no duplicate title, picker or links');
+    assert.deepEqual(await models.locator('.fv-cat-table th').evaluateAll(nodes => nodes.map(node => node.textContent.trim())), ['模型', '输入 → 输出', '思考强度', '上下文 / 最大输出', '参考价']);
+    assert.equal(await models.locator('.fv-cat-table th').last().getAttribute('title'), '优先为公开模型库的厂商公开价；标「管理员补录」的为管理员补录的参考价，未核验为官方价。USD / 百万 Token，不是本站售价');
+    assert.deepEqual(await models.locator('.fv-cat-group .helper-group-badge').evaluateAll(nodes => nodes.map(node => node.textContent.trim())), ['OpenAI 主力', 'Gemini 备用', 'Claude 专线']);
+    assert.match(await text(models.locator('.fv-cat-toolbar')), /^3 个分组 · 4 个模型 · 更新于 \d{2}:\d{2}$/);
+    const rows = models.locator('.fv-cat-row'), row = rows.nth(0);
+    const cells = async locator => locator.locator('td').evaluateAll(nodes => nodes.map(node => node.textContent.replace(/\s+/g, ' ').trim()));
+    assert.deepEqual(await cells(row), ['gpt-5.2', '文本 图片 → 文本', 'lowmediumhighxhigh默认', '400.0K / 128.0K', '输入 $1.25 · 输出 $10缓存读 $0.125']);
+    // `none` is never published, whichever source states it, and the remaining levels are buttons in the catalog's order.
+    assert.equal((await text(models.locator('.fv-cat'))).includes('none'), false, 'the off level is not a level the page offers');
+    assert.deepEqual(await row.locator('.fv-cat-effort').evaluateAll(nodes => nodes.map(node => [node.tagName, node.textContent, node.classList.contains('is-default')])),
+      [['BUTTON', 'low', false], ['BUTTON', 'medium', false], ['BUTTON', 'high', true], ['BUTTON', 'xhigh', false]], 'the default level is marked');
+    assert.equal(await row.getByRole('button', { name: '复制档位 high', exact: true }).getAttribute('title'), 'high（模型默认） · 高');
+    assert.equal(await row.getByRole('button', { name: '复制档位 low', exact: true }).getAttribute('title'), 'low · 低');
+    assert.equal(await row.locator('th').count(), 0);
+    assert.deepEqual(await cells(rows.nth(1)), ['claude-opus-4-5', '文本 图片 → —', '支持思考', '200.0K / 64.0K', '输入 $5 · 输出 $25缓存读 $0.5 · 缓存写 $3.75'], 'a missing output list or unpublished levels states nothing instead of guessing');
+    // An entered price is shown where the catalog has none, labelled as entered, with no capability guessed for it.
+    assert.deepEqual(await cells(rows.nth(2)), ['enterprise-ft', '—', '—', '—', '输入 $3 · 输出 $12管理员补录 · 参考价']);
+    assert.equal(await rows.nth(2).locator('.fv-cat-source').getAttribute('title'), '管理员补录 · 未核验为官方价');
+    assert.equal(await rows.nth(2).locator('.fv-cat-source').evaluate(node => node.classList.contains('amber')), true);
+    assert.equal(await row.locator('.fv-cat-source').count(), 0, 'a public price carries no mark');
+    assert.deepEqual(await cells(rows.nth(3)), ['private-finetune', '—', '—', '—', '未收录参考价'], 'an unknown model keeps its name and copy button only');
+    assert.equal(await rows.nth(3).getByRole('button', { name: '复制 private-finetune', exact: true }).count(), 1);
+    assert((await text(models.locator('.fv-cat-group').nth(1))).includes('当前未公布可用模型'), 'an empty listing and an unreadable one read differently');
+    assert((await text(models.locator('.fv-cat-group').nth(2))).includes('暂时无法读取该分组的模型清单'));
+    assert.equal(await models.locator('.fv-cat-group').nth(2).locator('button').count(), 0);
+    assert.equal(await text(models.locator('.fv-cat-group').nth(2).locator('.fv-cat-count')), '', 'an unreadable listing is never announced as a group with no models');
+    assert.match(await text(models.locator('.fv-cat-foot')), /公开模型库，仅供参考。 参考价优先为公开模型库的厂商公开价（USD \/ 百万 Token）；标「管理员补录」的为管理员补录的参考价，未核验为官方价。均不是本站售价。/);
+    assert.equal(await models.locator('.fv-cat-note').count(), 0, 'why a listing is missing is administrator detail');
+    // Copy: the Clipboard API first, the hidden selection in a frame that is not allowed to use it, a selected name if both fail.
+    const copy = row.getByRole('button', { name: '复制 gpt-5.2', exact: true }), status = models.locator('#feature-main [role="status"]');
+    await models.evaluate(() => { window.__copied = []; navigator.clipboard.writeText = async value => { window.__copied.push(value); }; });
+    await copy.click(); await models.waitForFunction(() => document.querySelector('#feature-main [role="status"]').textContent === '已复制 gpt-5.2');
+    assert.deepEqual(await models.evaluate(() => window.__copied), ['gpt-5.2']);
+    assert.equal(await copy.evaluate(node => node.classList.contains('is-copied')), true);
+    await models.waitForFunction(() => !document.querySelector('.fv-cat-row .fv-copy').classList.contains('is-copied'));
+    assert.equal(await models.locator('.fv-copy-source').count(), 0);
+    await models.evaluate(() => { window.__selections = []; navigator.clipboard.writeText = async () => { throw new DOMException('Denied', 'NotAllowedError'); };
+      document.execCommand = command => { window.__selections.push([command, document.activeElement.value]); return true; }; });
+    await copy.click(); await models.waitForFunction(() => window.__selections.length === 1);
+    assert.deepEqual(await models.evaluate(() => window.__selections[0]), ['copy', 'gpt-5.2'], 'a denied Clipboard API falls back to a selection copy');
+    assert.equal(await models.locator('.fv-copy-source').count(), 0, 'the helper textarea does not linger');
+    await models.evaluate(() => { document.execCommand = () => false; });
+    await copy.click(); await models.waitForFunction(() => document.querySelector('#feature-main [role="status"]').textContent === '复制失败，请手动复制 gpt-5.2');
+    assert.equal(await models.evaluate(() => window.getSelection().toString()), 'gpt-5.2', 'when nothing can be copied the name is selected for Ctrl/⌘+C');
+    // A level copies its raw value, by click or from the keyboard, with the same fallbacks; nothing else is copied with it.
+    await models.evaluate(() => { window.__copied = []; navigator.clipboard.writeText = async value => { window.__copied.push(value); }; });
+    const high = row.getByRole('button', { name: '复制档位 high', exact: true });
+    await high.click(); await models.waitForFunction(() => document.querySelector('#feature-main [role="status"]').textContent === '已复制 high');
+    assert.deepEqual(await models.evaluate(() => window.__copied), ['high'], 'the English value is copied, never the Chinese label');
+    assert.equal(await high.evaluate(node => node.classList.contains('is-copied')), true);
+    await models.waitForFunction(() => !document.querySelector('.fv-cat-effort').classList.contains('is-copied'));
+    await row.getByRole('button', { name: '复制档位 low', exact: true }).focus(); await models.keyboard.press('Enter');
+    await models.waitForFunction(() => window.__copied.length === 2);
+    assert.deepEqual(await models.evaluate(() => window.__copied), ['high', 'low'], 'Enter on a focused level copies it');
+    await models.evaluate(() => { window.__selections = []; navigator.clipboard.writeText = async () => { throw new DOMException('Denied', 'NotAllowedError'); };
+      document.execCommand = command => { window.__selections.push([command, document.activeElement.value]); return true; }; });
+    await row.getByRole('button', { name: '复制档位 medium', exact: true }).click(); await models.waitForFunction(() => window.__selections.length === 1);
+    assert.deepEqual(await models.evaluate(() => window.__selections[0]), ['copy', 'medium'], 'a denied Clipboard API falls back to a selection copy for a level too');
+    assert.equal(await models.locator('.fv-copy-source').count(), 0);
+    await models.evaluate(() => { document.execCommand = () => false; });
+    await row.getByRole('button', { name: '复制档位 medium', exact: true }).click(); await models.waitForFunction(() => document.querySelector('#feature-main [role="status"]').textContent === '复制失败，请手动复制 medium');
+    assert.equal(await models.locator('.fv-copy-source').count(), 0, 'the helper textarea does not linger after a failed copy');
+    // Search filters models, or keeps a whole group matched by its name.
+    const search = models.getByRole('searchbox', { name: '搜索模型或分组' });
+    await search.fill('CLAUDE');
+    assert.equal(await models.locator('.fv-cat-row:not([hidden])').count(), 1);
+    assert.equal(await text(models.locator('.fv-cat-group').first().locator('.fv-cat-count')), '1 / 4 个模型');
+    assert.equal(await models.locator('.fv-cat-group:not([hidden])').count(), 1);
+    await search.fill('主力');
+    assert.equal(await models.locator('.fv-cat-row:not([hidden])').count(), 4, 'a group matched by its name keeps every model');
+    assert.equal(await text(models.locator('.fv-cat-group').first().locator('.fv-cat-count')), '4 个模型');
+    await search.fill('zzz'); await models.locator('.fv-cat-none').waitFor(); assert.equal(await models.locator('.fv-cat-group:not([hidden])').count(), 0);
+    await search.fill('claude');
+    await models.evaluate(() => { window.__selections = []; document.execCommand = command => { window.__selections.push([command, document.activeElement.value]); return true; }; });
+    await models.locator('.fv-cat-group').first().getByRole('button', { name: '复制全部', exact: true }).click();
+    await models.waitForFunction(() => window.__selections.length === 1);
+    assert.deepEqual(await models.evaluate(() => window.__selections[0]), ['copy', 'claude-opus-4-5'], '复制全部 copies what the filter still lists');
+    await search.fill('');
+    await models.locator('.fv-cat-group').first().getByRole('button', { name: '复制全部', exact: true }).click();
+    await models.waitForFunction(() => window.__selections.length === 2);
+    assert.deepEqual(await models.evaluate(() => window.__selections[1]), ['copy', 'gpt-5.2\nclaude-opus-4-5\nenterprise-ft\nprivate-finetune'], '复制全部 still gives one model name per line and no level');
+    await models.screenshot({ path: path.join(directory, 'catalog.png'), fullPage: true });
+    // sub2api names groups in the viewer's interface language and passes it to embedded pages as lang.
+    await openCatalog(catalogContract(), 'light', 390);
+    await models.goto(origin + `/_helper/features/catalog?token=fixture-jwt&theme=light&lang=zh-CN`);
+    await rows.first().waitFor();
+    assert.deepEqual(portalLocales.filter(([path]) => /session|catalog$/.test(path)).slice(-2), [['/_helper/api/portal/session', 'zh-CN'], ['/_helper/api/portal/catalog', 'zh-CN']], 'every portal request carries the interface language');
+    assert(portalLocales.slice(0, 2).every(([, locale]) => locale === undefined), 'and none is invented without one');
+    await models.setViewportSize({ width: 1280, height: 900 });
+    // The administrator's switch off: no price, no word about where a price would come from.
+    await openCatalog(catalogContract({ prices: false }));
+    assert.equal(await models.locator('.fv-cat-table th').count(), 4); assert.equal(await models.locator('.fv-cat-price').count(), 0);
+    const switchedOff = await text(models.locator('#feature-main'));
+    assert.equal(switchedOff.includes('$'), false, 'a switched-off price setting shows no price at all');
+    for (const word of ['补录', '参考价', '售价']) assert.equal(switchedOff.includes(word), false, `and no provenance (${word})`);
+    assert.equal(await models.locator('.fv-cat-effort').count(), 4, 'model facts remain');
+    // No public catalog and no entered price: only names and copy buttons remain, as before.
+    await openCatalog(catalogOutage(false));
+    assert.deepEqual(await models.locator('.fv-cat-table th').evaluateAll(nodes => nodes.map(node => node.textContent.trim())), ['模型'], 'without the public catalog and an entered price only names and copy buttons remain');
+    assert((await text(models.locator('.fv-cat-foot'))).includes('公开模型库暂不可用'));
+    assert.match(await text(models.locator('.fv-cat-toolbar')), /^1 个分组 · 4 个模型$/);
+    // No public catalog but an entered price: it is shown, labelled as entered, and no other model is called absent.
+    await openCatalog(catalogOutage());
+    assert.deepEqual(await models.locator('.fv-cat-table th').evaluateAll(nodes => nodes.map(node => node.textContent.trim())), ['模型', '参考价']);
+    assert.deepEqual(await rows.nth(2).locator('td').allTextContents(), ['enterprise-ft', '输入 $3 · 输出 $12管理员补录 · 参考价'], 'the entered price survives the outage with its label');
+    assert.deepEqual(await rows.nth(0).locator('td').allTextContents(), ['gpt-5.2', '—'], 'a model without an entered price is unknown while the catalog is down, not absent');
+    assert.equal((await text(models.locator('.fv-cat'))).includes('未收录'), false);
+    assert.match(await text(models.locator('.fv-cat-foot')), /公开模型库暂不可用，暂无法展示模型能力与公开参考价。 标「管理员补录」的参考价为管理员补录，未核验为官方价，不是本站售价。$/);
+    const stale = catalogContract(); stale.groups[0] = { ...stale.groups[0], stale: true, note: '读取模型清单超时，请稍后重试' };
+    await openCatalog(stale);
+    assert.equal(await text(models.locator('.fv-cat-stale')), '暂时无法更新，以下为上次读取的清单：读取模型清单超时，请稍后重试', 'a stale listing says so, and why to an administrator');
+    await openCatalog(catalogContract(), 'dark', 390);
+    assert.equal(await rows.first().evaluate(node => getComputedStyle(node).display), 'grid', 'narrow pages show one grid per model instead of a wide table');
+    assert.equal(await models.locator('.fv-cat-table thead').isVisible(), false);
+    assert.equal(await rows.first().locator('.fv-cat-reasoning').evaluate(node => getComputedStyle(node, '::before').content), '"思考强度"');
+    assert.equal(await rows.nth(2).locator('.fv-cat-price').evaluate(node => getComputedStyle(node, '::before').content), '"参考价"');
+    assert(await models.evaluate(() => document.documentElement.scrollWidth <= innerWidth), 'the catalog fits a narrow embedded page');
+    await models.screenshot({ path: path.join(directory, 'catalog-mobile-dark.png'), fullPage: true });
+    assert.deepEqual(errors, []);
+    await models.close();
 
     // Verify the actual helper HTML, CSP, JWT handshake and assets in a menu
     // iframe. Only the upstream data/model are fake; portal and storage are real.
@@ -287,8 +1008,13 @@ uvicorn.Server(uvicorn.Config(app, host='127.0.0.1', log_level='error', access_l
       await menu().locator('.helper-gallery-work').first().waitFor();
       assert.equal(await menu().locator('select,[role="tab"],[role="tablist"]').count(), 0);
       assert.deepEqual(await menu().locator('.helper-gallery-work').evaluateAll(nodes => [...new Set(nodes.map(node => node.dataset.groupId))]), ['3'], 'real portal exposes only the JWT user’s current group');
-      assert((await menu().locator('.helper-gallery-model').first().textContent()).includes('fixture-loopback-model'));
-      assert((await menu().locator('.helper-gallery-model').first().textContent()).includes('思考强度：高'));
+      const rowForModel = model => menu().locator('.helper-gallery-work').filter({ hasText: model });
+      const loopback = rowForModel('fixture-loopback-model'), peer = rowForModel('fixture-peer-model');
+      assert.equal(await menu().locator('.helper-gallery-work').count(), 2, 'both configurations of the permitted group are visible');
+      assert.notEqual(await loopback.getAttribute('data-config-id'), await peer.getAttribute('data-config-id'));
+      assert.equal(await loopback.locator('.helper-gallery-thumb-mini').count(), 1);
+      assert.equal(await peer.locator('.helper-gallery-thumb-mini').count(), 2);
+      assert.equal((await loopback.locator('.helper-gallery-effort').textContent()).trim(), '思考强度：高');
       assert.equal(await menu().locator('#feature-main h1,.page-head').count(), 0);
       assert.equal(await menu().locator('.helper-gallery-stat').count(), 0);
       assert.equal(await menu().getByText('禁止泄露分组', { exact: true }).count(), 0);
@@ -297,12 +1023,13 @@ uvicorn.Server(uvicorn.Config(app, host='127.0.0.1', log_level='error', access_l
       assert.equal(new URL(directFrame.url()).search, '', 'the actual feature page removes query JWT before API calls');
       const storage = await directFrame.evaluate(() => ['localStorage', 'sessionStorage'].map(name => { try { return window[name].length; } catch (error) { if (error.name === 'SecurityError') return 'blocked'; throw error; } }));
       assert(storage.every(value => value === 0 || value === 'blocked'), 'portal JWT/session stays in memory even when third-party storage is blocked');
-      await menu().locator('.helper-gallery-work .helper-gallery-thumb-primary').first().click();
+      await peer.locator('.helper-gallery-thumb-mini').last().click();
       await menu().getByText('生成提示词', { exact: true }).waitFor();
-      assert.equal(await menu().locator('.helper-gallery-dialog .helper-gallery-prompt').textContent(), 'Fixture immutable executed prompt');
+      assert.equal(await menu().locator('.helper-gallery-dialog .helper-gallery-prompt').textContent(), '请生成一个精美、有创意、可交互的独立 HTML 或 SVG 作品。只输出完整代码，不使用外部资源。');
+      assert(new URL(traffic.at(-1).url).pathname.startsWith(`/_helper/api/portal/gallery/configs/${await peer.getAttribute('data-config-id')}/works/`));
       await menu().getByRole('button', { name: '关闭', exact: true }).click();
     }
-    const expectedAssets = ['feature.js', 'gallery-view.js', 'style.css', 'gallery-view.css'];
+    const expectedAssets = ['feature.js', 'gallery-view.js', 'style.css', 'gallery-view.css', 'feature-view.css'];
     for (const asset of expectedAssets) assert(assetResponses.some(response => response.path.endsWith('/' + asset) && response.status === 200), `real menu must load ${asset}`);
     assert(assetResponses.every(response => response.status === 200), JSON.stringify(assetResponses));
     for (const request of traffic.filter(value => new URL(value.url).pathname.startsWith('/_helper/static/'))) {
@@ -311,23 +1038,110 @@ uvicorn.Server(uvicorn.Config(app, host='127.0.0.1', log_level='error', access_l
       assert(!request.headers.referer, 'initial parser asset fetches must not leak the iframe JWT in Referer');
     }
     await livePage.goto(parentOrigin + '/real-menu?mode=cross&auth=empty');
-    await menu().locator('.helper-gallery-empty').waitFor();
+    await menu().locator('.helper-gallery-empty', { hasText: '暂无参测结果' }).waitFor();
     assert((await menu().locator('.helper-gallery-empty').textContent()).trim());
     assert((await menu().locator('.helper-gallery-empty').boundingBox()).height <= 120);
     assert.equal(await menu().locator('.helper-gallery-work,.helper-gallery-stat,select').count(), 0);
     assert.equal(await menu().getByRole('link', { name: '配置参测来源', exact: true }).count(), 0);
-    for (const [feature, expectedTitle, expectedContent] of [
-      ['pricing', '模型价格统计', 'sample'], ['ranking', '用户用量排名', '用户 #1']
-    ]) {
-      await livePage.goto(parentOrigin + `/real-menu?mode=cross&auth=user&feature=${feature}`);
-      await menu().locator('table').waitFor();
-      assert.equal(await menu().locator('#feature-main h1,.page-head').count(), 0, `${feature} iframe must not duplicate the host title or intro`);
-      assert.equal(await menu().getByText(expectedTitle, { exact: true }).count(), 0);
-      assert((await menu().locator('table').textContent()).includes(expectedContent));
-      const childFrame = await livePage.locator('#feature-menu').elementHandle().then(handle => handle.contentFrame());
-      assert((await childFrame.title()).includes(expectedTitle), 'feature identity remains accessible through document title');
-      if (feature === 'ranking') assert(!/Alice|Bob|alice@example|bob@example/.test(await menu().locator('table').textContent()), 'ordinary ranking stays anonymous');
-    }
+    const frameTitle = async () => (await livePage.locator('#feature-menu').elementHandle().then(handle => handle.contentFrame())).title();
+    const [priceResponse] = await Promise.all([
+      livePage.waitForResponse(response => new URL(response.url()).pathname === '/_helper/api/portal/models'),
+      livePage.goto(parentOrigin + '/real-menu?mode=cross&auth=user&feature=pricing'),
+    ]);
+    assert(priceResponse.ok(), `real pricing API returned ${priceResponse.status()}: ${await priceResponse.text()}`);
+    await menu().locator('.fv-pricing-row').first().waitFor();
+    assert.equal(await menu().locator('#feature-main h1,.page-head').count(), 0, 'pricing iframe must not duplicate the host title or intro');
+    assert.equal(await menu().getByText('模型价格统计', { exact: true }).count(), 0);
+    assert((await menu().locator('#feature-main').textContent()).includes('gpt-sample'));
+    assert((await frameTitle()).includes('模型价格统计'), 'feature identity remains accessible through document title');
+
+    // Ranking through the real portal API: upstream's usage table plus one 预计奖励 column.
+    const openRanking = async auth => {
+      // The table already exists while loading, so wait for a data row; keep what the API returned.
+      const pending = livePage.waitForResponse(response => new URL(response.url()).pathname === '/_helper/api/portal/ranking').catch(() => null);
+      const before = traffic.length;
+      await livePage.goto(parentOrigin + `/real-menu?mode=cross&auth=${auth}&feature=ranking`);
+      await menu().locator('tbody tr td:nth-child(2)').first().waitFor();
+      assert.equal(traffic.slice(before).filter(request => new URL(request.url).pathname === '/_helper/api/portal/ranking').length, 1, 'one ranking request per page load');
+      const response = await pending;
+      assert(response && response.ok(), 'the ranking API answers 200');
+      return response.text();
+    };
+    const ordinaryBody = await openRanking('user');
+    assert.equal(await menu().locator('#feature-main h1,.page-head').count(), 0, 'ranking iframe must not duplicate the host title or intro');
+    assert.equal(await menu().getByText('用户用量排名', { exact: true }).count(), 0);
+    assert((await frameTitle()).includes('用户用量排名'), 'feature identity remains accessible through document title');
+    for (const removed of ['月度奖项设置', '评选规则', '结算时间']) assert.equal(await menu().getByText(removed).count(), 0, `the old ${removed} panel is gone`);
+    assert.deepEqual(await menu().locator('thead th').evaluateAll(nodes => nodes.map(node => node.textContent.replace('↓', '').trim())),
+      ['#', '用户', '请求数', '输入 Token', '输出 Token', '缓存 Token', '总 Token', '费用', '预计奖励'], 'the header copies upstream and appends the reward column');
+    const official = await rankingRows(menu());
+    const masked = ['ad***@example.test', 'al***@example.test', 'bo***@example.test', 'ca***@example.test', 'da***@example.test', 'fr***@example.test'];
+    assert.deepEqual(official.map(row => row.user), [masked[0], masked[1] + '我', ...masked.slice(2)], 'ordinary viewers see masked labels, with Alice (user 7) marked as me');
+    assert.deepEqual(await menu().locator('tbody .fv-rk-sticky-user').evaluateAll(cells => cells.map(cell => cell.title)), masked, 'the title preserves only the supplied masked label');
+    assert.deepEqual(await menu().locator('tbody .rounded-full').evaluateAll(nodes => nodes.map(node => node.textContent.trim())), ['1', '2', '3'], 'only the top three carry medal badges');
+    assert.deepEqual(official.map(row => row.reward), ['$30.00', '$20.00', '$10.00', '—', '—', '—'], 'reward badges belong to the official ranks');
+    assert.deepEqual(official.map(row => [row.numbers[0].replace(/\D/g, ''), ...row.numbers.slice(1)]), [
+      ['5000', '50.0M', '5.0M', '0', '55.0M', '$500.0000'],
+      ['8200', '18.3M', '4.2M', '123.5K', '22.6M', '$245.8000'], ['6400', '31.0M', '2.0M', '1.0M', '34.0M', '$180.2400'], ['4100', '5.1M', '1.0M', '80.0K', '6.2M', '$128.6000'],
+      ['900', '1.5M', '250.0K', '0', '1.8M', '$77.2500'], ['120', '300.0K', '20.0K', '0', '320.0K', '$12.5000']], 'numbers use the upstream formatting');
+    assert((await menu().locator('#feature-main').textContent()).includes('共 6 位用户'), 'eligible users include the active administrator');
+    assert.match(await menu().locator('#feature-main section.card > div > p').textContent(), /^\d{1,2} 月用量排行 · 统计至 \d{1,2}月\d{1,2}日 23:59:59，月结后自动发放$/, 'the cutoff ends the statistics without promising a payout at that second');
+    const ordinary = JSON.parse(ordinaryBody);
+    assert(ordinary.ranking.every(row => Object.keys(row).every(key => !/^(user_id|username|email|cost|account_cost|tokens)$/.test(key))), 'ordinary rows carry no id, name, email or standard cost');
+    assert(!/Alice|Bob|Carol|Dave|Erin|Frank|Administrator|[\w.+-]+@example\.test/i.test(ordinaryBody + await menu().locator('table').textContent()), 'ordinary ranking exposes neither usernames nor complete fixture addresses');
+    assert.match(ordinary.rewards.settlement_at, /^\d{4}-\d{2}-\d{2}T23:59:59[+-]\d{2}:\d{2}$/);
+    // Bob (rank 3) overtakes Alice when sorted by tokens; rank and reward stay official.
+    await menu().getByRole('button', { name: '总 Token', exact: true }).click();
+    assert.deepEqual(await menu().locator('th[aria-sort="descending"]').evaluateAll(nodes => nodes.map(node => node.textContent.trim())), ['总 Token ↓']);
+    assert.deepEqual(await rankingRows(menu()), [official[0], official[2], official[1], official[3], official[4], official[5]], 'sorting only reorders rows: rank, reward and numbers stay official');
+    await menu().getByRole('button', { name: '总 Token', exact: true }).click();
+    assert.deepEqual((await rankingRows(menu())).map(row => row.rank), ['1', '3', '2', '4', '5', '6'], 'clicking the active column keeps the order');
+
+    const admin = JSON.parse(await openRanking('admin'));
+    const fixtureEmails = ['admin@example.test', 'alice@example.test', 'bob@example.test', 'carol@example.test', 'dave@example.test', 'frank@example.test'];
+    assert.deepEqual(admin.ranking.map(row => row.user_id), [99, 7, 8, 10, 11, 13], 'administrators receive real user ids in the official order');
+    assert(admin.ranking.every(row => Object.keys(row).every(key => !/^(username|email|cost|account_cost)$/.test(key))), 'labels come from the user list and usage never carries the standard cost');
+    const named = await rankingRows(menu());
+    assert.deepEqual(named.map(row => row.user), admin.ranking.map((row, i) => `${fixtureEmails[i]}${row.user_id === 99 ? '我' : ''}#${row.user_id}`), 'the pinned identity shows the email to administrators even when the user has a name');
+    assert.deepEqual(named.map(row => [row.rank, row.reward, ...row.numbers]), official.map(row => [row.rank, row.reward, ...row.numbers]), 'both viewers see the same ranks, rewards and numbers');
+    assert.equal(await menu().locator('tbody td:nth-child(2)').first().getAttribute('title'), fixtureEmails[0], 'a truncated label stays available as the cell title');
+    assert.equal(await menu().getByText('我', { exact: true }).count(), 1, 'the administrator sees their own first-place row marked as me');
+    // The catalog through the real portal API: only the viewer's active groups, names from the gateway,
+    // facts from the public catalog, and never the ordinary key that read a listing.
+    const openCatalogLive = async (auth, query = '') => {
+      const pending = livePage.waitForResponse(response => new URL(response.url()).pathname === '/_helper/api/portal/catalog').catch(() => null);
+      await livePage.goto(parentOrigin + `/real-menu?mode=cross&auth=${auth}&feature=catalog${query}`);
+      await menu().locator('.fv-cat-row').first().waitFor();
+      const response = await pending;
+      assert(response && response.ok(), 'the catalog API answers 200');
+      return response.text();
+    };
+    const userCatalog = await openCatalogLive('user');
+    const userGroups = JSON.parse(userCatalog).groups;
+    assert.deepEqual(userGroups.map(group => [group.id, group.name, group.status]), [[3, 'OpenAI 主力', 'ok']], 'an ordinary viewer sees only the groups they may use');
+    assert(!/fixture-model-key|never-rendered|note/.test(userCatalog), 'no key material and no administrator notes leave the server');
+    assert.deepEqual(userGroups[0].models.map(model => [model.name, model.known, model.reasoning?.efforts ?? null, model.price?.input ?? null]),
+      [['fixture-loopback-model', false, null, null], ['gpt-sample', true, ['low', 'high'], 1]], 'the gateway states the names and its own effort levels; the public catalog states the rest');
+    assert.equal(await menu().locator('#feature-main h1,.page-head').count(), 0, 'catalog iframe must not duplicate the host title or intro');
+    assert.equal(await menu().getByText('可用模型', { exact: true }).count(), 0);
+    assert((await frameTitle()).includes('可用模型'), 'feature identity remains accessible through document title');
+    assert((await menu().locator('#feature-main').textContent()).includes('禁止泄露分组') === false);
+    assert.deepEqual(await menu().locator('.fv-cat-table th').evaluateAll(nodes => nodes.map(node => node.textContent.trim())), ['模型', '输入 → 输出', '思考强度', '上下文 / 最大输出', '参考价']);
+    assert.equal((await menu().locator('.fv-cat-reasoning').first().textContent()).includes('none'), false, 'the real projection publishes no off level');
+    // Copying inside the real menu frame, which upstream embeds without a clipboard permission.
+    await menu().getByRole('button', { name: '复制 fixture-loopback-model', exact: true }).click();
+    await menu().getByRole('status').filter({ hasText: '已复制 fixture-loopback-model' }).waitFor();
+    const adminCatalog = JSON.parse(await openCatalogLive('admin'));
+    assert.deepEqual(adminCatalog.groups.map(group => [group.id, group.status]), [[3, 'ok'], [4, 'unavailable']], 'an administrator sees every active group');
+    assert.match(adminCatalog.groups[1].note, /管理员模型 Key/, 'and why a listing is missing');
+    assert.equal(JSON.parse(userCatalog).prices, true);
+    // The page sends the interface language upstream gave it (lang), and names follow it exactly as in sub2api.
+    const localizedUser = JSON.parse(await openCatalogLive('user', '&lang=zh-CN'));
+    assert.equal(localizedUser.groups[0].name, 'OpenAI 主力（zh-CN）', 'a user gets the name sub2api localises for their JWT');
+    assert.equal(traffic.filter(request => new URL(request.url).pathname === '/_helper/api/portal/catalog').at(-1).headers['x-locale'], 'zh-CN');
+    const localizedAdmin = JSON.parse(await openCatalogLive('admin', '&lang=zh-CN'));
+    assert.equal(localizedAdmin.groups[0].name, '中文主力分组', 'an administrator gets the translation the admin API returns unlocalised');
+    assert.equal(JSON.parse(await openCatalogLive('admin')).groups[0].name, 'OpenAI 主力', 'without a language the group keeps its own name');
     const beforeInvalid = traffic.length;
     await livePage.goto(parentOrigin + '/real-menu?mode=cross&auth=invalid');
     await menu().getByRole('alert').waitFor();
@@ -347,7 +1161,7 @@ uvicorn.Server(uvicorn.Config(app, host='127.0.0.1', log_level='error', access_l
     assert.equal(await menu().locator('#feature-main').count(), 0);
     assert.deepEqual(liveErrors, []);
     await livePage.close();
-    console.log(JSON.stringify({ passed: true, screenshots: directory, checks: ['single aggregate flat feed without selectors/tabs', 'latest participants ahead of bounded recent history', 'source/model/thought on each card', 'actual queued participant placeholders', 'executed prompt plaintext in on-demand detail', 'HTML CSS renders/animates in sandbox', 'legacy broken images become notes without requests; valid inline GIF remains', 'raw SVG visible', 'scripts/network blocked', 'no detail prefetch or group fanout', 'one aggregate poll with immediate ACL revocation cleanup', 'compact empty state without invented participants', 'gallery/pricing/ranking frames have no duplicate titles or intro', 'real pricing data and anonymous ranking table', 'empty user/admin configuration entry', 'actual same-origin and loopback cross-origin menu iframe', 'real JWT rejection and current group ACL', 'real CSP rejects unauthorized ancestor', 'all real feature assets load without JWT referrer', 'detached cleanup', 'mobile/dark/no key storage'] }, null, 2));
+    console.log(JSON.stringify({ passed: true, screenshots: directory, checks: ['single aggregate flat feed without selectors/tabs', 'latest participants ahead of bounded recent history', 'source/model/thought on each card', 'actual queued participant placeholders', 'executed prompt plaintext in on-demand detail', 'HTML CSS renders/animates in sandbox', 'legacy broken images become notes without requests; valid inline GIF remains', 'raw SVG visible', 'scripts/network blocked', 'no detail prefetch or group fanout', 'one aggregate poll with immediate ACL revocation cleanup', 'compact empty state without invented participants', 'gallery/pricing/ranking frames have no duplicate titles or intro', 'price page: the server comparison leads each row (cheap, dear, level, zero reference, labelled entered price, excluded rows with their reason) with a neutral summary of the server totals, basis line and explanation; scope, no-basis and legacy answers; sticky columns, pagination, dark', 'real pricing data', 'upstream-style ranking table with official ranks and reward badges (empty, error, sticky columns, pagination, sort, capped)', 'anonymous and admin ranking through the real portal API', 'display-only catalog: names, catalog facts, public and entered reference prices with their provenance, copy (Clipboard API, selection fallback, manual), copyable raw effort levels and no none', 'catalog search and 复制全部', 'catalog price switch, public catalog outage with and without an entered price, stale state, narrow grid', 'real catalog through the portal API with group ACL and no key material', 'copy inside the real menu frame', 'group names in the viewer\'s interface language (page header, admin translation, user localisation)', 'empty user/admin configuration entry', 'actual same-origin and loopback cross-origin menu iframe', 'real JWT rejection and current group ACL', 'real CSP rejects unauthorized ancestor', 'all real feature assets load without JWT referrer', 'detached cleanup', 'mobile/dark/no key storage'] }, null, 2));
   } finally {
     if (realBackend) {
       realBackend.child.kill('SIGTERM');

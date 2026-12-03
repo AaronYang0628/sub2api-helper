@@ -3,6 +3,9 @@ from collections import defaultdict, deque
 from contextlib import asynccontextmanager, suppress
 from datetime import date, datetime, timedelta, timezone
 from dataclasses import replace
+from decimal import Decimal
+from email.errors import HeaderParseError
+from email.headerregistry import Address
 import hmac
 import hashlib
 import ipaddress
@@ -15,38 +18,63 @@ from types import SimpleNamespace
 from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
 
-from fastapi import APIRouter, Depends, FastAPI, Header, HTTPException, Request, Response, Path as ApiPath
+from fastapi import APIRouter, Depends, FastAPI, Header, HTTPException, Query, Request, Response, Path as ApiPath
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from fastapi.exceptions import RequestValidationError
 from fastapi.staticfiles import StaticFiles
 import httpx
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from . import __version__
+from .automation import reward_amount_text
 from .benchmark import run_benchmark
 from .config import Config
-from .credentials import CredentialVault
-from .engine import Engine
+from .credentials import CredentialVault, SMTP_SETTING
+from .cost_items import CostEdit, CostSettings
+from .operations import CashbookError
+from .engine import Engine, eligible_user, reminder_mail
 from .gallery import Gallery, GalleryError
 from .gallery_api import install_gallery_api
 from .gallery_generation import GenerationFailure, generate_artwork
-from .mailer import Mailer
+from .mailer import MailConfigurationError, Mailer, PROBLEM_TEXT, SEND_FAILED
+from .model_catalog import MAX_GROUPS, ModelCatalog, model_profile
 from .native_proxy import NativeProxy, is_document_request
 from .native_api import install_native_api
-from .schemas import Automation, Benchmark, BenchmarkSelection, Connection, Email, EmailTemplate, Modules, Rule, Schedule, Session, Toggle, UserStatus
+from .operations_api import install_operations_api
+from .pricing_catalog import CustomPrices, PriceCatalog, PriceComparison, admin_models, comparison_scope, console_analytics, model_row
+from .schemas import Automation, Benchmark, BenchmarkSelection, Connection, Email, EmailTemplate, Modules, PriceBasis, PricingSettings, ReminderTest, Rule, Schedule, Session, SmtpPassword, Toggle, UserStatus
 from .store import Store
-from .upstream import Upstream, UpstreamError
+from .upstream import Upstream, UpstreamError, USER_BREAKDOWN_LIMIT, localized_group_name, safe_locale
 
 BASELINE = json.loads((Path(__file__).resolve().parent.parent / "docs/upstream-baseline.json").read_text())["reviewed_commit"]
 STATIC = Path(__file__).parent / "static"
-MODULE_NAMES = {"benchmark": "智商检测", "pricing": "模型价格统计", "ranking": "用户用量排名"}
+MODULE_NAMES = {"benchmark": "智商检测", "pricing": "模型价格统计", "ranking": "用户用量排名", "catalog": "可用模型",
+                "operations": "运营流水"}
 ACCOUNT_FIELDS = {"id", "name", "platform", "type", "status", "schedulable", "group_ids"}
 USER_FIELDS = {"id", "username", "email", "role", "status", "last_used_at", "last_active_at", "created_at"}
-HELPER_API_ROOTS = {"status", "connection", "accounts", "schedules", "users", "rules", "email-templates", "modules", "audit", "groups",
-                    "automations", "settlements", "analytics", "benchmark", "gallery", "portal", "compatibility", "menu-settings"}
+HELPER_API_ROOTS = {"status", "connection", "accounts", "schedules", "users", "rules", "reminder-marks", "email-templates", "modules", "audit", "groups",
+                    "automations", "settlements", "analytics", "benchmark", "gallery", "portal", "compatibility", "menu-settings", "smtp-settings", "pricing-settings", "pricing-models", "price-comparison", "operations"}
 ADMIN_SESSION_COOKIE = "helper_admin_session"
 ADMIN_SESSION_TTL = 7 * 24 * 3600
 _REAL_WALL_TIME = time.time
+
+
+def mask_identity(value: object) -> str | None:
+    if not isinstance(value, str) or not value.strip():
+        return None
+    local, at, domain = value.rpartition("@")
+    if not at:
+        local, domain = value, ""
+    elif len(domain) > 253 or "." not in domain or any(c.isspace() or not c.isprintable() for c in domain):
+        return "***"
+    prefix = local[:2] if len(local) > 2 else local[:1]
+    masked = prefix + "***" if all(c.isprintable() and not c.isspace() for c in prefix) else "***"
+    if masked == local:
+        masked = "***"
+    # For an all-star mailbox, adding stars can still leave the entire address as a suffix.
+    if at and local and masked.endswith(local):
+        return "***"
+    return masked + at + domain
 
 
 def _session_hash(token: str) -> str:
@@ -78,7 +106,13 @@ MENU_ICONS = {'benchmark': '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0
             '3 0 013 3h-15a3 3 0 013-3m9 0v-4.5A3.375 3.375 0 0012.75 11.25h-1.5A3.375 3.375 0 008.25 '
             '14.25v4.5m8.25-12V6.75a.75.75 0 00-.75-.75h-1.5a.75.75 0 00-.75.75v1.5m0 0V9a.75.75 0 '
             '01-.75.75H9.75A.75.75 0 019 9V8.25m0 0V6.75a.75.75 0 00-.75-.75h-1.5a.75.75 0 00-.75.75v1.5m12 '
-            '0h.008v.008h-.008V8.25zm-12 0h.008v.008H5.25V8.25z"/></svg>'}
+            '0h.008v.008h-.008V8.25zm-12 0h.008v.008H5.25V8.25z"/></svg>',
+ 'catalog': '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" '
+            'stroke-width="1.5"><path stroke-linecap="round" stroke-linejoin="round" d="M20 7l-8-4-8 '
+            '4m16 0l-8 4m8-4v10l-8 4m0-10L4 7m8 4v10M4 7v10l8 4"/></svg>',
+ 'operations': '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" '
+               'stroke-width="1.5"><rect x="3" y="5" width="18" height="14" rx="2"/>'
+               '<path stroke-linecap="round" d="M3 10h18M7 15h4"/></svg>'}
 
 
 class MenuOrigin(BaseModel):
@@ -143,7 +177,8 @@ def _default_public_origin(candidate):
     return ""
 
 
-def create_app(config=None, upstream=None, store=None, mailer=None, background=True, connector=None, native_proxy=None):
+def create_app(config=None, upstream=None, store=None, mailer=None, background=True, connector=None, native_proxy=None, price_catalog=None,
+               model_catalog=None):
     config = config or Config.from_env()
     environment_public_origin = config.public_url
     store = store or Store(config.db_path)
@@ -162,7 +197,10 @@ def create_app(config=None, upstream=None, store=None, mailer=None, background=T
     if not config.public_url:
         config = replace(config, public_url=_default_public_origin(config))
     upstream = upstream or Upstream(config)
-    mailer = mailer or Mailer(config)
+    price_catalog = price_catalog or PriceCatalog(config.price_catalog_url)
+    model_catalog = model_catalog or ModelCatalog(upstream)
+    if mailer is None:
+        mailer = Mailer(config, upstream, vault)
     engine = Engine(store, upstream, mailer)
     native_proxy = native_proxy or NativeProxy(lambda: config.sub2api_url,
                                               public_url_provider=lambda: config.sub2api_public_url or config.public_url)
@@ -177,8 +215,9 @@ def create_app(config=None, upstream=None, store=None, mailer=None, background=T
     async def generate_gallery_work(job):
         try:
             api_key = await upstream.benchmark_key(job["key_id"], job["group_id"])
-        except UpstreamError:
-            raise GenerationFailure("key_lookup") from None
+        except UpstreamError as exc:
+            status = exc.status if type(exc.status) is int else 0
+            raise GenerationFailure("key_lookup", f"lookup status={status}") from None
         selection = SimpleNamespace(model=job["model"], api_format=job["api_format"],
                                     prompt=job["prompt"], api_key=api_key,
                                     reasoning_effort=job.get("reasoning_effort", "default"),
@@ -202,6 +241,7 @@ def create_app(config=None, upstream=None, store=None, mailer=None, background=T
                 await task
         await gallery.close()
         await upstream.close()
+        await price_catalog.close()
         await native_proxy.close()
         store.close()
 
@@ -223,9 +263,22 @@ def create_app(config=None, upstream=None, store=None, mailer=None, background=T
 
     @app.exception_handler(RequestValidationError)
     async def validation_error(request, exc):
-        # Pydantic errors can echo the original input, including admin keys/JWTs.
+        # Even a validation location can contain a user-supplied field name.
+        if request.url.path.rstrip("/").endswith("/smtp-settings"):
+            return JSONResponse(status_code=422, content={"detail": "SMTP 密码格式无效"})
+
+        def safe_location(error):
+            loc = error["loc"]
+            safe = []
+            for i, part in enumerate(loc):
+                # Dynamic model keys and unknown fields are input, even when they look like field names.
+                dynamic = (i == 2 and loc[1] == "model_prices") or (i == len(loc) - 1 and error["type"] == "extra_forbidden")
+                allowed = type(part) is int or (isinstance(part, str) and re.fullmatch(r"[a-z_]{1,64}", part))
+                safe.append(part if allowed and not dynamic else "...")
+            return safe
+
         return JSONResponse(status_code=422, content={"detail": [
-            {"loc": list(error["loc"]), "msg": error["msg"], "type": error["type"]}
+            {"loc": safe_location(error), "msg": error["msg"], "type": error["type"]}
             for error in exc.errors()]})
 
     @app.middleware("http")
@@ -235,15 +288,25 @@ def create_app(config=None, upstream=None, store=None, mailer=None, background=T
                        (config.legacy_routes and len(path_parts) >= 3
                         and path_parts[1] == "api" and path_parts[2] in HELPER_API_ROOTS))
         if helper_path and request.method in {"POST", "PUT", "DELETE", "PATCH"}:
+            # A full 500-model settings document can exceed the normal 64 KiB even without whitespace.
+            pricing_paths = {"/_helper/api/admin/pricing-settings", "/api/pricing-settings"}
+            max_body = 65536
+            path = request.url.path.rstrip("/")
+            if request.method == "PUT" and path in pricing_paths:
+                max_body = 2 * 1024 * 1024
+            elif request.method == "POST" and path in {"/_helper/api/admin/operations/import/preview", "/api/operations/import/preview"}:
+                max_body = 4 * 1024 * 1024
+            elif request.method == "POST" and path in {"/_helper/api/admin/operations/import/confirm", "/api/operations/import/confirm"}:
+                max_body = 192 * 1024  # up to 2,000 explicitly selected rows with original amounts
             try:
-                if int(request.headers.get("content-length", "0")) > 65536:
+                if int(request.headers.get("content-length", "0")) > max_body:
                     return JSONResponse(status_code=413, content={"detail": "请求过大"})
             except ValueError:
                 return JSONResponse(status_code=400, content={"detail": "无效请求长度"})
             chunks, length = [], 0
             async for chunk in request.stream():
                 length += len(chunk)
-                if length > 65536:
+                if length > max_body:
                     return JSONResponse(status_code=413, content={"detail": "请求过大"})
                 chunks.append(chunk)
             # Starlette's wrapped request replays a cached body to the route.
@@ -384,6 +447,29 @@ def create_app(config=None, upstream=None, store=None, mailer=None, background=T
         if not store.get_setting("modules", {}).get(module, False):
             raise HTTPException(404, "该功能尚未上线")
 
+    def module_access(module, identity):
+        """Gate every portal data route. The page shell only checks that a module is on;
+        an admin-only module must also refuse data to signed-in ordinary users."""
+        flags = Modules(**store.get_setting("modules", {}))
+        if module not in MODULE_NAMES or not getattr(flags, module):
+            raise HTTPException(404, "该功能尚未上线")
+        if getattr(flags.visibility, module) == "admin" and identity["profile"].get("role") != "admin":
+            raise HTTPException(403, "该功能仅管理员可用")
+        return flags.model_dump()
+
+    async def named_groups(identity, locale):
+        """The groups the viewer may use, named as sub2api shows them to this viewer. Sub2api
+        localises names for its user API by Accept-Language; its admin API returns the names
+        with their translations, so those are localised here."""
+        if identity["profile"].get("role") == "admin":
+            try:
+                rows = await upstream.list_groups()
+            except UpstreamError:
+                rows = []
+            return [{**row, "name": localized_group_name(row, safe_locale(locale))} for row in rows
+                    if isinstance(row, dict) and type(row.get("id")) is int]
+        return await upstream.available_group_rows(identity["token"], accept_language=safe_locale(locale))
+
     def menu_parent_origin(candidate=None):
         candidate = candidate or config
         try:
@@ -426,18 +512,29 @@ def create_app(config=None, upstream=None, store=None, mailer=None, background=T
 
     def menu_previews(flags, origin):
         return [{"key": key, "id": "sub2api-helper-" + key, "label": label, "icon_svg": MENU_ICONS[key],
-                 "url": origin + "/_helper/features/" + key if origin else "", "enabled": bool(flags.get(key)),
-                 "visibility": "user", "sort_order": 100 + index, "hide_open_button": True}
-                for index, (key, label) in enumerate(MODULE_NAMES.items())]
+                 "url": origin + "/_helper/features/" + key if origin else "", "enabled": bool(flags[key]),
+                 "visibility": flags["visibility"][key], "hide_open_button": True}
+                for key, label in MODULE_NAMES.items()]
 
     def menu_plan(flags, origin, settings):
         current = settings.get("custom_menu_items")
         if not isinstance(current, list) or not all(isinstance(item, dict) for item in current):
             raise HTTPException(502, "上游菜单格式不兼容")
         owned = {"sub2api-helper-" + key for key in MODULE_NAMES}
-        merged = [item for item in current if item.get("id") not in owned]
-        merged.extend({key: value for key, value in item.items() if key not in {"key", "enabled"}}
-                      for item in menu_previews(flags, origin) if item["enabled"])
+        managed_fields = ("label", "icon_svg", "url", "visibility", "hide_open_button")
+        pending = {item["id"]: {key: item[key] for key in managed_fields}
+                   for item in menu_previews(flags, origin) if item["enabled"]}
+        merged = []
+        for item in current:
+            menu_id = item.get("id")
+            if not isinstance(menu_id, str) or menu_id not in owned:
+                merged.append(item)
+            elif menu_id in pending:
+                merged.append(item | pending.pop(menu_id))  # Only the first enabled row survives.
+        next_order = 1 + max((item["sort_order"] if type(item.get("sort_order")) is int else index
+                              for index, item in enumerate(current)), default=-1)
+        for offset, (menu_id, fields) in enumerate(pending.items()):
+            merged.append({"id": menu_id, **fields, "sort_order": next_order + offset})
         if len(merged) > 20:
             raise HTTPException(409, "上游最多支持 20 个菜单，请先移除部分菜单")
         return current, merged
@@ -456,23 +553,30 @@ def create_app(config=None, upstream=None, store=None, mailer=None, background=T
                 origin = ""
         if settings.get("session_binding_enabled") is not False:
             problems.append("上游会话绑定已启用或状态未知，Helper 无法安全验证菜单用户；请先在 sub2api 设置中处理")
+        previews = menu_previews(flags, origin)
         try:
             current, merged = menu_plan(flags, origin, settings)
+            orders = {row['id']: row['sort_order'] for row in merged if isinstance(row.get('id'), str) and 'sort_order' in row}
+            for preview in previews:
+                if preview['id'] in orders:
+                    preview['sort_order'] = orders[preview['id']]
             in_sync = current == merged
         except HTTPException as exc:
             problems.append(str(exc.detail)); in_sync = False
         return {"public_origin": config.public_url, "origin_source": "saved" if store.get_setting("public_url", "") else "environment" if environment_public_origin else "sub2api" if config.public_url else "unset",
                 "sub2api_public_origin": menu_parent_origin(), "modules": flags,
-                "menus": menu_previews(flags, origin), "ready": not problems, "problems": problems, "in_sync": in_sync}
+                "menus": previews, "ready": not problems, "problems": problems, "in_sync": in_sync}
 
     async def sync_menu_modules(value, request):
         flags = value.model_dump()
+        # Only the switches count: placement and the reference-price setting are not modules.
+        live = any(flags[key] for key in MODULE_NAMES)
         try:
-            origin = menu_origin(config.public_url, request) if any(flags.values()) else ""
+            origin = menu_origin(config.public_url, request) if live else ""
         except ValueError as exc:
             raise HTTPException(409, str(exc)) from None
         settings = await upstream.settings()
-        if any(flags.values()) and settings.get("session_binding_enabled") is not False:
+        if live and settings.get("session_binding_enabled") is not False:
             raise HTTPException(409, "上游会话绑定已启用或状态未知，菜单尚未同步；请先在 sub2api 设置中处理")
         current, merged = menu_plan(flags, origin, settings)
         changed = current != merged
@@ -585,9 +689,58 @@ def create_app(config=None, upstream=None, store=None, mailer=None, background=T
 
     @admin_api.get("/status", dependencies=[Depends(admin)])
     async def status():
+        mail = await engine.mail_status()
         return {"upstream_url": config.sub2api_url, "timezone": config.timezone,
-                "mail_configured": mailer.configured, "public_url": config.public_url,
+                "mail_configured": mail["configured"], "mail_source": mail["source"],
+                "mail_problem": mail["problem"], "mail_problem_text": mail["problem_text"],
+                "public_url": config.public_url,
                 "version": __version__, "engine": engine.status}
+
+    @admin_api.get("/smtp-settings", dependencies=[Depends(admin)])
+    async def smtp_settings():
+        mail = await engine.mail_status()
+        # Presence does not imply the sealed record can be opened or matches today's account.
+        return {**mail, "password_saved": store.get_setting(SMTP_SETTING) is not None}
+
+    @admin_api.put("/smtp-settings", dependencies=[Depends(admin)])
+    async def save_smtp_secret(value: SmtpPassword, request: Request):
+        limit(request, "smtp.settings", 20)
+        async with mutations:
+            try:
+                live = await mailer.upstream_smtp()
+            except MailConfigurationError as exc:
+                if exc.problem == "not_configured" and config.smtp_host and config.smtp_from_addr:
+                    # The legacy variables are what sends mail here; the generic text would deny that.
+                    raise HTTPException(409, "sub2api 未配置 SMTP，当前使用 Helper 环境变量，无需填写密码") from None
+                raise HTTPException(409, exc.problem_text) from None
+            if not live["username"]:
+                raise HTTPException(409, "sub2api 的 SMTP 未启用账号登录，无需填写密码")
+            try:
+                vault.write_smtp(live["host"], live["port"], live["username"], value.password)
+            except RuntimeError:
+                raise HTTPException(409, PROBLEM_TEXT["vault_unavailable"]) from None
+            engine.invalidate_mail_status()
+            store.audit("smtp.save", "smtp")
+            return await smtp_settings()
+
+    @admin_api.delete("/smtp-settings", dependencies=[Depends(admin)])
+    async def delete_smtp_secret(request: Request):
+        limit(request, "smtp.settings", 20)
+        async with mutations:
+            vault.clear_smtp()
+            engine.invalidate_mail_status()
+            store.audit("smtp.clear", "smtp")
+            return {"ok": True}
+
+    @admin_api.post("/smtp-settings/test", dependencies=[Depends(admin)])
+    async def test_smtp_connection(request: Request):
+        limit(request, "smtp.test", 10)
+        # test() resolves once, independently of both preflight caches. Classify the
+        # configuration actually tested, not a previous (possibly stale) status read.
+        result = await mailer.test()
+        if not result["ok"] and result["problem"] not in {"auth_failed", "connection_failed"}:
+            raise HTTPException(409, result["problem_text"])
+        return result
 
     @admin_api.get("/connection")
     async def connection_info():
@@ -645,6 +798,9 @@ def create_app(config=None, upstream=None, store=None, mailer=None, background=T
                     sessions.clear()
                 upstream.base_url = value.url
                 upstream.admin_key = value.admin_key
+                # Listings belong to the previous instance and administrator; never reuse them.
+                model_catalog.clear()
+                engine.invalidate_mail_status()
                 config = newconfig
                 now_wall = _wall_time()
                 token = secrets.token_urlsafe(32)
@@ -740,16 +896,94 @@ def create_app(config=None, upstream=None, store=None, mailer=None, background=T
     @admin_api.post("/users/{user_id}/email", dependencies=[Depends(admin)])
     async def user_email(value: Email, request: Request, user_id: int = ApiPath(gt=0)):
         limit(request, "email", 10)
-        if not mailer.configured:
-            raise HTTPException(409, "请先配置 SMTP 环境变量")
+        mail = await engine.mail_status()
+        if not mail["configured"]:
+            raise HTTPException(409, mail["problem_text"])
         user = await upstream.get_user(user_id)
         try:
             await mailer.send(user.get("email", ""), value.subject, value.body)
         except Exception:
             store.audit("user.email", str(user_id), status="error", detail="SMTP 发送失败，请检查配置；响应中不包含凭据")
-            raise HTTPException(502, "SMTP 发送失败，请检查配置；未更改用户状态")
+            raise HTTPException(502, SEND_FAILED) from None
         store.audit("user.email", str(user_id))
         return {"ok": True}
+
+    def reminder_token(rule_id, recipient, subject, body):
+        # JSON framing keeps the fields distinct even when a template contains separators.
+        message = json.dumps([rule_id, recipient, subject, body], separators=(",", ":"))
+        return hashlib.sha256(message.encode()).hexdigest()
+
+    async def reminder_user(user_id):
+        user = await upstream.get_user(user_id)
+        # A broken detail response must not preview or send somebody else's mail.
+        if not isinstance(user, dict) or type(user.get("id")) is not int or user["id"] != user_id:
+            return {}
+        return user
+
+    def reminder_recipient(user):
+        email = user.get("email")
+        return email if isinstance(email, str) else ""
+
+    def valid_test_recipient(recipient):
+        if not 1 <= len(recipient) <= 254 or not recipient.isprintable():
+            return False
+        try:
+            address = Address(addr_spec=recipient)
+            if not address.username or not address.domain or address.addr_spec != recipient:
+                return False
+            # A single RFC 5322 header address can still have an invalid SMTP destination.
+            domain = address.domain
+            if domain.startswith("[") and domain.endswith("]"):
+                literal = domain[1:-1]
+                if literal.lower().startswith("ipv6:"):
+                    return "%" not in literal and bool(ipaddress.IPv6Address(literal[5:]))
+                return bool(ipaddress.IPv4Address(literal))
+            host = domain.encode("idna").decode("ascii")
+            return len(host) <= 253 and all(re.fullmatch(r"[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?", label)
+                                            for label in host.split("."))
+        except (ValueError, IndexError, HeaderParseError):
+            return False
+
+    @admin_api.get("/users/{user_id}/reminder-preview", dependencies=[Depends(admin)])
+    async def reminder_preview(user_id: int = ApiPath(gt=0), rule_id: int = Query(gt=0)):
+        rule = existing("rules", str(rule_id))
+        user = await reminder_user(user_id)
+        recipient = reminder_recipient(user)
+        subject, body = reminder_mail(rule, user)
+        return {"rule_id": rule_id, "rule_name": rule["name"], "rule_enabled": rule.get("enabled", False),
+                "disable_after_email": rule.get("disable_after_email", False), "recipient": recipient,
+                "subject": subject, "body": body, "idle": eligible_user(user, rule, datetime.now(timezone.utc)) is not None,
+                "last_used_at": user["last_used_at"] if isinstance(user.get("last_used_at"), str) else None,
+                "token": reminder_token(rule_id, recipient, subject, body)}
+
+    @admin_api.post("/users/{user_id}/reminder-test", dependencies=[Depends(admin)])
+    async def send_reminder_test(value: ReminderTest, request: Request, user_id: int = ApiPath(gt=0)):
+        limit(request, "rule.test_email", 10)
+        rule = existing("rules", str(value.rule_id))
+        mail = await engine.mail_status()
+        if not mail["configured"]:
+            raise HTTPException(409, mail["problem_text"])
+        user = await reminder_user(user_id)
+        recipient = reminder_recipient(user)
+        if not valid_test_recipient(recipient):
+            raise HTTPException(409, "用户没有有效的单一收件地址")
+        subject, body = reminder_mail(rule, user)
+        if value.token != reminder_token(value.rule_id, recipient, subject, body):
+            raise HTTPException(409, "规则或用户资料在预览后发生了变化，请重新预览后再发送")
+        try:
+            await mailer.send(recipient, subject, body)
+        except Exception:
+            store.audit("rule.test_email", user_id, "error", SEND_FAILED)
+            raise HTTPException(502, SEND_FAILED) from None
+        at = datetime.now(timezone.utc).isoformat()
+        store.ledger_set(f"reminder-test:user:{user_id}", {"rule_id": value.rule_id, "rule_name": rule["name"], "at": at})
+        store.audit("rule.test_email", user_id, detail=f"rule={value.rule_id}")
+        return {"ok": True, "at": at}
+
+    @admin_api.get("/reminder-marks", dependencies=[Depends(admin)])
+    async def reminder_marks():
+        return {"marks": {key.removeprefix("reminder-test:user:"): value
+                          for key, value in store.ledger_list("reminder-test:user:").items()}}
 
     @admin_api.post("/users/{user_id}/status", dependencies=[Depends(admin)])
     async def user_status(value: UserStatus, user_id: int = ApiPath(gt=0)):
@@ -761,10 +995,13 @@ def create_app(config=None, upstream=None, store=None, mailer=None, background=T
             store.audit("user.status", str(user_id), detail=value.status)
             return {"ok": True}
 
-    def check_rule(value, exclude=None):
-        if value.enabled and not mailer.configured:
-            raise HTTPException(409, "启用自动提醒规则前必须配置 SMTP")
-        if value.enabled and any(r.get("enabled") and str(r["id"]) != str(exclude) for r in store.list("rules")):
+    async def check_rule(value, exclude=None):
+        if not value.enabled:
+            return
+        mail = await engine.mail_status()
+        if not mail["configured"]:
+            raise HTTPException(409, "启用自动提醒规则前必须先就绪邮件服务：" + mail["problem_text"])
+        if any(r.get("enabled") and str(r["id"]) != str(exclude) for r in store.list("rules")):
             raise HTTPException(409, "当前版本仅允许一个自动闲置规则启用，避免重复发信")
 
     @admin_api.get("/rules", dependencies=[Depends(admin)])
@@ -774,7 +1011,7 @@ def create_app(config=None, upstream=None, store=None, mailer=None, background=T
     @admin_api.post("/rules", dependencies=[Depends(admin)])
     async def rule_create(value: Rule):
         async with mutations:
-            check_rule(value)
+            await check_rule(value)
             result = store.create("rules", value.model_dump())
             store.audit("rule.create", str(result["id"]), detail=value.name)
             return result
@@ -783,7 +1020,7 @@ def create_app(config=None, upstream=None, store=None, mailer=None, background=T
     async def rule_update(item_id: str, value: Rule):
         async with mutations:
             existing("rules", item_id)
-            check_rule(value, item_id)
+            await check_rule(value, item_id)
             result = store.update("rules", item_id, value.model_dump())
             store.audit("rule.update", item_id, detail=value.name)
             return result
@@ -827,6 +1064,100 @@ def create_app(config=None, upstream=None, store=None, mailer=None, background=T
     async def modules():
         return Modules(**store.get_setting("modules", {})).model_dump()
 
+    def pricing_settings():
+        return costs.read()
+
+    @admin_api.get("/pricing-settings", dependencies=[Depends(admin)])
+    async def get_pricing_settings(response: Response):
+        settings = pricing_settings()
+        response.headers["ETag"] = costs.etag(settings)
+        return settings
+
+    @admin_api.put("/pricing-settings", dependencies=[Depends(admin)])
+    async def save_pricing_settings(value: PricingSettings, request: Request, response: Response,
+                                    if_match: str | None = Header(default=None, alias="If-Match")):
+        limit(request, "pricing.update", 20)
+        async with mutations:
+            try:
+                settings = costs.save(value, if_match)
+            except CashbookError as exc:
+                raise HTTPException(exc.status, exc.detail) from None
+            response.headers["ETag"] = costs.etag(settings)
+            return settings
+
+    @admin_api.get("/operations/cost-items", dependencies=[Depends(admin)])
+    async def operation_cost_items(response: Response):
+        settings = pricing_settings()
+        response.headers["ETag"] = costs.etag(settings)
+        try:
+            return {"items": costs.list_items(settings)}
+        except CashbookError as exc:
+            raise HTTPException(exc.status, exc.detail) from None
+
+    @admin_api.put("/operations/cost-items/{cost_id}", dependencies=[Depends(admin)])
+    async def operation_cost_edit(cost_id: str, value: CostEdit, request: Request, response: Response,
+                                  if_match: str | None = Header(default=None, alias="If-Match")):
+        limit(request, "pricing.update", 20)
+        async with mutations:
+            try:
+                settings = costs.save(None, if_match, edit=(cost_id, value))
+                result = next(item for item in costs.list_items(settings) if item['cost_id'] == cost_id)
+            except CashbookError as exc:
+                raise HTTPException(exc.status, exc.detail) from None
+            response.headers["ETag"] = costs.etag(settings)
+            return result
+
+    def price_basis():
+        """The 价格比较基准 as stored. Nothing is prefilled; an unreadable document reads as unset,
+        so nothing is converted until an administrator has entered both values."""
+        stored = store.get_setting("price_basis", {})
+        stored = stored if isinstance(stored, dict) else {}
+        try:
+            value = PriceBasis.model_validate({key: stored.get(key) for key in ("credits_per_cny", "cny_per_usd")})
+        except ValidationError:
+            value = PriceBasis()
+        basis = value.model_dump(mode="json")
+        if basis["credits_per_cny"] is None and basis["cny_per_usd"] is None:
+            return {**basis, "effective_at": None}
+        effective_at = stored.get("effective_at")
+        return {**basis, "effective_at": effective_at if isinstance(effective_at, str) and len(effective_at) <= 40 else None}
+
+    def price_basis_etag(basis):
+        return '"' + hashlib.sha256(json.dumps(basis, sort_keys=True, separators=(",", ":")).encode()).hexdigest()[:32] + '"'
+
+    @admin_api.get("/price-comparison", dependencies=[Depends(admin)])
+    async def get_price_comparison(response: Response):
+        basis = price_basis()
+        response.headers["ETag"] = price_basis_etag(basis)
+        return basis
+
+    @admin_api.put("/price-comparison", dependencies=[Depends(admin)])
+    async def save_price_comparison(value: PriceBasis, request: Request, response: Response,
+                                    if_match: str | None = Header(default=None, alias="If-Match")):
+        limit(request, "price_basis.update", 20)
+        async with mutations:
+            current = price_basis()
+            if if_match is not None and if_match.strip() != price_basis_etag(current):
+                raise HTTPException(412, "价格比较基准已被其他管理员修改，请重新打开页面后重试")
+            basis = value.model_dump(mode="json")
+            # The same rate written 7.2 or 7.20 is the same value: keep the stored spelling and its day.
+            for key in ("credits_per_cny", "cny_per_usd"):
+                if basis[key] is not None and current[key] is not None and Decimal(basis[key]) == Decimal(current[key]):
+                    basis[key] = current[key]
+            effective_at = current["effective_at"]  # unchanged values keep the day they became effective
+            if basis["credits_per_cny"] is None and basis["cny_per_usd"] is None:
+                effective_at = None
+            elif any(basis[key] != current[key] for key in ("credits_per_cny", "cny_per_usd")):
+                effective_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
+            # Changing the basis converts nothing retroactively: usage is always converted with the
+            # basis current at the time of reading, and the response shows that basis and its date.
+            document = {**basis, "effective_at": effective_at}
+            store.set_setting("price_basis", document)
+            store.audit("price_basis.update", "pricing",
+                        detail=f"credits_per_cny={basis['credits_per_cny']}, cny_per_usd={basis['cny_per_usd']}")
+            response.headers["ETag"] = price_basis_etag(document)
+            return document
+
     @admin_api.get("/menu-settings", dependencies=[Depends(admin)])
     async def menu_settings(request: Request):
         return await menu_settings_view(request)
@@ -858,8 +1189,26 @@ def create_app(config=None, upstream=None, store=None, mailer=None, background=T
     @admin_api.put("/modules", dependencies=[Depends(admin)])
     async def module_update(value: Modules, request: Request):
         async with mutations:
-            await sync_menu_modules(value, request)
-            return value.model_dump()
+            # The three original switches keep their contract: the request states all of them,
+            # so {} still takes every original module offline. Settings an older client cannot
+            # know about change only when the request mentions them.
+            submitted = value.model_dump(exclude_unset=True)
+            previous = Modules(**store.get_setting("modules", {}))
+            stored = previous.model_dump()
+            for key in ("benchmark", "pricing", "ranking"):
+                stored[key] = submitted.get(key, False)
+            for key in ("catalog", "catalog_prices", "ranking_admins", "operations"):
+                if key in submitted:
+                    stored[key] = submitted[key]
+            stored["visibility"].update(submitted.get("visibility") or {})
+            merged = Modules(**stored)
+            if previous.ranking_admins != merged.ranking_admins and previous.model_copy(update={"ranking_admins": merged.ranking_admins}) == merged:
+                # A local eligibility switch must not rewrite even a drifted upstream menu.
+                store.set_setting("modules", stored)
+                store.audit("modules.update", "ranking_admins", detail=str(merged.ranking_admins))
+            else:
+                await sync_menu_modules(merged, request)
+            return merged.model_dump()
 
     @admin_api.get("/audit", dependencies=[Depends(admin)])
     async def audit():
@@ -911,7 +1260,7 @@ def create_app(config=None, upstream=None, store=None, mailer=None, background=T
             return []
         instance = hashlib.sha256(config.sub2api_url.rstrip("/").encode()).hexdigest()[:24]
         prefix = f"automation:monthly_rewards:{instance}:"
-        fields = {"user_id", "rank", "amount", "actual_cost", "month", "status", "reason", "error", "attempted_at", "completed_at"}
+        fields = {"user_id", "rank", "amount", "actual_cost", "month", "note", "status", "reason", "error", "attempted_at", "completed_at"}
         rows = []
         for snapshot in store.ledger_list(prefix).values():
             rows.append({**{k: snapshot.get(k) for k in ("month", "start_date", "end_date", "timezone", "rule_id")},
@@ -967,9 +1316,75 @@ def create_app(config=None, upstream=None, store=None, mailer=None, background=T
             store.audit("automation.manual_run", item_id, detail=str(result.get("executed", 0)))
             return result
 
+    def comparison_for(scope, available):
+        return PriceComparison(price_catalog, pricing_settings()["model_prices"], available, price_basis(), scope)
+
     @admin_api.get("/analytics/models", dependencies=[Depends(admin)])
-    async def models(start_date: str | None = None, end_date: str | None = None):
-        return await upstream.models(*dates(start_date, end_date))
+    async def models(start_date: str | None = None, end_date: str | None = None,
+                     group_id: int | None = Query(default=None, gt=0)):
+        span = dates(start_date, end_date)
+        try:
+            groups = await upstream.list_groups()
+        except UpstreamError:
+            groups = []  # no group's billing type is known: nothing is judged
+        scope = comparison_scope(groups, group_id)
+        payload = await upstream.models(*span, group_id=group_id, balance_only=scope == "standard")
+        if not isinstance(payload, dict) or not isinstance(payload.get("models"), list):
+            raise HTTPException(502, "上游用量统计响应不兼容，请稍后重试")
+        available = await price_catalog.ensure()
+        body = console_analytics(payload, available, comparison_for(scope, available))
+        # The console's group selector: every group with how sub2api bills it, so a billed-by-usage group can be picked.
+        body["groups"] = [{key: row.get(key) for key in ("id", "name", "subscription_type")}
+                          for row in groups if isinstance(row, dict) and type(row.get("id")) is int]
+        return body
+
+    @admin_api.get("/pricing-models", dependencies=[Depends(admin)])
+    async def pricing_models():
+        days = 366
+        available = await price_catalog.ensure()
+        saved = pricing_settings()["model_prices"]
+        # Match the case-insensitive settings keys, preserving their spelling for the editor.
+        names = {name.lower(): name for name in saved}
+        priced = set(names)
+        used = set()
+        notes = []
+        if available:
+            today = datetime.now(ZoneInfo(config.timezone)).date()
+            try:
+                usage = await upstream.models((today - timedelta(days=days - 1)).isoformat(), today.isoformat())
+                # As on the portal, an explicit null is the upstream's empty usage list.
+                if (not isinstance(usage, dict) or "models" not in usage
+                        or (usage["models"] is not None and not isinstance(usage["models"], list))):
+                    raise UpstreamError("上游用量统计响应不兼容")
+                for row in usage["models"] or []:
+                    name = row.get("model") if isinstance(row, dict) else None
+                    if isinstance(name, str) and name.strip():
+                        name = name.strip()
+                        names.setdefault(name.lower(), name)
+                        used.add(name.lower())
+            except (UpstreamError, TimeoutError):
+                notes.append("近 366 天的模型用量暂不可用")
+
+            try:
+                groups = await upstream.list_groups()
+                active = [group for group in groups if group.get("status") == "active"]
+                if len(groups) > MAX_GROUPS:
+                    notes.append(f"分组数量超过 {MAX_GROUPS}，本次最多读取 {MAX_GROUPS} 个启用分组")
+                listings = await model_catalog.listings(active[:MAX_GROUPS]) if active else {}
+                for listing in listings.values():
+                    if listing["stale"] or listing["status"] == "unavailable":
+                        notes.append(listing["note"] or "部分分组的模型清单暂不可用")
+                    if listing["status"] in ("ok", "empty"):
+                        for model in listing["models"]:
+                            name = model["name"]
+                            names.setdefault(name.lower(), name)
+            except (UpstreamError, TimeoutError):
+                notes.append("暂时无法读取分组模型清单")
+
+        return {"models": [{"name": names[key], "used": key in used, "priced": key in priced} for key in sorted(names)
+                           if not available or price_catalog.lookup(names[key]) is None],
+                "incomplete": not available or bool(notes), "coverage": "ok" if available else "unavailable",
+                "notes": list(dict.fromkeys(notes)), "days": days}
 
     @admin_api.get("/analytics/ranking", dependencies=[Depends(admin)])
     async def ranking(start_date: str | None = None, end_date: str | None = None):
@@ -1038,30 +1453,143 @@ def create_app(config=None, upstream=None, store=None, mailer=None, background=T
 
     @portal_api.get("/modules")
     async def portal_modules(identity=Depends(portal)):
-        return Modules(**store.get_setting("modules", {})).model_dump()
+        # An admin-only page reads as offline to ordinary users, exactly like a disabled one.
+        flags = Modules(**store.get_setting("modules", {}))
+        is_admin = identity["profile"].get("role") == "admin"
+        return {key: bool(getattr(flags, key)) and (is_admin or getattr(flags.visibility, key) == "user") for key in MODULE_NAMES}
+
+    def month_window(timezone_name, now=None):
+        # One shared instant keeps the window and the cutoff in the same month.
+        today = (now or datetime.now(timezone.utc)).astimezone(ZoneInfo(timezone_name)).date()
+        return today.replace(day=1), today
+
+    def rewards_summary(now=None):
+        rule = next((item for item in store.list("automations") if item.get("enabled") and item.get("type") == "monthly_rewards"), None)
+        if not rule:
+            return None
+        zone = rule.get("timezone") or config.timezone
+        now = (now or datetime.now(timezone.utc)).astimezone(ZoneInfo(zone))
+        boundary = (now.replace(day=1, hour=0, minute=0, second=0, microsecond=0) + timedelta(days=32)).replace(day=1)
+        amounts = {int(item["rank"]): item["amount"] for item in rule.get("rewards", []) if "rank" in item}
+        return {
+            "rewards": [{"rank": rank, "amount": str(amounts.get(rank, 0))} for rank in (1, 2, 3)],
+            "timezone": zone,
+            "mode": rule.get("mode", "automatic"),
+            # This is the statistics cutoff shown to users (统计至月末 23:59:59). The engine still
+            # settles the complete month on its first tick after the boundary (see
+            # automation.settlement_period), so UI copy must not promise a payout at that exact second.
+            "settlement_at": (boundary - timedelta(seconds=1)).isoformat(),
+        }
 
     @portal_api.get("/models")
-    async def portal_models(start_date: str | None = None, end_date: str | None = None, identity=Depends(portal)):
-        enabled("pricing")
-        return await upstream.models(*dates(start_date, end_date), token=identity["token"])
+    async def portal_models(start_date: str | None = None, end_date: str | None = None,
+                            group_id: int | None = Query(default=None, gt=0), identity=Depends(portal),
+                            x_locale: str | None = Header(default=None, alias="X-Locale")):
+        module_access("pricing", identity)
+        is_admin = identity["profile"].get("role") == "admin"
+        rows = await named_groups(identity, x_locale)
+        if not is_admin:  # an ordinary user may only query and see the groups they can actually use
+            rows = [row for row in rows if row.get("status") == "active"]
+        allowed = None if is_admin else {row["id"] for row in rows}
+        # subscription_type lets the page say which groups are billed by usage; only those can be compared.
+        groups = [{key: row.get(key) for key in ("id", "name", "platform", "subscription_type")} for row in rows]
+        if group_id is not None and allowed is not None and group_id not in allowed:
+            raise HTTPException(403, "无权查看该分组")
+        start, end = dates(start_date, end_date)
+        scope = comparison_scope(rows, group_id)
+        result = await upstream.models(start, end, token=None if is_admin else identity["token"], group_id=group_id,
+                                       balance_only=scope == "standard")
+        # A missing or non-list `models` is an unreadable answer, not "no usage": for an
+        # administrator it would otherwise be priced as a real loss. An explicit null is an empty list.
+        stats = result.get("models") if isinstance(result, dict) else None
+        if is_admin and (not isinstance(result, dict) or "models" not in result
+                         or (stats is not None and not isinstance(stats, list))):
+            raise HTTPException(502, "上游用量统计响应不兼容，请稍后重试")
+        has_catalog = await price_catalog.ensure()
+        stats = [stat for stat in stats or [] if isinstance(stat, dict)]
+        # The same usage rows are converted with the basis current now, under the basis shown in the response.
+        comparison = comparison_for(scope, has_catalog)
+        response = {"start_date": start, "end_date": end, "group_id": group_id, "groups": groups, "catalog": has_catalog}
+        if is_admin:
+            models, response["summary"] = admin_models(stats, price_catalog, has_catalog, comparison)
+        else:
+            models = [model_row(stat, price_catalog, comparison) for stat in stats]
+        models.sort(key=lambda row: (row["actual_cost"] is None, -(row["actual_cost"] or 0), row["model"]))
+        response["comparison"] = comparison.summary()
+        return {**response, "models": models}
 
     @portal_api.get("/ranking")
-    async def portal_ranking(start_date: str | None = None, end_date: str | None = None, identity=Depends(portal)):
-        enabled("ranking")
-        result = await upstream.ranking(*dates(start_date, end_date))
-        if identity["profile"].get("role") == "admin":
-            return result
-        # Explicit projection, never return upstream totals or unknown future fields.
-        return {"ranking": [
-            {"rank": i + 1, "username": f"用户 #{i+1}",
-             "requests": item.get("requests", 0), "tokens": item.get("tokens", 0),
-             "actual_cost": item.get("actual_cost", 0),
-             "is_me": item.get("user_id") == identity["profile"].get("id")}
-            for i, item in enumerate(result.get("ranking", []))]}
+    async def portal_ranking(identity=Depends(portal)):
+        include_admins = module_access("ranking", identity)["ranking_admins"]
+        now = datetime.now(timezone.utc)
+        summary = rewards_summary(now)
+        zone = summary["timezone"] if summary else config.timezone
+        first, today = month_window(zone, now)
+        result = await upstream.user_breakdown(first.isoformat(), today.isoformat(), timezone=zone)
+        all_users = [user for user in await upstream.list_users() if isinstance(user, dict)]
+        roles = ("user", "admin") if include_admins else ("user",)
+        users = {user["id"]: user for user in all_users if user.get("role") in roles and user.get("status") == "active"
+                 and type(user.get("id")) is int}
+        is_admin = identity["profile"].get("role") == "admin"
+        me = identity["profile"].get("id")
+        amounts = {item["rank"]: item["amount"] for item in summary["rewards"]} if summary else {}
+        # The rank is fixed here in the settlement order (automation._reward_plan); the browser may
+        # only re-sort the display. A capped upstream list can still hide eligible users: upstream cuts
+        # after ORDER BY actual_cost DESC with no tie-break, so rows sharing the cut-off cost may have
+        # omitted peers that the settlement ranks higher. Their reward cannot be promised yet.
+        truncated = len(result) >= USER_BREAKDOWN_LIMIT
+        cut_cost = result[-1]["actual_cost"] if truncated else None
+        ordered = sorted((item for item in result if item["user_id"] in users),
+                         key=lambda item: (-item["actual_cost"], -item["total_tokens"], item["user_id"]))
+        rows = []
+        for item in ordered:
+            rank, user_id = len(rows) + 1, item["user_id"]
+            user = users.get(user_id, {})
+            if is_admin:
+                label = next((value for value in (user.get("email"), user.get("username")) if isinstance(value, str) and value.strip()), f"用户 #{user_id}")
+            else:
+                email = user.get("email") if user else item.get("email")
+                label = mask_identity(email) or mask_identity(user.get("username")) or f"用户 #{rank}"
+            row = {"rank": rank, "label": label, "requests": item["requests"], "input_tokens": item["input_tokens"],
+                   "output_tokens": item["output_tokens"], "cache_tokens": item["cache_tokens"], "total_tokens": item["total_tokens"],
+                   "actual_cost": item["actual_cost"], "is_me": user_id == me}
+            if is_admin:
+                row["user_id"] = user_id
+            # A provisional display value only: zero-spend rows and ranks without an amount are not settlement
+            # candidates (the engine skips a zero-amount rank instead of crediting it).
+            amount = Decimal(str(amounts.get(rank, 0)))
+            determined = not truncated or item["actual_cost"] != cut_cost
+            row["reward"] = reward_amount_text(amount) if item["actual_cost"] > 0 and amount > 0 and determined else None
+            if not determined:
+                # The page shows these ranks as provisional: no medal, reward 暂定.
+                row["tentative"] = True
+            rows.append(row)
+        if not is_admin and rows:
+            # The masked label of one user can coincide with the complete address or name of another
+            # user, even an unlisted one (abigail@x is masked to ab***@x, which may be somebody else's real address).
+            # No complete identity may ever appear in the response.
+            complete = {value.strip().lower() for user in all_users
+                        for value in (user.get("email"), user.get("username")) if isinstance(value, str) and value.strip()}
+            for row in rows:
+                label = row["label"]
+                if label.strip().lower() in complete:
+                    base = f"用户 #{row['rank']}"
+                    domain = label.partition("@")[2]
+                    label = "***@" + domain if domain else base
+                    if label.lower() in complete:
+                        label = base
+                        # Each collision consumes a distinct full identity, so this loop is bounded.
+                        for suffix in range(2, len(complete) + 2):
+                            if label not in complete:
+                                break
+                            label = f"{base}-{suffix}"
+                row["label"] = label
+        return {"start_date": first.isoformat(), "end_date": today.isoformat(), "timezone": zone,
+                "ranking": rows, "rewards": summary, "truncated": truncated}
 
     @portal_api.post("/benchmark")
     async def portal_benchmark(value: BenchmarkSelection, request: Request, identity=Depends(portal)):
-        enabled("benchmark")
+        module_access("benchmark", identity)
         limit(request, "benchmark", 3, 300)
         key = await upstream.user_benchmark_key(identity["token"], value.key_id, value.group_id)
         resolved = Benchmark(model=value.model, api_key=key, api_format=value.api_format)
@@ -1069,8 +1597,40 @@ def create_app(config=None, upstream=None, store=None, mailer=None, background=T
 
     @portal_api.get("/benchmark/options")
     async def portal_benchmark_options(identity=Depends(portal)):
-        enabled("benchmark")
+        module_access("benchmark", identity)
         return {"keys": await upstream.user_benchmark_keys(identity["token"])}
+
+    @portal_api.get("/catalog")
+    async def portal_catalog(identity=Depends(portal), x_locale: str | None = Header(default=None, alias="X-Locale")):
+        flags = module_access("catalog", identity)
+        is_admin = identity["profile"].get("role") == "admin"
+        # Authorise first, then read: only the visitor's own active groups are listed or refreshed.
+        groups = [{key: row.get(key) for key in ("id", "name", "platform")} for row in await named_groups(identity, x_locale)
+                  if row.get("status") == "active"]
+        listings = await model_catalog.listings(groups)
+        has_catalog = await price_catalog.ensure()
+        include_price = flags["catalog_prices"]
+        # The administrator's entered prices stand in where the public catalog carries none, labelled
+        # by price_source. Only those four unit prices leave, never the settings document itself.
+        custom = CustomPrices(pricing_settings()["model_prices"]) if include_price else None
+
+        def catalog_group(group):
+            listing = listings[group["id"]]
+            # Named fields only: a future cache-internal field must not leak by being passed through.
+            view = {"id": group["id"], "name": group["name"], "platform": group.get("platform"),
+                    "status": listing["status"], "stale": listing["stale"], "updated_at": listing["updated_at"]}
+            # Why a listing is missing is deployment detail for the administrator.
+            if is_admin:
+                view["note"] = listing["note"]
+            view["models"] = [model_profile(price_catalog.entry_for(model["name"]), model, include_price, custom,
+                                            lookup_price=price_catalog.lookup)
+                              for model in listing["models"]]
+            return view
+
+        updated = [listing["updated_at"] for listing in listings.values() if listing["updated_at"]]
+        return {"groups": [catalog_group(group) for group in groups],
+                "catalog": has_catalog, "prices": include_price,
+                "updated_at": max(updated) if updated else None}
 
     async def check_compatibility():
         checks = []
@@ -1141,7 +1701,9 @@ def create_app(config=None, upstream=None, store=None, mailer=None, background=T
         return await check_compatibility()
 
     install_native_api(app, store, upstream, mailer, engine, lambda: config, native_admin, limit)
-    install_gallery_api(admin_api, portal_api, gallery, upstream, lambda: config, admin, portal, enabled, limit)
+    install_gallery_api(admin_api, portal_api, gallery, upstream, lambda: config, admin, portal, module_access, limit, named_groups)
+    book = install_operations_api(admin_api, portal_api, store, upstream, lambda: config, admin, portal, module_access, limit)
+    costs = CostSettings(store, book, lambda: config.sub2api_url, price_basis)
     app.include_router(admin_api, prefix="/_helper/api/admin")
     app.include_router(portal_api, prefix="/_helper/api/portal")
     app.mount("/_helper/static", StaticFiles(directory=STATIC), name="static")

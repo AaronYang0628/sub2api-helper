@@ -2,13 +2,15 @@
 // Tokens supplied by sub2api's custom-page URL are removed before any API call.
 const params = new URLSearchParams(location.search);
 const requestedTheme = params.get('theme');
+// sub2api names a group in the viewer's interface language; ask for the same one it sends here.
+const requestedLocale = params.get('lang') || '';
 if (requestedTheme === 'dark' || requestedTheme === 'light') { document.documentElement.dataset.theme = requestedTheme; document.documentElement.classList.toggle('dark', requestedTheme === 'dark'); }
 let loginToken = params.get('token') || '';
 history.replaceState(null, '', location.pathname);
 let portalSession = '';
 const featureMain = document.querySelector('#feature-main');
 const feature = location.pathname.split('/').filter(Boolean).pop();
-const titles = { benchmark: '智商检测', pricing: '模型价格统计', ranking: '用户用量排名' };
+const titles = { benchmark: '智商检测', pricing: '模型价格统计', ranking: '用户用量排名', catalog: '可用模型', operations: '运营流水' };
 function node(tag, attrs = {}, ...children) {
   const result = document.createElement(tag);
   for (const [key, value] of Object.entries(attrs)) {
@@ -22,7 +24,7 @@ function node(tag, attrs = {}, ...children) {
   return result;
 }
 async function request(endpoint, method = 'GET', data) {
-  const response = await fetch(`/_helper/api/portal${endpoint}`, { method, credentials: 'omit', redirect: 'error', headers: { ...(portalSession ? { 'X-Portal-Session': portalSession } : {}), ...(data !== undefined ? { 'Content-Type': 'application/json' } : {}) }, ...(data !== undefined ? { body: JSON.stringify(data) } : {}) });
+  const response = await fetch(`/_helper/api/portal${endpoint}`, { method, credentials: 'omit', redirect: 'error', headers: { ...(portalSession ? { 'X-Portal-Session': portalSession } : {}), ...(requestedLocale ? { 'X-Locale': requestedLocale } : {}), ...(data !== undefined ? { 'Content-Type': 'application/json' } : {}) }, ...(data !== undefined ? { body: JSON.stringify(data) } : {}) });
   let body; try { body = await response.json(); } catch (_) { body = null; }
   if (!response.ok) {
     const detail = body?.detail || body?.message || `请求失败 (${response.status})`;
@@ -30,19 +32,617 @@ async function request(endpoint, method = 'GET', data) {
   }
   return body;
 }
-function table(headers, rows) { return node('div', { class: 'table-wrap' }, node('table', { class: 'table' }, node('thead', {}, node('tr', {}, headers.map(h => node('th', {}, h)))), node('tbody', {}, rows))); }
-function metricTable(data, ranking) {
-  let rows = [];
-  if (Array.isArray(data)) rows = data;
-  else for (const key of ranking ? ['ranking', 'users', 'items'] : ['models', 'items', 'stats']) { if (Array.isArray(data?.[key])) { rows = data[key]; break; } }
-  if (!rows.length) return node('p', { class: 'feature-context' }, '当前统计周期暂无使用记录。');
-  const labels = { rank: '排名', username: '用户', model: '模型', model_name: '模型', name: '名称', requests: '请求数', request_count: '请求数', tokens: 'Token', input_tokens: '输入 Token', output_tokens: '输出 Token', total_tokens: '总 Token', actual_cost: '实际费用（USD）', cost: '费用（USD）', total_cost: '费用（USD）', percentage: '占比' };
-  // Display only known metric keys; never accidentally surface future upstream identity fields.
-  const keys = Object.keys(rows[0]).filter(key => Object.hasOwn(labels, key) && typeof rows[0][key] !== 'object');
-  return table(keys.map(key => labels[key]), rows.map(item => node('tr', {}, keys.map(key => {
-    const value = item[key];
-    return node('td', {}, typeof value === 'number' ? /cost/.test(key) ? `$${value.toFixed(4)}` : value.toLocaleString('zh-CN', { maximumFractionDigits: 2 }) : value ?? '—');
-  }))));
+const PLATFORMS = new Set(['anthropic', 'openai', 'gemini', 'antigravity', 'grok', 'kimi', 'zhipu', 'deepseek', 'minimax', 'composite']);
+const platformClass = value => PLATFORMS.has(String(value || '').toLowerCase()) ? String(value).toLowerCase() : 'default';
+const groupBadge = group => node('span', { class: `helper-group-badge helper-group-${platformClass(group?.platform)}` }, group?.name || `分组 #${group?.id}`);
+const num = value => Number(value || 0).toLocaleString('zh-CN', { maximumFractionDigits: 2 });
+function finiteNumber(value) {
+  if (typeof value === 'number') return Number.isFinite(value) ? value : null;
+  if (typeof value === 'string' && value.trim() !== '') { const parsed = Number(value); return Number.isFinite(parsed) ? parsed : null; }
+  return null;
+}
+// Money keeps the precision its amount needs: a sub-cent difference must not read as zero.
+function decimalsFor(value, min, max) {
+  let digits = min;
+  while (digits < max && value !== 0 && Math.abs(value) < 10 ** (1 - digits)) digits += 1;
+  return digits;
+}
+const plainNumber = value => { const [whole, fraction] = Number(value).toFixed(8).split('.'); return fraction.replace(/0+$/, '') ? `${whole}.${fraction.replace(/0+$/, '')}` : whole; };
+function money(value, symbol, min, max) {
+  const digits = decimalsFor(Math.abs(value), min, max);
+  const text = Math.abs(value).toLocaleString('zh-CN', { minimumFractionDigits: digits, maximumFractionDigits: digits });
+  // Below the last shown digit the amount is said to be smaller than that digit, never "0".
+  if (Number(text.replace(/[^\d.]/g, '')) === 0 && value !== 0) return `${value < 0 ? '＞−' : '＜'}${symbol}${plainNumber(10 ** -max)}`;
+  return `${value < 0 ? '−' : ''}${symbol}${text}`;
+}
+const usd = (value, digits = 4) => { const parsed = finiteNumber(value); return parsed === null ? '—' : money(parsed, '$', digits, 8); };
+const cny = value => money(value, '¥', 2, 6);
+const unitPrice = value => value === null || value === undefined ? '—' : `$${plainNumber(value)}`;
+const isoDay = date => `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`;
+function presetRange(kind) {
+  const end = new Date(), start = new Date(end);
+  if (kind === 'month') start.setDate(1); else start.setDate(end.getDate() - (kind === '7' ? 6 : 29));
+  return { start_date: isoDay(start), end_date: isoDay(end) };
+}
+// 模型价格统计 compares usage at this site with the public reference price. The server computes every amount
+// and fails closed: a row without a complete price, a scope that mixes subscription usage or a missing conversion
+// basis gets a note in place of a verdict, and a missing price is never shown as zero.
+const PRICE_KEYS = ['input', 'output', 'cache_read', 'cache_write'];
+const PRICE_LABELS = ['输入', '输出', '缓存读', '缓存写'];
+const PRICE_FOOT = '参考单价与实际单价单位为 USD / 百万 Token；实际单价 = 参考单价 × 实际倍率（站内扣费 ÷ 站内标准计费）。';
+const BASIS_HELP = [
+  '本站折算价 = 站内扣费额度 ÷ 每 ¥1 对应的站内额度；官方参考估算 = 各类 Token 用量 × 参考单价（USD / 百万 Token）× 每 US$1 对应的人民币。',
+  '差价 = 本站折算价 − 官方参考估算；百分比 = 差价 ÷ 官方参考估算，官方估算为零时不计百分比。',
+  '折算估算，非个人实付：不从优惠充值、赠送额度或订阅推算实际现金成本；基准是当前设置，不重写历史扣费，也不是历史成交汇率。',
+  '参考单价优先取公开价格库（取价日期见汇总）；公开库未收录时取管理员补录的参考价，标「管理员补录 · 未核验为官方价」，单独汇总，只与补录参考价比较。',
+  '选择按量分组后，仅统计实际记为余额扣费的用量，不含历史订阅记录。订阅分组或混合用量暂不可比；有用量但缺单价的行不按 0 计。',
+];
+// The only status that carries a verdict. Anything else, known or not, reads as a note.
+const COMPARABLE = new Set(['ok']);
+// Why a row has no verdict: the server's status names the reason, as a note, its explanation and a short label.
+// "scope" depends on what the server found about the selected group, so it is worded from comparison.scope.
+const COMPARISON_NOTES = {
+  unpriced: ['未收录参考价', '公开价格库与管理员补录都没有该模型的参考单价，未计入汇总', '未收录参考价'],
+  unavailable: ['参考价暂不可用', '公开价格库暂时无法读取，也没有管理员补录的参考价；恢复后公开价优先', '参考价暂不可用'],
+  incomplete: ['无法完整比较', '有 Token 用量的类别缺少参考单价，不按 0 计，未计入汇总', '无法完整比较'],
+  invalid: ['数据不全', '上游返回的用量或费用字段缺失或无效，未计入汇总', '数据不全'],
+  no_basis: ['未设置折算基准，暂无法比较', '管理员设置折算基准后，才能把站内扣费折算成人民币再比较', '未设置折算基准'],
+};
+const SCOPE_NOTES = {
+  mixed: ['未选定按量分组，暂不可比', '只有选定一个按量计费的分组，才能确认这些用量都按量扣费；请选择按量计费的分组', '未选定按量分组'],
+  subscription: ['订阅分组，暂不可比', '订阅分组的额度与超量部分无法区分，不与官方单价比较；请选择按量计费的分组', '订阅分组'],
+  unknown: ['计费方式未知，暂不可比', '无法确认该分组是否按量计费；请选择按量计费的分组', '计费方式未知'],
+};
+const comparisonNote = (status, scope) => (String(status || '').toLowerCase() === 'scope' && SCOPE_NOTES[scope])
+  || COMPARISON_NOTES[String(status || '').toLowerCase()] || ['暂不可比', '未能确认这一行可以完整比较，未计入汇总', '暂不可比'];
+const stamp = value => String(value || '').slice(0, 16).replace('T', ' ');
+function basisReady(basis) {
+  const credits = finiteNumber(basis?.credits_per_cny), rate = finiteNumber(basis?.cny_per_usd);
+  return credits !== null && credits > 0 && rate !== null && rate > 0;
+}
+function rowComparison(row) {
+  const comparison = row.comparison || null;
+  const site = finiteNumber(comparison?.site_cny), reference = finiteNumber(comparison?.reference_cny), difference = finiteNumber(comparison?.difference_cny);
+  // A comparable status without its three amounts is still not compared.
+  return { comparison, custom: comparison?.source === 'custom' || row.price_source === 'custom', site, reference, difference,
+    percent: finiteNumber(comparison?.percent), comparable: comparison !== null && COMPARABLE.has(String(comparison.status)) && site !== null && reference !== null && difference !== null };
+}
+// The server sends the share in percent with two decimals. Its sign is the word beside it, and a share that
+// rounds to zero is said to be below what can be shown rather than "0%".
+function percentText(percent) {
+  const share = Math.round(Math.abs(percent) * 100) / 100;
+  return share === 0 ? '＜0.01%' : `${share}%`;
+}
+// The text remains meaningful independently of the official-price row tint.
+function verdictText(difference, percent, custom) {
+  const reference = custom ? '补录参考价' : '官方';
+  if (difference === 0) return `与${reference}持平`;
+  return `${custom ? '相对' : '比'}${reference}${difference < 0 ? '便宜' : '贵'} ${cny(Math.abs(difference))}${percent === null ? '' : `（${percentText(percent)}）`}`;
+}
+function pricingHelp(id, lines) {
+  return node('span', { class: 'group relative ml-1 inline-flex items-center align-middle' },
+    node('button', { type: 'button', 'aria-label': '说明', 'aria-describedby': id },
+      strokeIcon('M13 16h-1v-4h-1m1-4h.01M21 12a9 9 0 11-18 0 9 9 0 0118 0z', 'h-4 w-4 cursor-help text-gray-400 transition-colors hover:text-primary-600 dark:text-gray-500 dark:hover:text-primary-400')),
+    node('div', { id, role: 'tooltip', class: 'fv-help-bubble hidden group-hover:block group-focus-within:block rounded-lg bg-gray-900 p-3 text-xs leading-relaxed text-white shadow-xl ring-1 ring-white/10 dark:bg-gray-800' },
+      lines.map(line => node('div', {}, line))));
+}
+// The two conversion rates the administrator set, and when they took effect. Without them the page shows the
+// raw deduction and the USD estimate and says why there is nothing to compare.
+function basisStrip(comparison, admin) {
+  const basis = comparison?.basis;
+  const credits = finiteNumber(basis?.credits_per_cny), rate = finiteNumber(basis?.cny_per_usd);
+  const ready = basisReady(basis);
+  return node('p', { class: 'fv-basis' }, pricingHelp('fv-basis-help', BASIS_HELP),
+    ready
+      ? [node('span', { class: 'fv-basis-label' }, '折算基准'), `每 ¥1 = ${plainNumber(credits)} 额度 · 每 US$1 = ${cny(rate)} · 生效 ${stamp(basis.effective_at)}`,
+        node('span', { class: 'fv-basis-note' }, '折算估算，非个人实付')]
+      : [node('span', { class: 'fv-basis-label' }, '未设置完整折算基准，暂无法比较'),
+        [credits > 0 ? `每 ¥1 = ${plainNumber(credits)} 额度` : '未设额度兑换率', rate > 0 ? `每 US$1 = ${cny(rate)}` : '未设美元汇率'].join(' · '),
+        admin ? node('span', { class: 'fv-basis-note' }, '在 Helper 管理台「排名与奖励 → 定价与成本」设置') : null]);
+}
+// The totals over the same comparable rows, exactly as the server summed them: public and supplied prices stay
+// apart, the excluded rows are counted, and nothing is added up from the page on screen. Without a basis the
+// totals still add up the raw deduction and the USD estimate, and no verdict is drawn from them.
+function comparisonSummary(data, models, admin, state) {
+  const comparison = data?.comparison ?? data?.summary?.comparison;
+  if (!comparison) return null;
+  const ready = basisReady(comparison.basis), scope = String(comparison.scope || '');
+  const countOf = value => typeof value === 'number' ? value : Array.isArray(value) ? value.length : finiteNumber(value?.rows ?? value?.count ?? value?.models);
+  const block = (label, totals, custom) => {
+    const count = countOf(totals), paid = finiteNumber(totals?.actual_cost), usdEstimate = finiteNumber(totals?.reference_usd);
+    const site = finiteNumber(totals?.site_cny), reference = finiteNumber(totals?.reference_cny), difference = finiteNumber(totals?.difference_cny);
+    const divider = () => node('span', { class: 'fv-cmp-sep', 'aria-hidden': 'true' }, ' ｜ ');
+    const title = node('p', { class: 'fv-cmp-label' }, label, count === null ? '' : ` · ${num(count)} 个模型`);
+    if (!ready) {
+      if (paid === null || usdEstimate === null) return null;
+      return node('div', {}, title, node('p', { class: 'fv-cmp-line' }, site !== null ? `本站折算 ${cny(site)}` : `本站扣费 ${usd(paid, 2)}`, divider(), `${custom ? '补录' : '官方'}参考估算 ${reference !== null ? cny(reference) : `${usd(usdEstimate, 2)}（USD）`}`));
+    }
+    if (site === null || reference === null || difference === null) return null;
+    return node('div', {}, title,
+      node('p', { class: 'fv-cmp-line' }, `本站折算 ${cny(site)}`, divider(), `${custom ? '补录' : '官方'}参考估算 ${cny(reference)}`),
+      node('p', { class: 'fv-cmp-line fv-cmp-verdict' }, verdictText(difference, finiteNumber(totals.percent), custom)));
+  };
+  const official = block('公开参考价', comparison.official, false);
+  const custom = block('管理员补录 · 未核验为官方价', comparison.custom, true);
+  const excluded = countOf(comparison.excluded);
+  const name = (data.groups || []).find(group => String(group.id) === String(state.group_id))?.name || '全部分组';
+  const scopeLine = `比较范围：${name} · ${data.start_date || state.start_date} 至 ${data.end_date || state.end_date} · ${admin ? '全部用量' : '仅本人用量'}`
+    + (comparison.reference_at ? ` · 参考价取价 ${stamp(comparison.reference_at)}` : '');
+  if (!official && !custom) {
+    if (!models.length) return null;
+    // Why nothing could be judged is the server's own reason: a scope says which kind of group to pick instead.
+    const scoped = models.some(row => String(row.comparison?.status).toLowerCase() === 'scope');
+    const labels = [...new Set(models.map(row => comparisonNote(row.comparison?.status, scope)[2]))];
+    return node('section', { class: 'card fv-compare' },
+      node('p', { class: 'fv-cmp-scope' }, scopeLine),
+      node('p', { class: 'fv-cmp-notice' }, scoped ? `${comparisonNote('scope', scope)[1]}。` : `所选范围内没有可完整比较的模型（${labels.join('、')}），未按 0 计。`),
+      excluded ? node('p', { class: 'fv-cmp-label' }, `未计入 ${num(excluded)} 个模型`) : null);
+  }
+  const reasons = new Map();
+  // A row waiting for a basis is already inside the totals; only rows the server left out are counted here.
+  for (const row of models) {
+    const status = String(row.comparison?.status || '').toLowerCase();
+    if (status === 'ok' || status === 'no_basis') continue;
+    const label = comparisonNote(status, scope)[2];
+    reasons.set(label, (reasons.get(label) || 0) + 1);
+  }
+  const listed = [...reasons];
+  // A breakdown is shown only when it accounts for exactly the rows the server left out.
+  const explained = excluded !== null && listed.reduce((sum, [, count]) => sum + count, 0) === excluded;
+  return node('section', { class: 'card fv-compare' },
+    node('p', { class: 'fv-cmp-scope' }, scopeLine),
+    node('div', { class: 'fv-cmp-grid' }, official, custom,
+      excluded ? node('div', {},
+        node('p', { class: 'fv-cmp-label' }, `未计入 ${num(excluded)} 个模型`),
+        explained ? listed.map(([label, count]) => node('p', { class: 'fv-cmp-line fv-cmp-reason' }, `${num(count)} 个${label}`)) : null) : null));
+}
+// Public and supplied prices are whole-model alternatives, never mixed category by category.
+function pricingRow(row, admin, context) {
+  const { comparison, custom, site, reference, difference, percent, comparable } = rowComparison(row);
+  const referencePrices = row.official ?? (custom ? row.custom : null);
+  // The raw deduction is shown as upstream records it; an unknown one is a dash, never a zero payment.
+  const deduction = node('td', { class: 'fv-num', title: '上游记录的站内扣费额度，按上游记法以 $ 显示' }, usd(row.actual_cost));
+  const [note, detail] = comparisonNote(comparison?.status, context.scope);
+  const missing = key => comparison?.missing?.[key] || (comparison ? note : '无折算数据');
+  const siteCell = node('td', { class: 'fv-num fv-cmp-cell' }, site !== null ? cny(site) : missing('site_cny'));
+  const referenceUsd = finiteNumber(comparison?.reference_usd);
+  const referenceCell = node('td', { class: 'fv-num fv-cmp-cell' }, reference !== null ? cny(reference)
+    : referenceUsd !== null ? `US${usd(referenceUsd)}（${missing('reference_cny')}）` : missing('reference_cny'));
+  if (custom) referenceCell.append(node('span', { class: 'fv-cmp-source' }, '管理员补录 · 未核验为官方价'));
+  const tint = comparable && !custom && comparison.source === 'catalog' && difference !== 0
+    ? (difference < 0 ? ' price-cheaper' : ' price-dearer') : '';
+  return node('tr', { class: 'fv-pricing-row' + tint },
+    node('td', { class: 'fv-sticky-col fv-model-cell', title: row.model },
+      node('div', { class: 'fv-model-name-wrap' }, node('span', { class: 'fv-model-name' }, row.model),
+        custom ? node('span', { class: 'pill amber', title: '管理员补录 · 未核验为官方价' }, '补录参考价') : !referencePrices ? node('span', { class: 'pill gray' }, '未收录参考价') : null)),
+    siteCell, referenceCell,
+    node('td', { class: 'fv-cmp-cell fv-cmp-result' }, comparable ? verdictText(difference, percent, custom) : node('span', { class: 'fv-muted', title: detail }, comparison ? note : '暂无法比较')),
+    node('td', { class: 'fv-num', title: num(row.requests) }, compact(row.requests)),
+    node('td', { class: 'fv-num', title: `总 Token ${num(row.total_tokens)} · 输入 ${num(row.input_tokens)} · 输出 ${num(row.output_tokens)} · 缓存读 ${num(row.cache_read_tokens)} · 缓存写 ${num(row.cache_write_tokens)}` }, compact(row.total_tokens)),
+    deduction,
+    PRICE_KEYS.map(key => node('td', { class: 'fv-num' }, unitPrice(referencePrices?.[key]))),
+    PRICE_KEYS.map(key => node('td', { class: 'fv-num' }, unitPrice(row.actual?.[key]))),
+    node('td', { class: 'fv-num' }, row.multiplier !== null && row.multiplier !== undefined ? node('span', { class: 'pill blue' }, `×${Number(row.multiplier.toFixed(4))}`) : '—'),
+    admin ? node('td', { class: 'fv-num', title: '管理员排查字段：站内标准计费，不进入比较' }, usd(row.cost, 4)) : null,
+    admin && context.account ? node('td', { class: 'fv-num', title: '管理员排查字段：上游账号记账成本，不是充值金额或采购发票' }, usd(row.account_cost, 4)) : null);
+}
+async function pricing(admin) {
+  const state = { group_id: '', range: '30', page: 1, pageSize: 20, ...presetRange('30') };
+  const controls = node('div', { class: 'fv-toolbar' }), strip = node('div', { hidden: true }), output = node('div', { class: 'fv' });
+  featureMain.replaceChildren(node('section', { class: 'fv' }, controls, strip, output));
+  let models = [], groups = [], response = null, comparison = null, sequence = 0;
+  const current = () => ({ basis: basisReady(comparison?.basis), scope: String(comparison?.scope || ''),
+    account: models.some(row => row.account_cost !== undefined && row.account_cost !== null) });
+  const spanOf = account => 3 + 3 + PRICE_KEYS.length * 2 + 1 + Number(admin) + Number(admin && account);
+  // Usage, reference and paid unit prices each get a title over their own columns; the comparison comes first.
+  function table(body, context) {
+    const comparisonHead = [['本站折算价', '余额扣费额度 ÷ 每 ¥1 对应的站内额度'], ['官方参考估算', '各类 Token 用量 × 参考单价；有美元汇率时折算为人民币，补录价单独标明'], ['与官方比较', '仅比较同一批余额扣费用量的两侧人民币金额']];
+    const usageHead = [['请求数', ''], ['总 Token', ''], ['站内扣费', '上游记录的扣费额度，按上游记法以 $ 显示']];
+    const head = node('thead', {},
+      node('tr', {},
+        node('th', { rowspan: '2', class: 'fv-sticky-col', scope: 'col' }, '模型'),
+        node('th', { colspan: '3', class: 'fv-group-head', scope: 'colgroup' }, context.basis ? '价格比较（元）' : '价格比较'),
+        node('th', { colspan: '3', class: 'fv-group-head', scope: 'colgroup' }, '用量统计'),
+        node('th', { colspan: '4', class: 'fv-group-head', scope: 'colgroup' }, '参考单价（$ / 1M）'),
+        node('th', { colspan: '4', class: 'fv-group-head', scope: 'colgroup' }, '实际单价（$ / 1M）'),
+        node('th', { rowspan: '2', class: 'fv-num', scope: 'col', title: '站内扣费 ÷ 站内标准计费' }, '实际倍率'),
+        admin ? node('th', { rowspan: '2', class: 'fv-num', scope: 'col', title: '按站点标准价计算的计费额度；仅作管理员排查字段，不进入比较' }, '站内标准计费') : null,
+        admin && context.account ? node('th', { rowspan: '2', class: 'fv-num', scope: 'col', title: '上游账号的记账成本；不是充值金额或采购发票' }, '上游账号记账成本') : null),
+      node('tr', {}, [...comparisonHead, ...usageHead, ...PRICE_LABELS.map(label => [label, '']), ...PRICE_LABELS.map(label => [label, ''])]
+        .map(([label, hint], index) => node('th', { class: `fv-num${index < 3 ? ' fv-cmp-cell' : ''}`, scope: 'col', title: hint || undefined }, label))));
+    return node('div', { class: 'fv-table-scroll' }, node('table', { class: 'table fv-table fv-pricing-table' }, head, body));
+  }
+  // The wide table scrolls sideways with its model column pinned; the page bar closes the card.
+  function draw() {
+    const pages = Math.max(1, Math.ceil(models.length / state.pageSize));
+    state.page = Math.min(Math.max(1, state.page), pages);
+    const context = current();
+    const summary = comparisonSummary(response, models, admin, state);
+    output.replaceChildren();
+    if (summary) output.append(summary);
+    if (!models.length) { output.append(node('p', { class: 'fv-muted' }, '当前条件下暂无使用记录')); return; }
+    output.append(node('section', { class: 'card fv-pricing-card' },
+      table(node('tbody', {}, models.slice((state.page - 1) * state.pageSize, state.page * state.pageSize).map(row => pricingRow(row, admin, context))), context),
+      pagination({ total: models.length, page: state.page, pageSize: state.pageSize,
+        onPage: page => { state.page = page; draw(); },
+        onPageSize: pageSize => { state.pageSize = pageSize; state.page = 1; draw(); } })),
+      node('p', { class: 'fv-muted fv-foot' }, PRICE_FOOT));
+  }
+  output.replaceChildren(node('section', { class: 'card fv-pricing-card' },
+    table(node('tbody', {}, node('tr', {}, node('td', { colspan: String(spanOf(false)), class: 'fv-table-state' },
+      node('span', { class: 'spinner', role: 'status', 'aria-label': '加载中' })))), { basis: false, account: false })));
+  function drawControls() {
+    // The server tells which groups bill by usage; a subscription group is named as what cannot be compared.
+    const groupLabel = group => (group.name || `分组 #${group.id}`) + (group.subscription_type === 'subscription' ? '（订阅，暂不可比）' : '');
+    const groupSelect = node('select', { class: 'fv-input', 'aria-label': '分组', onchange: event => { state.group_id = event.target.value; load(); } },
+      node('option', { value: '' }, '全部分组'),
+      groups.map(group => node('option', { value: String(group.id) }, groupLabel(group))));
+    groupSelect.value = state.group_id;
+    const rangeSelect = node('select', { class: 'fv-input', 'aria-label': '时间段', onchange: event => {
+      state.range = event.target.value;
+      if (state.range !== 'custom') Object.assign(state, presetRange(state.range));
+      drawControls(); load();
+    } }, [['7', '近 7 天'], ['30', '近 30 天'], ['month', '本月'], ['custom', '自定义']].map(([value, label]) => node('option', { value }, label)));
+    rangeSelect.value = state.range;
+    const date = key => node('input', { type: 'date', class: 'fv-input', 'aria-label': key === 'start_date' ? '开始日期' : '结束日期', value: state[key], onchange: event => { if (event.target.value) { state[key] = event.target.value; load(); } } });
+    const selected = groups.find(group => String(group.id) === state.group_id);
+    controls.replaceChildren(...[groupSelect, selected ? groupBadge(selected) : null, rangeSelect, ...(state.range === 'custom' ? [date('start_date'), node('span', { class: 'fv-muted' }, '至'), date('end_date')] : [])].filter(Boolean));
+  }
+  async function load() {
+    const pending = ++sequence;
+    // Every load follows a new group or date range, so the list is read from its first page again.
+    state.page = 1;
+    const query = new URLSearchParams({ start_date: state.start_date, end_date: state.end_date, ...(state.group_id ? { group_id: state.group_id } : {}) });
+    try {
+      const data = await request(`/models?${query}`);
+      if (pending !== sequence) return;
+      // An administrator's projection may carry the comparison inside its summary instead of at the top.
+      const source = data && typeof data === 'object' ? data : {};
+      response = source;
+      comparison = source.comparison || source.summary?.comparison || null;
+      groups = Array.isArray(source.groups) ? source.groups : [];
+      models = Array.isArray(source.models) ? source.models : [];
+      // The basis line is rebuilt for every answer, and cleared with the rest when there is nothing to say.
+      if (comparison) strip.replaceChildren(basisStrip(comparison, admin)); else strip.replaceChildren();
+      strip.hidden = !comparison;
+      drawControls();
+      draw();
+    } catch (error) {
+      if (pending !== sequence) return;
+      strip.hidden = true;
+      output.replaceChildren(node('p', { class: 'fv-error', role: 'alert' }, error.message));
+    }
+  }
+  drawControls();
+  await load();
+}
+// Pagination mirrors upstream Pagination.vue (components/common/Pagination.vue): the range shown, the page
+// size and page buttons with the first, the last and the pages around the current one. Nothing for an empty list.
+const PAGE_SIZES = [10, 20, 50, 100];
+const PAGER_PATHS = { prev: 'M15.75 19.5L8.25 12l7.5-7.5', next: 'M8.25 4.5l7.5 7.5-7.5 7.5' };
+function visiblePages(page, totalPages) {
+  if (totalPages <= 7) return Array.from({ length: totalPages }, (_, index) => index + 1);
+  const start = Math.max(2, page - 2), end = Math.min(totalPages - 1, page + 2);
+  return [1, ...(start > 2 ? ['…'] : []), ...Array.from({ length: end - start + 1 }, (_, index) => start + index), ...(end < totalPages - 1 ? ['…'] : []), totalPages];
+}
+function pagination({ total, page, pageSize, onPage, onPageSize }) {
+  if (!(total > 0)) return null;
+  const totalPages = Math.ceil(total / pageSize);
+  const current = Math.min(Math.max(1, page), totalPages);
+  const strong = text => node('span', { class: 'fv-page-strong' }, String(text));
+  const size = node('select', { class: 'fv-input fv-page-size', 'aria-label': '每页条数', onchange: event => onPageSize(Number(event.target.value)) },
+    PAGE_SIZES.map(value => node('option', { value: String(value) }, `${value} 条/页`)));
+  size.value = String(pageSize);
+  // Chevron buttons like upstream's desktop bar; the narrow bar keeps the words.
+  const step = (label, target, path, extra) => node('button', { type: 'button', class: `fv-page-btn fv-page-step ${extra}`, 'aria-label': label, disabled: target < 1 || target > totalPages || target === current, onclick: () => { if (target >= 1 && target <= totalPages && target !== current) onPage(target); } },
+    strokeIcon(path, 'fv-page-icon'), node('span', { class: 'fv-page-text' }, label));
+  return node('div', { class: 'fv-pagination' },
+    node('div', { class: 'fv-page-info' },
+      node('p', { class: 'fv-page-summary' }, '显示第 ', strong((current - 1) * pageSize + 1), ' 到 ', strong(Math.min(current * pageSize, total)), ' 条，共 ', strong(total), ' 条'),
+      node('label', { class: 'fv-page-size-wrap' }, node('span', { 'aria-hidden': 'true' }, '每页'), size)),
+    node('nav', { class: 'fv-page-nav', 'aria-label': '分页' },
+      step('上一页', current - 1, PAGER_PATHS.prev, 'is-prev'),
+      visiblePages(current, totalPages).map(item => item === '…'
+        ? node('span', { class: 'fv-page-ellipsis', 'aria-hidden': 'true' }, '…')
+        : node('button', { type: 'button', class: `fv-page-btn fv-page-number${item === current ? ' is-active' : ''}`, 'aria-label': `第 ${item} 页`, 'aria-current': item === current ? 'page' : undefined, onclick: () => { if (item !== current) onPage(item); } }, String(item))),
+      step('下一页', current + 1, PAGER_PATHS.next, 'is-next')));
+}
+// Ranking mirrors upstream's usage table (components/admin/usage/UserTokenRanking.vue) plus one reward column.
+// Every Tailwind class stays in a full literal so the style build keeps it.
+const RK_CARD = 'card mb-0';
+const RK_TOOLBAR = 'flex flex-wrap items-center justify-between gap-3 border-b border-gray-100 px-4 py-3 dark:border-dark-700/50 sm:px-6';
+const RK_NOTE = 'text-xs text-gray-400 dark:text-gray-500';
+const RK_TOOLS = 'flex items-center gap-3';
+const RK_SCROLL = 'overflow-x-auto';
+const RK_TABLE = 'w-full min-w-max divide-y divide-gray-200 dark:divide-dark-700';
+const RK_HEAD = 'bg-gray-50 dark:bg-dark-800';
+const RK_TH_RANK = 'w-16 px-4 py-3 text-left text-xs font-medium uppercase tracking-wider text-gray-500 dark:text-dark-400 sm:px-6';
+const RK_TH_USER = 'px-4 py-3 text-left text-xs font-medium uppercase tracking-wider text-gray-500 dark:text-dark-400';
+const RK_TH_REWARD = 'px-4 py-3 text-left text-xs font-medium uppercase tracking-wider text-gray-500 dark:text-dark-400 whitespace-nowrap';
+// The sortable th keeps the upstream typography; its button fills the cell and owns the colour and hover.
+// Preflight resets text-transform on buttons, so the button repeats uppercase.
+const RK_TH_SORT = 'p-0 text-xs font-medium uppercase tracking-wider';
+const RK_SORT = 'block w-full cursor-pointer select-none whitespace-nowrap px-4 py-3 text-right text-xs font-medium uppercase tracking-wider transition-colors hover:bg-gray-100 dark:hover:bg-dark-700';
+const RK_SORT_ON = 'text-primary-600 dark:text-primary-400';
+const RK_SORT_OFF = 'text-gray-500 dark:text-dark-400';
+const RK_BODY = 'divide-y divide-gray-200 bg-white dark:divide-dark-700 dark:bg-dark-900';
+const RK_ROW = 'transition-colors hover:bg-gray-50 dark:hover:bg-dark-700/40';
+const RK_RANK_CELL = 'px-4 py-3 sm:px-6';
+const RK_MEDAL = 'inline-flex h-6 w-6 items-center justify-center rounded-full text-xs font-semibold';
+const RK_MEDALS = ['bg-amber-100 text-amber-700 dark:bg-amber-500/20 dark:text-amber-400', 'bg-gray-200 text-gray-600 dark:bg-gray-500/20 dark:text-gray-300', 'bg-orange-100 text-orange-700 dark:bg-orange-500/20 dark:text-orange-400'];
+const RK_PLAIN = 'inline-block w-6 text-center text-sm tabular-nums text-gray-400';
+const RK_USER = 'max-w-[260px] truncate px-4 py-3 text-sm font-medium text-gray-700 dark:text-gray-200';
+const RK_ME = 'badge badge-primary ml-1';
+const RK_USER_ID = 'ml-1 font-normal text-gray-400 dark:text-gray-500';
+const RK_NUM = 'whitespace-nowrap px-4 py-3 text-right text-sm tabular-nums text-gray-500 dark:text-gray-400';
+const RK_TOTAL = 'whitespace-nowrap px-4 py-3 text-right text-sm font-medium tabular-nums text-gray-900 dark:text-gray-100';
+const RK_COST = 'whitespace-nowrap px-4 py-3 text-right text-sm font-medium tabular-nums text-green-600 dark:text-green-400';
+const RK_REWARD = 'whitespace-nowrap px-4 py-3 text-left text-sm';
+const RK_PRIZE = 'badge badge-warning';
+const RK_NONE = 'text-gray-400 dark:text-gray-500';
+const RK_EMPTY = 'py-12 text-center text-sm text-gray-400';
+const RK_LOADING = 'py-12 text-center';
+const RK_COLUMNS = [['requests', '请求数'], ['input_tokens', '输入 Token'], ['output_tokens', '输出 Token'], ['cache_tokens', '缓存 Token'], ['total_tokens', '总 Token'], ['actual_cost', '费用']];
+const RK_SPAN = RK_COLUMNS.length + 3;
+// Upstream formatCompactNumber: 950, 1.2K, 18.3M, 1.1B.
+const compact = value => { const n = Number(value) || 0; const [scale, unit] = n >= 1e9 ? [1e9, 'B'] : n >= 1e6 ? [1e6, 'M'] : n >= 1e3 ? [1e3, 'K'] : [1, '']; return unit ? (n / scale).toFixed(1) + unit : String(n); };
+// zh-CN with numeric fields prints "11/30", so the Chinese order 11月30日 is assembled from the parts.
+function settlementText(rewards) {
+  try {
+    const parts = Object.fromEntries(new Intl.DateTimeFormat('zh-CN', { timeZone: rewards.timezone, month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false }).formatToParts(new Date(rewards.settlement_at)).map(part => [part.type, part.value]));
+    return `${parts.month}月${parts.day}日 ${parts.hour}:${parts.minute}:${parts.second}`;
+  } catch (_) { return ''; }
+}
+function rankingSubtitle(data) {
+  if (!data) return '';
+  // The month belongs to the window, not to the browser clock: start_date read in the window's zone.
+  let month = Number(String(data.start_date).slice(5, 7));
+  try { month = Number(new Intl.DateTimeFormat('en-US', { timeZone: data.timezone, month: 'numeric' }).format(new Date(`${data.start_date}T12:00:00Z`))); } catch (_) { /* keep the calendar month of start_date */ }
+  const text = `${month || ''} 月用量排行`;
+  if (!data.rewards) return text;
+  const settlement = settlementText(data.rewards);
+  // The cutoff ends the statistics; it never promises a payout at that second.
+  return text + ' · ' + (settlement ? `统计至 ${settlement}，` : '') + (data.rewards.mode === 'approval' ? '审核后发放' : '月结后自动发放');
+}
+function rankingRow(item) {
+  const rank = Number(item.rank) || 0;
+  // A row the API marks tentative has no settled order yet (the upstream list was cut inside a tie):
+  // plain number instead of a medal, and the reward cell says so instead of showing a prize.
+  const medal = item.tentative ? '' : RK_MEDALS[rank - 1];
+  return node('tr', { class: medal ? `${RK_ROW} fv-rk-top-${rank}` : RK_ROW },
+    node('td', { class: `${RK_RANK_CELL} fv-rk-sticky-rank` }, medal ? node('span', { class: `${RK_MEDAL} ${medal}` }, String(rank))
+      : node('span', { class: RK_PLAIN, title: item.tentative ? '榜单可能不完整，该名次暂定' : undefined }, String(rank))),
+    node('td', { class: `${RK_USER} fv-rk-sticky-user`, title: item.label },
+      item.label,
+      item.is_me ? node('span', { class: RK_ME }, '我') : null,
+      item.user_id ? node('span', { class: RK_USER_ID }, `#${item.user_id}`) : null),
+    node('td', { class: RK_NUM }, Number(item.requests).toLocaleString()),
+    node('td', { class: RK_NUM }, compact(item.input_tokens)),
+    node('td', { class: RK_NUM }, compact(item.output_tokens)),
+    node('td', { class: RK_NUM }, compact(item.cache_tokens)),
+    node('td', { class: RK_TOTAL }, compact(item.total_tokens)),
+    node('td', { class: RK_COST }, `$${Number(item.actual_cost).toFixed(4)}`),
+    // The API sends the rule amount ready to show (30.00, 0.50, 0.004): a sub-cent prize must not read as $0.00.
+    node('td', { class: RK_REWARD }, item.reward == null ? node('span', { class: RK_NONE }, item.tentative ? '暂定' : '—') : node('span', { class: RK_PRIZE }, `$${item.reward}`)));
+}
+// data === null draws the upstream loading row.
+function rankingTable(data) {
+  const rows = Array.isArray(data?.ranking) ? data.ranking : [];
+  const state = { sort: 'actual_cost', page: 1, pageSize: 20 };
+  const head = node('thead', { class: RK_HEAD }), body = node('tbody', { class: RK_BODY }), foot = node('div');
+  // A new sort column or page size starts again at the first page; the page always stays inside the list.
+  function draw(reset = false) {
+    if (reset) state.page = 1;
+    state.page = Math.min(Math.max(1, state.page), Math.max(1, Math.ceil(rows.length / state.pageSize)));
+    // Sorting only reorders rows on screen: rank and reward stay those of the official settlement order.
+    const amount = (item, key) => Number(item[key]) || 0;
+    const sorted = state.sort === 'actual_cost' ? rows : [...rows].sort((a, b) => amount(b, state.sort) - amount(a, state.sort) || amount(b, 'actual_cost') - amount(a, 'actual_cost') || amount(b, 'total_tokens') - amount(a, 'total_tokens') || a.rank - b.rank);
+    const placeholder = (classes, content) => node('tr', {}, node('td', { colspan: RK_SPAN, class: classes }, content));
+    head.replaceChildren(node('tr', {},
+      node('th', { class: `${RK_TH_RANK} fv-rk-sticky-rank`, scope: 'col' }, '#'),
+      node('th', { class: `${RK_TH_USER} fv-rk-sticky-user`, scope: 'col' }, '用户'),
+      RK_COLUMNS.map(([key, label]) => node('th', { class: RK_TH_SORT, 'aria-sort': key === state.sort ? 'descending' : undefined },
+        node('button', { type: 'button', class: `${RK_SORT} ${key === state.sort ? RK_SORT_ON : RK_SORT_OFF}`, onclick: () => { if (key !== state.sort) { state.sort = key; draw(true); } } },
+          label, key === state.sort ? [' ', node('span', { 'aria-hidden': 'true' }, '↓')] : null))),
+      node('th', { class: RK_TH_REWARD }, '预计奖励')));
+    body.replaceChildren(...(data ? rows.length ? sorted.slice((state.page - 1) * state.pageSize, state.page * state.pageSize).map(rankingRow)
+      : [placeholder(RK_EMPTY, '暂无数据')] : [placeholder(RK_LOADING, node('span', { class: 'spinner', role: 'status', 'aria-label': '加载中' }))]));
+    const bar = pagination({ total: rows.length, page: state.page, pageSize: state.pageSize,
+      onPage: page => { state.page = page; draw(); },
+      onPageSize: pageSize => { state.pageSize = pageSize; draw(true); } });
+    foot.hidden = !bar;
+    if (bar) foot.replaceChildren(bar);
+  }
+  draw();
+  return node('section', { class: RK_CARD },
+    node('div', { class: RK_TOOLBAR },
+      node('p', { class: RK_NOTE }, rankingSubtitle(data)),
+      // A capped upstream list is cut before ineligible accounts are dropped, so only the listed rows are
+      // counted - and the caveat shows even when none of the cut rows is eligible.
+      data && (rows.length || data.truncated) ? node('div', { class: RK_TOOLS },
+        node('span', { class: RK_NOTE }, data.truncated ? `已列出 ${rows.length} 位用户，榜单可能不完整` : `共 ${rows.length} 位用户`)) : null),
+    node('div', { class: RK_SCROLL }, node('table', { class: RK_TABLE }, head, body)),
+    foot);
+}
+async function ranking() {
+  featureMain.replaceChildren(rankingTable(null));
+  featureMain.replaceChildren(rankingTable(await request('/ranking')));
+}
+// 可用模型 is display only. Names are the gateway's own listing for each group; capabilities and
+// reference prices are what the public model catalog states, or an administrator's supplied reference
+// price where the catalog has none. Nothing here is this site's pricing.
+const EFFORT_LABELS = { minimal: '最低', low: '低', medium: '中', high: '高', xhigh: '很高', max: '最高' };
+const MODALITY_LABELS = { text: '文本', image: '图片', audio: '音频', video: '视频' };
+const MODE_LABELS = { image_generation: '图像生成', video_generation: '视频生成', embedding: '向量', realtime: '实时', audio_speech: '语音合成', audio_transcription: '语音转写', completion: '文本补全' };
+// Same geometry and stroke as upstream Icon.vue (see helper/static/icons.js for the licence).
+function strokeIcon(d, className) {
+  const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+  for (const [key, value] of Object.entries({ viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor', 'stroke-width': '1.5', 'aria-hidden': 'true', class: className })) svg.setAttribute(key, value);
+  const path = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+  for (const [key, value] of Object.entries({ 'stroke-linecap': 'round', 'stroke-linejoin': 'round', d })) path.setAttribute(key, value);
+  svg.append(path); return svg;
+}
+const CATALOG_ICONS = { copy: 'M8 16H6a2 2 0 01-2-2V6a2 2 0 012-2h8a2 2 0 012 2v2m-6 12h8a2 2 0 002-2v-8a2 2 0 00-2-2h-8a2 2 0 00-2 2v8a2 2 0 002 2z', check: 'M4.5 12.75l6 6 9-13.5' };
+const catalogIcon = name => strokeIcon(CATALOG_ICONS[name], 'fv-copy-icon');
+// sub2api embeds custom pages in an iframe without a clipboard permission, so the Clipboard API is
+// only the first choice; selecting a hidden textarea works in any frame while the click is active.
+async function copyText(text) {
+  const allowed = !document.permissionsPolicy || document.permissionsPolicy.allows('clipboard-write');
+  if (window.isSecureContext && allowed && navigator.clipboard?.writeText) {
+    try { await navigator.clipboard.writeText(text); return true; } catch (_) { /* try the selection below */ }
+  }
+  const area = node('textarea', { class: 'fv-copy-source', readonly: true, tabindex: '-1' }); area.value = text;
+  document.body.append(area); area.select();
+  let copied = false;
+  try { copied = document.execCommand('copy'); } catch (_) { copied = false; }
+  area.remove(); return copied;
+}
+function announce(live, message) {
+  live.textContent = '';
+  setTimeout(() => { live.textContent = message; }, 30);
+}
+function copyButton(text, live, label = text, name) {
+  const button = node('button', { type: 'button', class: 'fv-copy', title: '复制模型名', 'aria-label': `复制 ${label}` }, catalogIcon('copy'));
+  button.addEventListener('click', async () => {
+    if (await copyText(text)) {
+      announce(live, `已复制 ${label}`);
+      button.classList.add('is-copied'); button.replaceChildren(catalogIcon('check'));
+      clearTimeout(button._reset); button._reset = setTimeout(() => { button.classList.remove('is-copied'); button.replaceChildren(catalogIcon('copy')); }, 1600);
+    } else {
+      // Nothing copied: select the name so Ctrl/⌘+C still works.
+      announce(live, `复制失败，请手动复制 ${label}`);
+      if (name) { const range = document.createRange(); range.selectNodeContents(name); const selection = window.getSelection(); selection.removeAllRanges(); selection.addRange(range); }
+    }
+  });
+  return button;
+}
+// A level is copied as its raw value (low, high), never as its Chinese label; the iframe fallbacks of
+// copyText apply here too.
+function effortButton(level, isDefault, live) {
+  const button = node('button', { type: 'button', class: `fv-cat-effort${isDefault ? ' is-default' : ''}`,
+    title: `${level}${isDefault ? '（模型默认）' : ''} · ${EFFORT_LABELS[level] || level}`, 'aria-label': `复制档位 ${level}` }, level);
+  button.addEventListener('click', async () => {
+    if (!await copyText(level)) { announce(live, `复制失败，请手动复制 ${level}`); return; }
+    announce(live, `已复制 ${level}`);
+    button.classList.add('is-copied');
+    clearTimeout(button._reset); button._reset = setTimeout(() => button.classList.remove('is-copied'), 1600);
+  });
+  return button;
+}
+function modalities(labels) { return labels.map(kind => MODALITY_LABELS[kind] || kind).join(' '); }
+function catalogCells(model, data) {
+  const known = model.known === true;
+  const name = node('code', {}, model.name);
+  const mode = MODE_LABELS[model.mode] ? node('span', { class: 'badge badge-gray fv-cat-mode' }, MODE_LABELS[model.mode]) : null;
+  const inputs = model.input_modalities?.length ? modalities(model.input_modalities) : null;
+  const outputs = model.output_modalities?.length ? modalities(model.output_modalities) : null;
+  const reasoning = model.reasoning;
+  // The published levels never include none, whichever source states them; a default that is gone goes with it.
+  const efforts = (Array.isArray(reasoning?.efforts) ? reasoning.efforts : []).filter(level => level !== 'none');
+  const defaultLevel = efforts.includes(reasoning?.default) ? reasoning.default : null;
+  const cells = {
+    model: node('td', { class: 'fv-cat-model' }, node('div', { class: 'fv-cat-model-cell' },
+      node('div', { class: 'fv-cat-name' }, name, mode), copyButton(model.name, data.live, model.name, name))),
+    modalities: node('td', { class: 'fv-cat-modal', 'data-label': '输入 → 输出' },
+      inputs || outputs ? [node('span', { class: known ? '' : 'fv-muted' }, inputs || '—'), node('span', { 'aria-hidden': 'true' }, ' → '),
+        node('span', { class: known ? '' : 'fv-muted' }, outputs || '—')] : null),
+    reasoning: node('td', { class: 'fv-cat-reasoning', 'data-label': '思考强度' },
+      efforts.length ? [node('span', { class: 'fv-cat-efforts' }, efforts.map(level => effortButton(level, level === defaultLevel, data.live))),
+        defaultLevel ? node('span', { class: 'fv-muted' }, '默认') : null]
+        : reasoning?.supported ? node('span', { class: 'fv-cat-thinking', title: '公开模型库未公布具体档位' }, '支持思考') : null),
+    tokens: node('td', { class: 'fv-cat-tokens', 'data-label': '上下文 / 最大输出' },
+      model.context_tokens || model.max_output_tokens
+        ? [model.context_tokens ? compact(model.context_tokens) : '—', node('span', { class: 'fv-cat-sep' }, ' / '), model.max_output_tokens ? compact(model.max_output_tokens) : '—'] : null),
+    price: node('td', { class: 'fv-cat-price', 'data-label': '参考价' }, priceCell(model, data)),
+  };
+  // A missing fact reads as "not stated", never as a blank or an invented value.
+  for (const cell of Object.values(cells)) if (!cell.firstChild) cell.append('—');
+  return cells;
+}
+// A public price needs no mark. A supplied one says where it comes from, and while the public catalog is
+// unreachable a model without a supplied price is simply unknown, not "not in the catalog".
+function priceCell(model, data) {
+  const price = model.price;
+  if (!price) return data.catalog ? node('span', { class: 'fv-muted' }, '未收录参考价') : null;
+  const cache = [['cache_read', '缓存读'], ['cache_write', '缓存写']].filter(([key]) => price[key] !== null && price[key] !== undefined);
+  return node('span', { class: 'fv-cat-prices' },
+    node('span', {}, node('span', { class: 'fv-muted' }, '输入 '), unitPrice(price.input), node('span', { class: 'fv-cat-sep' }, ' · '),
+      node('span', { class: 'fv-muted' }, '输出 '), unitPrice(price.output)),
+    cache.length ? node('span', { class: 'fv-cat-cache' }, cache.flatMap(([key, label], index) =>
+      [index ? node('span', { class: 'fv-cat-sep' }, ' · ') : null, node('span', { class: 'fv-muted' }, `${label} `), unitPrice(price[key])])) : null,
+    model.price_source === 'custom' ? node('span', { class: 'pill amber fv-cat-source', title: '管理员补录 · 未核验为官方价' }, '管理员补录 · 参考价') : null);
+}
+// Column, header, and a header tooltip saying where the fact comes from.
+const CATALOG_COLUMNS = [['model', '模型'], ['modalities', '输入 → 输出', '公开模型库给出的输入与输出模态'],
+  ['reasoning', '思考强度', 'reasoning_effort 的取值：网关另有说明时以网关为准，否则为公开模型库公布的档位；点击档位可复制'], ['tokens', '上下文 / 最大输出', '公开模型库给出的 Token 上限'],
+  ['price', '参考价', '优先为公开模型库的厂商公开价；标「管理员补录」的为管理员补录的参考价，未核验为官方价。USD / 百万 Token，不是本站售价', 'right']];
+// The price column needs the administrator's switch and at least one price to show, public or supplied.
+const catalogHasPrice = data => data.prices && (data.catalog || data.groups?.some(item => item.models?.some(model => model.price)));
+function catalogGroup(item, data) {
+  // Facts and prices need the public catalog; supplied prices are the one thing shown without it.
+  const columns = CATALOG_COLUMNS.filter(([key]) => key === 'model' || (key === 'price' ? catalogHasPrice(data) : data.catalog));
+  const rows = item.models.map(model => {
+    const cells = catalogCells(model, data);
+    return { name: model.name, key: model.name.toLowerCase(), element: node('tr', { class: 'fv-cat-row' }, columns.map(([key]) => cells[key])) };
+  });
+  const copyAll = node('button', { type: 'button', class: 'btn btn-sm btn-secondary fv-cat-copy-all' }, '复制全部');
+  copyAll.addEventListener('click', async () => {
+    const listed = rows.filter(row => !row.element.hidden).map(row => row.name);
+    if (!listed.length) return;
+    copyAll.disabled = true;
+    const copied = await copyText(listed.join('\n'));
+    announce(data.live, copied ? `已复制 ${listed.length} 个模型名` : '复制失败，请逐个复制模型名');
+    copyAll.disabled = false;
+  });
+  const listed = item.status === 'ok' || item.status === 'empty';
+  // An unreadable listing has no count: "0 个模型" would read as an empty group.
+  const count = node('span', { class: 'fv-muted fv-cat-count' }, !listed ? '' : item.status === 'empty' ? '当前未公布可用模型' : `${rows.length} 个模型`);
+  // Why a listing is stale or missing is sent to administrators only.
+  const card = node('article', { class: 'card fv-cat-group' },
+    node('header', { class: 'fv-cat-head' }, groupBadge(item), count, listed && rows.length ? copyAll : null),
+    item.stale ? node('p', { class: 'fv-muted fv-cat-stale' }, '暂时无法更新，以下为上次读取的清单', item.note ? `：${item.note}` : null) : null,
+    listed ? null : node('p', { class: 'fv-muted fv-cat-state' }, '暂时无法读取该分组的模型清单，请稍后再试', item.note ? node('span', { class: 'fv-cat-note' }, item.note) : null),
+    rows.length ? node('div', { class: 'table-wrap' }, node('table', { class: 'table fv-table fv-cat-table' },
+      node('thead', {}, node('tr', {}, columns.map(([key, label, hint, align]) => node('th', { class: `fv-cat-th${align === 'right' ? ' fv-num' : ''}`, scope: 'col', title: hint }, label)))),
+      node('tbody', {}, rows.map(row => row.element)))) : null);
+  return { name: String(item.name || '').toLowerCase(), element: card, rows, count, total: rows.length };
+}
+const localTime = value => { try { return new Intl.DateTimeFormat('zh-CN', { hour: '2-digit', minute: '2-digit', hour12: false }).format(new Date(value)); } catch (_) { return ''; } };
+async function catalog() {
+  const live = node('p', { class: 'fv-sr-only', role: 'status', 'aria-live': 'polite' });
+  const search = node('input', { type: 'search', class: 'fv-input fv-cat-search', placeholder: '搜索模型或分组', 'aria-label': '搜索模型或分组', autocomplete: 'off' });
+  const summary = node('span', { class: 'fv-muted' });
+  const groups = node('div', { class: 'fv-cat-groups' });
+  const none = node('div', { class: 'fv-muted fv-cat-none' }, '没有匹配的模型或分组');
+  featureMain.replaceChildren(node('section', { class: 'fv fv-cat' }, node('div', { class: 'fv-toolbar fv-cat-toolbar' }, search, summary), live, groups, none));
+  let cards = [];
+  const filter = () => {
+    const query = search.value.trim().toLowerCase();
+    let visible = 0;
+    for (const card of cards) {
+      // A group matched by its name keeps every model; otherwise only its matching models stay.
+      const whole = card.name.includes(query);
+      let shown = 0;
+      for (const row of card.rows) { row.element.hidden = !whole && !row.key.includes(query); shown += row.element.hidden ? 0 : 1; }
+      card.element.hidden = shown === 0 && Boolean(query);
+      if (card.total) card.count.textContent = !query || shown === card.total ? `${card.total} 个模型` : `${shown} / ${card.total} 个模型`;
+      visible += card.element.hidden ? 0 : shown;
+    }
+    none.hidden = !(query && visible === 0);
+  };
+  search.addEventListener('input', filter);
+  const data = await request('/catalog');
+  data.live = live;
+  cards = data.groups.map(item => catalogGroup(item, data));
+  const total = cards.reduce((sum, card) => sum + card.total, 0);
+  summary.textContent = `${cards.length} 个分组 · ${total} 个模型` + (data.updated_at ? ` · 更新于 ${localTime(data.updated_at)}` : '');
+  const notes = ['清单为各分组网关当前公布的模型，不保证每个模型此刻都可调用。'];
+  // With the switch off no price and no word about where a price would come from is shown.
+  notes.push(data.catalog ? '输入/输出模态与思考强度来自公开模型库，仅供参考。' : '公开模型库暂不可用，暂无法展示模型能力与公开参考价。');
+  if (data.prices && data.catalog) notes.push('参考价优先为公开模型库的厂商公开价（USD / 百万 Token）；标「管理员补录」的为管理员补录的参考价，未核验为官方价。均不是本站售价。');
+  else if (catalogHasPrice(data)) notes.push('标「管理员补录」的参考价为管理员补录，未核验为官方价，不是本站售价。');
+  groups.replaceChildren(...cards.map(card => card.element), node('p', { class: 'fv-muted fv-foot fv-cat-foot' }, notes.join(' ')));
+  filter();
 }
 async function benchmark(role) {
   const gallery = node('div'); featureMain.append(gallery);
@@ -61,11 +661,12 @@ async function initialize() {
     const modules = await request('/modules');
     if (!modules[feature]) throw new Error('此功能尚未上线，或已被管理员关闭。');
     if (feature === 'benchmark') { featureMain.replaceChildren(); await benchmark(session.role); return; }
-    const data = await request(feature === 'pricing' ? '/models' : '/ranking');
-    featureMain.replaceChildren(
-      ...(data.start_date && data.end_date ? [node('p', { class: 'feature-context' }, `${data.start_date} — ${data.end_date}`)] : []),
-      metricTable(data, feature === 'ranking'),
-    );
+    if (feature === 'operations') {
+      const container = node('div'); featureMain.replaceChildren(container);
+      const admin = session.role === 'admin';
+      await helperOperationsView(container, { request: query => request(`/operations?${query}`), admin,
+        actions: admin ? { console: '/_helper/setup#operations' } : {} }).ready;
+    } else if (feature === 'pricing') await pricing(session.role === 'admin'); else if (feature === 'catalog') await catalog(); else await ranking();
   } catch (err) {
     loginToken = '';
     featureMain.replaceChildren(node('div', { class: 'feature-context', role: 'alert' }, node('p', {}, err.message)));

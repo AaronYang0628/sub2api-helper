@@ -89,8 +89,11 @@ def main():
         token = request("/_helper/api/admin/connection", "POST", {"url": "http://upstream:8000", "admin_key": "fixture-admin-key"})["session"]
         assert request("/_helper/api/admin/schedules")[0]["id"] == schedule["id"], "SQLite did not survive restart"
         assert request("/_helper/api/admin/accounts")[0]["schedulable"] is True, "Schedule did not reconcile on restart"
-        flags = {"benchmark": True, "pricing": True, "ranking": True}
-        assert request("/_helper/api/admin/modules", "PUT", flags) == flags
+        flags = {"benchmark": True, "pricing": True, "ranking": True, "catalog": True}
+        saved = request("/_helper/api/admin/modules", "PUT", flags)
+        assert saved == {**flags, "operations": False, "catalog_prices": True, "ranking_admins": True,
+                         "visibility": {**{key: "user" for key in flags}, "operations": "admin"}}
+        assert b"feature.js" in request("/_helper/features/catalog")
         assert b"feature.js" in request("/_helper/features/ranking?token=fixture-user-jwt")
         assert b"gallery-view.js" in request("/_helper/features/benchmark")
         opts = request("/_helper/api/admin/benchmark/options")
@@ -100,6 +103,29 @@ def main():
         session = request("/_helper/api/portal/session", "POST", {"token": "fixture-user-jwt"})["session"]
         headers = {"Authorization": "", "X-Portal-Session": session}
         ranking = request("/_helper/api/portal/ranking", headers=headers)
+        # The catalog lists the groups this user may use, read through the administrator's ordinary keys.
+        catalog = request("/_helper/api/portal/catalog", headers=headers)
+        assert [group["id"] for group in catalog["groups"]] == [3, 4] and all(group["status"] == "ok" for group in catalog["groups"])
+        assert [model["name"] for model in catalog["groups"][0]["models"]] == ["fixture-model"], "listing keeps gateway order without duplicates"
+        assert catalog["groups"][1]["models"][0]["reasoning"] == {"supported": True, "efforts": ["low", "high"], "default": "high"}
+        assert "fixture-model-key" not in json.dumps(catalog) and "fixture-other-model-key" not in json.dumps(catalog)
+        assert "note" not in json.dumps(catalog), "why a listing is missing is administrator detail"
+        # Group titles are the group's own name in the viewer's interface language, as in sub2api itself.
+        english = request("/_helper/api/portal/catalog", headers={**headers, "X-Locale": "en"})
+        assert [group["name"] for group in english["groups"]] == ["Subscription group", "Second group"], "a user's names are localised by sub2api"
+        assert "fixture-model-key" not in json.dumps(english)
+        administrator = {"Authorization": "", "X-Portal-Session": request("/_helper/api/portal/session", "POST", {"token": "fixture-admin-jwt"})["session"], "X-Locale": "zh-CN"}
+        localized = request("/_helper/api/portal/catalog", headers=administrator)["groups"]
+        assert [group["name"] for group in localized] == ["订阅分组（中文）"] and "i18n" not in json.dumps(localized), "an administrator's names come from the translation table"
+        assert request("/_helper/api/portal/catalog", headers={**administrator, "X-Locale": "zh-CN,zh;q=0.9"})["groups"][0]["name"] == "订阅分组", "only one plain language tag is honoured"
+        request("/_helper/api/admin/modules", "PUT", {**saved, "catalog_prices": False, "visibility": {"ranking": "admin"}})
+        assert '"price"' not in json.dumps(request("/_helper/api/portal/catalog", headers=headers)), "hidden reference prices leave the response"
+        try:
+            request("/_helper/api/portal/ranking", headers=headers)
+            raise AssertionError("An admin-side page answered an ordinary user")
+        except urllib.error.HTTPError as exc:
+            assert exc.code == 403
+        request("/_helper/api/admin/modules", "PUT", saved)
         assert "private-user" not in json.dumps(ranking) and "private@example" not in json.dumps(ranking)
         opts = request("/_helper/api/portal/benchmark/options", headers=headers)
         assert opts["keys"][0]["id"] == 2
@@ -109,24 +135,25 @@ def main():
         first = result["results"][0]
         assert first["answer"] == "391" and first["scored"] is True
         assert first["media"][0]["src"].startswith("data:image/gif;base64,")
-        gallery_job = {"name": "湖畔作品", "model": "fixture-model", "key_id": 1,
-                       "prompt": "画廊验证：用 SVG 画湖畔。", "api_format": "chat"}
-        assert request("/_helper/api/admin/gallery/3", "PUT", gallery_job)["group"]["enabled"] is False
-        gallery_run = request("/_helper/api/admin/gallery/3/run", "POST", {})
-        work_path = f"/_helper/api/portal/gallery/3/works/{gallery_run['id']}"
+        gallery_job = {"name": "湖畔作品", "model": "fixture-model", "key_id": 1, "api_format": "chat"}
+        first_config = request("/_helper/api/admin/gallery/configs", "POST", {**gallery_job, "group_id": 3})["group"]
+        assert first_config["enabled"] is False and first_config["group_id"] == 3
+        first_id = first_config["config_id"]
+        gallery_run = request(f"/_helper/api/admin/gallery/configs/{first_id}/run", "POST", {})
+        work_path = f"/_helper/api/portal/gallery/configs/{first_id}/works/{gallery_run['id']}"
         for _ in range(30):
             artwork = request(work_path, headers=headers)
             if artwork["status"] != "running":
                 break
             time.sleep(.1)
-        assert artwork["status"] == "success" and "<svg" in artwork["content"] and "<script" not in artwork["content"]
-        assert artwork["prompt"] == gallery_job["prompt"] and "fixture-model-key" not in json.dumps(artwork)
-        gallery = request("/_helper/api/portal/gallery/3", headers=headers)
+        assert artwork["status"] == "success" and artwork["kind"] == "html" and "<svg" in artwork["content"] and "<script" not in artwork["content"]
+        assert artwork["prompt"] == "请生成一个精美、有创意、可交互的独立 HTML 或 SVG 作品。只输出完整代码，不使用外部资源。" and "fixture-model-key" not in json.dumps(artwork)
+        gallery = request(f"/_helper/api/portal/gallery/configs/{first_id}", headers=headers)
         assert gallery["stats"]["total"] == 1 and "key_id" not in gallery["group"]
-        second_job = {**gallery_job, "name": "第二分组作品", "model": "fixture-other-model", "key_id": 9}
-        request("/_helper/api/admin/gallery/4", "PUT", second_job)
+        second_job = {**gallery_job, "name": "第二分组作品", "model": "fixture-other-model", "key_id": 9, "group_id": 4}
+        second_id = request("/_helper/api/admin/gallery/configs", "POST", second_job)["group"]["config_id"]
         shared_prompt = "画廊验证：同一份提示词，用 SVG 画湖畔。"
-        comparison = request("/_helper/api/admin/gallery/comparison", "PUT", {"group_ids": [3, 4], "prompt": shared_prompt})
+        comparison = request("/_helper/api/admin/gallery/comparison", "PUT", {"config_ids": [first_id, second_id], "prompt": shared_prompt})
         assert comparison["config"]["enabled"] is False
         round_id = request("/_helper/api/admin/gallery/comparison/run", "POST", {})["round"]["id"]
         for _ in range(50):
@@ -137,7 +164,7 @@ def main():
         assert result["id"] == round_id and result["status"] == "success"
         assert {item["model"] for item in result["items"]} == {"fixture-model", "fixture-other-model"}
         for item in result["items"]:
-            detail = request(f"/_helper/api/portal/gallery/{item['group_id']}/works/{item['work']['id']}", headers=headers)
+            detail = request(f"/_helper/api/portal/gallery/configs/{item['config_id']}/works/{item['work']['id']}", headers=headers)
             assert detail["prompt"] == shared_prompt and detail["round_id"] == round_id
         assert request("/_helper/api/portal/models", headers=headers)["models"][0]["requests"] == 10
         assert request("/_helper/api/admin/groups")[0]["id"] == 3
@@ -160,13 +187,14 @@ def main():
                    "rewards": [{"rank": 1, "amount": 30}, {"rank": 2, "amount": 20}, {"rank": 3, "amount": 10}]}
         reward_rule = request("/_helper/api/admin/automations", "POST", rewards)
         plan = request(f"/_helper/api/admin/automations/{reward_rule['id']}/preview", "POST")
-        assert [item["user_id"] for item in plan["actions"]] == [2, 4, 5]
+        assert [item["user_id"] for item in plan["actions"]] == [1, 2, 4]
         assert raw_get("/api/v1/admin/users/2")["balance"] == 0, "Preview changed a balance"
         result = request(f"/_helper/api/admin/automations/{reward_rule['id']}/run", "POST")
         assert result["executed"] == 3 and not result["errors"]
-        assert raw_get("/api/v1/admin/users/2")["balance"] == 30
-        assert raw_get("/api/v1/admin/users/4")["balance"] == 20
-        assert raw_get("/api/v1/admin/users/5")["balance"] == 10
+        assert raw_get("/api/v1/admin/users/1")["balance"] == 30
+        assert raw_get("/api/v1/admin/users/2")["balance"] == 20
+        assert raw_get("/api/v1/admin/users/4")["balance"] == 10
+        assert raw_get("/api/v1/admin/users/5")["balance"] == 0
         assert request(f"/_helper/api/admin/automations/{reward_rule['id']}/run", "POST")["executed"] == 0
         request(f"/_helper/api/admin/automations/{reward_rule['id']}", "DELETE")
         cloned = request("/_helper/api/admin/automations", "POST", rewards)

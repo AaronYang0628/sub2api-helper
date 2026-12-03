@@ -327,7 +327,7 @@ class AutomationApiTests(unittest.TestCase):
                     "timezone": "Asia/Shanghai", "rule_id": 99,
                     "internal_ledger_key": "do-not-return", "internal_snapshot_version": "do-not-return",
                     "actions": [{"user_id": 7, "rank": 1, "amount": "30.25", "actual_cost": "100.50",
-                                 "month": month, "status": "done", "completed_at": "2026-11-01T00:00:00+08:00",
+                                 "note": "冻结的奖励备注", "month": month, "status": "done", "completed_at": "2026-11-01T00:00:00+08:00",
                                  "idempotency_key": "do-not-return", "private_future_field": "do-not-return"}]} | changes
         instance = hashlib.sha256(self.config.sub2api_url.rstrip("/").encode()).hexdigest()[:24]
         self.store.ledger_set(f"automation:monthly_rewards:{instance}:{month}", snapshot)
@@ -357,7 +357,8 @@ class AutomationApiTests(unittest.TestCase):
         rows = response.json()
         self.assertEqual([row["month"] for row in rows], ["2026-11", "2026-10", "2026-09"])
         self.assertEqual(set(rows[0]), {"month", "start_date", "end_date", "timezone", "rule_id", "actions"})
-        self.assertEqual(set(rows[0]["actions"][0]), {"user_id", "rank", "amount", "actual_cost", "month", "status", "completed_at"})
+        self.assertEqual(set(rows[0]["actions"][0]), {"user_id", "rank", "amount", "actual_cost", "month", "status", "completed_at", "note"})
+        self.assertEqual(rows[0]["actions"][0]["note"], "冻结的奖励备注")
         self.assertNotIn("do-not-return", response.text)
         self.assertNotIn("idempotency_key", response.text)
         self.assertNotIn("ledger_key", response.text)
