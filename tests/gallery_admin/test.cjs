@@ -52,6 +52,7 @@ let failLogs = false, failEarlier = false;
 let nextConfigID = 51, rejectDelete = false, holdRun = null, rejectPause = false;
 let failCatalog = false, failOptions = false, keyError = null, runReads = 0, rejectSave = false;
 let comparisonConfig = null, comparisonRound = null, comparisonReads = 0, rejectComparison = false;
+let roundSequence = 100, autoFinishRound = true, holdStop = null;
 const member = configID => comparisonConfig?.config_ids.includes(configID) || false;
 function detail(configID) { return { group: { ...servedGroup(configs.get(configID)), comparison_member: member(configID) }, stats: { success_24h: 1, failed_24h: 0, total: 1 }, works: configID === 2 ? [failedLog] : [] }; }
 // Like the real API: ``none`` is refused before the Key is read, and setups are compared after conversion.
@@ -89,6 +90,20 @@ window.controller=helperGalleryAdmin(document.getElementById('admin'),{request})
       } else if (url.pathname === '/_helper/api/admin/gallery/options') {
         if (failOptions) { status = 503; output = { detail: '分组与 Key 目录暂不可用。' }; }
         else output = { groups: upstreamGroups, keys: keyError ? [] : keys, group_error: null, key_error: keyError };
+      } else if (req.method === 'POST' && /^\/_helper\/api\/admin\/gallery\/comparison\/rounds\/\d+\/stop$/.test(url.pathname)) {
+        writes.push({ path: url.pathname, method: req.method, body });
+        if (holdStop) await holdStop;
+        if (!comparisonRound || !url.pathname.endsWith(`/rounds/${comparisonRound.id}/stop`)) {
+          status = 409; output = { detail: '该轮次已不存在，请刷新后查看当前轮次' };
+        } else {
+          if (comparisonRound.status === 'running') {
+            comparisonRound.status = 'interrupted'; comparisonConfig.running = false;
+            for (const item of comparisonRound.items) if (['queued', 'running'].includes(item.status)) {
+              item.status = 'interrupted'; configs.get(item.config_id).running = false;
+            }
+          }
+          output = { config: servedComparison(), round: comparisonRound };
+        }
       } else if (/^\/_helper\/api\/admin\/gallery\/comparison(?:\/(?:run|pause))?$/.test(url.pathname)) {
         if (req.method !== 'GET') writes.push({ path: url.pathname, method: req.method, body });
         // Like the real API: a timer or a round holding a blocked legacy config is refused before any work.
@@ -102,8 +117,8 @@ window.controller=helperGalleryAdmin(document.getElementById('admin'),{request})
         else if (url.pathname.endsWith('/run') && blockedMembers.length) { status = 409; output = { detail: ROUND_CONFLICT(blockedMembers[0]) }; }
         else if (url.pathname.endsWith('/run')) {
           comparisonConfig.running = true; comparisonReads = 0;
-          comparisonRound = { id: 1, prompt: comparisonConfig.prompt, status: 'running', items: comparisonConfig.config_ids.map((configID, index) => ({ config_id: configID, group_id: configs.get(configID).group_id, name: configs.get(configID).name, model: configs.get(configID).model, status: index ? 'queued' : 'running' })) };
-        } else if (comparisonRound?.status === 'running' && ++comparisonReads > 1) {
+          comparisonRound = { id: ++roundSequence, prompt: comparisonConfig.prompt, status: 'running', items: comparisonConfig.config_ids.map((configID, index) => ({ config_id: configID, group_id: configs.get(configID).group_id, name: configs.get(configID).name, model: configs.get(configID).model, status: index ? 'queued' : 'running' })) };
+        } else if (autoFinishRound && comparisonRound?.status === 'running' && ++comparisonReads > 1) {
           comparisonRound.status = 'partial'; comparisonConfig.running = false;
           comparisonRound.items.forEach((item, index) => { item.status = index ? 'failed' : 'success'; });
         }
@@ -317,6 +332,7 @@ window.controller=helperGalleryAdmin(document.getElementById('admin'),{request})
     assert.equal(await row(52).getByRole('button', { name: '删除' }).isDisabled(), true);
     releaseRun(); holdRun = null;
     await row(52).getByText('生成中', { exact: true }).waitFor();
+    assert.equal(await page.locator('button').filter({ hasText: '终止本轮' }).evaluate(node => node.hidden), true, 'a standalone job has no round to stop');
     assert.equal(await row(1).getByRole('button', { name: '生成一轮' }).isDisabled(), true);
     await page.getByText('本轮生成已结束，可在下方查看作品。', { exact: true }).waitFor();
     assert.equal(writes.at(-1).path, '/_helper/api/admin/gallery/configs/52/run');
@@ -343,8 +359,56 @@ window.controller=helperGalleryAdmin(document.getElementById('admin'),{request})
     await failedRow.waitFor(); const beforeComparisonLogReads = logRequests.length;
     await page.getByRole('button', { name: '同题生成一轮', exact: true }).click(); await page.getByText('本轮同题对比已结束，可在下方查看各配置的作品。', { exact: true }).waitFor({ timeout: 8000 }); assert.equal(comparisonRound.status, 'partial');
     await failedRow.waitFor(); assert.equal(logRequests.length, beforeComparisonLogReads + 1); await logs.locator('summary').click();
+    // Every round here is simulated locally. Distinguish a stale tab's stop from a
+    // subsequent explicit stop, and keep the form locked through the status read-back.
+    const sharedRun = sharedPanel.getByRole('button', { name: '同题生成一轮', exact: true });
+    const stop = sharedPanel.getByRole('button', { name: '终止本轮', exact: true });
+    const prompt = sharedPanel.locator('[name=gallery_comparison_prompt]');
+    const participant = value => sharedPanel.locator(`[name=gallery_comparison_config_ids][value="${value}"]`);
+    const saveShared = sharedPanel.getByRole('button', { name: '保存同题设置', exact: true });
+    await participant(51).check(); await saveShared.click(); await sharedPanel.getByText('同题设置已保存。', { exact: true }).waitFor();
+    autoFinishRound = false; await sharedRun.click(); await stop.waitFor();
+    const staleID = comparisonRound.id, beforeStops = writes.length;
+    acceptDialog = false; await stop.click(); assert.match(lastDialog, /已完成的作品会保留.*排队中的任务不会再开始.*上游的请求仍可能计费/);
+    assert.equal(writes.length, beforeStops); acceptDialog = true;
+    let releaseStop;
+    holdStop = new Promise(resolve => { releaseStop = resolve; });
+    const stopRequest = () => page.waitForRequest(request => request.method() === 'POST' && request.url().endsWith('/stop'));
+    await Promise.all([stopRequest(), stop.click()]);
+    comparisonRound.id = ++roundSequence; // a different round started before the stale POST reached the server
+    releaseStop(); holdStop = null;
+    await sharedPanel.getByText('该轮次已不存在，请刷新后查看当前轮次', { exact: true }).waitFor();
+    assert.deepEqual(writes.slice(beforeStops).map(w => w.path), [`/_helper/api/admin/gallery/comparison/rounds/${staleID}/stop`]);
+    assert.equal(await prompt.isDisabled(), true); assert.equal(await participant(51).isDisabled(), true);
+    // Loading the catalog during a round can leave a participant's row marked as running.
+    const currentID = comparisonRound.id, [first, active] = comparisonRound.items;
+    first.status = 'success'; active.status = 'running'; configs.get(active.config_id).running = true;
+    await page.getByRole('button', { name: '刷新分组', exact: true }).click(); await row(active.config_id).getByText('生成中', { exact: true }).waitFor();
+    holdStop = new Promise(resolve => { releaseStop = resolve; });
+    await Promise.all([stopRequest(), stop.click()]); assert.match(lastDialog, new RegExp(`第 ${currentID} 轮`));
+    assert.equal(await stop.isDisabled(), true); assert.equal(await saveShared.isDisabled(), true);
+    let returnStatus, readStarted;
+    const reading = new Promise(resolve => { readStarted = resolve; });
+    await page.route('**/_helper/api/admin/gallery/comparison', route => { returnStatus = () => route.fulfill({ status: 503, json: { detail: '状态暂不可用' } }); readStarted(); }, { times: 1 });
+    releaseStop(); holdStop = null; await reading;
+    assert.equal(await prompt.isDisabled(), true, 'the POST alone does not unlock the form');
+    await returnStatus(); await sharedPanel.getByText('未能刷新生成状态：状态暂不可用 请刷新分组确认。', { exact: true }).waitFor();
+    assert.equal(await participant(51).isDisabled(), true, 'a failed read-back leaves the form locked');
+    await sharedPanel.getByText('本轮已中断，已完成的作品已保留。', { exact: true }).waitFor();
+    assert.deepEqual(writes.slice(beforeStops).map(w => w.path), [staleID, currentID].map(value => `/_helper/api/admin/gallery/comparison/rounds/${value}/stop`), 'only reads are retried');
+    await stop.waitFor({ state: 'hidden' }); await row(active.config_id).getByText('生成中', { exact: true }).waitFor({ state: 'hidden' });
+    const result = sharedPanel.locator('.helper-gallery-admin-round-details'); await result.locator('summary').click();
+    assert.match(await result.innerText(), /已中断 2 项 · 成功 1 \/ 3/);
+    assert.equal(await result.getByText('已中断', { exact: true }).count(), 2);
+    assert.equal(await result.getByText('已完成', { exact: true }).count(), 1);
+    assert.equal(await result.getByText('等待生成', { exact: true }).count(), 0);
+    await participant(52).uncheck(); await prompt.fill(commonPrompt + ' 修改后'); await saveShared.click();
+    await sharedPanel.getByText('同题设置已保存。', { exact: true }).waitFor();
+    assert.deepEqual(writes.at(-1).body, { config_ids: [1, 51], prompt: commonPrompt + ' 修改后', interval_minutes: 30, enabled: false });
+    assert.equal(comparisonRound.prompt, commonPrompt, 'edits do not rewrite the stopped round');
+    autoFinishRound = true;
     await page.locator('[name=gallery_comparison_prompt]').fill(commonPrompt+' 保留编辑。'); rejectComparison=true; await page.getByRole('button',{name:'保存同题设置',exact:true}).click(); await page.getByText('同题设置暂时无法保存，请重试。',{exact:true}).waitFor(); assert.equal(await page.locator('[name=gallery_comparison_prompt]').inputValue(),commonPrompt+' 保留编辑。'); rejectComparison=false;
-    await page.getByRole('button',{name:'退出同题配置',exact:true}).click(); await page.getByText('已退出同题配置，作品已保留。',{exact:true}).waitFor(); assert.equal(comparisonConfig,null); assert.equal(comparisonRound.items.length,2); assert.match(await row(1).innerText(),/已暂停/);
+    await page.getByRole('button',{name:'退出同题配置',exact:true}).click(); await page.getByText('已退出同题配置，作品已保留。',{exact:true}).waitFor(); assert.equal(comparisonConfig,null); assert.equal(comparisonRound.items.length,3); assert.match(await row(1).innerText(),/已暂停/);
     await row(52).getByRole('button',{name:/^查看配置 /}).click(); await page.waitForFunction(()=>window.VIEW_CREATED===true && window.VIEW_SOURCE===52);
     const remove = row(52).getByRole('button', { name: '删除' }), beforeDelete = writes.length;
     acceptDialog = false; await remove.click(); assert.match(lastDialog, /将同时删除该配置下的全部历史作品，且不可恢复/); assert.equal(writes.length, beforeDelete);
@@ -467,6 +531,6 @@ window.controller=helperGalleryAdmin(document.getElementById('admin'),{request})
     configs.clear(); keys=[]; comparisonConfig=null; await page.reload(); await page.getByText('还没有配置模型分组',{exact:true}).waitFor(); await page.getByText('已读取 4 个上游分组，尚无可用的分组 API Key。',{exact:false}).waitFor(); assert.equal(await page.getByRole('button',{name:'新增分组',exact:true}).isEnabled(),true); await capture(page, 'empty-no-key.png');
     keyError='可用 Key 查询失败'; await page.getByRole('button',{name:'刷新分组',exact:true}).click(); await page.getByText('API Key 目录暂不可用，请刷新后确认可用的分组 Key。',{exact:true}).waitFor();
     assert.equal(await page.evaluate(()=>localStorage.length+sessionStorage.length),0); await page.locator('.helper-gallery-admin-preview > summary').click(); await page.waitForFunction(()=>window.VIEW_CREATED===true); await page.evaluate(()=>document.getElementById('admin').remove()); await page.waitForFunction(()=>window.VIEW_DESTROYED===true); assert.deepEqual(errors,[]);
-    console.log(JSON.stringify({passed:true,screenshots,checks:['persisted list without automatic form/grid','same-group add/edit/select by config ID and Key ownership', 'single run and in-flight guard', 'cancel, conflict and confirmed config deletion','scheduled run noticed on editor open releases the run buttons','opened round list survives run polling','stale poll read dropped after a pause','failed pause keeps polling the active run','Key names, reasoning strength and per-group timeout safe payload','native switch geometry','revoked-key and options-failure pause','official no-Key groups remain visible','new saves and failed edits retained','shared membership links and operations','refresh retains draft and jobs','catalog failure and retry','meaningful empty state','mobile/dark and lazy-view cleanup','retired none level is neither offered nor submitted','converted legacy none equal to a sibling is kept, named and never run','round holding a blocked config is refused until the participants change','history keeps the level a past run was sent with']},null,2));
+    console.log(JSON.stringify({passed:true,screenshots,checks:['persisted list without automatic form/grid','same-group add/edit/select by config ID and Key ownership', 'single run and in-flight guard', 'cancel, conflict and confirmed config deletion','scheduled run noticed on editor open releases the run buttons','opened round list survives run polling','stale poll read dropped after a pause','failed pause keeps polling the active run','Key names, reasoning strength and per-group timeout safe payload','native switch geometry','revoked-key and options-failure pause','official no-Key groups remain visible','new saves and failed edits retained','shared membership links and operations','stale stop never targets a newer round','stop read-back recovery, preserved work and editing participants/prompt','refresh retains draft and jobs','catalog failure and retry','meaningful empty state','mobile/dark and lazy-view cleanup','retired none level is neither offered nor submitted','converted legacy none equal to a sibling is kept, named and never run','round holding a blocked config is refused until the participants change','history keeps the level a past run was sent with']},null,2));
   } finally { await browser.close(); await new Promise(resolve=>server.close(resolve)); }
 })().catch(error=>{console.error(error);process.exitCode=1});

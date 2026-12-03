@@ -458,19 +458,24 @@
       // The server names the saved participants whose converted legacy ``none`` setup equals a
       // sibling's: they are never requested, so the round shows no next run either.
       const blocked = conflictIDs(config);
-      comparisonSummary.textContent = config ? `${(config.config_ids || []).length} 个参与配置 · ${config.enabled ? '定时已开启' : '定时已暂停'}${blocked.length ? ` · ${CONFLICT_LABEL}` : ''}` : '共用一个提示词比较不同配置的模型；保存后可开启定时。';
+      const running = comparisonRunning(), round = comparison.data?.round;
+      comparisonSummary.textContent = config ? `${(config.config_ids || []).length} 个参与配置 · ${config.enabled ? '定时已开启' : '定时已暂停'}${running ? ' · 本轮正在生成' : ''}${blocked.length ? ` · ${CONFLICT_LABEL}` : ''}` : '共用一个提示词比较不同配置的模型；保存后可开启定时。';
       controls.fields.disabled = busy || !comparison.loaded;
-      for (const checkbox of controls.choices.querySelectorAll('input')) checkbox.disabled = !comparisonEligible(id(checkbox.value)) && !checkbox.checked;
-      controls.save.disabled = busy || comparisonRunning() || !comparison.loaded || !valid;
+      controls.prompt.disabled = controls.interval.disabled = running;
+      for (const checkbox of controls.choices.querySelectorAll('input')) checkbox.disabled = running || (!comparisonEligible(id(checkbox.value)) && !checkbox.checked);
+      controls.stop.hidden = round?.status !== 'running' || !id(round.id);
+      controls.stop.disabled = busy || !comparison.loaded || controls.stop.hidden;
+      controls.save.disabled = busy || running || !comparison.loaded || !valid;
       controls.run.disabled = busy || !config || comparison.dirty || generationActive() || blocked.length > 0 || !(config.config_ids || []).every(value => comparisonEligible(id(value)));
       controls.clear.hidden = !config; controls.clear.disabled = busy || comparisonRunning();
-      controls.toggle.disabled = busy || !config || (!config.enabled && (comparison.dirty || blocked.length > 0 || !(config.config_ids || []).every(value => comparisonEligible(id(value)))));
+      controls.toggle.disabled = busy || !config || (!config.enabled && (running || comparison.dirty || blocked.length > 0 || !(config.config_ids || []).every(value => comparisonEligible(id(value)))));
       controls.toggle.checked = typeof comparison.pendingEnabled === 'boolean' ? comparison.pendingEnabled : config?.enabled === true;
       controls.toggleLabel.textContent = config?.enabled ? '同题定时已开启' : '同题定时已暂停';
       controls.count.textContent = `已选 ${groups.length} 个配置 · 至少选择 2 个有可用 Key 的模型配置，可来自同一分组。`;
       controls.conflictHint.textContent = blocked.length ? `配置 ${conflictNames(blocked)} 的旧「关闭」思考强度现按「默认」使用，与同分组另一配置的模型、Key、接口格式和档位重复；本轮不会生成，也不会开启定时。请调整参测配置，或为其选择不同思考强度。` : '';
-      const round = comparison.data?.round, items = Array.isArray(round?.items) ? round.items : [];
-      const finished = items.filter(item => ['success', 'failed', 'interrupted'].includes(item.status)).length;
+      const items = Array.isArray(round?.items) ? round.items : [];
+      const finished = items.filter(item => ['success', 'failed'].includes(item.status)).length;
+      const interrupted = items.filter(item => item.status === 'interrupted').length;
       // The status line and the round list follow the shared data only. Standalone run polling calls
       // this on every tick; re-rendering here would close an opened round each time. Only the
       // displayed fields take part, never the preview bodies the items also carry.
@@ -479,8 +484,10 @@
       comparison.painted = paint;
       controls.status.replaceChildren(el('span', { class: `pill ${comparisonRunning() ? 'blue' : config?.enabled ? 'green' : ''}` }, comparisonRunning() ? '本轮正在生成' : config?.enabled ? '同题定时已开启' : '同题定时已暂停'),
         ...(blocked.length ? [el('span', { class: 'pill amber' }, CONFLICT_LABEL)] : []),
-        el('span', { class: 'caption' }, blocked.length ? '参测配置的旧「关闭」档位与同分组另一配置重复，本轮不会按定时生成；请调整参测配置或为其选择不同档位。' : config?.enabled ? `下次同题对比：${formatDate(config.next_at)}` : '暂停仅停止后续定时轮次，当前一轮会继续完成。'));
-      controls.round.replaceChildren(...(round ? [el('details', { class: 'helper-gallery-admin-round-details' }, el('summary', { class: 'caption' }, `最近一轮 · 已完成 ${finished} / ${items.length}`), el('div', { class: 'helper-gallery-comparison-items' }, items.map(item => {
+        el('span', { class: 'caption' }, blocked.length ? '参测配置的旧「关闭」档位与同分组另一配置重复，本轮不会按定时生成；请调整参测配置或为其选择不同档位。' : config?.enabled ? `下次同题对比：${formatDate(config.next_at)}` : running ? '定时已暂停；终止本轮后可修改同题设置。' : '定时已暂停，仍可手动生成一轮。'));
+      const open = controls.round.querySelector('details')?.open;
+      const progress = interrupted ? `已中断 ${interrupted} 项 · 成功 ${items.filter(item => item.status === 'success').length} / ${items.length}` : `已结束 ${finished} / ${items.length}`;
+      controls.round.replaceChildren(...(round ? [el('details', { class: 'helper-gallery-admin-round-details', open: open ? '' : null }, el('summary', { class: 'caption' }, `最近一轮 #${round.id} · ${progress}`), el('div', { class: 'helper-gallery-comparison-items' }, items.map(item => {
         const names = { queued: '等待生成', running: '正在生成', success: '已完成', failed: '生成失败', interrupted: '已中断' };
         return el('div', { class: 'helper-gallery-comparison-item' }, el('span', {}, `${item.name || `分组 #${item.group_id}`} · ${item.model || '未设置模型'}`), el('span', { class: `pill ${item.status === 'success' ? 'green' : ['failed', 'interrupted'].includes(item.status) ? 'red' : ''}` }, names[item.status] || '等待结果'));
       })))] : []));
@@ -493,6 +500,7 @@
       const count = el('p', { class: 'caption' });
       const save = el('button', { type: 'submit', class: 'button primary' }, '保存同题设置');
       const run = button('同题生成一轮', () => runComparison(), 'button', 'play');
+      const stop = button('终止本轮', stopComparison, 'button danger');
       const clear = button('退出同题配置', async () => {
         if (!comparison.data?.config || comparison.busy || state.busy || !confirm('退出同题配置？保留作品，各模型恢复原本的独立定时设置。')) return;
         await mutateComparison('DELETE', '', undefined, '已退出同题配置，作品已保留。');
@@ -505,24 +513,24 @@
       const fields = el('fieldset', { class: 'helper-gallery-admin-fields' }, el('div', { class: 'field' }, el('span', {}, '参与配置'), choices), count,
         field('统一提示词', prompt, '所有选中的模型配置收到完全相同的提示词，并保留各自的模型与 Key。此提示词会随作品向用户展示。'),
         field('同题生成间隔（分钟）', interval, '默认 30 分钟；首次保存保持暂停。'),
-        el('div', { class: 'helper-gallery-admin-actions' }, el('div', { class: 'button-group' }, save, run, clear), toggleControl(toggle, toggleLabel)),
+        el('div', { class: 'helper-gallery-admin-actions' }, el('div', { class: 'button-group' }, save, run, stop, clear), toggleControl(toggle, toggleLabel)),
         el('p', { class: 'caption' }, '每轮会调用所选配置的模型并消耗额度。智商检测菜单上线后才执行定时生成；参与配置的单独定时和手动生成会停用。'));
       const form = el('form', { class: 'helper-gallery-comparison-form' }, status, conflictHint, fields, feedback, round);
       const changed = event => { if (event.target !== toggle) { comparison.dirty = true; syncComparison(); } };
       form.addEventListener('input', changed); form.addEventListener('change', changed);
       form.addEventListener('submit', async event => {
-        event.preventDefault(); if (comparison.busy || state.busy) return;
+        event.preventDefault(); if (comparison.busy || state.busy || !comparison.loaded || comparisonRunning()) return;
         const config_ids = chosenComparisonConfigs(), text = prompt.value.trim(), minutes = Number(interval.value);
         if (config_ids.length < 2 || config_ids.length > 32 || !config_ids.every(comparisonEligible) || !text || new TextEncoder().encode(text).length > 16000 || !Number.isInteger(minutes) || minutes < 5 || minutes > 1440) {
           comparisonSay('请选择至少两个有效配置，填写提示词，并将间隔设置为 5～1440 的整数分钟。', 'error'); return;
         }
         await mutateComparison('PUT', '', { config_ids, prompt: text, interval_minutes: minutes, enabled: comparison.data?.config?.enabled === true }, '同题设置已保存。');
       });
-      comparison.controls = { choices, count, prompt, interval, save, run, clear, toggle, toggleLabel, feedback, conflictHint, status, round, fields };
+      comparison.controls = { choices, count, prompt, interval, save, run, stop, clear, toggle, toggleLabel, feedback, conflictHint, status, round, fields };
       comparison.painted = null; comparison.dirty = false; comparisonBody.replaceChildren(form); comparisonChoices((config?.config_ids || []).map(id).filter(Boolean));
     }
     function acceptComparison(data, replaceForm) {
-      if (!data || typeof data !== 'object' || !Object.hasOwn(data, 'config') || (data.config !== null && (typeof data.config !== 'object' || !Array.isArray(data.config.config_ids)))) throw new Error('同题对比响应不兼容，请刷新后重试。');
+      if (!data || !Object.hasOwn(data, 'config') || (data.config !== null && !Array.isArray(data.config?.config_ids)) || (data.round !== null && (!id(data.round?.id) || !['running', 'success', 'partial', 'failed', 'interrupted'].includes(data.round?.status)))) throw new Error('同题对比响应不兼容，请刷新后重试。');
       comparison.data = data; comparison.loaded = true;
       if (replaceForm || !comparison.controls) drawComparison(); else syncComparison();
       renderRows();
@@ -558,6 +566,45 @@
         }
       } finally { comparison.pendingEnabled = null; syncControls(); }
     }
+    async function refreshRoundResults() {
+      const logRevision = logs.revision;
+      // A catalog loaded mid-round can still show its last participant as generating.
+      for (const group of state.groups.filter(group => group.running && member(id(group.config_id)))) {
+        if (state.destroyed) return;
+        if (state.configID !== id(group.config_id)) await readRun(group);
+      }
+      await updateMemberDetail();
+      if (state.destroyed) return;
+      if (logs.revision === logRevision) invalidateLogs();
+      await refreshGallery();
+    }
+    async function stopComparison() {
+      const round = comparison.data?.round;
+      if (!comparison.loaded || comparison.busy || state.busy || round?.status !== 'running' || !id(round.id)) return;
+      if (!confirm(`终止同题对比第 ${round.id} 轮？已完成的作品会保留，排队中的任务不会再开始。已发送到上游的请求仍可能计费。`)) return;
+      const revision = ++comparison.revision;
+      clearTimeout(comparison.poll); comparison.polls = 0;
+      comparison.busy = true; comparisonSay('正在终止本轮…'); syncControls();
+      let stopError;
+      try {
+        try { await request(`/gallery/comparison/rounds/${round.id}/stop`, 'POST', {}); }
+        catch (error) { stopError = error; }
+        if (state.destroyed) return;
+        // Even a rejected or lost reply can mean the old round has ended. Read back once,
+        // never retry the stop against whichever round is now current.
+        await readComparison(revision, !comparison.dirty);
+        if (state.destroyed) return;
+        const latest = comparison.data.round;
+        if (latest?.id === round.id && latest.status === 'interrupted') comparisonSay('本轮已中断，已完成的作品已保留。', 'success');
+        else if (stopError) comparisonSay(errorText(stopError), 'error');
+        else comparisonSay(comparisonRunning() ? '当前仍有轮次正在生成，请查看最新进度。' : '本轮已结束，可修改同题设置。');
+        if (!comparisonRunning()) await refreshRoundResults();
+      } catch (error) {
+        if (!state.destroyed) comparisonSay(`未能刷新生成状态：${errorText(error)} 请刷新分组确认。`, 'error');
+      } finally {
+        if (!state.destroyed) { comparison.busy = false; syncControls(); if (comparisonRunning()) pollComparison(revision); }
+      }
+    }
     function pollComparison(revision) {
       clearTimeout(comparison.poll);
       comparison.poll = setTimeout(async () => {
@@ -571,14 +618,8 @@
             else comparisonSay('本轮仍在生成，可刷新分组继续查看进度。');
           } else {
             const status = comparison.data?.round?.status;
-            comparisonSay('本轮同题对比已结束，可在下方查看各配置的作品。', ['failed', 'interrupted'].includes(status) ? 'error' : status === 'partial' ? '' : 'success');
-            // A catalog loaded mid-round may still mark its active participant as running.
-            const logRevision = logs.revision;
-            if (state.groups.some(config => config.running && member(id(config.config_id)))) await loadCatalog();
-            else await updateMemberDetail();
-            // A round can also finish without its participants ever being read as running.
-            if (!state.destroyed && logs.revision === logRevision) invalidateLogs();
-            await refreshGallery();
+            comparisonSay(status === 'interrupted' ? '本轮已中断，已完成的作品已保留。' : '本轮同题对比已结束，可在下方查看各配置的作品。', status === 'failed' ? 'error' : status === 'success' ? 'success' : '');
+            await refreshRoundResults();
           }
         } catch (error) { if (!state.destroyed && revision === comparison.revision) comparisonSay(errorText(error), 'error'); }
       }, 2000);

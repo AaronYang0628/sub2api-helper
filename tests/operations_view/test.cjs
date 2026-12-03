@@ -98,17 +98,45 @@ async function checkRefundForm(page, origin) {
     { id: 1, source: 'order', direction: 'income', category: 'recharge', amount: '100.00', reference: '' },
     { id: 2, source: 'manual', direction: 'expense', category: 'refund', amount: '10.00', reference: 'R-502-A' },
   ].map(row => ({ ...row, order_id: order.order_id, date: order.paid_date, revision: 1 }));
-  const writes = [];
+  const writes = [], costWrites = [], edits = [];
+  const legacy = { name: '旧机房', period: 'month', amount: '840.00', paid_at: null, payment_method: '公司微信', payment_icon: 'wechat' };
+  const settings = { cost_items: [legacy], model_prices: {} };
+  let delayCosts, failAfterCostCommit = true, lastPeriod;
   await page.route('**/_helper/api/admin/**', async route => {
     const path = new URL(route.request().url()).pathname.split('/admin/')[1];
     if (path === 'connection') return route.fulfill({ json: { configured: true } });
     if (path === 'status') return route.fulfill({ json: { timezone: 'Asia/Shanghai' } });
+    if (path === 'operations/cost-items') {
+      if (delayCosts) await delayCosts;
+      return route.fulfill({ json: { items: settings.cost_items.map((row, index) => ({ ...row, index, cost_id: row.cost_id || 'legacy-server-handle' })) } });
+    }
+    if (path === 'pricing-settings') {
+      if (route.request().method() === 'PUT') {
+        assert.equal(route.request().headers()['if-match'], '"costs"');
+        const body = route.request().postDataJSON(); costWrites.push(body);
+        const row = body.cost_items.find(item => item.cost_id === 'legacy-server-handle');
+        settings.cost_items = body.cost_items.map(item => item === row ? { ...row, entry_id: 11, entry_state: 'valid', amount: '490.00', cny_amount: '49.00' } : item);
+        const entry = { id: 11, source: 'cost_item', direction: 'expense', category: 'other_expense', amount: '49.00', date: row.paid_at, note: row.name };
+        if (rows.some(r => r.id === entry.id)) Object.assign(rows.find(r => r.id === entry.id), entry); else rows.push(entry);
+        if (failAfterCostCommit) { failAfterCostCommit = false; return route.fulfill({ status: 503, json: { detail: '响应中断' } }); }
+      }
+      return route.fulfill({ headers: { ETag: '"costs"' }, json: settings });
+    }
     if (path === 'operations') {
-      const expense = rows.length === 2 ? '10.00' : '20.00';
-      return route.fulfill({ json: { period: '2026-12', timezone: 'Asia/Shanghai', total: rows.length, items: rows, unresolved: [order],
-        summary: { income: '100.00', expense, net: rows.length === 2 ? '90.00' : '80.00' },
-        categories: { income: [{ category: 'recharge', amount: '100.00' }], expense: [{ category: 'refund', amount: expense }] },
-        sync: { state: 'ok', review_count: 1 } } });
+      lastPeriod = new URL(route.request().url()).searchParams.get('period');
+      const total = side => rows.filter(row => row.direction === side).reduce((sum, row) => sum + Number(row.amount), 0);
+      const income = total('income'), expense = total('expense');
+      const categories = Object.fromEntries(['income', 'expense'].map(side => [side, rows.filter(r => r.direction === side).map(({category,amount}) => ({category,amount}))]));
+      return route.fulfill({ json: { period: lastPeriod, timezone: 'Asia/Shanghai', total: rows.length, items: rows, unresolved: [order],
+        summary: { income: income.toFixed(2), expense: expense.toFixed(2), net: (income - expense).toFixed(2) }, categories, sync: { state: 'ok', review_count: 1 } } });
+    }
+    if (path === 'operations/entries/11/void' && route.request().method() === 'POST') {
+      assert.equal(route.request().postDataJSON().reason, '核对后撤销');
+      settings.cost_items.find(row => row.entry_id === 11).entry_state = 'voided'; rows.splice(rows.findIndex(row => row.id === 11), 1);
+      return route.fulfill({ json: {} });
+    }
+    if (path.startsWith('operations/entries/') && route.request().method() === 'PUT') {
+      edits.push(route.request().postDataJSON()); return route.fulfill({ json: {} });
     }
     if (path === 'operations/entries' && route.request().method() === 'POST') {
       const body = route.request().postDataJSON();
@@ -116,7 +144,8 @@ async function checkRefundForm(page, origin) {
       if (rows.some(row => row.order_id === body.order_id && row.reference === body.reference)) {
         return route.fulfill({ status: 409, json: { detail: '该订单下的退款凭证已登记' } });
       }
-      rows.push({ ...body, id: 3, source: 'manual', revision: 1 });
+      rows.push({ ...body, amount: body.currency === 'USD' ? (Number(body.amount) * 7).toFixed(2) : body.amount,
+        original_amount: body.amount, id: rows.length + 1, source: 'manual', revision: 1 });
       return route.fulfill({ json: rows.at(-1) });
     }
     throw new Error(`Unexpected admin request: ${path}`);
@@ -156,6 +185,51 @@ async function checkRefundForm(page, origin) {
   await editor.getByRole('button', { name: '取消' }).click();
   await page.getByRole('button', { name: '记一笔' }).click();
   assert.equal(await evidence.evaluate(node => node.required), false, 'unlinked records still have optional evidence');
+  assert.equal(await field('person').count(), 0); assert.equal(await field('currency').inputValue(), 'CNY');
+  await field('currency').selectOption('USD'); await field('amount').fill('12.50');
+  await editor.getByRole('combobox', { name: '支付方式' }).selectOption('支付宝'); await field('note').fill('美元实收');
+  await save.click(); await editor.waitFor({ state: 'hidden' });
+  assert.equal(writes.at(-1).body.currency, 'USD'); assert.equal(writes.at(-1).body.amount, '12.50'); assert.equal('person' in writes.at(-1).body, false);
+  const ledger = page.locator('.ov-list-card');
+  const dollars = ledger.locator('tr').filter({ hasText: '美元实收' });
+  await dollars.getByRole('button', { name: '编辑' }).click();
+  assert.equal(await field('currency').inputValue(), 'USD'); assert.equal(await field('amount').inputValue(), '12.50', 'not the converted 87.50 CNY');
+  await field('reason').fill('更新凭证'); await save.click(); await editor.waitFor({ state: 'hidden' });
+  assert.equal(edits[0].amount, '12.50'); assert.equal(edits[0].payment_icon, 'alipay'); assert.equal('person' in edits[0], false);
+
+  const month = page.getByRole('combobox', { name: '月', exact: true });
+  await month.selectOption('11');
+  const costs = page.locator('.card').filter({ has: page.getByRole('heading', { name: '成本项', exact: true }) });
+  await costs.getByText('待补原币金额').waitFor(); await costs.getByRole('button', { name: '编辑' }).click();
+  await editor.getByText(/旧记录只有 840.00 站点额度/).waitFor();
+  assert.equal(await field('original_amount').inputValue(), '', 'never reuse legacy credits as yuan');
+  assert.equal(await field('payment_method').inputValue(), '公司微信'); assert.equal(await field('payment_icon').inputValue(), 'wechat');
+  await field('period').selectOption('day'); await field('currency').selectOption('USD'); await field('original_amount').fill('7.00');
+  await save.click(); assert.ok(await field('paid_at').evaluate(node => node.validity.valueMissing));
+  await field('paid_at').fill('2026-11-07');
+  settings.cost_items.unshift({ name: '独立预算', period: 'year', amount: '50' }); // another editor inserts before this row
+  const before = writes.length;
+  await save.click(); await editor.getByText('响应中断').waitFor();
+  await save.click(); await editor.waitFor({ state: 'hidden' });
+  assert.equal(costWrites.length, 1, 'ambiguous save already booked; retry does not POST or PUT again');
+  assert.deepEqual(costWrites[0].cost_items, [settings.cost_items[0], { cost_id: 'legacy-server-handle', name: '旧机房', currency: 'USD', original_amount: '7.00',
+    period: 'day', payment_method: '公司微信', payment_icon: 'wechat', paid_at: '2026-11-07' }]);
+  assert.equal(writes.length, before); assert.equal(lastPeriod, '2026-11'); assert.equal(await month.inputValue(), '11');
+  const linked = ledger.locator('tr').filter({ hasText: '旧机房' }); assert.equal(await linked.count(), 1);
+  await linked.getByRole('button', { name: '编辑' }).click();
+  assert.equal(await field('name').inputValue(), '旧机房'); assert.equal(await field('original_amount').inputValue(), '7.00');
+  await editor.getByRole('button', { name: '取消' }).click();
+  let release; delayCosts = new Promise(resolve => { release = resolve; });
+  await linked.getByRole('button', { name: '编辑' }).click(); await editor.getByText('正在读取关联成本项…').waitFor();
+  await editor.getByRole('button', { name: '关闭' }).click(); await page.getByRole('button', { name: '记一笔' }).click();
+  await field('amount').fill('8.88');
+  const loaded = page.waitForResponse(response => response.url().endsWith('/operations/cost-items')); release(); await (await loaded).finished();
+  assert.equal(await field('amount').inputValue(), '8.88', 'late cost lookup cannot overwrite another payment form');
+  await editor.getByRole('button', { name: '取消' }).click();
+  await linked.getByRole('button', { name: '作废' }).click(); await field('reason').fill('核对后撤销');
+  await editor.getByRole('button', { name: '确认作废' }).click(); await costs.getByText('付款已作废').waitFor();
+  assert.equal(await linked.count(), 0); assert.equal(await month.inputValue(), '11');
+  assert.equal(await page.locator('.ov-stats .ov-stat-value').nth(1).textContent(), '¥20.00');
 }
 (async () => {
   const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'helper-operations-view-'));
@@ -410,6 +484,7 @@ async function checkRefundForm(page, origin) {
     check('after destroy a refresh does nothing', await count() === total);
     await mount({ data: 'balanced' });
     await page.evaluate(() => window.controller.destroy());
+    await require('./import-form.cjs')(browser, origin);
     await checkRefundForm(page, origin);
     checks.push('the real private editor requires per-refund evidence on create and edit; a rejected duplicate retains all inputs and two equal partial refunds remain distinct');
     assert.deepEqual(errors, [], `browser errors: ${errors.join(' | ')}`);

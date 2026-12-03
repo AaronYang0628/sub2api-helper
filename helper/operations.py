@@ -9,7 +9,7 @@ and commits only a complete scan.
 
 import asyncio
 from datetime import date, datetime, timedelta, timezone
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 import hashlib
 import json
 import re
@@ -19,6 +19,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from .schemas import PriceBasis
 from .store import utcnow
 from .upstream import UpstreamError
 
@@ -42,7 +43,8 @@ INCOME_CATEGORIES = ('recharge', 'other_income')
 EXPENSE_CATEGORIES = ('subscription', 'servers', 'network', 'electricity', 'maintenance', 'refund', 'fees', 'other_expense')
 CATEGORIES = {'income': INCOME_CATEGORIES, 'expense': EXPENSE_CATEGORIES}
 PUBLIC_FIELDS = ('date', 'direction', 'category', 'amount', 'person')
-ADMIN_FIELDS = PUBLIC_FIELDS + ('public_person', 'id', 'revision', 'source', 'payment_icon', 'payment_method', 'note', 'reference', 'order_id')
+ADMIN_FIELDS = PUBLIC_FIELDS + ('public_person', 'id', 'revision', 'source', 'payment_icon', 'payment_method', 'note', 'reference',
+                                'order_id', 'currency', 'original_amount', 'cny_per_usd')
 # What upstream last reported about an order. Kept so its hint can be recomputed after local edits.
 FACTS = ('order_type', 'status', 'currency', 'amount', 'paid_at', 'paid_date', 'refund_at', 'payment_type', 'provider_key', 'user_name')
 # Never expose or adopt records without an upstream scope.
@@ -56,6 +58,7 @@ UNKNOWN_ORDER = '订单尚未同步，无法关联；请先同步订单'
 REVIEW_REASONS = {
     'currency': '订单币种不是人民币或缺失，未自动入账',
     'currency_unverified': '上游返回人民币，但无法区分实际币种与默认回退；请核实实收后入账',
+    'bill_conflict': '同日同额已有导入收入，请核实是否为同一笔；未重复计入',
     'amount': '订单实收金额或付款时间无法确认，未自动入账',
     'subscription': '订单不是余额充值（如订阅）或类型缺失，金额口径未经核对，未自动入账',
     'unconfirmed': '订单有付款时间但收款状态未确认，未自动入账',
@@ -256,6 +259,9 @@ def _failure(exc):
 def _fingerprint(value):
     parts = [value.date, value.direction, value.category, str(value.amount.quantize(CENT)), value.person or '',
              value.payment_icon, value.payment_method, value.note or '', value.reference or '', value.order_id]
+    # Preserve pre-currency CNY request keys. Hash what the caller entered, not today's exchange rate.
+    if value.currency != CURRENCY:
+        parts.append(value.currency)
     return hashlib.sha256(json.dumps(parts, ensure_ascii=False, separators=(',', ':')).encode()).hexdigest()
 
 
@@ -282,12 +288,13 @@ def _calendar_date(value):
 
 
 class Entry(_Input):
-    '''One actual receipt or payment in yuan. Manual entries never call a recharge, reward or
-    redeem endpoint of sub2api; `order_id` only links the entry to an order the book knows.'''
+    '''One actual receipt or payment, with amount in the original currency. Manual entries never
+    call a recharge or redeem endpoint; `order_id` only links to an order the book knows.'''
     date: str
     direction: Literal['income', 'expense']
     category: str
     amount: Decimal = Field(gt=0, le=MAX_AMOUNT, max_digits=12, decimal_places=2)
+    currency: Literal['CNY', 'USD'] = 'CNY'
     # Who paid or was paid, as the administrator knows them. Ordinary users only ever see it
     # masked, exactly like an upstream username. Never an e-mail address.
     person: str | None = Field(default=None, max_length=40)
@@ -303,7 +310,7 @@ class Entry(_Input):
     def exact_fen(cls, value):
         # Pydantic's decimal_places ignores trailing zeros; the cashbook rejects extra precision.
         if cents(value) is None:
-            raise ValueError('人民币金额最多两位小数')
+            raise ValueError('原币金额最多两位小数')
         return value
 
     @field_validator('date')
@@ -378,7 +385,7 @@ class Cashbook:
     zone; both are callables because either can change while the helper runs.'''
 
     def __init__(self, store, scope, timezone):
-        self._db, self._lock = store._db, store._lock
+        self._store, self._db, self._lock = store, store._db, store._lock
         self._scope, self._timezone = scope, timezone
         self._sync_lock = asyncio.Lock()
         with self._lock, self._db:
@@ -386,6 +393,40 @@ class Cashbook:
             self._db.execute('BEGIN IMMEDIATE')
             for statement in SCHEMA:
                 self._db.execute(statement)
+            # A legacy amount is already exact CNY fen. Read it in place without a table rewrite,
+            # and never alter the revision JSON or request fingerprints that predate this migration.
+            columns = {row['name'] for row in self._db.execute('PRAGMA table_info(cashbook_entries)')}
+            for name, definition in [('currency', "TEXT NOT NULL DEFAULT 'CNY'"), ('original_amount', 'INTEGER'), ('cny_per_usd', 'TEXT')]:
+                if name not in columns:
+                    self._db.execute(f'ALTER TABLE cashbook_entries ADD COLUMN {name} {definition}')
+
+    @staticmethod
+    def _original_cents(entry):
+        return entry['original_amount'] if entry['original_amount'] is not None else entry['amount']
+
+    def _booked_money(self, value, previous=None):
+        '''Book integer fen and keep the exact rate used. Never reprice an unchanged original amount.'''
+        original = cents(value.amount)
+        if previous is not None:
+            same_original = value.currency == previous['currency'] and original == self._original_cents(previous)
+            # An older console echoes the projected CNY amount and has no currency field.
+            if same_original or ('currency' not in value.model_fields_set and original == previous['amount']):
+                return {field: previous[field] for field in ('amount', 'currency', 'original_amount', 'cny_per_usd')}
+        snapshot = {'amount': original, 'currency': value.currency, 'original_amount': original, 'cny_per_usd': None}
+        if value.currency == CURRENCY:
+            return snapshot
+        try:
+            basis = self._store.get_setting('price_basis', {})
+            rate = PriceBasis(cny_per_usd=basis.get('cny_per_usd')).cny_per_usd if isinstance(basis, dict) else None
+        except ValueError:  # malformed settings or invalid rate
+            rate = None
+        if rate is None:
+            raise CashbookError('请先在价格比较基准中设置有效的美元兑人民币汇率，再登记美元流水')
+        converted = (value.amount * rate).quantize(CENT, rounding=ROUND_HALF_UP)
+        amount = cents(converted)
+        if amount is None:
+            raise CashbookError('折算后的人民币金额需在 0.01 至 1000000000.00 元之间')
+        return {**snapshot, 'amount': amount, 'cny_per_usd': format(rate, 'f')}
 
     def _site(self):
         try:
@@ -402,6 +443,45 @@ class Cashbook:
             return ZoneInfo(str(self._timezone() or 'UTC'))
         except (ZoneInfoNotFoundError, ValueError):
             raise CashbookError('站点时区无效', 500) from None
+
+    # Pricing settings and the linked outgoing payment must share the caller's transaction.
+    def _cost_receipt(self, site, cost_id):
+        key = 'cost:' + hashlib.sha256(f'{site}\0{cost_id}'.encode()).hexdigest()
+        return key, self._db.execute("SELECT * FROM cashbook_entries WHERE scope=? AND request_key=? AND source='cost_item'", (site, key)).fetchone()
+
+    def cost_item_link(self, site, cost_id):
+        _, row = self._cost_receipt(site, cost_id)
+        return {'entry_id': row['id'], 'entry_state': row['state']} if row is not None else None
+
+    def apply_cost_item(self, site, item):
+        """Upsert one verified payment per stable cost ID. Never resurrect a voided payment."""
+        if not self._db.in_transaction or site != self._site():
+            raise CashbookError('站点已变更，请重新打开成本项', 409)
+        key, old = self._cost_receipt(site, item['cost_id'])
+        if old is not None and old['state'] == 'voided':
+            return {'entry_id': old['id'], 'entry_state': 'voided'}
+        now = utcnow()
+        fields = {'date': item['paid_at'], 'amount': cents(Decimal(str(item['cny_amount']))),
+                  'original_amount': cents(Decimal(str(item['original_amount']))), 'currency': item['currency'],
+                  'cny_per_usd': str(item['cny_per_usd']) if item['currency'] == 'USD' else None,
+                  'payment_icon': item.get('payment_icon') or '', 'payment_method': item.get('payment_method') or '',
+                  'note': item['name']}
+        if not fields['date'] or fields['amount'] is None or fields['original_amount'] is None:
+            raise CashbookError('成本付款需要有效的原币金额、人民币金额和付款日期')
+        if old is None:
+            values = dict(fields, direction='expense', category=item.get('category', 'other_expense'), person_raw=None,
+                          reference='', source='cost_item', order_id=None)
+            entry_id = self._insert(site, values, now, key)
+            self._revise(self._entry(entry_id), 'create', None, now, '成本项付款')
+            self._audit('cashbook.cost.create', entry_id, '成本项付款')
+        else:
+            entry_id = old['id']
+            if any(old[k] != v for k, v in fields.items()):
+                self._db.execute('UPDATE cashbook_entries SET '+','.join(f'{k}=?' for k in fields)+', revision=revision+1, updated_at=? WHERE id=?',
+                                 (*fields.values(), now, entry_id))
+                self._revise(self._entry(entry_id), 'update', old, now, '成本项付款更正')
+                self._audit('cashbook.cost.update', entry_id, '成本项付款更正')
+        return {'entry_id': entry_id, 'entry_state': 'valid'}
 
     # ---- reading ----
 
@@ -466,7 +546,7 @@ class Cashbook:
         are written in one transaction, so a replay returns that entry or conflicts, never a duplicate.'''
         key = _request_key(key)
         site, now = self._site(), utcnow()
-        fingerprint, amount = _fingerprint(value), cents(value.amount)
+        fingerprint = _fingerprint(value)
         with self._lock, self._db:
             existing = self._db.execute('SELECT * FROM cashbook_entries WHERE request_key=?', (key,)).fetchone()
             if existing is not None:
@@ -474,7 +554,7 @@ class Cashbook:
                 if existing['fingerprint'] != fingerprint or not self._visible(site, existing):
                     raise CashbookError('该请求已创建过另一条记录，请刷新后确认', 409)
                 return self._project(existing, True, self._labels(site))
-            entry = {'date': value.date, 'direction': value.direction, 'category': value.category, 'amount': amount,
+            entry = {**self._booked_money(value), 'date': value.date, 'direction': value.direction, 'category': value.category,
                      'person_raw': value.person, 'payment_icon': value.payment_icon,
                      'payment_method': value.payment_method, 'note': value.note or '', 'reference': value.reference or '',
                      'source': 'manual', 'order_id': value.order_id}
@@ -485,7 +565,7 @@ class Cashbook:
                     self._require_unbooked(row)
                 elif value.category == 'refund':
                     self._require_refund_reference(site, row['order_id'], value.reference)
-                    self._require_within_cap(site, row, amount)
+                    self._require_within_cap(site, row, entry['amount'])
             entry_id = self._insert(site, entry, now, key, fingerprint)
             entry = self._entry(entry_id)
             self._revise(entry, 'create', None, now)
@@ -500,23 +580,23 @@ class Cashbook:
         keeps its amount, date and order: correct it by voiding and booking the actual amount.'''
         entry_id = _entry_id(entry_id)
         site, now = self._site(), utcnow()
-        amount = cents(value.amount)
         with self._lock, self._db:
             entry = self._visible_entry(site, entry_id)
             if entry['state'] == 'voided':
                 raise CashbookError('已作废的记录不能修改', 409)
+            if entry['source'] == 'cost_item':
+                raise CashbookError('请从成本项编辑这笔付款，避免预算与流水不一致', 409)
             if value.revision != entry['revision']:
                 raise CashbookError('记录已被其他操作修改，请刷新后重试', 409)
+            person = value.person if 'person' in value.model_fields_set else entry['person_raw']
             if entry['source'] == 'order':
-                if (value.date, value.direction, amount, value.order_id) != (entry['date'], entry['direction'], entry['amount'], entry['order_id']):
+                if (value.currency != CURRENCY or (value.date, value.direction, cents(value.amount), value.order_id) !=
+                        (entry['date'], entry['direction'], entry['amount'], entry['order_id'])):
                     raise CashbookError('订单自动入账的金额、日期和关联订单不能直接修改；请作废后按实际金额重新登记', 409)
-                new = {**{name: entry[name] for name in ('date', 'direction', 'amount', 'person_raw', 'order_id')},
-                       'category': value.category, 'payment_icon': value.payment_icon, 'payment_method': value.payment_method,
-                       'note': value.note or '', 'reference': value.reference or ''}
-            else:
-                new = {'date': value.date, 'direction': value.direction, 'category': value.category, 'amount': amount,
-                       'person_raw': value.person, 'payment_icon': value.payment_icon, 'payment_method': value.payment_method,
-                       'note': value.note or '', 'reference': value.reference or '', 'order_id': value.order_id}
+                person = entry['person_raw']
+            new = {**self._booked_money(value, entry), 'date': value.date, 'direction': value.direction, 'category': value.category,
+                   'person_raw': person, 'payment_icon': value.payment_icon, 'payment_method': value.payment_method,
+                   'note': value.note or '', 'reference': value.reference or '', 'order_id': value.order_id}
             old_row = self._order(site, entry['order_id']) if entry['order_id'] else None
             row = self._known_order(site, new['order_id']) if new['order_id'] is not None else None
             # This entry is the order's recorded receipt, and will go on being it after the correction.
@@ -527,17 +607,18 @@ class Cashbook:
                     self._require_unbooked(row)  # never a second receipt for one order
                 if new['category'] == 'refund':
                     self._require_refund_reference(site, row['order_id'], value.reference, entry_id)
-                    self._require_within_cap(site, row, amount, entry_id)
+                    self._require_within_cap(site, row, new['amount'], entry_id)
             if receipt and not kept and self._refunds(site, entry['order_id'], entry_id) > 0:
                 # Unlinking or reclassifying the receipt would strand refunds above it, as voiding it would.
                 raise CashbookError('请先作废该订单关联的退款记录', 409)
-            if kept and self._refunds(site, new['order_id'], entry_id) > amount:
+            if kept and self._refunds(site, new['order_id'], entry_id) > new['amount']:
                 raise CashbookError('已登记的退款超过修改后的实收金额', 409)
             self._db.execute(
                 '''UPDATE cashbook_entries SET date=?,direction=?,category=?,amount=?,person_raw=?,payment_icon=?,payment_method=?,
-                   note=?,reference=?,order_id=?,revision=revision+1,updated_at=? WHERE id=?''',
+                   note=?,reference=?,order_id=?,currency=?,original_amount=?,cny_per_usd=?,revision=revision+1,updated_at=? WHERE id=?''',
                 (new['date'], new['direction'], new['category'], new['amount'], new['person_raw'], new['payment_icon'],
-                 new['payment_method'], new['note'], new['reference'], new['order_id'], now, entry_id))
+                 new['payment_method'], new['note'], new['reference'], new['order_id'], new['currency'], new['original_amount'],
+                 new['cny_per_usd'], now, entry_id))
             updated = self._entry(entry_id)
             self._revise(updated, 'update', entry, now, value.reason)
             # A link an entry no longer has is released, and so is a refund or receipt that stopped being one.
@@ -664,6 +745,11 @@ class Cashbook:
             code = 'voided'
         else:
             code = problem(row)
+            if code is None and self._db.execute(
+                "SELECT 1 FROM cashbook_entries WHERE scope=? AND source='import' AND direction='income' AND state='valid' AND order_id IS NULL AND date=? AND amount=? LIMIT 1",
+                (site, row['paid_date'], row['amount']),
+            ).fetchone():
+                code = 'bill_conflict'  # Unknown identity, never silently count a second receipt.
             if code == 'ignore':
                 if new:
                     return False  # Never paid: not income, and nothing to remember.
@@ -825,11 +911,11 @@ class Cashbook:
         cur = self._db.execute(
             '''INSERT INTO cashbook_entries(
                  scope,date,direction,category,amount,person_raw,payment_icon,payment_method,note,reference,
-                 source,order_id,state,revision,request_key,fingerprint,created_at,updated_at)
-               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,'valid',1,?,?,?,?)''',
+                 source,order_id,state,revision,request_key,fingerprint,created_at,updated_at,currency,original_amount,cny_per_usd)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,'valid',1,?,?,?,?,?,?,?)''',
             (site, entry['date'], entry['direction'], entry['category'], entry['amount'], entry['person_raw'],
              entry['payment_icon'], entry['payment_method'], entry['note'], entry['reference'], entry['source'], entry['order_id'],
-             key, fingerprint, now, now))
+             key, fingerprint, now, now, entry.get('currency', CURRENCY), entry.get('original_amount', entry['amount']), entry.get('cny_per_usd')))
         return cur.lastrowid
 
     def _entry(self, entry_id):
@@ -888,7 +974,8 @@ class Cashbook:
                     'amount': money(row['amount']), 'person': shown or None}
         item = {'date': row['date'], 'direction': row['direction'], 'category': row['category'], 'amount': money(row['amount']),
                 'person': raw if row['source'] == 'manual' else None, 'public_person': shown or None}
-        item.update(id=row['id'], revision=row['revision'], source=row['source'], payment_icon=row['payment_icon'],
+        item.update(currency=row['currency'], original_amount=money(self._original_cents(row)), cny_per_usd=row['cny_per_usd'],
+                    id=row['id'], revision=row['revision'], source=row['source'], payment_icon=row['payment_icon'],
                     payment_method=row['payment_method'], note=row['note'], reference=row['reference'], order_id=row['order_id'])
         if row['state'] != 'valid':
             item['voided'] = True

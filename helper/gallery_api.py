@@ -214,6 +214,11 @@ def install_gallery_api(admin_api, portal_api, gallery, upstream, config_provide
         limit(request, "gallery.run", 5)
         return await gallery.start_comparison()
 
+    @admin_api.post("/gallery/comparison/rounds/{round_id}/stop", dependencies=[Depends(admin)])
+    async def stop_comparison(request: Request, round_id: int = Path(gt=0, lt=2**63)):
+        limit(request, "gallery.stop", 15)
+        return await gallery.stop_comparison(round_id)
+
     @admin_api.post("/gallery/comparison/pause", dependencies=[Depends(admin)])
     async def pause_comparison():
         return gallery.pause_comparison()

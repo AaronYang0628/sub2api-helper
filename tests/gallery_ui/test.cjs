@@ -244,7 +244,7 @@ uvicorn.Server(uvicorn.Config(app, host='127.0.0.1', log_level='error', access_l
       { model: 'unpriced-model', status: 'unpriced', paid: 48, multiplier: 0.5 },
       // Cache writes were used but the reference states no cache-write price: excluded whole, never partly summed.
       { model: 'partial-model', status: 'incomplete', paid: 46, units: price(2, 8, 0.2), multiplier: 0.5, usage: { cache_write_tokens: 400000 } },
-      { model: 'broken-model', status: 'invalid', paid: null, units: price(2, 8, 0.2) },
+      { model: 'broken-model', status: 'invalid', paid: null, usd: 1.25, units: price(2, 8, 0.2) },
       { model: 'tiny-model', paid: 0.0022, usd: 0.000075, units: price(2, 8, 0.2), multiplier: 0.5 },
     ];
     const models = Array.from({ length: count }, (_, index) => {
@@ -255,6 +255,14 @@ uvicorn.Server(uvicorn.Config(app, host='127.0.0.1', log_level='error', access_l
       // subscription group, which it also judges nothing of; "no-basis" keeps the USD estimate only.
       const comparison = mode === 'scope' || mode === 'subscription' ? unjudged('scope', source)
         : status === 'ok' && item.usd !== undefined ? judged(item.paid, item.usd, source) : unjudged(status, source);
+      if (comparison.status !== 'ok') {
+        const mixed = comparison.status === 'scope';
+        comparison.missing = {};
+        if (mixed || item.paid == null) comparison.missing.site_cny = mixed ? (mode === 'scope' ? '请选择按量分组' : '订阅额度不可折算') : '扣费数据无效';
+        else comparison.site_cny = moneyText(item.paid / 10);
+        if (item.usd != null) Object.assign(comparison, { reference_usd: moneyText(item.usd), reference_cny: moneyText(item.usd * 7.2) });
+        else comparison.missing.reference_cny = status === 'incomplete' ? '缺少已用 Token 类别的单价' : '未收录参考价';
+      }
       const tokenUsage = { input_tokens: 1234567 - index * 1000, output_tokens: 234567, cache_read_tokens: 34567, cache_write_tokens: 0, ...usage };
       return { model, requests: 1000 - index * 10, ...tokenUsage, total_tokens: Object.values(tokenUsage).reduce((sum, value) => sum + value, 0),
         cost: item.units ? 100 : 0, actual_cost: item.paid, multiplier, official: source === 'custom' ? null : item.units, ...(source === 'custom' ? { custom: item.units } : {}),
@@ -270,7 +278,13 @@ uvicorn.Server(uvicorn.Config(app, host='127.0.0.1', log_level='error', access_l
       excluded: scoped ? models.length : models.filter(row => row.comparison.status !== 'ok').length, scope: mode === 'subscription' ? 'subscription' : scoped ? 'mixed' : 'standard' };
     if (mode === 'no-basis') {
       comparison.basis = null;
-      for (const row of models) if (row.comparison.status === 'ok') row.comparison = { source: row.comparison.source, status: 'no_basis', site_cny: null, reference_usd: row.comparison.reference_usd, reference_cny: null, difference_cny: null, percent: null };
+      for (const { comparison: cmp } of models) {
+        cmp.missing ??= {};
+        if (cmp.status === 'ok') cmp.status = 'no_basis';
+        if (cmp.site_cny != null) cmp.missing.site_cny = '未设额度兑换率';
+        if (cmp.reference_usd != null) cmp.missing.reference_cny = '未设美元汇率';
+        Object.assign(cmp, { site_cny: null, reference_cny: null, difference_cny: null, percent: null });
+      }
       for (const totals of [comparison.official, comparison.custom].filter(Boolean)) Object.assign(totals, { site_cny: null, reference_cny: null, difference_cny: null, percent: null });
     }
     return { models, comparison };
@@ -296,10 +310,19 @@ uvicorn.Server(uvicorn.Config(app, host='127.0.0.1', log_level='error', access_l
       { model: 'broken', ...base, cost: 3, actual_cost: null, multiplier: null, official: price(2), actual: null, account_cost: null, price_source: 'catalog', comparison: unjudged('invalid', 'catalog') },
     ];
     const custom = { rows: 1, actual_cost: '6.00', reference_usd: '8.00', site_cny: '0.60', reference_cny: '57.60', difference_cny: '-57.00', percent: '-98.96' };
+    rows[0].comparison = { ...rows[0].comparison, site_cny: '0.60', missing: { reference_cny: '缺少已用 Token 类别的单价' } };
+    rows[4].comparison = { ...rows[4].comparison, site_cny: '0.00', missing: { reference_cny: '未收录参考价' } };
+    rows[5].comparison = { ...rows[5].comparison, reference_usd: '2.00', reference_cny: '14.40', missing: { site_cny: '扣费数据无效' } };
+    const full = group === '1', subset = group === '2';
+    if (!group) for (const row of rows) {
+      Object.assign(row, { actual: null, multiplier: null });
+      Object.assign(row.comparison, { status: 'scope', site_cny: null, difference_cny: null, percent: null,
+        missing: { ...row.comparison.missing, site_cny: '请选择按量分组' } });
+    }
     const comparison = { basis: { credits_per_cny: '10', cny_per_usd: '7.20', effective_at: '2026-12-01T08:00:00+08:00' }, reference_at: '2026-11-28T02:00:00+00:00',
-      official: group ? null : { rows: 2, actual_cost: '2.50', reference_usd: '1.50', site_cny: '0.25', reference_cny: '10.80', difference_cny: '-10.55', percent: '-97.69' },
-      custom: group ? null : custom, excluded: group ? 1 : 3, scope: 'standard' };
-    return { models: group ? rows.slice(0, 1) : rows, summary: { rows: group ? 1 : 6, net: null, coverage: 'ok', comparison } };
+      official: full ? { rows: 2, actual_cost: '2.50', reference_usd: '1.50', site_cny: '0.25', reference_cny: '10.80', difference_cny: '-10.55', percent: '-97.69' } : null,
+      custom: full ? custom : null, excluded: full ? 3 : subset ? 1 : rows.length, scope: group ? 'standard' : 'mixed' };
+    return { models: subset ? rows.slice(0, 1) : rows, summary: { rows: subset ? 1 : rows.length, net: null, coverage: 'ok', comparison } };
   }
   // The 可用模型 contract: per-group gateway listings plus what the public catalog states, with the
   // administrator's entered price where the catalog has none. Never a site price. The first model's levels still
@@ -371,7 +394,7 @@ uvicorn.Server(uvicorn.Config(app, host='127.0.0.1', log_level='error', access_l
         const base = { start_date: url.searchParams.get('start_date'), end_date: url.searchParams.get('end_date'), group_id: group, catalog: true,
           groups: [{ id: 1, name: 'OpenAI 主力', platform: 'openai', subscription_type: 'standard' }, { id: 2, name: 'Claude 专线', platform: 'anthropic' },
             { id: 3, name: 'Gemini 订阅', platform: 'gemini', subscription_type: 'subscription' }] };
-        if (req.headers['x-portal-session'] === 'fixture-admin-session') value = { ...base, ...adminPricingContract(Boolean(group)) };
+        if (req.headers['x-portal-session'] === 'fixture-admin-session') value = { ...base, ...adminPricingContract(group) };
         else if (pricingEmpty) value = { ...base, models: [] };
         else { const contract = pricingContract(group === '2' || group === '3' ? 3 : 25, group ? group === '3' ? 'subscription' : pricingMode || 'standard' : 'scope'); value = { ...base, ...(Array.isArray(contract) ? { models: contract } : contract) }; }
       }
@@ -666,7 +689,7 @@ uvicorn.Server(uvicorn.Config(app, host='127.0.0.1', log_level='error', access_l
     await pricingRows.first().waitFor();
     // No group named: the server judges none of a mixed scope, and the page says which kind of group to pick.
     assert.equal(await basisText(), '折算基准 每 ¥1 = 10 额度 · 每 US$1 = ¥7.20 · 生效 2026-12-01 08:00 折算估算，非个人实付', 'both rates and their effective date are shown');
-    assert.deepEqual((await rowCells(pricingRows.first())).slice(1, 4), ['—', '—', '未选定按量分组，暂不可比'], 'an unjudged row shows no amounts at all');
+    assert.deepEqual((await rowCells(pricingRows.first())).slice(1, 4), ['请选择按量分组', '¥9.00', '未选定按量分组，暂不可比'], 'the default scope can estimate reference usage, not a site price');
     assert.equal(await noteTitle(pricingRows.first()), '只有选定一个按量计费的分组，才能确认这些用量都按量扣费；请选择按量计费的分组');
     assert.match(await text(compare().locator('.fv-cmp-scope')), /^比较范围：全部分组 · \d{4}-\d{2}-\d{2} 至 \d{4}-\d{2}-\d{2} · 仅本人用量 · 参考价取价 2026-11-28 02:00$/);
     assert.equal(await text(compare().locator('.fv-cmp-notice')), '只有选定一个按量计费的分组，才能确认这些用量都按量扣费；请选择按量计费的分组。');
@@ -690,6 +713,20 @@ uvicorn.Server(uvicorn.Config(app, host='127.0.0.1', log_level='error', access_l
     const customRow = pricingRows.nth(4);
     assert.deepEqual((await rowCells(customRow)).slice(0, 4), ['custom-model补录参考价', '¥1.50', '¥2.00管理员补录 · 未核验为官方价', '相对补录参考价便宜 ¥0.50（25%）']);
     assert.equal(await customRow.locator('.pill.amber').getAttribute('title'), '管理员补录 · 未核验为官方价');
+    assert.deepEqual(await pricingRows.evaluateAll(rows => rows.slice(0, 5).map(r => r.className)),
+      ['fv-pricing-row price-cheaper', 'fv-pricing-row price-dearer', 'fv-pricing-row', 'fv-pricing-row price-dearer', 'fv-pricing-row']);
+    for (const dark of [false, true]) {
+      await page.evaluate(d => document.documentElement.classList.toggle('dark', d), dark);
+      for (const i of [0, 1]) {
+        const target = pricingRows.nth(i), colors = async () => target.locator('td').evaluateAll(cells => [...new Set(cells.map(c => getComputedStyle(c).backgroundColor))]);
+        await page.mouse.move(0, 0);
+        assert.deepEqual(await colors(), [dark ? ['rgb(16, 51, 41)', 'rgb(59, 32, 40)'][i] : ['rgb(236, 253, 245)', 'rgb(254, 242, 242)'][i]]);
+        await target.locator('td').first().hover();
+        assert.deepEqual(await colors(), [dark ? ['rgb(22, 69, 54)', 'rgb(76, 40, 49)'][i] : ['rgb(209, 250, 229)', 'rgb(254, 226, 226)'][i]]);
+      }
+    }
+    await page.evaluate(() => document.documentElement.classList.remove('dark'));
+    await page.mouse.move(0, 0);
     assert.equal(await pricingRows.nth(0).locator('.fv-cmp-source').count(), 0, 'a public price needs no mark');
     // Rows without a verdict keep their usage and say why; a missing price is never read as zero.
     assert.equal((await rowCells(pricingRows.nth(5)))[3], '未收录参考价');
@@ -718,7 +755,7 @@ uvicorn.Server(uvicorn.Config(app, host='127.0.0.1', log_level='error', access_l
     assert.equal(await page.locator('body').getAttribute('data-selected-page'), '6');
     await longPager.evaluate(bar => { bar.remove(); window.scrollTo(0, 0); });
     await page.setViewportSize({ width: 390, height: 844 });
-    assert.deepEqual(await stickyColumns(pricingCard, '.fv-sticky-col', '.fv-table-scroll', ['.fv-sticky-col']), ['rgb(249, 250, 251)', 'rgb(255, 255, 255)']);
+    assert.deepEqual(await stickyColumns(pricingCard, '.fv-sticky-col', '.fv-table-scroll', ['.fv-sticky-col']), ['rgb(249, 250, 251)', 'rgb(236, 253, 245)']);
     await page.getByRole('button', { name: '下一页', exact: true }).click();
     assert.equal(await pricingRows.count(), 5, 'second page shows remaining 5 models');
     assert.equal(await pricingPager.locator('.fv-page-summary').textContent(), '显示第 21 到 25 条，共 25 条');
@@ -747,13 +784,12 @@ uvicorn.Server(uvicorn.Config(app, host='127.0.0.1', log_level='error', access_l
     // Without a basis nothing is converted: the raw deduction and the USD estimate stand in, and no verdict is drawn.
     pricingMode = 'no-basis';
     await groupSelect().selectOption('1');
-    await page.waitForFunction(() => document.querySelector('.fv-basis')?.textContent.includes('未设置折算基准') && document.querySelectorAll('.fv-pricing-row').length === 20);
-    assert.equal(await basisText(), '未设置折算基准，暂无法比较 当前显示原始站内扣费与 USD 估算');
-    assert.deepEqual(await headRow(), [['模型', '2', null], ['价格比较（未折算）', null, '3'], ['用量统计', null, '3'], ['参考单价（$ / 1M）', null, '4'], ['实际单价（$ / 1M）', null, '4'], ['实际倍率', '2', null]]);
-    assert.deepEqual((await headLabels()).slice(0, 3), ['本站扣费（额度）', '官方参考估算（USD）', '与官方比较']);
-    assert.deepEqual((await rowCells(pricingRows.nth(0))).slice(1, 4), ['$72.0000', '$1.2500', '未设置折算基准，暂无法比较'], 'the raw credits and the USD estimate are shown instead');
-    assert.equal(await pricingRows.nth(0).locator('td').nth(1).getAttribute('title'), '未设置折算基准，显示原始站内扣费');
-    assert.deepEqual((await rowCells(pricingRows.nth(5))).slice(1, 4), ['$48.0000', '—', '未收录参考价'], 'another reason still wins over the missing basis');
+    await page.waitForFunction(() => document.querySelector('.fv-basis')?.textContent.includes('未设置完整折算基准') && document.querySelectorAll('.fv-pricing-row').length === 20);
+    assert.equal(await basisText(), '未设置完整折算基准，暂无法比较 未设额度兑换率 · 未设美元汇率');
+    assert.deepEqual(await headRow(), [['模型', '2', null], ['价格比较', null, '3'], ['用量统计', null, '3'], ['参考单价（$ / 1M）', null, '4'], ['实际单价（$ / 1M）', null, '4'], ['实际倍率', '2', null]]);
+    assert.deepEqual((await headLabels()).slice(0, 3), ['本站折算价', '官方参考估算', '与官方比较']);
+    assert.deepEqual((await rowCells(pricingRows.nth(0))).slice(1, 4), ['未设额度兑换率', 'US$1.2500（未设美元汇率）', '未设置折算基准，暂无法比较']);
+    assert.deepEqual((await rowCells(pricingRows.nth(5))).slice(1, 4), ['未设额度兑换率', '未收录参考价', '未收录参考价']);
     assert.equal(await compare().locator('.fv-cmp-verdict').count(), 0, 'no verdict without a basis');
     assert.deepEqual(await readBlocks(), [
       ['公开参考价 · 20 个模型', '本站扣费 $1,000.00 ｜ 官方参考估算 $180.00（USD）'],
@@ -765,7 +801,7 @@ uvicorn.Server(uvicorn.Config(app, host='127.0.0.1', log_level='error', access_l
     await page.waitForFunction(() => !document.querySelector('.fv-basis') && document.querySelectorAll('.fv-pricing-row').length === 3);
     assert.equal(await compare().count(), 0); assert.equal(await basis().isVisible(), false);
     assert.deepEqual((await headLabels()).slice(0, 3), ['本站折算价', '官方参考估算', '与官方比较']);
-    assert.deepEqual((await rowCells(pricingRows.first())).slice(1, 4), ['—', '—', '暂无法比较']);
+    assert.deepEqual((await rowCells(pricingRows.first())).slice(1, 4), ['无折算数据', '无折算数据', '暂无法比较']);
     pricingMode = ''; pricingEmpty = true;
     await groupSelect().selectOption('');
     await page.getByText('当前条件下暂无使用记录', { exact: true }).waitFor();
@@ -777,7 +813,7 @@ uvicorn.Server(uvicorn.Config(app, host='127.0.0.1', log_level='error', access_l
     assert.deepEqual(await groupSelect().locator('option').evaluateAll(nodes => nodes.map(node => node.textContent)), ['全部分组', 'OpenAI 主力', 'Claude 专线', 'Gemini 订阅（订阅，暂不可比）']);
     await groupSelect().selectOption('3');
     await page.waitForFunction(() => document.querySelectorAll('.fv-pricing-row').length === 3 && document.querySelector('.fv-pricing-row').textContent.includes('订阅分组'));
-    assert.equal(await text(pricingRows.first().locator('.fv-cmp-result')), '订阅分组，暂不可比');
+    assert.deepEqual((await rowCells(pricingRows.first())).slice(1, 4), ['订阅额度不可折算', '¥9.00', '订阅分组，暂不可比']);
     assert.equal(await noteTitle(pricingRows.first()), '订阅分组的额度与超量部分无法区分，不与官方单价比较；请选择按量计费的分组');
     assert.equal(await text(compare().locator('.fv-cmp-notice')), '订阅分组的额度与超量部分无法区分，不与官方单价比较；请选择按量计费的分组。');
     assert.match(await text(compare().locator('.fv-cmp-scope')), /^比较范围：Gemini 订阅 · /);
@@ -790,6 +826,9 @@ uvicorn.Server(uvicorn.Config(app, host='127.0.0.1', log_level='error', access_l
     assert.equal(await page.locator('.fv-pricing-stats,.grid > .card').count(), 0);
     for (const word of ['净盈亏', '实际结余', '盈利', '亏损']) assert.equal(await page.locator('#feature-main').getByText(word, { exact: false }).count(), 0, `the old margin vocabulary (${word}) is gone`);
     assert.match(await text(compare().locator('.fv-cmp-scope')), /^比较范围：全部分组 · \d{4}-\d{2}-\d{2} 至 \d{4}-\d{2}-\d{2} · 全部用量 · 参考价取价 2026-11-28 02:00$/);
+    assert.deepEqual((await rowCells(pricingRows.nth(1))).slice(1, 4), ['请选择按量分组', '¥57.60管理员补录 · 未核验为官方价', '未选定按量分组，暂不可比']);
+    await groupSelect().selectOption('1');
+    await compare().locator('.fv-cmp-grid').waitFor();
     assert.deepEqual(await readBlocks(), [
       ['公开参考价 · 2 个模型', '本站折算 ¥0.25 ｜ 官方参考估算 ¥10.80', '比官方便宜 ¥10.55（97.69%）'],
       ['管理员补录 · 未核验为官方价 · 1 个模型', '本站折算 ¥0.60 ｜ 补录参考估算 ¥57.60', '相对补录参考价便宜 ¥57.00（98.96%）'],
@@ -808,7 +847,7 @@ uvicorn.Server(uvicorn.Config(app, host='127.0.0.1', log_level='error', access_l
       await page.evaluate(dark => document.documentElement.classList.toggle('dark', dark), dark);
       const plain = await pricingRows.first().locator('td').nth(6).evaluate(node => getComputedStyle(node).color);
       assert((await styles(verdicts, 'color')).every(value => value === plain), 'a verdict is plain text whichever way it goes');
-      assert.equal(await pricingRows.evaluateAll(rows => rows.some(row => /fv-profit|fv-loss/.test(row.className))), false, 'no row is tinted');
+      assert.equal(await pricingRows.evaluateAll(rows => rows.some(row => /fv-profit|fv-loss/.test(row.className))), false, 'legacy profit/loss colors are not used');
     }
     await page.getByRole('combobox', { name: '分组', exact: true }).selectOption('2');
     await compare().getByText('未计入 1 个模型', { exact: true }).waitFor();

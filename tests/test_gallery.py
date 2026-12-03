@@ -1209,6 +1209,90 @@ class GalleryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.store._db.execute("SELECT COUNT(*) FROM gallery_rounds").fetchone()[0], 1)
         self.assertEqual(self.gallery.view(1)["works"][0]["round_id"], first["round"]["id"])
 
+    async def test_stop_comparison_preserves_finished_work_and_waits_for_resistant_worker(self):
+        for cid in (1, 2, 3):
+            self.configure(cid)
+        self.gallery.configure_comparison({"config_ids": [1, 2, 3], "enabled": True, "interval_minutes": 5})
+        self.store.set_setting("modules", {"benchmark": True})
+        entered, cleaning, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+        async def generate(job):
+            self.calls.append(job)
+            if job["config_id"] == 2:
+                entered.set()
+                try:
+                    await asyncio.Event().wait()
+                except asyncio.CancelledError:
+                    cleaning.set()
+                    await release.wait()  # Simulate an adapter returning a result after cancellation.
+            return self.result
+
+        self.gallery.generate = generate
+        rid = (await self.gallery.start_comparison())["round"]["id"]
+        await asyncio.wait_for(entered.wait(), 1)
+        stop = asyncio.create_task(self.gallery.stop_comparison(rid))
+        try:
+            await asyncio.wait_for(cleaning.wait(), 1)
+            self.assertFalse(stop.done())
+            self.assertTrue(self.gallery.comparison()["config"]["running"])
+            with self.assertRaises(GalleryError):
+                self.gallery.configure_comparison({"prompt": "too soon"})
+            self.clock.advance(minutes=6)  # The original next window expires during teardown.
+            await self.gallery.tick()
+            stop.cancel()  # A lost HTTP caller does not abandon or interrupt cleanup.
+            with self.assertRaises(asyncio.CancelledError):
+                await stop
+            retry = asyncio.create_task(self.gallery.stop_comparison(rid))
+            await asyncio.sleep(0)
+            self.assertFalse(retry.done())
+        finally:
+            release.set()
+        stopped = await asyncio.wait_for(retry, 1)
+        self.assertEqual(stopped["round"]["status"], "interrupted")
+        first, second, third = stopped["round"]["items"]
+        self.assertEqual([item["status"] for item in (first, second, third)], ["success", "interrupted", "interrupted"])
+        self.assertEqual(first["work"]["preview"], self.result["content"])
+        interrupted = self.gallery.work(2, second["work"]["id"])
+        self.assertEqual((interrupted["status"], interrupted["error"], interrupted["content"]), ("failed", INTERRUPTED, None))
+        self.assertNotIn("work", third)
+        self.assertEqual([self.gallery.view(cid)["stats"]["failed_24h"] for cid in (1, 2, 3)], [0, 1, 0])
+        self.assertFalse(stopped["config"]["running"])
+        self.assertTrue(stopped["config"]["enabled"])
+        self.assertEqual(stopped["config"]["next_at"], (self.clock.now + timedelta(minutes=5)).isoformat())
+        self.clock.advance(minutes=1)
+        self.assertEqual(await self.gallery.stop_comparison(rid), stopped)
+        await self.gallery.tick()
+        self.assertEqual([job["config_id"] for job in self.calls], [1, 2])
+        self.assertFalse(self.gallery._tasks)
+        edited = self.gallery.configure_comparison({"prompt": "下一轮改用这个题目"})
+        self.assertEqual(edited["config"]["prompt"], "下一轮改用这个题目")
+        self.clock.advance(minutes=5)
+        self.gallery.generate = self.generate
+        await self.gallery.tick()
+        await self.settle()
+        self.assertEqual([job["prompt"] for job in self.calls[2:]], [edited["config"]["prompt"]] * 3)
+
+    async def test_stop_before_worker_entry_and_stale_stop_never_cancel_other_work(self):
+        for cid in (1, 2, 3):
+            self.configure(cid)
+        self.gallery.configure_comparison({"config_ids": [1, 2]})
+        rid = (await self.gallery.start_comparison())["round"]["id"]
+        initial = await self.gallery.stop_comparison(rid)
+        self.assertEqual([item["status"] for item in initial["round"]["items"]], ["interrupted"] * 2)
+        self.assertFalse(self.calls)
+        solo = await self.gallery.start(3)
+        self.assertEqual(await self.gallery.stop_comparison(rid), initial)
+        await self.settle()
+        self.assertEqual(self.gallery.work(3, solo["id"])["status"], "success")
+        next_round = await self.gallery.start_comparison()
+        self.assertGreater(next_round["round"]["id"], rid)
+        with self.assertRaises(GalleryError) as stale:
+            await self.gallery.stop_comparison(rid)
+        self.assertEqual(stale.exception.status, 409)
+        await self.settle()
+        self.assertEqual(self.gallery.comparison()["round"]["status"], "success")
+        self.assertEqual([job["config_id"] for job in self.calls], [3, 1, 2])
+
     async def test_comparison_shutdown_interrupts_pending_and_running_without_next_charge(self):
         self.configure()
         self.configure(2)
@@ -1237,8 +1321,10 @@ class GalleryTests(unittest.IsolatedAsyncioTestCase):
         self.gallery.configure_comparison({"config_ids": [1, 2, 3], "prompt": "已冻结的题目", "enabled": True})
         initial = await self.gallery.start_comparison()
         task = self.gallery._tasks["comparison"]
-        task.cancel()  # Simulate a crash before the round worker enters.
-        await asyncio.gather(task, return_exceptions=True)
+        # A process crash, unlike a stop, does not run the worker completion callback.
+        with patch.object(self.gallery, "_comparison_done"):
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
         self.gallery._tasks.clear()
         with self.store._lock, self.store._db:
             row = self.store._db.execute("SELECT * FROM gallery_rounds").fetchone()

@@ -30,6 +30,8 @@ from .automation import reward_amount_text
 from .benchmark import run_benchmark
 from .config import Config
 from .credentials import CredentialVault, SMTP_SETTING
+from .cost_items import CostEdit, CostSettings
+from .operations import CashbookError
 from .engine import Engine, eligible_user, reminder_mail
 from .gallery import Gallery, GalleryError
 from .gallery_api import install_gallery_api
@@ -288,7 +290,14 @@ def create_app(config=None, upstream=None, store=None, mailer=None, background=T
         if helper_path and request.method in {"POST", "PUT", "DELETE", "PATCH"}:
             # A full 500-model settings document can exceed the normal 64 KiB even without whitespace.
             pricing_paths = {"/_helper/api/admin/pricing-settings", "/api/pricing-settings"}
-            max_body = 2 * 1024 * 1024 if request.method == "PUT" and request.url.path.rstrip("/") in pricing_paths else 65536
+            max_body = 65536
+            path = request.url.path.rstrip("/")
+            if request.method == "PUT" and path in pricing_paths:
+                max_body = 2 * 1024 * 1024
+            elif request.method == "POST" and path in {"/_helper/api/admin/operations/import/preview", "/api/operations/import/preview"}:
+                max_body = 4 * 1024 * 1024
+            elif request.method == "POST" and path in {"/_helper/api/admin/operations/import/confirm", "/api/operations/import/confirm"}:
+                max_body = 192 * 1024  # up to 2,000 explicitly selected rows with original amounts
             try:
                 if int(request.headers.get("content-length", "0")) > max_body:
                     return JSONResponse(status_code=413, content={"detail": "请求过大"})
@@ -1056,20 +1065,12 @@ def create_app(config=None, upstream=None, store=None, mailer=None, background=T
         return Modules(**store.get_setting("modules", {})).model_dump()
 
     def pricing_settings():
-        try:
-            settings = PricingSettings.model_validate(store.get_setting("pricing_settings", {}))
-        except (ValidationError, json.JSONDecodeError):
-            settings = PricingSettings()
-        return settings.model_dump(mode="json")
-
-    def pricing_etag(settings):
-        # Content-derived, so it needs no extra state and equals what a later GET reports.
-        return '"' + hashlib.sha256(json.dumps(settings, sort_keys=True, separators=(",", ":")).encode()).hexdigest()[:32] + '"'
+        return costs.read()
 
     @admin_api.get("/pricing-settings", dependencies=[Depends(admin)])
     async def get_pricing_settings(response: Response):
         settings = pricing_settings()
-        response.headers["ETag"] = pricing_etag(settings)
+        response.headers["ETag"] = costs.etag(settings)
         return settings
 
     @admin_api.put("/pricing-settings", dependencies=[Depends(admin)])
@@ -1077,16 +1078,34 @@ def create_app(config=None, upstream=None, store=None, mailer=None, background=T
                                     if_match: str | None = Header(default=None, alias="If-Match")):
         limit(request, "pricing.update", 20)
         async with mutations:
-            if if_match is not None:
-                # The console edits a document it has just read; another administrator may have
-                # replaced it in between. Without the header the write stays unconditional.
-                if if_match.strip() != pricing_etag(pricing_settings()):
-                    raise HTTPException(412, "定价设置已被其他管理员修改，请重新打开页面后重试")
-            settings = value.model_dump(mode="json")
-            store.set_setting("pricing_settings", settings)
-            store.audit("pricing.update", "pricing", detail=f"cost_items={len(value.cost_items)}, model_prices={len(value.model_prices)}")
-            response.headers["ETag"] = pricing_etag(settings)
+            try:
+                settings = costs.save(value, if_match)
+            except CashbookError as exc:
+                raise HTTPException(exc.status, exc.detail) from None
+            response.headers["ETag"] = costs.etag(settings)
             return settings
+
+    @admin_api.get("/operations/cost-items", dependencies=[Depends(admin)])
+    async def operation_cost_items(response: Response):
+        settings = pricing_settings()
+        response.headers["ETag"] = costs.etag(settings)
+        try:
+            return {"items": costs.list_items(settings)}
+        except CashbookError as exc:
+            raise HTTPException(exc.status, exc.detail) from None
+
+    @admin_api.put("/operations/cost-items/{cost_id}", dependencies=[Depends(admin)])
+    async def operation_cost_edit(cost_id: str, value: CostEdit, request: Request, response: Response,
+                                  if_match: str | None = Header(default=None, alias="If-Match")):
+        limit(request, "pricing.update", 20)
+        async with mutations:
+            try:
+                settings = costs.save(None, if_match, edit=(cost_id, value))
+                result = next(item for item in costs.list_items(settings) if item['cost_id'] == cost_id)
+            except CashbookError as exc:
+                raise HTTPException(exc.status, exc.detail) from None
+            response.headers["ETag"] = costs.etag(settings)
+            return result
 
     def price_basis():
         """The 价格比较基准 as stored. Nothing is prefilled; an unreadable document reads as unset,
@@ -1683,7 +1702,8 @@ def create_app(config=None, upstream=None, store=None, mailer=None, background=T
 
     install_native_api(app, store, upstream, mailer, engine, lambda: config, native_admin, limit)
     install_gallery_api(admin_api, portal_api, gallery, upstream, lambda: config, admin, portal, module_access, limit, named_groups)
-    install_operations_api(admin_api, portal_api, store, upstream, lambda: config, admin, portal, module_access, limit)
+    book = install_operations_api(admin_api, portal_api, store, upstream, lambda: config, admin, portal, module_access, limit)
+    costs = CostSettings(store, book, lambda: config.sub2api_url, price_basis)
     app.include_router(admin_api, prefix="/_helper/api/admin")
     app.include_router(portal_api, prefix="/_helper/api/portal")
     app.mount("/_helper/static", StaticFiles(directory=STATIC), name="static")

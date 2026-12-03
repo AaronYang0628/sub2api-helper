@@ -1,5 +1,6 @@
 """Group gallery configuration, generation and ordinary-user access contracts."""
 
+import asyncio
 from copy import deepcopy
 from dataclasses import replace
 import json
@@ -205,6 +206,45 @@ class GalleryApiTests(unittest.TestCase):
                     response = self.client.request(method, path, headers=headers, json=value)
                     self.assertEqual(response.status_code, 401, response.text)
         self.generator.assert_not_awaited()
+
+    def test_targeted_stop_requires_admin_and_allows_edit_without_replacing_the_schedule(self):
+        path = "/_helper/api/admin/gallery/comparison"
+        self.configure_comparison(enabled=True)
+
+        async def blocked(*args):
+            await asyncio.Event().wait()
+
+        self.generator.side_effect = blocked
+        started = self.client.post(path + "/run", headers=self.auth)
+        self.assertEqual(started.status_code, 202, started.text)
+        rid = started.json()["round"]["id"]
+        stop = f"{path}/rounds/{rid}/stop"
+        for headers in ({}, self.portal()):
+            self.assertEqual(self.client.post(stop, headers=headers).status_code, 401)
+        self.assertEqual(self.client.post(f"{path}/rounds/{rid + 1}/stop", headers=self.auth).status_code, 409)
+        self.assertEqual(self.client.get(path, headers=self.auth).json()["round"]["status"], "running")
+        self.upstream.key_unavailable = True  # Stopping must not need a still-working model Key.
+        stopped = self.client.post(stop, headers=self.auth)
+        self.assertEqual(stopped.status_code, 200, stopped.text)
+        self.assertEqual(stopped.json()["round"]["status"], "interrupted")
+        self.assertTrue(stopped.json()["config"]["enabled"])
+        self.assertEqual(self.client.post(stop, headers=self.auth).json(), stopped.json())
+        self.upstream.key_unavailable = False
+        saved = self.client.put(path, headers=self.auth, json=self.comparison(prompt="修改后的题目", enabled=True))
+        self.assertEqual(saved.status_code, 200, saved.text)
+        self.assertEqual(saved.json()["config"]["prompt"], "修改后的题目")
+        self.generator.assert_awaited_once()
+
+    def test_targeted_stop_validates_id_and_has_separate_rate_limit(self):
+        path = "/_helper/api/admin/gallery/comparison/rounds/{}/stop"
+        for bad in (0, -1, 2**63, "invalid"):
+            self.assertEqual(self.client.post(path.format(bad), headers=self.auth).status_code, 422)
+        self.configure_comparison()
+        rid = self.generate_comparison()["id"]
+        for _ in range(15):
+            self.assertEqual(self.client.post(path.format(rid), headers=self.auth).status_code, 200)
+        self.assertEqual(self.client.post(path.format(rid), headers=self.auth).status_code, 429)
+        self.assertEqual(self.generate_comparison()["status"], "success")
 
     def test_admin_log_auth_validation_filters_and_cursor(self):
         path = '/_helper/api/admin/gallery/logs'

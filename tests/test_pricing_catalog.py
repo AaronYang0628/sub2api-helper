@@ -153,7 +153,8 @@ class PriceCatalogTests(unittest.TestCase):
         self.assertEqual(admin_cost(stat, price), (Decimal("0.00001406"), [], False))
         self.assertEqual(admin_cost(stat | {"output_tokens": 0}, price | {"cache_write": None, "output": None}),
                          (Decimal("0.0000004"), ["cache_write"], False))
-        for key in ("input_tokens", "output_tokens", "cache_read_tokens", "cache_creation_tokens", "actual_cost"):
+        self.assertEqual(admin_cost(stat | {"actual_cost": None}, price), (Decimal("0.00001406"), [], False))
+        for key in ("input_tokens", "output_tokens", "cache_read_tokens", "cache_creation_tokens"):
             for value in (None, True, -1, "1", float("nan"), float("inf")):
                 with self.subTest(key=key, value=value):
                     self.assertEqual(admin_cost(stat | {key: value}, price), (None, [], True))
@@ -246,8 +247,9 @@ class ComparisonTests(unittest.TestCase):
     def test_a_used_category_without_a_price_excludes_the_whole_row(self):
         stat = usage("partial", 72, input_tokens=1_000_000, output_tokens=62_500)
         rows, summary = self.compare([stat])
-        self.assertEqual(rows, [{"source": "catalog", "status": "incomplete", "site_cny": None, "reference_usd": None,
-                                 "reference_cny": None, "difference_cny": None, "percent": None}], "the priced input is not summed alone")
+        self.assertEqual(rows, [{"source": "catalog", "status": "incomplete", "site_cny": "7.20", "reference_usd": None,
+                                 "reference_cny": None, "difference_cny": None, "percent": None,
+                                 "missing": {"reference_cny": "缺少已用 Token 类别的单价"}}], "the priced input is not summed alone")
         self.assertEqual((summary["excluded"], summary["official"]), (1, None))
         rows, summary = self.compare([usage("partial", 72, input_tokens=1_000_000)])
         self.assertEqual((rows[0]["status"], rows[0]["reference_usd"]), ("ok", "2.00"))
@@ -270,7 +272,10 @@ class ComparisonTests(unittest.TestCase):
             with self.subTest(basis=basis):
                 rows, summary = self.compare([stat], basis=basis)
                 self.assertEqual(summary["basis"], shown, "a half-entered basis is shown as it is, and still compares nothing")
-                self.assertEqual((rows[0]["status"], summary["official"]), ("no_basis", raw))
+                expected = raw | ({"site_cny": "7.20"} if basis.get("credits_per_cny") == "10" else {"reference_cny": "9.00"})
+                self.assertEqual((rows[0]["status"], summary["official"]), ("no_basis", expected))
+                for key in ("site_cny", "reference_cny", "difference_cny", "percent"):
+                    self.assertEqual(rows[0][key], expected[key])
 
     def test_totals_add_amounts_and_never_average_percentages(self):
         cheap = usage("gpt-sample", 72, input_tokens=1_000_000, output_tokens=62_500)  # ¥1.80 cheaper: 20%
@@ -310,8 +315,9 @@ class ComparisonTests(unittest.TestCase):
         stat = usage("local", 30, input_tokens=1_000_000, output_tokens=1_000_000)
         rows, summary = self.compare([stat, usage("unknown", 5)], model_prices={"local": {"input": "1.5", "output": "2"}}, available=False)
         self.assertEqual((rows[0]["source"], rows[0]["status"], rows[0]["difference_cny"]), ("custom", "ok", "-22.20"))
-        self.assertEqual(rows[1], {"source": None, "status": "unavailable", "site_cny": None, "reference_usd": None,
-                                   "reference_cny": None, "difference_cny": None, "percent": None}, "no price at all is unavailable, not unpriced")
+        self.assertEqual(rows[1], {"source": None, "status": "unavailable", "site_cny": "0.50", "reference_usd": None,
+                                   "reference_cny": None, "difference_cny": None, "percent": None,
+                                   "missing": {"reference_cny": "参考价暂不可用"}}, "no price at all is unavailable, not unpriced")
         self.assertEqual((summary["official"], summary["custom"]["rows"], summary["excluded"]), (None, 1, 1))
         self.assertIsNone(summary["reference_at"], "entered prices have no public price date")
         self.assertEqual(self.compare([stat], available=False)[1]["official"], None, "without any entered price nothing is compared")
@@ -324,7 +330,11 @@ class ComparisonTests(unittest.TestCase):
                        {"actual_cost": "1"}, {"output_tokens": None}):
             with self.subTest(change=change):
                 rows, summary = self.compare([base | change])
-                self.assertEqual((rows[0]["status"], rows[0]["site_cny"], rows[0]["reference_usd"]), ("invalid", None, None))
+                bad_cost = "actual_cost" in change
+                self.assertEqual((rows[0]["status"], rows[0]["site_cny"], rows[0]["reference_usd"], rows[0]["reference_cny"]),
+                                 ("invalid", None, "1.00", "7.20") if bad_cost else ("invalid", "7.20", None, None))
+                self.assertIsNone(rows[0]["difference_cny"])
+                self.assertIsNone(rows[0]["percent"])
                 self.assertEqual((summary["excluded"], summary["official"]), (1, None))
 
     def test_a_subscription_or_mixed_scope_is_never_judged(self):
@@ -333,7 +343,9 @@ class ComparisonTests(unittest.TestCase):
             with self.subTest(scope=scope):
                 rows, summary = self.compare(stats, scope=scope)
                 self.assertEqual([(row["status"], row["source"]) for row in rows], [("scope", "catalog"), ("scope", None)])
-                self.assertTrue(all(row[key] is None for row in rows for key in ("site_cny", "reference_usd", "reference_cny", "difference_cny", "percent")))
+                self.assertTrue(all(row[key] is None for row in rows for key in ("site_cny", "difference_cny", "percent")))
+                self.assertEqual([(row["reference_usd"], row["reference_cny"]) for row in rows], [("1.00", "7.20"), (None, None)])
+                self.assertEqual(set(rows[1]["missing"]), {"reference_cny", "site_cny"})
                 self.assertEqual(summary, {"basis": BASIS, "reference_at": None, "official": None, "custom": None, "excluded": 2, "scope": scope})
 
     def test_rows_keep_the_unit_prices_and_carry_the_comparison(self):

@@ -1,6 +1,7 @@
 .git
 .venv
 .env
+.tmp
 data
 dist
 **/__pycache__

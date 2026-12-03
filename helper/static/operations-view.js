@@ -34,7 +34,7 @@
   // separation gates in both light and dark mode (dataviz validate_palette.js on this page's card
   // surfaces); the neutral 其他 and the pool colour clear them against every slot.
   const TOUCH_OK = { 1: [2, 3, 4, 5, 6, 8], 2: [1, 3, 7], 3: [1, 2, 4, 7], 4: [1, 3, 5, 7], 5: [1, 4, 6, 7], 6: [1, 5, 7], 7: [2, 3, 4, 5, 6, 8], 8: [1, 7] };
-  const SOURCE_LABELS = { manual: '手工录入', order: '订单同步', sync: '订单同步' };
+  const SOURCE_LABELS = { manual: '手工录入', order: '订单同步', sync: '订单同步', import: '账单导入', cost_item: '成本项付款' };
   const SIDE_LABELS = { income: '收入', expense: '支出' };
   const PAGE_PATHS = { prev: 'M15.75 19.5L8.25 12l7.5-7.5', next: 'M8.25 4.5l7.5 7.5-7.5 7.5' };
 
@@ -373,6 +373,7 @@
       if (!admin) return [];
       const items = [];
       if (typeof actions.create === 'function') items.push(el('button', { type: 'button', class: 'btn btn-primary btn-sm', onclick: () => run('create', state.result) }, '记一笔'));
+      if (typeof actions.importBill === 'function') items.push(el('button', { type: 'button', class: 'btn btn-secondary btn-sm', onclick: () => run('importBill') }, '导入账单'));
       if (typeof actions.sync === 'function') items.push(el('button', { type: 'button', class: 'btn btn-secondary btn-sm', onclick: () => run('sync', state.result) }, '同步订单'));
       if (review && typeof actions.review === 'function') items.push(el('button', { type: 'button', class: 'btn btn-secondary btn-sm', onclick: () => run('review', { period: state.period, count: review }, state.result) }, `查看待核对 ${review} 笔`));
       // An administrator inside the embedded module is led to the Helper console to do the bookkeeping.
@@ -580,7 +581,8 @@
       const cells = [
         el('td', {}, text(item.date) || '—'),
         el('td', { class: 'ov-category' }, el('span', { class: `ov-dot ${colour}`, 'aria-hidden': 'true' }), meta ? meta.label : key || '—', voided ? el('span', { class: 'pill gray ov-pill' }, '已作废') : null),
-        el('td', { class: 'ov-num ov-strong' }, amount === null ? text(item.amount) || '—' : money(amount), amount === null ? el('span', { class: 'pill gray ov-pill' }, '待核对') : null),
+        el('td', { class: 'ov-num ov-strong' }, amount === null ? text(item.amount) || '—' : money(amount), amount === null ? el('span', { class: 'pill gray ov-pill' }, '待核对') : null,
+          detail && item.currency === 'USD' ? el('span', { class: 'secondary', title: `记账汇率：${text(item.cny_per_usd)} 元/美元` }, `US$${text(item.original_amount)}`) : null),
         el('td', { class: 'ov-person' }, text(item.person) || '—'),
       ];
       // Private columns appear only for a management response, whatever else the page carries.
@@ -609,7 +611,7 @@
       const review = Number(sync.review_count) > orders.length ? ` · 共 ${Number(sync.review_count)} 笔，仅列出前 ${orders.length} 笔` : '';
       unresolvedCard.append(
         el('h3', { class: 'ov-unresolved-title' }, `待核对订单 ${orders.length}${review}`),
-        el('p', { class: 'ov-muted' }, '请核对后按实际人民币金额登记，或确认无需入账'),
+        el('p', { class: 'ov-muted' }, '请核对实际收付的币种和金额后登记，或确认无需入账'),
         orders.length ? el('div', { class: 'table-wrap' }, el('table', { class: 'table ov-table' },
           el('thead', {}, el('tr', {}, ['原因', '金额', '支付日期', '状态', '支付方式'].map(label => el('th', { scope: 'col' }, label)))),
           el('tbody', {}, orders.map(order => el('tr', {},

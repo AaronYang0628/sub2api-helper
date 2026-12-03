@@ -671,7 +671,7 @@ class AppTests(unittest.TestCase):
                "difference_cny": None, "percent": None}
         self.assertEqual((row["price_source"], row["comparison"]), ("catalog", {
             "source": "catalog", "status": "no_basis", "site_cny": None, "reference_usd": "0.0038", "reference_cny": None,
-            "difference_cny": None, "percent": None}), "without a basis the raw deduction and the USD estimate remain")
+            "difference_cny": None, "percent": None, "missing": {"site_cny": "未设额度兑换率", "reference_cny": "未设美元汇率"}}), "without a basis the raw deduction and the USD estimate remain")
         self.assertEqual(body["comparison"], {"basis": None, "reference_at": None, "official": raw, "custom": None, "excluded": 0, "scope": "standard"})
         self.assertNotIn("summary", body, "an ordinary user gets no administrator summary")
         for hidden in ('"account_cost"', '"balance"', '"net"', '"invalid"', '"fixed_cost"'):
@@ -696,7 +696,8 @@ class AppTests(unittest.TestCase):
         self.assertIsNone(row["official"])
         self.assertIsNone(row["actual"])
         self.assertEqual(row["comparison"], {"source": None, "status": "unpriced", "site_cny": None, "reference_usd": None,
-                                             "reference_cny": None, "difference_cny": None, "percent": None})
+                                             "reference_cny": None, "difference_cny": None, "percent": None,
+                                             "missing": {"reference_cny": "未收录参考价", "site_cny": "未设额度兑换率"}})
 
     def test_the_same_usage_is_compared_in_cny_under_the_current_basis(self):
         self.enable_modules(pricing=True)
@@ -718,8 +719,10 @@ class AppTests(unittest.TestCase):
         # All groups: the per-model sums mix every billing type.
         body = self.client.get("/_helper/api/portal/models", headers=self.portal()).json()
         self.assertEqual((body["comparison"]["scope"], body["comparison"]["official"], body["comparison"]["excluded"]), ("mixed", None, 1))
-        self.assertEqual(body["models"][0]["comparison"], {"source": "catalog", "status": "scope", "site_cny": None, "reference_usd": None,
-                                                           "reference_cny": None, "difference_cny": None, "percent": None})
+        self.assertEqual(body["models"][0]["comparison"], {"source": "catalog", "status": "scope", "site_cny": None, "reference_usd": "1.00",
+                                                           "reference_cny": "7.20", "difference_cny": None, "percent": None,
+                                                           "missing": {"site_cny": "请选择按量分组"}})
+        self.assertIsNone(body["models"][0]["actual"])
         self.assertIsNone(self.upstream.models.await_args.kwargs["group_id"])
         # A subscription group: its quota and its overage cannot be told apart in the sums.
         self.upstream.available_group_rows = AsyncMock(return_value=[
@@ -753,8 +756,9 @@ class AppTests(unittest.TestCase):
                          ("custom", None, {"input": 1.5, "output": 2.0, "cache_read": None, "cache_write": None},
                           {"input": 0.75, "output": 1.0, "cache_read": None, "cache_write": None}, "-22.20"))
         self.assertEqual((unknown["price_source"], unknown["comparison"]["status"]), (None, "unpriced"))
-        self.assertEqual(broken["comparison"], {"source": "catalog", "status": "invalid", "site_cny": None, "reference_usd": None,
-                                                "reference_cny": None, "difference_cny": None, "percent": None},
+        self.assertEqual(broken["comparison"], {"source": "catalog", "status": "invalid", "site_cny": "0.10", "reference_usd": None,
+                                                "reference_cny": None, "difference_cny": None, "percent": None,
+                                                "missing": {"reference_cny": "Token 用量不全或无效"}},
                          "unreadable counts are not a free request and never a partial sum")
         for row in body["models"]:
             for retired in ("standard", "balance", "invalid", "incomplete"):
@@ -782,8 +786,9 @@ class AppTests(unittest.TestCase):
         rows = {row["model"]: row for row in body["models"]}
         priced, unpriced_input = rows["out-only"], rows["both"]
         self.assertEqual((priced["comparison"]["status"], priced["comparison"]["difference_cny"]), ("ok", "-11.40"))
-        self.assertEqual(unpriced_input["comparison"], {"source": "custom", "status": "incomplete", "site_cny": None, "reference_usd": None,
-                                                        "reference_cny": None, "difference_cny": None, "percent": None}, "the priced output is not summed alone")
+        self.assertEqual(unpriced_input["comparison"], {"source": "custom", "status": "incomplete", "site_cny": "3.00", "reference_usd": None,
+                                                        "reference_cny": None, "difference_cny": None, "percent": None,
+                                                        "missing": {"reference_cny": "缺少已用 Token 类别的单价"}}, "the priced output is not summed alone")
         self.assertEqual(body["summary"], {"rows": 2, "unpriced": 0, "estimated": 1, "actual_cost": "30.00", "net": None, "coverage": "ok"})
         self.assertEqual(body["comparison"]["custom"], {"rows": 1, "actual_cost": "30.00", "reference_usd": "2.00", "site_cny": "3.00",
                                                         "reference_cny": "14.40", "difference_cny": "-11.40", "percent": "-79.17"})
@@ -819,7 +824,10 @@ class AppTests(unittest.TestCase):
         self.upstream.models = AsyncMock(return_value={"models": stats, "scope": "admin"})
         # Without a group the console names no scope that is billed by usage: nothing is judged.
         mixed = self.client.get("/_helper/api/admin/analytics/models", headers=self.auth).json()
-        self.assertEqual((mixed["comparison"]["scope"], mixed["models"][0]["comparison"]["status"]), ("mixed", "scope"))
+        self.assertEqual(mixed["comparison"]["scope"], "mixed")
+        cmp = mixed["models"][0]["comparison"]
+        self.assertEqual((cmp["status"], cmp["reference_usd"], cmp["reference_cny"], cmp["site_cny"], cmp["difference_cny"]),
+                         ("scope", "1.0004", "7.20288", None, None))
         self.assertEqual(mixed["groups"], [{"id": 3, "name": "OpenAI 主力", "subscription_type": "standard"}], "the console's group selector")
         portal = self.client.get("/_helper/api/portal/models?group_id=3", headers=self.portal("admin-jwt")).json()
         body = self.client.get("/_helper/api/admin/analytics/models?group_id=3", headers=self.auth).json()
@@ -853,8 +861,9 @@ class AppTests(unittest.TestCase):
                 for row in body["models"][:-1]:
                     self.assertIs(row["invalid"], True)
                     self.assertEqual((row["actual_cost"], row["comparison"]), (None, {
-                        "source": "catalog" if available else None, "status": "invalid", "site_cny": None, "reference_usd": None,
-                        "reference_cny": None, "difference_cny": None, "percent": None}))
+                        "source": "catalog" if available else None, "status": "invalid", "site_cny": None, "reference_usd": "0.0001" if available else None,
+                        "reference_cny": None, "difference_cny": None, "percent": None,
+                        "missing": {"site_cny": "扣费数据无效", "reference_cny": "未设美元汇率" if available else "参考价暂不可用"}}))
                     self.assertEqual(row["unknown"], [1, {"a": None}])
                 valid = body["models"][-1]
                 self.assertNotIn("invalid", valid)
@@ -907,7 +916,8 @@ class AppTests(unittest.TestCase):
             self.assertIsNone(row[key])
         self.assertNotIn("custom", row)
         self.assertEqual(row["comparison"], {"source": None, "status": "unavailable", "site_cny": None, "reference_usd": None,
-                                             "reference_cny": None, "difference_cny": None, "percent": None})
+                                             "reference_cny": None, "difference_cny": None, "percent": None,
+                                             "missing": {"site_cny": "未设额度兑换率", "reference_cny": "参考价暂不可用"}})
         self.assertEqual(body["summary"], {"rows": 1, "unpriced": None, "estimated": 0, "actual_cost": "0.00", "net": None, "coverage": "unavailable"})
         self.assertEqual((body["comparison"]["official"], body["comparison"]["custom"], body["comparison"]["excluded"]), (None, None, 1))
 

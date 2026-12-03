@@ -128,11 +128,35 @@ class Modules(Input):
 
 class CostItem(Input):
     name: str = Field(min_length=1, max_length=100)
-    amount: Decimal = Field(ge=0, le=1000000000, decimal_places=6)
+    # Legacy rows hold only site credits. On currency rows all values except the
+    # original currency and amount are server projections (accepted on a round trip).
+    amount: Decimal | None = Field(default=None, ge=0, le=1000000000, decimal_places=6)
+    cost_id: str | None = Field(default=None, pattern=r"^[a-zA-Z0-9_-]{1,64}$")
+    currency: Literal["CNY", "USD"] | None = None
+    original_amount: Decimal | None = Field(default=None, gt=0, le=1000000000, decimal_places=2)
+    cny_amount: Decimal | None = Field(default=None, ge=0, le=1000000000, decimal_places=2)
+    credits_per_cny: Decimal | None = Field(default=None, gt=0, le=1000000000, decimal_places=8)
+    cny_per_usd: Decimal | None = Field(default=None, gt=0, le=1000000000, decimal_places=8)
+    entry_id: int | None = Field(default=None, gt=0, strict=True)
+    entry_state: Literal["valid", "voided"] | None = None
     period: Literal["day", "month", "year"]
     payment_icon: Literal["", "alipay", "wechat", "card", "stripe", "paypal", "visa", "mastercard", "unionpay", "usdt", "bank", "cash"] = ""
     payment_method: str = Field(default="", max_length=40)
     paid_at: str | None = Field(default=None, pattern=r"^[0-9]{4}-[0-9]{2}-[0-9]{2}$")
+
+    @model_validator(mode="after")
+    def monetary_input(self):
+        if self.currency is None and self.original_amount is None:
+            if self.amount is None:
+                raise ValueError("请填写成本金额")
+            return self
+        if self.currency is None or self.original_amount is None:
+            raise ValueError("请同时填写原币金额与币种")
+        if self.period == "day" and not self.paid_at:
+            raise ValueError("日成本必须填写支付日期")
+        if self.paid_at and not 2000 <= int(self.paid_at[:4]) <= 9998:
+            raise ValueError("支付日期年份须在 2000 至 9998 之间")
+        return self
 
     @field_validator("payment_method", mode="before")
     @classmethod

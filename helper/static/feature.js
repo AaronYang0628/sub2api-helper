@@ -113,7 +113,7 @@ function percentText(percent) {
   const share = Math.round(Math.abs(percent) * 100) / 100;
   return share === 0 ? '＜0.01%' : `${share}%`;
 }
-// The direction is said in words and carries no colour: cheap, dear or level with the reference.
+// The text remains meaningful independently of the official-price row tint.
 function verdictText(difference, percent, custom) {
   const reference = custom ? '补录参考价' : '官方';
   if (difference === 0) return `与${reference}持平`;
@@ -136,8 +136,9 @@ function basisStrip(comparison, admin) {
     ready
       ? [node('span', { class: 'fv-basis-label' }, '折算基准'), `每 ¥1 = ${plainNumber(credits)} 额度 · 每 US$1 = ${cny(rate)} · 生效 ${stamp(basis.effective_at)}`,
         node('span', { class: 'fv-basis-note' }, '折算估算，非个人实付')]
-      : [node('span', { class: 'fv-basis-label' }, '未设置折算基准，暂无法比较'),
-        node('span', { class: 'fv-basis-note' }, admin ? '在 Helper 管理台「排名与奖励 → 定价与成本」设置' : '当前显示原始站内扣费与 USD 估算')]);
+      : [node('span', { class: 'fv-basis-label' }, '未设置完整折算基准，暂无法比较'),
+        [credits > 0 ? `每 ¥1 = ${plainNumber(credits)} 额度` : '未设额度兑换率', rate > 0 ? `每 US$1 = ${cny(rate)}` : '未设美元汇率'].join(' · '),
+        admin ? node('span', { class: 'fv-basis-note' }, '在 Helper 管理台「排名与奖励 → 定价与成本」设置') : null]);
 }
 // The totals over the same comparable rows, exactly as the server summed them: public and supplied prices stay
 // apart, the excluded rows are counted, and nothing is added up from the page on screen. Without a basis the
@@ -154,7 +155,7 @@ function comparisonSummary(data, models, admin, state) {
     const title = node('p', { class: 'fv-cmp-label' }, label, count === null ? '' : ` · ${num(count)} 个模型`);
     if (!ready) {
       if (paid === null || usdEstimate === null) return null;
-      return node('div', {}, title, node('p', { class: 'fv-cmp-line' }, `本站扣费 ${usd(paid, 2)}`, divider(), `${custom ? '补录' : '官方'}参考估算 ${usd(usdEstimate, 2)}（USD）`));
+      return node('div', {}, title, node('p', { class: 'fv-cmp-line' }, site !== null ? `本站折算 ${cny(site)}` : `本站扣费 ${usd(paid, 2)}`, divider(), `${custom ? '补录' : '官方'}参考估算 ${reference !== null ? cny(reference) : `${usd(usdEstimate, 2)}（USD）`}`));
     }
     if (site === null || reference === null || difference === null) return null;
     return node('div', {}, title,
@@ -202,13 +203,15 @@ function pricingRow(row, admin, context) {
   // The raw deduction is shown as upstream records it; an unknown one is a dash, never a zero payment.
   const deduction = node('td', { class: 'fv-num', title: '上游记录的站内扣费额度，按上游记法以 $ 显示' }, usd(row.actual_cost));
   const [note, detail] = comparisonNote(comparison?.status, context.scope);
-  // Without a basis the raw deduction and the USD estimate stand in; without any comparison nothing is shown.
-  const siteCell = node('td', { class: 'fv-num fv-cmp-cell' }, !context.known ? '—' : context.basis ? (site === null ? '—' : cny(site)) : deduction.textContent);
-  if (context.known && !context.basis) siteCell.title = '未设置折算基准，显示原始站内扣费';
+  const missing = key => comparison?.missing?.[key] || (comparison ? note : '无折算数据');
+  const siteCell = node('td', { class: 'fv-num fv-cmp-cell' }, site !== null ? cny(site) : missing('site_cny'));
   const referenceUsd = finiteNumber(comparison?.reference_usd);
-  const referenceCell = node('td', { class: 'fv-num fv-cmp-cell' }, !context.known ? '—' : context.basis ? (reference === null ? '—' : cny(reference)) : (referenceUsd === null ? '—' : usd(referenceUsd)));
+  const referenceCell = node('td', { class: 'fv-num fv-cmp-cell' }, reference !== null ? cny(reference)
+    : referenceUsd !== null ? `US${usd(referenceUsd)}（${missing('reference_cny')}）` : missing('reference_cny'));
   if (custom) referenceCell.append(node('span', { class: 'fv-cmp-source' }, '管理员补录 · 未核验为官方价'));
-  return node('tr', { class: 'fv-pricing-row' },
+  const tint = comparable && !custom && comparison.source === 'catalog' && difference !== 0
+    ? (difference < 0 ? ' price-cheaper' : ' price-dearer') : '';
+  return node('tr', { class: 'fv-pricing-row' + tint },
     node('td', { class: 'fv-sticky-col fv-model-cell', title: row.model },
       node('div', { class: 'fv-model-name-wrap' }, node('span', { class: 'fv-model-name' }, row.model),
         custom ? node('span', { class: 'pill amber', title: '管理员补录 · 未核验为官方价' }, '补录参考价') : !referencePrices ? node('span', { class: 'pill gray' }, '未收录参考价') : null)),
@@ -228,23 +231,17 @@ async function pricing(admin) {
   const controls = node('div', { class: 'fv-toolbar' }), strip = node('div', { hidden: true }), output = node('div', { class: 'fv' });
   featureMain.replaceChildren(node('section', { class: 'fv' }, controls, strip, output));
   let models = [], groups = [], response = null, comparison = null, sequence = 0;
-  // What the rows on screen need: whether the server sent a comparison and whether its amounts are converted,
-  // what it found about the scope, and whether the administrator's account cost column exists.
-  const current = () => ({ known: comparison !== null, basis: basisReady(comparison?.basis), scope: String(comparison?.scope || ''),
+  const current = () => ({ basis: basisReady(comparison?.basis), scope: String(comparison?.scope || ''),
     account: models.some(row => row.account_cost !== undefined && row.account_cost !== null) });
   const spanOf = account => 3 + 3 + PRICE_KEYS.length * 2 + 1 + Number(admin) + Number(admin && account);
   // Usage, reference and paid unit prices each get a title over their own columns; the comparison comes first.
   function table(body, context) {
-    const comparisonHead = !context.known
-      ? [['本站折算价', ''], ['官方参考估算', ''], ['与官方比较', '']]
-      : context.basis
-        ? [['本站折算价', '站内扣费额度 ÷ 每 ¥1 对应的站内额度'], ['官方参考估算', '各类 Token 用量 × 参考单价 × 每 US$1 对应的人民币'], ['与官方比较', '差价 = 本站折算价 − 官方参考估算；百分比 = 差价 ÷ 官方参考估算']]
-        : [['本站扣费（额度）', '未设置折算基准：上游记录的原始站内扣费'], ['官方参考估算（USD）', '各类 Token 用量 × 参考单价（USD / 百万 Token）'], ['与官方比较', '未设置折算基准，暂无法比较']];
+    const comparisonHead = [['本站折算价', '余额扣费额度 ÷ 每 ¥1 对应的站内额度'], ['官方参考估算', '各类 Token 用量 × 参考单价；有美元汇率时折算为人民币，补录价单独标明'], ['与官方比较', '仅比较同一批余额扣费用量的两侧人民币金额']];
     const usageHead = [['请求数', ''], ['总 Token', ''], ['站内扣费', '上游记录的扣费额度，按上游记法以 $ 显示']];
     const head = node('thead', {},
       node('tr', {},
         node('th', { rowspan: '2', class: 'fv-sticky-col', scope: 'col' }, '模型'),
-        node('th', { colspan: '3', class: 'fv-group-head', scope: 'colgroup' }, context.basis ? '价格比较（元）' : context.known ? '价格比较（未折算）' : '价格比较'),
+        node('th', { colspan: '3', class: 'fv-group-head', scope: 'colgroup' }, context.basis ? '价格比较（元）' : '价格比较'),
         node('th', { colspan: '3', class: 'fv-group-head', scope: 'colgroup' }, '用量统计'),
         node('th', { colspan: '4', class: 'fv-group-head', scope: 'colgroup' }, '参考单价（$ / 1M）'),
         node('th', { colspan: '4', class: 'fv-group-head', scope: 'colgroup' }, '实际单价（$ / 1M）'),

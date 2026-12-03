@@ -72,3 +72,7 @@ def install_operations_api(admin_api, portal_api, store, upstream, config_provid
         module_access('operations', identity)
         # The embedded page never receives management fields, even for administrators.
         return await checked(book.view(month(period), page, page_size, public=True))
+
+    from .bill_import import install_bill_import
+    install_bill_import(admin_api, book, admin, bound_site, limit)
+    return book

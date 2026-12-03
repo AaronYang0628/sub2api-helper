@@ -82,6 +82,7 @@ class Gallery:
         self._db, self._lock = store._db, store._lock
         self._clock = clock or (lambda: datetime.now(timezone.utc))
         self._tasks = {}
+        self._stopping_round = None
         self._start_lock = asyncio.Lock()
         self._stop = asyncio.Event()
         self._closed = False
@@ -101,7 +102,7 @@ class Gallery:
                 if row["next_at"] <= now.timestamp() or row["running_id"] is not None:
                     self._db.execute("UPDATE gallery_jobs SET running_id=NULL,next_at=? WHERE config_id=?",
                                      ((now + timedelta(minutes=cfg["interval_minutes"])).timestamp(), row["config_id"]))
-            self._settle_comparison(now, interrupt=True)
+            self._settle_comparison(now)
             comparison = self._db.execute("SELECT * FROM gallery_comparison WHERE id=1").fetchone()
             if comparison and comparison["next_at"] <= now.timestamp():
                 cfg = json.loads(comparison["config"])
@@ -574,6 +575,7 @@ class Gallery:
             raise GalleryError("共享 Prompt 配置包含不支持的字段")
         now = self._now()
         with self._lock, self._db:
+            self._check_comparison_editable()
             previous = self._db.execute("SELECT config FROM gallery_comparison WHERE id=1").fetchone()
             cfg = {"config_ids": [], "prompt": DEFAULT_PROMPT, "enabled": False, "interval_minutes": 30} | (json.loads(previous[0]) if previous else {}) | data
             ids = cfg["config_ids"]
@@ -610,8 +612,13 @@ class Gallery:
                 self._db.execute("UPDATE gallery_comparison SET config=?,next_at=? WHERE id=1", (json.dumps(cfg), (self._now() + timedelta(minutes=cfg["interval_minutes"])).timestamp()))
         return self.comparison()
 
+    def _check_comparison_editable(self):
+        if self._stopping_round is not None:
+            raise GalleryError("正在终止同题对比，请等待本轮结束后再修改", 409)
+
     def clear_comparison(self):
         with self._lock, self._db:
+            self._check_comparison_editable()
             former = self._comparison_members()
             self._db.execute("DELETE FROM gallery_comparison WHERE id=1")
             self._rearm_configs(former, self._now())
@@ -683,8 +690,46 @@ class Gallery:
                 self._rearm_configs(cfg["config_ids"], now)
             task = asyncio.create_task(self._generate_comparison(round_id))
             self._tasks["comparison"] = task
-            task.add_done_callback(lambda done: None if done.cancelled() else done.exception())
+            # Runs even when a stop arrives before the worker's first instruction or
+            # its HTTP caller disconnects; the worker slot is released only after cleanup.
+            task.add_done_callback(lambda done: self._comparison_done(round_id, done))
             return self.comparison()
+
+    def _comparison_done(self, round_id, task):
+        if not task.cancelled():
+            task.exception()
+        with self._lock, self._db:
+            self._settle_comparison(self._now(), round_id)
+        if self._tasks.get("comparison") is task:
+            self._tasks.pop("comparison")
+            self._stopping_round = None
+
+    async def stop_comparison(self, round_id):
+        round_id = _id(round_id)
+        async with self._start_lock:
+            with self._lock, self._db:
+                row = self._db.execute("SELECT status FROM gallery_rounds WHERE id=?", (round_id,)).fetchone()
+                if row is None:
+                    raise GalleryError("该轮次已不存在，请刷新后查看当前轮次", 409)
+                if row["status"] != "running":
+                    return self.comparison()  # A repeated stop must not change any deadlines.
+                task = self._tasks["comparison"]  # The only worker for this durable running round.
+                if self._stopping_round != round_id:
+                    # Settle the in-flight intent before signalling cancellation: even a
+                    # generator that absorbs CancelledError cannot commit its late result.
+                    for work in self._db.execute("SELECT config_id,id FROM gallery_runs WHERE round_id=? AND status='running'", (round_id,)).fetchall():
+                        self._finish(work["config_id"], work["id"], self._now(), status="failed", error=INTERRUPTED)
+                    self._stopping_round = round_id
+                    task.cancel()
+        # Never hold either lock across third-party generator cleanup. Cancelling this
+        # waiter must not send another cancellation into the worker's cleanup block.
+        await asyncio.shield(asyncio.gather(task, return_exceptions=True))
+        current = self.comparison()
+        if not current["round"] or current["round"]["id"] != round_id:
+            raise GalleryError("该轮次已不存在，请刷新后查看当前轮次", 409)
+        if current["round"]["status"] == "running":
+            raise GalleryError("本轮尚未完成清理，请刷新后查看状态", 503)
+        return current
 
     @staticmethod
     def _round_status(items):
@@ -697,19 +742,21 @@ class Gallery:
             return states.pop()
         return "partial"
 
-    def _settle_comparison(self, now, *, interrupt):
-        row = self._db.execute("SELECT * FROM gallery_rounds WHERE status='running' ORDER BY id DESC LIMIT 1").fetchone()
+    def _settle_comparison(self, now, round_id=None):
+        # At startup/shutdown there can only be one running round. Task callbacks
+        # always pass their own id and never settle another worker's intent.
+        row = self._db.execute("SELECT * FROM gallery_rounds WHERE status='running' AND id=COALESCE(?,id)", (round_id,)).fetchone()
         if row is None:
             return
         items = json.loads(row["items"])
         for item in items:
             work = self._db.execute("SELECT * FROM gallery_runs WHERE id=? AND config_id=? AND round_id=?", (item.get("work_id"), item["config_id"], row["id"])).fetchone()
-            if work and work["status"] == "running" and interrupt:
+            if work and work["status"] == "running":
                 self._finish(item["config_id"], work["id"], now, status="failed", error=INTERRUPTED)
                 item["status"] = "interrupted"
             elif work and work["status"] != "running":
                 item["status"] = "interrupted" if work["error"] == INTERRUPTED else work["status"]
-            elif interrupt and item["status"] in {"queued", "running"}:
+            elif item["status"] in {"queued", "running"}:
                 item["status"] = "interrupted"
         status = self._round_status(items)
         self._db.execute("UPDATE gallery_rounds SET items=?,status=?,finished_at=? WHERE id=?", (json.dumps(items), status, None if status == "running" else now.isoformat(), row["id"]))
@@ -721,31 +768,26 @@ class Gallery:
                 self._db.execute("UPDATE gallery_comparison SET next_at=? WHERE id=1", ((now + timedelta(minutes=minutes)).timestamp(),))
 
     async def _generate_comparison(self, round_id):
-        try:
-            with self._lock:
-                row = self._db.execute("SELECT items FROM gallery_rounds WHERE id=?", (round_id,)).fetchone()
-            for index in range(len(json.loads(row[0]))):
-                with self._lock, self._db:
-                    row = self._db.execute("SELECT * FROM gallery_rounds WHERE id=? AND status='running'", (round_id,)).fetchone()
-                    if row is None or self._closed:
-                        break
-                    items = json.loads(row["items"])
-                    item = items[index]
-                    cfg = item["config"] | {"prompt": row["prompt"]}
-                    work_id = self._begin_work(item["config_id"], cfg, self._now(), round_id)
-                    item.update(status="running", work_id=work_id)
-                    self._db.execute("UPDATE gallery_rounds SET items=? WHERE id=?", (json.dumps(items), round_id))
-                await self._generate(item["config_id"], work_id, cfg | {"config_id": item["config_id"], "group_id": item["group_id"], "work_id": work_id, "round_id": round_id})
-                with self._lock, self._db:
-                    work = self._db.execute("SELECT status,error FROM gallery_runs WHERE id=?", (work_id,)).fetchone()
-                    item["status"] = "interrupted" if work and work["error"] == INTERRUPTED else work["status"] if work else "failed"
-                    self._db.execute("UPDATE gallery_rounds SET items=? WHERE id=?", (json.dumps(items), round_id))
-        finally:
-            try:
-                with self._lock, self._db:
-                    self._settle_comparison(self._now(), interrupt=True)
-            finally:
-                self._tasks.pop("comparison", None)
+        with self._lock:
+            row = self._db.execute("SELECT items FROM gallery_rounds WHERE id=?", (round_id,)).fetchone()
+        for index in range(len(json.loads(row[0]))):
+            with self._lock, self._db:
+                row = self._db.execute("SELECT * FROM gallery_rounds WHERE id=? AND status='running'", (round_id,)).fetchone()
+                if row is None or self._closed or self._stopping_round == round_id:
+                    break
+                items = json.loads(row["items"])
+                item = items[index]
+                cfg = item["config"] | {"prompt": row["prompt"]}
+                work_id = self._begin_work(item["config_id"], cfg, self._now(), round_id)
+                item.update(status="running", work_id=work_id)
+                self._db.execute("UPDATE gallery_rounds SET items=? WHERE id=?", (json.dumps(items), round_id))
+            await self._generate(item["config_id"], work_id, cfg | {"config_id": item["config_id"], "group_id": item["group_id"], "work_id": work_id, "round_id": round_id})
+            with self._lock, self._db:
+                if self._stopping_round == round_id:
+                    break
+                work = self._db.execute("SELECT status,error FROM gallery_runs WHERE id=?", (work_id,)).fetchone()
+                item["status"] = "interrupted" if work and work["error"] == INTERRUPTED else work["status"] if work else "failed"
+                self._db.execute("UPDATE gallery_rounds SET items=? WHERE id=? AND status='running'", (json.dumps(items), round_id))
 
     async def tick(self, now=None):
         now = self._now(now)
@@ -810,5 +852,5 @@ class Gallery:
         with self._lock, self._db:
             for row in self._db.execute("SELECT id,config_id FROM gallery_runs WHERE status='running'").fetchall():
                 self._finish(row["config_id"], row["id"], self._now(), status="failed", error=INTERRUPTED)
-            self._settle_comparison(self._now(), interrupt=True)
+            self._settle_comparison(self._now())
         self._tasks.clear()

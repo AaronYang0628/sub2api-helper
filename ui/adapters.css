@@ -93,6 +93,14 @@
   .table tbody tr.metric-top-3 > td { @apply bg-orange-50 dark:bg-[#2b2227]; }
   .table tbody tr.metric-top-3:hover > td { @apply bg-orange-100 dark:bg-[#403534]; }
   .table .metric-top-3 > td.sticky-col { @apply shadow-[inset_3px_0_#f97316] dark:shadow-[inset_3px_0_#fb923c]; }
+  /* The sign compares site price to the public reference; it is not an accounting gain/loss.
+     Paint every cell, overriding the two tables' normal, sticky and hover surfaces. */
+  .price-cheaper { --price-row: #ecfdf5; --price-hover: #d1fae5; }
+  .price-dearer { --price-row: #fef2f2; --price-hover: #fee2e2; }
+  .dark .price-cheaper { --price-row: #103329; --price-hover: #164536; }
+  .dark .price-dearer { --price-row: #3b2028; --price-hover: #4c2831; }
+  .table tbody tr:is(.price-cheaper, .price-dearer) > td { background-color: var(--price-row) !important; }
+  .table tbody tr:is(.price-cheaper, .price-dearer):hover > td { background-color: var(--price-hover) !important; }
   /* Mirrors upstream Pagination.vue at the caption size of the cards it sits in. */
   .table-pagination { @apply flex flex-wrap items-center justify-between gap-3 border-t border-gray-100 px-4 py-3 text-xs text-gray-500 dark:border-dark-700 dark:text-dark-400 sm:px-6; }
   .table-pagination-info { @apply flex min-w-0 flex-wrap items-center gap-3; }

@@ -81,14 +81,15 @@ async function api(path, method = 'GET', body, options = {}) {
   const headers = {};
   if (!isNativeConsole) headers['X-Helper-UI'] = '1';
   if (token) headers.Authorization = `Bearer ${token}`;
-  if (body !== undefined) headers['Content-Type'] = 'application/json';
+  const fileUpload = body instanceof Blob;
+  if (body !== undefined) headers['Content-Type'] = fileUpload ? 'application/octet-stream' : 'application/json';
   Object.assign(headers, options.headers);
   const response = await fetch(`${ADMIN_API}${path}`, {
     method,
     credentials: isNativeConsole ? 'omit' : 'same-origin',
     redirect: 'error',
     headers,
-    ...(body !== undefined ? { body: JSON.stringify(body) } : {})
+    ...(body !== undefined ? { body: fileUpload ? body : JSON.stringify(body) } : {})
   });
   let data; try { data = await response.json(); } catch (_) { data = null; }
   if (!response.ok) {
@@ -648,83 +649,77 @@ function monthlyAmount({ amount, period }) {
 // makes the server refuse (412) a write that would silently drop another administrator's change.
 async function changePricing(apply) {
   const { data: settings, etag } = await api('/pricing-settings', 'GET', undefined, { etag: true });
-  apply(settings);
+  if (apply(settings) === false) return; // A retry confirmed that this exact payment was already saved.
   return api('/pricing-settings', 'PUT', settings, { headers: etag ? { 'If-Match': etag } : {} });
 }
 function costChange(original, index, replacement) {
   return changePricing(({ cost_items }) => {
-    if (!original) { cost_items.push(replacement); return; }
-    const matches = item => item && item.name === original.name && item.period === original.period && item.amount === original.amount
-      && (item.payment_icon || '') === (original.payment_icon || '') && (item.payment_method || '') === (original.payment_method || '')
-      && (item.paid_at || null) === (original.paid_at || null);
-    const position = matches(cost_items[index]) ? index : cost_items.findIndex(matches);
-    if (position < 0) throw new Error('成本项已变更，请重新打开页面后重试。');
+    const conflict = () => new Error('成本项已变更，请重新打开页面后重试。');
+    // Re-reading after a lost response must not append a second payment. Each editor retains its ID.
+    if (replacement && cost_items.some(row => row.cost_id === replacement.cost_id && Object.keys(replacement).every(key =>
+      key === 'original_amount' ? Number(row[key]) === Number(replacement[key]) : row[key] === replacement[key]))) return false;
+    if (!original) {
+      if (cost_items.some(row => row.cost_id === replacement.cost_id)) throw conflict();
+      cost_items.push(replacement); return;
+    }
+    // Old rows in pricing-settings have no ID. The operations projection supplies a legacy handle
+    // for the same row; check all old fields (the server verifies that handle when converting it).
+    const keys = ['name', 'period', 'amount', 'currency', 'original_amount', 'cny_amount', 'payment_icon', 'payment_method', 'paid_at', 'entry_id', 'entry_state'];
+    const matches = row => row && (!row.cost_id && !original.currency || row.cost_id === original.cost_id)
+      && keys.every(key => (row[key] ?? '') === (original[key] ?? ''));
+    const candidates = cost_items.flatMap((row, i) => matches(row) ? [i] : []);
+    const position = candidates.includes(index) ? index : candidates.length === 1 ? candidates[0] : -1;
+    if (position < 0) throw conflict();
     cost_items.splice(position, 1, ...(replacement ? [replacement] : []));
   });
 }
 function paymentMethodField(item) {
-  const icon = input('payment_icon', item?.payment_icon || '', 'hidden');
-  const logo = el('span', {}, paymentIcon(icon.value, 'h-5 w-5'));
-  const list = el('ul', { id: 'payment-presets', class: 'max-h-40 overflow-y-auto rounded-lg border border-gray-200 dark:border-dark-700', role: 'listbox', 'aria-label': '支付方式预设', hidden: true });
-  const text = input('payment_method', item?.payment_method || '', 'text', { id: 'cost-payment-method', role: 'combobox', maxlength: 40, autocomplete: 'off', 'aria-expanded': 'false', 'aria-autocomplete': 'list', 'aria-controls': list.id });
-  let options = [], active = -1;
-  function close() {
-    list.hidden = true; text.setAttribute('aria-expanded', 'false'); text.removeAttribute('aria-activedescendant');
-  }
-  function select(method) {
-    if (!text.value.trim() || PAYMENT_METHODS.some(m => m.label === text.value)) text.value = method.label;
-    icon.value = method.id; logo.replaceChildren(paymentIcon(method.id, 'h-5 w-5'));
-    close(); text.focus();
-  }
-  function open(query = '') {
-    options = PAYMENT_METHODS.filter(m => `${m.label} ${m.id}`.toLowerCase().includes(query.trim().toLowerCase()));
-    active = -1; text.removeAttribute('aria-activedescendant');
-    list.replaceChildren(...options.map(method => el('li', { role: 'option', id: `pay-${method.id}`, 'aria-selected': String(method.id === icon.value),
-      class: 'flex cursor-pointer items-center gap-2 px-3 py-2 hover:bg-gray-100 dark:hover:bg-dark-700',
-      onmousedown: event => event.preventDefault(), onclick: () => select(method) }, paymentIcon(method.id, 'h-5 w-5'), method.label)));
-    if (!options.length) list.append(el('li', { class: 'caption px-3 py-2', role: 'presentation' }, '无匹配预设，可保留自定义名称'));
-    list.hidden = false; text.setAttribute('aria-expanded', 'true');
-  }
-  text.addEventListener('input', () => {
-    if (!text.value.trim()) { icon.value = ''; logo.replaceChildren(paymentIcon('', 'h-5 w-5')); }
-    open(text.value);
-  });
-  text.addEventListener('keydown', event => {
-    if (event.isComposing) return;
-    if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
-      event.preventDefault(); if (list.hidden) open();
-      if (!options.length) return;
-      const step = event.key === 'ArrowDown' ? 1 : -1;
-      active = active < 0 ? (step > 0 ? 0 : options.length - 1) : (active + step + options.length) % options.length;
-      Array.from(list.children).forEach((node, i) => {
-        node.classList.toggle('bg-primary-50', i === active); node.classList.toggle('dark:bg-dark-700', i === active);
-      });
-      text.setAttribute('aria-activedescendant', list.children[active].id); list.children[active].scrollIntoView({ block: 'nearest' });
-    } else if (event.key === 'Enter' && !list.hidden) {
-      event.preventDefault(); if (options.length) select(options[Math.max(0, active)]); else close();
-    } else if (event.key === 'Escape' && !list.hidden) { event.preventDefault(); close(); }
-  });
-  const toggle = button(helperIcon('chevronRight', 'rotate-90'), () => { if (list.hidden) open(); else close(); text.focus(); }, 'ghost', { 'aria-label': '选择支付方式', 'aria-controls': list.id });
-  const widget = el('div', { class: 'field' }, el('label', { for: text.id, class: 'font-medium' }, '支付方式'), icon, el('div', { class: 'flex items-center gap-2' }, logo, text, toggle), list);
-  widget.addEventListener('focusout', event => { if (!widget.contains(event.relatedTarget)) close(); });
+  const methods = [{ id: '', label: '' }, ...PAYMENT_METHODS];
+  const id = item?.payment_icon || '', label = item?.payment_method || '';
+  let selected = methods.findIndex(method => method.id === id && method.label === label);
+  // Keep an existing custom label/icon pair verbatim. Do not split a new payment into two controls.
+  if (selected < 0) selected = methods.push({ id, label }) - 1;
+  const control = el('select', { name: 'payment_method' }, methods.map(method => el('option', { value: method.label },
+    method.label || PAYMENT_METHODS.find(preset => preset.id === method.id)?.label || '未选择')));
+  const icon = input('payment_icon', id, 'hidden');
+  control.selectedIndex = selected;
+  control.addEventListener('change', () => { icon.value = methods[control.selectedIndex].id; });
+  const widget = field('支付方式', control);
+  widget.append(icon);
   return widget;
+}
+function currencyField(value = 'CNY') {
+  const control = el('select', { name: 'currency', required: true },
+    el('option', { value: 'CNY' }, '人民币（CNY）'), el('option', { value: 'USD' }, '美元（USD）'));
+  control.value = value;
+  return field('币种', control);
 }
 function costPaymentCell(item) {
   const label = item.payment_method || PAYMENT_METHODS.find(method => method.id === item.payment_icon)?.label;
   return label ? el('span', { class: 'inline-flex items-center gap-2' }, paymentIcon(item.payment_icon, 'h-5 w-5'), label) : '—';
 }
-function editCostItem(item, index) {
+function paymentAttemptId() { return Array.from(crypto.getRandomValues(new Uint8Array(16)), byte => byte.toString(16).padStart(2, '0')).join(''); }
+function editCostItem(item, index, refresh) {
+  const costId = item?.cost_id || paymentAttemptId();
   const period = el('select', { name: 'period' }, Object.entries(costPeriods).map(([value, label]) => el('option', { value }, label)));
   period.value = item?.period || 'month';
+  const date = input('paid_at', item?.paid_at || '', 'date', { min: '2000-01-01', max: '9998-12-31', required: period.value === 'day' || !!item?.entry_id });
+  period.addEventListener('change', () => { date.required = period.value === 'day' || !!item?.entry_id; });
   modal(item ? '编辑成本项' : '新增成本项', [
     field('名称', input('name', item?.name, 'text', { required: true, maxlength: 100 })),
-    field('金额（站点额度）', input('amount', item?.amount, 'number', { required: true, min: 0, step: '0.01' })), field('周期', period),
-    paymentMethodField(item), field('支付时间', input('paid_at', item?.paid_at || '', 'date'))
-  ], form => {
+    item && item.original_amount == null ? notice(`旧记录只有 ${item.amount} 站点额度。请按原始凭证填写币种和金额，不要把额度当作人民币。`) : null,
+    el('div', { class: 'field-row' }, currencyField(item?.currency || 'CNY'),
+      field('原币金额', input('original_amount', item?.original_amount ?? '', 'number', { required: true, min: '0.01', max: '1000000000', step: '0.01' }))),
+    el('div', { class: 'field-row' }, field('周期', period), field('支付日期', date)),
+    paymentMethodField(item),
+    el('p', { class: 'caption' }, '后台按折算基准换算站点额度。日成本必填支付日期；月、年成本可留空作预算。填写支付日期后只计入该日一笔支出，不按周期重复记账。')
+  ], async form => {
     const data = new FormData(form);
-    return costChange(item, index, { name: data.get('name').trim(), amount: data.get('amount'), period: data.get('period'),
-      payment_icon: data.get('payment_icon'), payment_method: data.get('payment_method').trim(), paid_at: data.get('paid_at') || null });
-  });
+    await costChange(item, index, { cost_id: costId, name: data.get('name').trim(),
+      currency: data.get('currency'), original_amount: data.get('original_amount'), period: data.get('period'),
+      payment_icon: data.get('payment_icon'), payment_method: data.get('payment_method'), paid_at: data.get('paid_at') || null });
+    if (refresh) await refresh();
+  }, '保存', !refresh);
 }
 function modelPriceChange(original, price, name, replacement) {
   return changePricing(settings => {
@@ -765,16 +760,16 @@ async function editModelPrice(model, price) {
     modelField.disabled = false; submit.disabled = false;
   } catch (error) { status.textContent = `模型清单读取失败：${errorText(error)}`; }
 }
-function pricingActions(name, edit, remove) {
+function pricingActions(name, edit, remove, reload = true, message = '') {
   return el('div', { class: 'button-group' }, button('编辑', edit, 'link'), button('删除', () => {
-    if (confirm(`确认删除「${name}」？`)) run(remove, '已删除');
+    if (confirm(`确认删除「${name}」？${message}`)) run(remove, '已删除', reload);
   }, 'link danger'));
 }
 function comparisonBasisCard(version) {
   return lazyCard(version, '价格比较基准', '', '正在读取折算基准…',
     () => api('/price-comparison', 'GET', undefined, { etag: true }), ({ data, etag }) => el('div', { class: 'card-body' },
       el('dl', { class: 'detail-grid' }, [['每 ¥1 对应的站内额度', data.credits_per_cny], ['每 US$1 对应的人民币金额', data.cny_per_usd], ['基准更新日期', data.effective_at ? fmtTime(data.effective_at) : null]].map(([label, value]) => el('div', { class: 'detail-item' }, el('dt', {}, label), el('dd', {}, value ?? '未设置')))),
-      el('p', { class: 'caption mt-3' }, '仅用于人民币价格比较，不改变计费，也不是用户的实际支付汇率。'),
+      el('p', { class: 'caption mt-3' }, '用于价格比较与记账折算，不改变站点计费，也不是用户的实际支付汇率。'),
       button('编辑折算基准', () => modal('价格比较基准', [
         field('每 ¥1 对应的站内额度', input('credits_per_cny', data.credits_per_cny ?? '', 'number', { min: '0.00000001', step: 'any' })),
         field('每 US$1 对应的人民币金额', input('cny_per_usd', data.cny_per_usd ?? '', 'number', { min: '0.00000001', step: 'any' }), '留空可停用人民币比较。')
@@ -784,15 +779,28 @@ function comparisonBasisCard(version) {
         toast('价格比较基准已保存');
       }), 'small', { disabled: !etag })));
 }
+// Both tabs edit the same document. The cashbook projection supplies the original settings index;
+// a dated cost is posted by the server as part of that single save (never POST a manual entry).
+function costItemsCard(version, load, refresh) {
+  return lazyCard(version, '成本项', '与「排名与奖励」共用。已填写原币金额和支付日期的成本按日期入账一次；没有支付日期的只作预算。',
+    '正在读取成本项…', load, items => items.length ? table(['名称', '周期', '原币金额', '站点额度', '折合每月（额度）', '支付方式', '支付日期', '操作'],
+      items.map((item, i) => {
+        const index = item.index ?? i;
+        const remove = async () => { await costChange(item, index); if (refresh) await refresh(); };
+        const actions = pricingActions(item.name, () => editCostItem(item, index, refresh), remove, !refresh,
+          item.entry_id ? '删除成本项不会作废已经登记的付款。' : '');
+        const state = item.original_amount == null ? '待补原币金额' : item.entry_state === 'voided' ? '付款已作废' : item.entry_id ? '已入账' : '预算';
+        return row([nameCell(item.name, state), costPeriods[item.period], item.original_amount == null ? '未记录' : `${item.currency} ${item.original_amount}`,
+          item.amount, monthlyAmount(item), costPaymentCell(item), item.paid_at || '—', actions]);
+      })) : empty('暂无成本项'), [], button('＋ 新增成本项', () => editCostItem(null, null, refresh), 'primary'));
+}
 function pricingSection(version) {
   const settings = api('/pricing-settings'), load = () => settings;
   return el('section', { id: 'rewards-pricing', class: 'rules-section' },
-    el('div', { class: 'rules-section-head' }, el('div', {}, el('h2', {}, '定价与成本'), el('p', {}, '比较基准仅用于模型价格折算；预算成本不计入实际收支。'))),
+    el('div', { class: 'rules-section-head' }, el('div', {}, el('h2', {}, '定价与成本'), el('p', {}, '折算基准用于模型价格比较、成本项和外币流水，不改变站点计费。'))),
     comparisonBasisCard(version),
     el('div', { class: 'overview-grid' },
-      lazyCard(version, '成本项', '', '正在读取成本项…', load, ({ cost_items }) => cost_items.length
-        ? table(['名称', '周期', '金额（站点额度）', '折合每月', '支付方式', '支付时间', '操作'], cost_items.map((item, index) => row([item.name, costPeriods[item.period], item.amount, monthlyAmount(item), costPaymentCell(item), item.paid_at || '—', pricingActions(item.name, () => editCostItem(item, index), () => costChange(item, index))])))
-        : empty('暂无成本项'), [], button('＋ 新增成本项', () => editCostItem(), 'primary')),
+      costItemsCard(version, () => settings.then(data => data.cost_items)),
       lazyCard(version, '模型官方价补录', '单价按每 100 万 Token 计（$ / 1M）', '正在读取补录官方价…', load, ({ model_prices }) => {
         const entries = Object.entries(model_prices);
         return entries.length ? table(['模型', '输入', '输出', '缓存读', '缓存写 ($ / 1M)', '操作'], entries.map(([model, price]) => row([model, ...Object.keys(priceFields).map(key => price[key] ?? '—'), pricingActions(model, () => editModelPrice(model, price), () => modelPriceChange(model, price))]))) : empty('暂无补录官方价');
@@ -870,23 +878,22 @@ function editOperation(refresh, item = null, linked = null) {
   let key;
   modal(item ? '编辑收支记录' : linked?.category === 'refund' ? '登记实际退款' : '记一笔', [
     el('div', { class: 'field-row' }, field('收支方向', direction), field('分类', category)),
-    el('div', { class: 'field-row' },
-      field('金额（人民币）', input('amount', item?.amount ?? '', 'text', { required: true, inputmode: 'decimal', pattern: '[0-9]+([.][0-9]{1,2})?' }), '填写实际收款或付款金额，不填站内额度。'),
-      field('支付日期', input('date', item?.date ?? linked?.date ?? siteDate, 'date', { required: true }))),
-    field('用户名（可选）', input('person', item?.person ?? '', 'text', { maxlength: 80 }), '只填用户名，不填邮箱；公开页面会脱敏。'),
-    paymentMethodField(item),
+    el('div', { class: 'field-row' }, currencyField(item?.currency || 'CNY'),
+      field('原币金额', input('amount', item?.original_amount ?? (item?.currency === 'USD' ? '' : item?.amount) ?? '', 'text', { required: true, inputmode: 'decimal', pattern: '[0-9]+([.][0-9]{1,2})?' }))),
+    el('div', { class: 'field-row' }, field('支付日期', input('date', item?.date ?? linked?.date ?? siteDate, 'date', { required: true })), paymentMethodField(item)),
+    el('p', { class: 'caption' }, '按凭证填写实际收付的原币金额。美元按折算基准换算成人民币入账。'),
     referenceField,
     field('备注（仅管理端）', textArea('note', item?.note ?? '', { maxlength: 500 })),
     item ? field('更正原因', input('reason', '', 'text', { required: true, maxlength: 160 })) : null
   ], async form => {
     const data = new FormData(form);
-    const value = Object.fromEntries(['amount', 'date', 'person', 'payment_icon', 'payment_method', 'reference', 'note'].map(name => [name, String(data.get(name) ?? '').trim()]));
+    const value = Object.fromEntries(['currency', 'amount', 'date', 'payment_icon', 'payment_method', 'reference', 'note'].map(name => [name, String(data.get(name) ?? '').trim()]));
     Object.assign(value, { direction: direction.value, category: category.value });
     if (orderId != null) value.order_id = orderId;
     if (item) await api(`/operations/entries/${encodeURIComponent(item.id)}`, 'PUT', { ...value, revision: item.revision, reason: data.get('reason') });
     else {
       // Keep the same attempt key when retrying a network-ambiguous save in this editor.
-      key ??= Array.from(crypto.getRandomValues(new Uint8Array(16)), byte => byte.toString(16).padStart(2, '0')).join('');
+      key ??= paymentAttemptId();
       await api('/operations/entries', 'POST', value, { headers: { 'Idempotency-Key': key } });
     }
     toast('收支记录已保存');
@@ -900,12 +907,17 @@ function operationsPage() {
     request: query => api(`/operations?${query}`), admin: true, timezone: state.status.timezone,
     actions: {
       create() { editOperation(refresh); return false; },
-      edit(item) { editOperation(refresh, item); return false; },
+      importBill() { openBillImport(refresh); return false; },
+      edit(item) {
+        if (item.source === 'cost_item') openLinkedCost(item.id);
+        else editOperation(refresh, item);
+        return false;
+      },
       void(item) {
         modal('作废收支记录', [el('p', { class: 'caption' }, '作废后不计入合计，原记录和原因会保留。'),
           field('作废原因', input('reason', '', 'text', { required: true, maxlength: 160 }))], async form => {
           await api(`/operations/entries/${encodeURIComponent(item.id)}/void`, 'POST', { revision: item.revision, reason: new FormData(form).get('reason') });
-          toast('记录已作废'); await refresh();
+          toast('记录已作废'); await (item.source === 'cost_item' ? refreshCosts() : refresh());
         }, '确认作废', false);
         return false;
       },
@@ -923,7 +935,7 @@ function operationsPage() {
         const records = Array.isArray(data?.unresolved) ? data.unresolved : [];
         editor.replaceChildren(el('div', { class: 'dialog-header' }, el('h2', {}, '待核对订单'), button('✕', () => editor.close(), 'ghost', { 'aria-label': '关闭' })),
           el('div', { class: 'dialog-body' }, records.length ? [
-            el('p', { class: 'caption' }, `全站待核对 ${count} 笔${count > records.length ? `，显示最近 ${records.length} 笔` : ''}。只登记已核实的人民币金额。`),
+            el('p', { class: 'caption' }, `全站待核对 ${count} 笔${count > records.length ? `，显示最近 ${records.length} 笔` : ''}。请按凭证选择原币并填写实收或实退金额，汇总以人民币展示。`),
             table(['订单', '收款日期', '状态', '处理'], records.map(record => {
               const booked = record.entry_id != null;
               const canBook = !booked || ['refunded', 'refund_partial', 'refund_failed'].includes(record.review);
@@ -945,6 +957,29 @@ function operationsPage() {
       }
     }
   });
+  const version = generation;
+  const costs = el('div', { class: 'mt-3' });
+  const loadCosts = () => api('/operations/cost-items').then(data => data.items);
+  const drawCosts = () => costs.replaceChildren(costItemsCard(version, loadCosts, refreshCosts));
+  async function openLinkedCost(entryId) {
+    const body = el('div', { class: 'dialog-body', role: 'status' }, '正在读取关联成本项…');
+    editor.replaceChildren(el('div', { class: 'dialog-header' }, el('h2', {}, '编辑成本项'), button('✕', () => editor.close(), 'ghost', { 'aria-label': '关闭' })), body);
+    editor.showModal();
+    const current = () => editor.open && editor.contains(body) && version === generation;
+    try {
+      const found = (await loadCosts()).find(cost => cost.entry_id === entryId);
+      if (!current()) return;
+      if (found) editCostItem(found, found.index, refreshCosts);
+      else body.replaceChildren(notice('关联成本项已移除。要撤销历史支出，请关闭后使用流水上的「作废」。'));
+    } catch (error) { if (current()) body.replaceChildren(notice(errorText(error), 'error')); }
+  }
+  async function refreshCosts() {
+    if (version !== generation || !authorized) return;
+    drawCosts(); // Keep the selected period and page while updating the ledger and shared costs.
+    await refresh();
+  }
+  drawCosts();
+  container.append(costs);
   // Keep only the active chart's ResizeObserver and listeners when switching console tabs.
   operationsView = view;
   return [container];
@@ -1116,7 +1151,9 @@ function compactNumber(n) {
 function metricCell(item, key, pinned) {
   const comparison = item.comparison;
   if (key === 'difference_cny') {
-    if (comparison?.status !== 'ok' || comparison.difference_cny == null) return el('td', {}, '—');
+    if (comparison?.status !== 'ok' || comparison.site_cny == null || comparison.reference_cny == null || comparison.difference_cny == null) {
+      return el('td', {}, comparison?.missing?.site_cny || comparison?.missing?.reference_cny || '暂无法比较');
+    }
     const value = Number(comparison.difference_cny);
     const reference = comparison.source === 'custom' ? '补录参考价' : '官方参考价';
     const percent = comparison.percent == null ? '' : `（${Math.abs(Number(comparison.percent))}%）`;
@@ -1124,7 +1161,9 @@ function metricCell(item, key, pinned) {
   }
   if (key === 'site_cny' || key === 'reference_cny') {
     const value = comparison?.[key];
-    return el('td', {}, value == null ? (key === 'reference_cny' && comparison?.reference_usd != null ? `US$${comparison.reference_usd}` : '—') : `¥${value}`);
+    const reason = comparison?.missing?.[key] || '无折算数据';
+    const amount = value != null ? `¥${value}` : key === 'reference_cny' && comparison?.reference_usd != null ? `US$${comparison.reference_usd}（${reason}）` : reason;
+    return el('td', {}, amount, key === 'reference_cny' && comparison?.source === 'custom' ? '（管理员补录）' : '');
   }
   // A user without an email on file is still named in the pinned column, whose title keeps the full text on hover.
   const value = pinned && key === 'email' ? item.email || item.username : item[key];
@@ -1140,7 +1179,7 @@ function metricsTable(data, kind) {
   const pricing = kind === 'models' ? data?.pricing : null;
   const comparison = kind === 'models' ? data?.comparison : null;
   const basis = comparison?.basis;
-  const hasBasis = basis?.credits_per_cny != null && basis?.cny_per_usd != null;
+  const hasBasis = Number(basis?.credits_per_cny) > 0 && Number(basis?.cny_per_usd) > 0;
   const captions = [pricing?.coverage === 'unavailable' && '公开价格库暂不可用。',
     comparison && comparison.scope !== 'standard' && '请选择可确认按量计费的分组，以比较本站与参考价。',
     comparison && !hasBasis && '未设置折算基准，暂无法比较。',
@@ -1171,7 +1210,11 @@ function metricsTable(data, kind) {
     const from = (view.page - 1) * view.size, slice = rows.slice(from, from + view.size);
     tbody.replaceChildren(...slice.map(item => {
       const medal = kind === 'ranking' && !item.tentative ? METRIC_TOP[item.rank - 1] : '';
-      return el('tr', { class: medal || '' }, columns.map(([key], index) => metricCell(item, key, index === 0)));
+      const c = item.comparison;
+      const priced = kind === 'models' && c?.status === 'ok' && c.source === 'catalog'
+        && [c.site_cny, c.reference_cny, c.difference_cny].every(v => (typeof v === 'number' || (typeof v === 'string' && v.trim() !== '')) && Number.isFinite(Number(v)));
+      const tint = priced && Number(c.difference_cny) !== 0 ? (Number(c.difference_cny) < 0 ? 'price-cheaper' : 'price-dearer') : '';
+      return el('tr', { class: medal || tint }, columns.map(([key], index) => metricCell(item, key, index === 0)));
     }));
     summary.replaceChildren('显示第 ', el('span', {}, from + 1), ' 到 ', el('span', {}, from + slice.length), ' 条，共 ', el('span', {}, total), ' 条');
     pageSize.value = String(view.size);

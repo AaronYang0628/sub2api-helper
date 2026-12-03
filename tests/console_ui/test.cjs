@@ -39,16 +39,28 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
   const metricFailure = {}, pendingCompatibility = [];
   // Twelve rows per metric: enough to page, and wide enough to scroll inside a phone. The JSON lists the
   // naming field last (models) or the numeric user_id first (ranking), so a table that inherited the server's
-  // field order would fail the header checks. Only the last model carries cache_creation_tokens, and the
-  // second user has no email on file.
+  // field order would fail the header checks. Cache writes are explicit, including genuine zero;
+  // the second user has no email on file.
   const longEmail = 'fixture-ranking-user-03@sub.example.test';
   let priceBasis = { credits_per_cny: '10', cny_per_usd: '7.20', effective_at: '2026-11-02T08:00:00Z' };
   let cashRows = [ { id: 1, date: '2026-11-01', direction: 'income', category: 'recharge', amount: '300.00', person: 'test-user', source: 'manual', revision: 1 }, { id: 2, date: '2026-11-02', direction: 'expense', category: 'subscription', amount: '500.00', source: 'manual', revision: 1 } ];
+  function modelMetric(index, group) {
+    const actual_cost = [72, 40, 20, null, 1.4][Math.min(index, 4)];
+    const reference_cny = metricCoverage === 'ok' ? ['9.00', '3.00', '2.00', '3.00'][index] ?? null : null;
+    const site_cny = group && actual_cost != null ? (actual_cost / 10).toFixed(2) : null;
+    const missing = {};
+    if (!group) missing.site_cny = '请选择按量分组';
+    else if (site_cny == null) missing.site_cny = '扣费数据无效';
+    if (reference_cny == null) missing.reference_cny = metricCoverage === 'ok' ? '未收录参考价' : '参考价暂不可用';
+    const source = reference_cny == null ? null : index === 3 ? 'custom' : 'catalog';
+    const status = !group ? 'scope' : site_cny == null ? 'invalid' : reference_cny == null ? (metricCoverage === 'ok' ? 'unpriced' : 'unavailable') : 'ok';
+    return { actual_cost, comparison: { status, source, site_cny, reference_cny, missing, difference_cny: status === 'ok' ? ['-1.80', '1.00', '0.00'][index] : null,
+      percent: status === 'ok' ? ['-20.00', '33.33', '0.00'][index] : null } };
+  }
   const metricReply = (route, group = '1') => route === '/analytics/models'
-    ? { groups: [{ id: 1, name: '按量分组', subscription_type: 'standard' }], comparison: { scope: group ? 'standard' : 'mixed', basis: priceBasis, excluded: metricCoverage === 'ok' ? 2 : metricRows }, pricing: { coverage: metricCoverage, unpriced: metricCoverage === 'ok' ? 1 : 0, estimated: metricCoverage === 'ok' ? 2 : 0 }, models: Array.from({ length: metricRows }, (_, index) => ({
-      requests: 1250 + index, input_tokens: 1200000 + index, output_tokens: 1100000000 + index, cache_read_tokens: 5000 + index, ...(index === metricRows - 1 ? { cache_creation_tokens: 2000 + index } : {}),
-      total_tokens: 1101200000 + 2 * index, cost: 0.5 + index, actual_cost: index < 5 ? [0.4, 1.6, 2.5, null, '1.40'][index] : 0.4 + index,
-      comparison: metricCoverage === 'ok' && group && index < 3 ? { status: 'ok', source: 'catalog', site_cny: ['7.20', '4.00', '2.00'][index], reference_cny: ['9.00', '3.00', '2.00'][index], difference_cny: ['-1.80', '1.00', '0.00'][index], percent: ['-20.00', '33.33', '0.00'][index] } : { status: group ? 'unpriced' : 'scope' },
+    ? { groups: [{ id: 1, name: '按量分组', subscription_type: 'standard' }], comparison: { scope: group ? 'standard' : 'mixed', basis: priceBasis, excluded: metricCoverage === 'ok' && group ? Math.max(0, metricRows - 3) : metricRows }, pricing: { coverage: metricCoverage }, models: Array.from({ length: metricRows }, (_, index) => ({
+      requests: 1250 + index, input_tokens: 1200000 + index, output_tokens: 1100000000 + index, cache_read_tokens: 5000 + index, cache_creation_tokens: index === metricRows - 1 ? 2000 + index : 0,
+      total_tokens: 1101205000 + 3 * index + (index === metricRows - 1 ? 2000 + index : 0), cost: 0.5 + index, ...modelMetric(index, group),
       ...(metricCoverage === 'ok' ? { account_cost: 0.3 + index } : {}), model: index ? `fixture-model-${index + 1}` : 'fixture-model'
     })) }
     : { ranking: Array.from({ length: metricRows }, (_, index) => {
@@ -92,6 +104,8 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
         extraHeaders.ETag = '"basis-revision"';
         if (req.method === 'PUT') { assert.equal(req.headers['if-match'], '"basis-revision"'); priceBasis = { ...priceBasis, ...body }; }
         result = priceBasis;
+      } else if (route === '/operations/cost-items') {
+        result = { items: pricingSettings.cost_items.map((item, index) => ({ ...item, index })) };
       } else if (route === '/operations') {
         const income = cashRows.filter(row => row.direction === 'income').reduce((sum, row) => sum + Number(row.amount), 0);
         const expense = cashRows.filter(row => row.direction === 'expense').reduce((sum, row) => sum + Number(row.amount), 0);
@@ -136,7 +150,14 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
           code = 422; result = { detail: '至少填写一种单价' };
         } else if (req.method === 'PUT' && Object.values(body.model_prices).some(price => Number(price.input) > 1000000)) {
           code = 422; result = { detail: [{ loc: ['body', 'model_prices', '...', 'input'], msg: 'Input should be less than or equal to 1000000', type: 'less_than_equal' }] };
-        } else { if (req.method === 'PUT') pricingSettings = body; result = pricingSettings; extraHeaders = { ETag: tag() }; }
+        } else {
+          if (req.method === 'PUT') pricingSettings = { ...body, cost_items: body.cost_items.map(item => {
+            if (item.original_amount == null || item.amount != null) return item;
+            const yuan = Number(item.original_amount) * (item.currency === 'USD' ? Number(priceBasis.cny_per_usd) : 1);
+            return { ...item, entry_id: item.paid_at ? 10 : null, entry_state: item.paid_at ? 'valid' : null, cny_amount: yuan.toFixed(2), amount: (yuan * Number(priceBasis.credits_per_cny)).toFixed(2) };
+          }) };
+          result = pricingSettings; extraHeaders = { ETag: tag() };
+        }
         // Simulate another administrator saving right after this read: the next write carries a stale tag.
         if (req.method === 'GET' && pricingConflict) {
           pricingConflict = false;
@@ -619,7 +640,7 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
     assert.equal(await records.locator('tbody tr').count(), 4, 'settlement history moved out of rules');
     const pricing = page.locator('#rewards-settlements + #rewards-pricing.rules-section');
     await pricing.getByRole('heading', { name: '定价与成本' }).waitFor();
-    await pricing.getByText('比较基准仅用于模型价格折算；预算成本不计入实际收支。', { exact: true }).waitFor();
+    await pricing.getByText('折算基准用于模型价格比较、成本项和外币流水，不改变站点计费。', { exact: true }).waitFor();
     await pricing.getByRole('button', { name: '编辑折算基准' }).waitFor();
     await pricing.locator('.empty').getByText('暂无成本项').waitFor();
     await pricing.locator('.empty').getByText('暂无补录官方价').waitFor();
@@ -669,14 +690,22 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
     }
     const modelRows = modelsCard.locator('tbody tr');
     await modelsCard.getByText('请选择可确认按量计费的分组，以比较本站与参考价。', { exact: true }).waitFor();
+    assert.deepEqual((await modelRows.first().locator('td').allTextContents()).slice(8, 11), ['请选择按量分组', '¥9.00', '请选择按量分组']);
     await modelsCard.getByRole('combobox', { name: '模型统计分组' }).selectOption('1');
     await modelsCard.getByText('比官方参考价便宜 ¥1.80（20%）', { exact: true }).waitFor();
     const presented = ['用量扣费（额度）', '本站折算价', '参考用量价', '价格对比', '站内标准计费', '上游账号记账成本'];
     for (const name of presented) assert((await modelsCard.getByRole('columnheader', { name, exact: true }).getAttribute('title')).length > 4);
     const firstCounts = await modelRows.first().locator('td').evaluateAll(cells => cells.slice(1, 7).map(cell => [cell.textContent, cell.title]));
-    assert.deepEqual(firstCounts, [['1.3K', '1250'], ['1.2M', '1200000'], ['1.1B', '1100000000'], ['5.0K', '5000'], ['—', ''], ['1.1B', '1101200000']]);
-    assert.deepEqual(await modelRows.evaluateAll(rows => rows.slice(0, 5).map(row => row.cells[10].textContent)), ['比官方参考价便宜 ¥1.80（20%）', '比官方参考价贵 ¥1.00（33.33%）', '与官方参考价持平', '—', '—']);
+    assert.deepEqual(firstCounts, [['1.3K', '1250'], ['1.2M', '1200000'], ['1.1B', '1100000000'], ['5.0K', '5000'], ['0', '0'], ['1.1B', '1101205000']]);
+    assert.deepEqual(await modelRows.evaluateAll(rows => rows.slice(0, 5).map(row => row.cells[10].textContent)), ['比官方参考价便宜 ¥1.80（20%）', '比官方参考价贵 ¥1.00（33.33%）', '与官方参考价持平', '扣费数据无效', '未收录参考价']);
+    assert.deepEqual((await modelRows.nth(3).locator('td').allTextContents()).slice(8, 10), ['扣费数据无效', '¥3.00（管理员补录）']);
+    assert.deepEqual((await modelRows.nth(4).locator('td').allTextContents()).slice(8, 10), ['¥0.14', '未收录参考价']);
     assert.equal(await modelsCard.locator('.metric-profit,.metric-loss').count(), 0);
+    assert.deepEqual(await modelRows.evaluateAll(rows => rows.slice(0, 5).map(r => r.className)), ['price-cheaper','price-dearer','','','']);
+    await page.mouse.move(0, 0);
+    for (const [index, expected] of ['rgb(236, 253, 245)', 'rgb(254, 242, 242)'].entries()) {
+      assert.deepEqual(await modelRows.nth(index).locator('td').evaluateAll(cells => [...new Set(cells.map(c => getComputedStyle(c).backgroundColor))]), [expected]);
+    }
     const rankingRows = rankingCard.locator('tbody tr');
     assert.deepEqual(await rankingRows.evaluateAll(rows => rows.slice(0, 4).map(row => row.className)), ['metric-top-1', 'metric-top-2', 'metric-top-3', '']);
     // Each entry is [rest, hover, left accent] in rank order.
@@ -790,46 +819,42 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
     const lastPricingPut = () => writes.filter(w => w.path.endsWith('/pricing-settings') && w.method === 'PUT').at(-1).body;
     const submitPricing = () => dialog.getByRole('button', { name: '保存', exact: true }).click();
     await costCard.getByRole('button', { name: '新增成本项' }).click();
-    const cost = { name: '机房', amount: '0.19', period: 'day', payment_icon: 'wechat', payment_method: '公司微信', paid_at: '2026-11-01' };
+    const submittedCost = { name: '机房', currency: 'USD', original_amount: '1.25', period: 'day', payment_icon: 'wechat', payment_method: '微信支付', paid_at: '2026-11-01' };
+    const cost = { ...submittedCost, entry_id: 10, entry_state: 'valid', cny_amount: '9.00', amount: '90.00' };
     const method = dialog.getByRole('combobox', { name: '支付方式', exact: true });
     const paymentId = dialog.locator('[name=payment_icon]');
-    assert.equal(await method.getAttribute('maxlength'), '40');
+    assert.equal(await method.evaluate(node => node.tagName), 'SELECT');
+    assert.equal(await dialog.getByRole('button', { name: '选择支付方式' }).count(), 0);
     const presetIds = await page.evaluate(() => PAYMENT_METHODS.map(m => {
       const icon = paymentIcon(m.id, 'check-icon');
       return icon instanceof SVGSVGElement && icon.classList.contains('check-icon') && icon.childElementCount === m.paths.length + (m.rects || []).length ? m.id : null;
     }));
     assert.deepEqual(presetIds, ['alipay', 'wechat', 'card', 'stripe', 'paypal', 'visa', 'mastercard', 'unionpay', 'usdt', 'bank', 'cash']);
-    await method.press('ArrowDown'); await dialog.getByRole('listbox').waitFor();
     await checkPhoneWidth('成本项支付方式');
-    assert.equal(await method.getAttribute('aria-expanded'), 'true');
-    await method.press('ArrowDown'); await method.press('ArrowUp'); await method.press('Enter');
-    assert.equal(await paymentId.inputValue(), 'alipay'); assert.equal(await method.inputValue(), '支付宝');
-    await method.press('ArrowDown'); await method.press('Escape');
-    assert.equal(await method.getAttribute('aria-expanded'), 'false'); assert.equal(await dialog.isVisible(), true);
-    await method.fill('临时自定义'); assert.equal(await paymentId.inputValue(), 'alipay');
-    await method.fill(''); assert.equal(await paymentId.inputValue(), '');
-    await method.fill('微信'); assert.deepEqual(await dialog.getByRole('listbox').getByRole('option').allTextContents(), ['微信支付']);
-    await method.fill(''); await dialog.getByRole('option', { name: '微信支付' }).click();
-    assert.equal(await method.inputValue(), '微信支付');
-    await method.fill(cost.payment_method); assert.equal(await paymentId.inputValue(), cost.payment_icon);
-    await dialog.getByLabel('支付时间').fill(cost.paid_at);
+    await method.selectOption('支付宝'); assert.equal(await paymentId.inputValue(), 'alipay');
+    await method.selectOption(''); assert.equal(await paymentId.inputValue(), '');
+    await method.selectOption(cost.payment_method); assert.equal(await paymentId.inputValue(), cost.payment_icon);
     await dialog.getByLabel('名称', { exact: true }).fill(cost.name);
-    assert.equal(await dialog.getByLabel('金额（站点额度）').getAttribute('step'), '0.01');
-    await dialog.getByLabel('金额（站点额度）').fill(cost.amount);
+    assert.equal(await dialog.getByLabel('币种').inputValue(), 'CNY');
+    await dialog.getByLabel('币种').selectOption('USD');
+    await dialog.getByLabel('原币金额').fill(cost.original_amount);
     await dialog.getByLabel('周期').selectOption(cost.period);
+    await submitPricing(); assert.equal(await dialog.getByLabel('支付日期').evaluate(date => date.validity.valueMissing), true);
+    await dialog.getByLabel('周期').selectOption('month'); assert.equal(await dialog.getByLabel('支付日期').evaluate(date => date.required), false);
+    await dialog.getByLabel('周期').selectOption(cost.period); await dialog.getByLabel('支付日期').fill(cost.paid_at);
     const price = { input: '2.00', output: '4.25', cache_read: null, cache_write: null };
     const otherPrices = { 'fixture-alpha': price, 'fixture-beta': { ...price, input: '1.00' } };
     pricingSettings.model_prices = otherPrices;
     await submitPricing(); await costCard.getByText(cost.name, { exact: true }).waitFor();
-    assert.deepEqual(lastPricingPut(), { cost_items: [cost], model_prices: otherPrices });
-    assert.deepEqual((await costCard.locator('tbody td').allTextContents()).slice(0, 4), ['机房', '日', '0.19', '5.70']);
-    const paidCells = costCard.locator('tbody td');
-    assert.equal(await paidCells.nth(4).textContent(), cost.payment_method);
-    assert.equal(await paidCells.nth(5).textContent(), cost.paid_at);
-    assert.equal(await paidCells.nth(4).locator('svg').evaluate(svg => svg.outerHTML === paymentIcon('wechat', 'h-5 w-5').outerHTML), true);
+    cost.cost_id = lastPricingPut().cost_items[0].cost_id;
+    assert.match(cost.cost_id, /^[a-f0-9]{32}$/);
+    assert.deepEqual(lastPricingPut(), { cost_items: [{ ...submittedCost, cost_id: cost.cost_id }], model_prices: otherPrices });
+    assert.deepEqual((await costCard.locator('tbody td').allTextContents()).slice(0, 7), ['机房已入账', '日', 'USD 1.25', '90.00', '2700.00', cost.payment_method, cost.paid_at]);
+    assert.equal(await costCard.locator('tbody td').nth(5).locator('svg').evaluate(svg => svg.outerHTML === paymentIcon('wechat', 'h-5 w-5').outerHTML), true);
     // The item's payment date alone can change between opening and saving, before ETag protection begins.
     await costCard.locator('tbody tr').getByRole('button', { name: '编辑' }).click();
-    assert.equal(await method.inputValue(), cost.payment_method); assert.equal(await dialog.getByLabel('支付时间').inputValue(), cost.paid_at);
+    assert.equal(await method.inputValue(), cost.payment_method); assert.equal(await dialog.getByLabel('支付日期').inputValue(), cost.paid_at);
+    assert.equal(await dialog.getByLabel('原币金额').inputValue(), '1.25'); assert.equal(await dialog.getByLabel('币种').inputValue(), 'USD');
     pricingSettings.cost_items[0].paid_at = '2026-11-02';
     const writesBeforeStaleCost = writes.length;
     await submitPricing(); await dialog.getByRole('alert').getByText('成本项已变更，请重新打开页面后重试。').waitFor();
@@ -888,7 +913,7 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
     // refused with a readable reason, the editor stays open and the other change survives.
     await costCard.getByRole('button', { name: '新增成本项' }).click();
     await dialog.getByLabel('名称', { exact: true }).fill('并发冲突');
-    await dialog.getByLabel('金额（站点额度）').fill('1');
+    await dialog.getByLabel('原币金额').fill('1');
     pricingConflict = true;
     await submitPricing(); await dialog.getByRole('alert').getByText('定价设置已被其他管理员修改，请重新打开页面后重试').waitFor();
     assert.equal(await dialog.getByRole('button', { name: '保存', exact: true }).isEnabled(), true, 'a refused write leaves the editor usable');

@@ -28,7 +28,6 @@ PRICE_KEYS = {
     "cache_write": "cache_creation_input_token_cost",
 }
 _DATE_SUFFIX = re.compile(r"-(?:\d{8}|\d{4}-\d{2}-\d{2})$")
-COMPARISON_KEYS = ("source", "status", "site_cny", "reference_usd", "reference_cny", "difference_cny", "percent")
 BASIS_KEYS = ("credits_per_cny", "cny_per_usd")
 
 
@@ -195,17 +194,16 @@ TOKEN_FIELDS = {"input": "input_tokens", "output": "output_tokens", "cache_read"
 
 
 def admin_cost(stat, price):
-    """Validate raw upstream data before model_row's display defaults can hide a missing value."""
-    if (not _valid_actual(stat.get("actual_cost"))
-            or any(type(stat.get(key)) is not int or stat[key] < 0 for key in TOKEN_FIELDS.values())):
+    """Estimate reference USD from raw token counts, independent of how this usage was billed."""
+    if any(type(stat.get(key)) is not int or stat[key] < 0 for key in TOKEN_FIELDS.values()):
         return None, [], True
     if price is None:
         return None, [], False
     standard, incomplete = Decimal(0), []
     for category, key in TOKEN_FIELDS.items():
-        unit = price.get(category)
+        unit = _decimal(price.get(category))
         if unit is not None:
-            standard += stat[key] * Decimal(str(unit)) / 1_000_000
+            standard += stat[key] * unit / 1_000_000
         elif stat[key]:
             incomplete.append(category)
     return standard, incomplete, False
@@ -256,7 +254,7 @@ def basis_decimals(document) -> dict[str, Decimal | None]:
     return basis
 
 
-def _model_row(stat, units, official, *, finite_only=False):
+def _model_row(stat, units, official, *, finite_only=False, allow_effective=True):
     def number(key):
         value = stat.get(key)
         if finite_only and isinstance(value, float) and not math.isfinite(value):
@@ -266,7 +264,7 @@ def _model_row(stat, units, official, *, finite_only=False):
     cost, actual = number("cost"), number("actual_cost")
     if finite_only and not _valid_actual(stat.get("actual_cost")):
         actual = None  # Unknown is not a free request. Keep the ordinary viewer's legacy projection above.
-    multiplier = round(actual / cost, 6) if cost > 0 and actual is not None else None
+    multiplier = round(actual / cost, 6) if allow_effective and cost > 0 and actual is not None else None
     effective = None
     if units and multiplier is not None:
         effective = {key: None if value is None else round(value * multiplier, 6) for key, value in units.items()}
@@ -299,7 +297,9 @@ def model_row(stat: dict[str, Any], catalog: PriceCatalog, comparison: "PriceCom
         official = units = catalog.lookup(stat.get("model"))
     elif source == "custom":
         units = display_price(price)
-    row = _model_row(stat, units, official, finite_only=comparison is not None)
+    # A subscription quota (or a blend of quota and balance) is not a paid unit price.
+    row = _model_row(stat, units, official, finite_only=comparison is not None,
+                     allow_effective=comparison is None or comparison.scope == "standard")
     if source == "custom":
         row["custom"] = units
     if comparison is not None:
@@ -310,6 +310,19 @@ def model_row(stat: dict[str, Any], catalog: PriceCatalog, comparison: "PriceCom
 def _public_reference(stat, catalog):
     price = catalog.lookup(stat.get("model"))
     return (price, "catalog") if price is not None else (None, None)
+
+
+def _amounts(paid, usd, basis):
+    """Convert each side with its own rate. Difference and percentage require both sides."""
+    credits, rate = basis["credits_per_cny"], basis["cny_per_usd"]
+    site = paid / credits if paid is not None and credits is not None else None
+    reference = usd * rate if usd is not None and rate is not None else None
+    difference = site - reference if site is not None and reference is not None else None
+    return {"site_cny": money_text(site) if site is not None else None,
+            "reference_usd": money_text(usd) if usd is not None else None,
+            "reference_cny": money_text(reference) if reference is not None else None,
+            "difference_cny": money_text(difference) if difference is not None else None,
+            "percent": percent_text(difference, reference) if difference is not None else None}
 
 
 class _Totals:
@@ -325,15 +338,7 @@ class _Totals:
         self.usd += usd
 
     def text(self, basis: dict[str, Decimal | None]) -> dict[str, Any]:
-        """Raw credits and USD always; the CNY figures only under a complete basis."""
-        result = {"rows": self.rows, "actual_cost": money_text(self.paid), "reference_usd": money_text(self.usd),
-                  "site_cny": None, "reference_cny": None, "difference_cny": None, "percent": None}
-        if all(basis[key] is not None for key in BASIS_KEYS):
-            site, reference = self.paid / basis["credits_per_cny"], self.usd * basis["cny_per_usd"]
-            difference = site - reference
-            result.update(site_cny=money_text(site), reference_cny=money_text(reference),
-                          difference_cny=money_text(difference), percent=percent_text(difference, reference))
-        return result
+        return {"rows": self.rows, "actual_cost": money_text(self.paid), **_amounts(self.paid, self.usd, basis)}
 
 
 class PriceComparison:
@@ -343,7 +348,7 @@ class PriceComparison:
     token category that was used has a reference unit price, the counts are whole and both
     basis values are set; a missing price is never a zero, so a row with an unpriced used
     category is excluded whole ("incomplete") rather than partly summed. The USD estimate
-    needs no basis ("no_basis" keeps it); the CNY figures need both values. Totals add the
+    is independent of billing scope, deduction and basis; each CNY amount needs its own rate. Totals add the
     judged rows' amounts — they never average row percentages — and stay apart by reference
     source, so an entered price is never summed up as the vendor's. It is an estimate from
     list prices, not what anyone paid in cash."""
@@ -369,31 +374,44 @@ class PriceComparison:
             self.unpriced += 1
         if incomplete:
             self.estimated += 1
+        missing = {}
+        paid = None
         if self.scope != "standard":
-            status = "scope"
-        elif invalid:
-            status = "invalid"
-        elif price is None:
-            status = "unpriced" if self.available else "unavailable"
-        elif incomplete:
-            status = "incomplete"
-        elif any(value is None for value in self.basis.values()):
-            status = "no_basis"
+            missing["site_cny"] = {"mixed": "请选择按量分组", "subscription": "订阅额度不可折算"}.get(self.scope, "分组计费方式未知")
+        elif not _valid_actual(stat.get("actual_cost")):
+            missing["site_cny"] = "扣费数据无效"
         else:
-            status = "ok"
-        result: dict[str, Any] = dict.fromkeys(COMPARISON_KEYS)
-        result.update(source=source, status=status)
-        if status in ("ok", "no_basis"):
             paid = Decimal(str(stat["actual_cost"]))
+            if self.basis["credits_per_cny"] is None:
+                missing["site_cny"] = "未设额度兑换率"
+
+        if invalid:
+            missing["reference_cny"] = "Token 用量不全或无效"
+        elif price is None:
+            missing["reference_cny"] = "未收录参考价" if self.available else "参考价暂不可用"
+        elif incomplete:
+            missing["reference_cny"] = "缺少已用 Token 类别的单价"
+            standard = None  # never show a partial sum as a complete estimate
+        elif self.basis["cny_per_usd"] is None:
+            missing["reference_cny"] = "未设美元汇率"
+
+        # Only matched rows enter source-specific totals; conversion rates affect display, not inclusion.
+        if paid is not None and standard is not None:
             self.totals[source].add(paid, standard)
-            result["reference_usd"] = money_text(standard)
-            if status == "ok":
-                site, reference = paid / self.basis["credits_per_cny"], standard * self.basis["cny_per_usd"]
-                difference = site - reference
-                result.update(site_cny=money_text(site), reference_cny=money_text(reference),
-                              difference_cny=money_text(difference), percent=percent_text(difference, reference))
+            status = "no_basis" if missing else "ok"
         else:
             self.excluded += 1
+            if self.scope != "standard":
+                status = "scope"
+            elif paid is None or invalid:
+                status = "invalid"
+            elif incomplete:
+                status = "incomplete"
+            else:
+                status = "unpriced" if self.available else "unavailable"
+        result = {"source": source, "status": status, **_amounts(paid, standard, self.basis)}
+        if missing:
+            result["missing"] = missing
         return result
 
     def summary(self) -> dict[str, Any]:
