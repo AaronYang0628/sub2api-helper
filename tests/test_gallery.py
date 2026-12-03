@@ -11,7 +11,7 @@ from unittest.mock import patch
 
 import httpx
 
-from helper.gallery import DEFAULT_PROMPT, FAILED, INTERRUPTED, Gallery, GalleryError, _decode_diagnostic
+from helper.gallery import CONFLICT, DEFAULT_PROMPT, FAILED, INTERRUPTED, ROUND_CONFLICT, Gallery, GalleryError, _decode_diagnostic, effective_config
 from helper.gallery_generation import FAILURE_MESSAGES, GenerationFailure, GalleryGenerationError, UnsupportedReasoningEffort, generate_artwork
 from helper.store import Store
 
@@ -58,6 +58,20 @@ class GalleryTests(unittest.IsolatedAsyncioTestCase):
         pending = await self.gallery.start(group_id)
         await asyncio.gather(*list(self.gallery._tasks.values()))
         return self.gallery.work(group_id, pending["id"])
+
+    def legacy_none(self, *config_ids):
+        """Store a retired ``none`` effort the way a database written by an older release holds it."""
+        with self.store._lock, self.store._db:
+            for config_id in config_ids:
+                row = self.store._db.execute("SELECT config FROM gallery_jobs WHERE config_id=?", (config_id,)).fetchone()
+                self.store._db.execute("UPDATE gallery_jobs SET config=? WHERE config_id=?",
+                                       (json.dumps(json.loads(row[0]) | {"reasoning_effort": "none"}), config_id))
+
+    def stored_effort(self, config_id):
+        return json.loads(self.store._db.execute("SELECT config FROM gallery_jobs WHERE config_id=?", (config_id,)).fetchone()[0])["reasoning_effort"]
+
+    async def settle(self):
+        await asyncio.gather(*list(self.gallery._tasks.values()))
 
     async def test_default_is_paused_and_next_deadline_is_durable(self):
         view = self.configure()
@@ -750,7 +764,7 @@ class GalleryTests(unittest.IsolatedAsyncioTestCase):
         round_id = initial["round"]["id"]
         self.assertEqual([item["status"] for item in initial["round"]["items"]], ["queued", "queued"])
         await entered.wait()
-        self.configure(2, key_id=99, model="changed", api_format="chat", reasoning_effort="none")
+        self.configure(2, key_id=99, model="changed", api_format="chat", reasoning_effort="minimal")
         self.gallery.configure_comparison({"prompt": "下一轮的题目"})
         release.set()
         await asyncio.gather(*list(self.gallery._tasks.values()))
@@ -769,15 +783,271 @@ class GalleryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(current["config"]["prompt"], "下一轮的题目")
 
     async def test_effort_validation_and_work_snapshot_survive_group_edit(self):
-        for invalid in (None, True, [], "", "HIGH", "ultra"):
+        # ``none`` is retired: it is no longer accepted for a new or edited configuration.
+        for invalid in (None, True, [], "", "HIGH", "ultra", "none"):
             with self.assertRaises(GalleryError):
                 self.configure(reasoning_effort=invalid)
         self.configure(reasoning_effort="xhigh")
         work = await self.complete()
-        self.configure(reasoning_effort="none")
-        self.assertEqual(self.gallery.view(1)["group"]["reasoning_effort"], "none")
+        self.configure(reasoning_effort="minimal")
+        self.assertEqual(self.gallery.view(1)["group"]["reasoning_effort"], "minimal")
         self.assertEqual(self.gallery.work(1, work["id"])["reasoning_effort"], "xhigh")
         self.assertEqual(self.gallery.groups()[0]["latest_work"]["reasoning_effort"], "xhigh")
+
+    async def test_legacy_none_effort_is_used_as_default_and_history_keeps_its_value(self):
+        self.configure(reasoning_effort="low")
+        legacy = self.fixture_configs[1]
+        old_work = await self.complete()
+        with self.store._lock, self.store._db:  # A finished round from before the conversion.
+            self.store._db.execute("INSERT INTO gallery_rounds(prompt,items,status,created_at) VALUES (?,?,?,?)",
+                                   ("旧题目", json.dumps([{"config_id": legacy, "group_id": 1, "name": "示例分组", "model": "example-model",
+                                                           "reasoning_effort": "none", "status": "success",
+                                                           "config": {"reasoning_effort": "none"}}]), "success", self.clock.now.isoformat()))
+        self.legacy_none(legacy)
+        # Views report the converted level with no conflict; stored history is not rewritten.
+        for view in (self.gallery.view(1)["group"], self.gallery.groups()[0]):
+            self.assertEqual((view["reasoning_effort"], view["conflicts"]), ("default", []))
+        self.gallery.configure(legacy, {"enabled": True})
+        self.assertIsNotNone(self.gallery.view(legacy)["group"]["next_at"], "a converted config without a sibling keeps its schedule")
+        self.gallery.configure(legacy, {"enabled": False})
+        self.assertEqual(self.gallery.work(1, old_work["id"])["reasoning_effort"], "low")
+        self.assertEqual(self.gallery.log(failures=False)["items"][0]["reasoning_effort"], "low")
+        self.assertEqual(self.gallery.comparison()["round"]["items"][0]["reasoning_effort"], "none")
+        self.assertEqual(effective_config({"reasoning_effort": "none"}), {"reasoning_effort": "default"})
+        self.assertEqual(effective_config({"reasoning_effort": "high"}), {"reasoning_effort": "high"})
+        self.assertEqual(effective_config({}), {})
+        # A manual run builds the request from the converted config and omits the effort field.
+        sent = []
+
+        def handler(request):
+            sent.append((request.url.path, json.loads(request.content)))
+            if request.url.path.endswith("responses"):
+                return httpx.Response(200, json={"status": "completed", "output": [{"type": "message", "content": [{"type": "output_text", "text": "<p>完成</p>"}]}]})
+            return httpx.Response(200, json={"choices": [{"message": {"content": "<div>完成</div>"}}]})
+
+        client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+
+        async def generate(job):
+            self.calls.append(job)
+            return await generate_artwork(SimpleNamespace(sub2api_url="https://sub2api.example.test"), SimpleNamespace(**(job | {"api_key": "ordinary-secret-key"})), client)
+
+        self.gallery.generate = generate
+        try:
+            # Both protocols omit the effort field for the converted default.
+            for api_format in ("chat", "responses"):
+                self.gallery.configure(legacy, {"api_format": api_format})
+                work = await self.complete(legacy)
+                self.assertEqual((work["status"], work["reasoning_effort"]), ("success", "default"))
+                path, body = sent[-1]
+                self.assertEqual(path, "/v1/responses" if api_format == "responses" else "/v1/chat/completions")
+                for field in ("reasoning_effort", "reasoning", "thinking"):
+                    self.assertNotIn(field, body)
+            # The scheduled start and the round preflight use the converted config as well.
+            self.gallery.configure(legacy, {"enabled": True, "interval_minutes": 5})
+            self.store.set_setting("modules", {"benchmark": True})
+            self.clock.advance(minutes=5)
+            await self.gallery.tick()
+            await self.settle()
+            self.assertEqual(self.calls[-1]["reasoning_effort"], "default")
+            self.gallery.configure(legacy, {"enabled": False})
+            self.configure(2, api_format="responses")
+            self.gallery.configure_comparison({"config_ids": [legacy, self.fixture_configs[2]]})
+            await self.gallery.start_comparison()
+            await self.settle()
+            self.assertEqual([job["reasoning_effort"] for job in self.calls[-2:]], ["default", "default"])
+            item = self.gallery.comparison()["round"]["items"][0]
+            self.assertEqual((item["reasoning_effort"], item["status"], item["work"]["reasoning_effort"]), ("default", "success", "default"))
+            snapshot = json.loads(self.store._db.execute("SELECT items FROM gallery_rounds ORDER BY id DESC LIMIT 1").fetchone()[0])[0]
+            self.assertEqual(snapshot["config"]["reasoning_effort"], "default")
+            self.assertNotIn("none", json.dumps(snapshot))
+        finally:
+            await client.aclose()
+        # The stored marker stays until an administrator saves a level; none is ever accepted again.
+        self.assertEqual(self.stored_effort(legacy), "none")
+        with self.assertRaises(GalleryError):
+            self.gallery.configure(legacy, {"reasoning_effort": "none"})
+        self.assertEqual(self.stored_effort(legacy), "none")
+        self.gallery.configure(legacy, {"reasoning_effort": "medium"})
+        self.assertEqual(self.stored_effort(legacy), "medium")
+
+    async def test_converted_legacy_none_that_equals_a_sibling_is_blocked_and_never_billed_twice(self):
+        base = {"model": "M", "key_id": 7, "api_format": "chat"}
+        legacy = self.gallery.create(80, base | {"name": "legacy", "reasoning_effort": "minimal", "interval_minutes": 7})["group"]["config_id"]
+        sibling = self.gallery.create(80, base | {"name": "sibling", "reasoning_effort": "default", "interval_minutes": 5})["group"]["config_id"]
+        self.assertEqual([group["conflicts"] for group in self.gallery.groups()], [[], []])
+        self.legacy_none(legacy)
+        for config_id, others in ((legacy, [sibling]), (sibling, [])):
+            self.assertEqual(self.gallery.view(config_id)["group"]["conflicts"], others)
+            self.assertEqual(next(group for group in self.gallery.groups() if group["config_id"] == config_id)["conflicts"], others)
+        # Both configs and their history stay, both report the converted level.
+        self.assertEqual(len(self.gallery.groups()), 2)
+        self.assertEqual({self.gallery.view(config_id)["group"]["reasoning_effort"] for config_id in (legacy, sibling)}, {"default"})
+        self.gallery.configure(legacy, {"enabled": True})
+        self.gallery.configure(sibling, {"enabled": True})
+        self.assertIsNone(self.gallery.view(legacy)["group"]["next_at"], "a blocked config advertises no upcoming run")
+        self.assertIsNotNone(self.gallery.view(sibling)["group"]["next_at"])
+        # A manual start is refused with a fixed message; nothing is requested or recorded.
+        with self.assertRaises(GalleryError) as blocked:
+            await self.gallery.start(legacy)
+        self.assertEqual((blocked.exception.status, str(blocked.exception)), (409, CONFLICT.format(others=f"#{sibling}")))
+        self.assertEqual(self.calls, [])
+        self.assertEqual(self.gallery.view(legacy)["works"], [])
+        self.assertEqual(self.gallery.view(legacy)["stats"], {"success_24h": 0, "failed_24h": 0, "total": 0})
+        # The sibling it equals is not affected.
+        await self.gallery.start(sibling)
+        await self.settle()
+        self.assertEqual([job["config_id"] for job in self.calls], [sibling])
+        # The scheduler re-arms the blocked config like a comparison member and starts only the sibling.
+        self.store.set_setting("modules", {"benchmark": True})
+        self.clock.advance(minutes=5)
+        await self.gallery.tick()
+        await self.settle()
+        self.assertEqual([job["config_id"] for job in self.calls], [sibling, sibling])
+        deadlines = dict(self.store._db.execute("SELECT config_id,next_at FROM gallery_jobs").fetchall())
+        self.assertLess(deadlines[legacy], deadlines[sibling], "the blocked deadline would be the earliest if it were advertised")
+        feed = self.gallery.feed()
+        self.assertEqual(feed["next_at"], datetime.fromtimestamp(deadlines[sibling], timezone.utc).isoformat())
+        self.assertTrue(all(item["config_id"] == sibling for item in feed["items"]))
+        # A round containing the blocked config is refused before anything is written.
+        self.gallery.configure_comparison({"config_ids": [legacy, sibling], "prompt": "同一道题"})
+        with self.assertRaises(GalleryError) as round_blocked:
+            await self.gallery.start_comparison()
+        self.assertEqual((round_blocked.exception.status, str(round_blocked.exception)), (409, ROUND_CONFLICT.format(config=f"#{legacy}")))
+        self.assertIsNone(self.gallery.comparison()["round"])
+        self.assertEqual([group["running"] for group in self.gallery.groups()], [False, False])
+        # Enabling its timer is refused; saving it paused, pausing, renaming and deleting still work.
+        with self.assertRaises(GalleryError) as enabled:
+            self.gallery.configure_comparison({"enabled": True})
+        self.assertEqual((enabled.exception.status, str(enabled.exception)), (409, ROUND_CONFLICT.format(config=f"#{legacy}")))
+        self.gallery.configure_comparison({"enabled": False})
+        self.gallery.configure(legacy, {"enabled": False})
+        self.assertFalse(self.gallery.view(legacy)["group"]["enabled"])
+        self.gallery.configure(legacy, {"name": "renamed", "enabled": True})
+        self.assertEqual((self.gallery.view(legacy)["group"]["name"], self.stored_effort(legacy)), ("renamed", "none"))
+        # A timer enabled before the conversion never requests the round either.
+        with self.store._lock, self.store._db:
+            row = self.store._db.execute("SELECT config FROM gallery_comparison WHERE id=1").fetchone()
+            self.store._db.execute("UPDATE gallery_comparison SET config=?,next_at=? WHERE id=1", (json.dumps(json.loads(row[0]) | {"enabled": True}), self.clock.now.timestamp()))
+        await self.gallery.tick()
+        self.assertIsNone(self.gallery.comparison()["round"])
+        self.assertTrue(self.gallery.comparison()["config"]["enabled"], "the saved setting is left for the administrator to fix")
+        self.assertGreater(self.store._db.execute("SELECT next_at FROM gallery_comparison WHERE id=1").fetchone()[0], self.clock.now.timestamp())
+        self.assertEqual(len(self.calls), 2)
+        # The feed advertises no deadline for a round that will be refused.
+        with self.store._lock, self.store._db:
+            self.store._db.execute("UPDATE gallery_comparison SET next_at=? WHERE id=1", ((self.clock.now + timedelta(minutes=3)).timestamp(),))
+        self.assertIsNone(self.gallery.feed()["next_at"])
+        # Every read path agrees: the saved switch stays on, but a refused round shows no next run.
+        shared_view = self.gallery.comparison()
+        self.assertEqual((shared_view["config"]["enabled"], shared_view["config"]["next_at"], shared_view["config"]["conflicts"]), (True, None, [legacy]))
+        for config_id in (legacy, sibling):
+            self.assertIsNone(self.gallery.view(config_id)["group"]["comparison_next_at"])
+        self.assertTrue(all(group["comparison_next_at"] is None for group in self.gallery.groups()))
+        # Saving the converted level again, or adding a config equal to it, stays a duplicate.
+        for operation in (lambda: self.gallery.configure(legacy, {"reasoning_effort": "default"}),
+                          lambda: self.gallery.create(80, base | {"name": "third"})):
+            with self.assertRaises(GalleryError) as duplicate:
+                operation()
+            self.assertEqual(duplicate.exception.status, 409)
+        self.assertEqual(len(self.gallery.groups()), 2)
+        # Choosing another level restores the config and the round.
+        self.gallery.configure(legacy, {"reasoning_effort": "low"})
+        self.assertEqual((self.gallery.view(legacy)["group"]["conflicts"], self.stored_effort(legacy)), ([], "low"))
+        await self.gallery.start_comparison()
+        await self.settle()
+        self.assertEqual([(job["config_id"], job["reasoning_effort"]) for job in self.calls[-2:]], [(legacy, "low"), (sibling, "default")])
+        self.assertEqual(self.gallery.comparison()["round"]["status"], "success")
+        # Once the participants no longer conflict, the shared deadline is advertised again.
+        shared_deadline = self.store._db.execute("SELECT next_at FROM gallery_comparison WHERE id=1").fetchone()[0]
+        self.assertEqual(self.gallery.feed()["next_at"], datetime.fromtimestamp(shared_deadline, timezone.utc).isoformat())
+        recovered = self.gallery.comparison()["config"]
+        self.assertEqual((recovered["conflicts"], recovered["next_at"]), ([], datetime.fromtimestamp(shared_deadline, timezone.utc).isoformat()))
+        self.assertIsNotNone(self.gallery.view(sibling)["group"]["comparison_next_at"])
+
+    async def test_blocked_legacy_config_recovers_when_the_sibling_changes_or_is_deleted(self):
+        base = {"model": "M", "key_id": 7, "api_format": "chat"}
+        legacy = self.gallery.create(80, base | {"name": "legacy", "reasoning_effort": "minimal"})["group"]["config_id"]
+        sibling = self.gallery.create(80, base | {"name": "sibling"})["group"]["config_id"]
+        self.legacy_none(legacy)
+        self.assertEqual(self.gallery.view(legacy)["group"]["conflicts"], [sibling])
+        self.gallery.configure(sibling, {"reasoning_effort": "high"})
+        self.assertEqual(self.gallery.view(legacy)["group"]["conflicts"], [])
+        await self.complete(legacy)
+        self.assertEqual(self.calls[-1]["reasoning_effort"], "default")
+        # A new collision cannot be made after the conversion: an edit back to the converted setup is a duplicate.
+        with self.assertRaises(GalleryError) as duplicate:
+            self.gallery.configure(sibling, {"reasoning_effort": "default"})
+        self.assertEqual(duplicate.exception.status, 409)
+        self.assertEqual(self.stored_effort(sibling), "high")
+        self.gallery.configure(sibling, {"key_id": 8})
+        self.gallery.delete(sibling)
+        self.assertEqual(self.gallery.view(legacy)["group"]["conflicts"], [])
+        # Configs in other groups never count as siblings.
+        other = self.gallery.create(81, base | {"name": "other group"})["group"]["config_id"]
+        self.assertEqual(self.gallery.view(other)["group"]["conflicts"], [])
+        # Two configs that were never converted are ordinary duplicates and cannot be created at all.
+        with self.assertRaises(GalleryError) as duplicate:
+            self.gallery.create(81, base | {"name": "same"})
+        self.assertEqual(duplicate.exception.status, 409)
+        self.assertEqual([group["conflicts"] for group in self.gallery.groups()], [[], []])
+
+    async def test_glm_length_cutoff_is_classified_from_one_request_and_never_retried(self):
+        # Offline stand-in for the reported glm-5.4 run on Chat Completions: the gateway answers
+        # finish_reason=length without displayable artwork. Usage and reasoning text prove nothing
+        # about how many tokens were really spent, so none of it may reach the durable record.
+        self.configure(model="glm-5.4", reasoning_effort="high")
+        glm = {"choices": [{"message": {"role": "assistant", "content": [{"type": "text", "text": ""}],
+                                        "reasoning_content": "private chain of thought"}, "finish_reason": "length"}],
+               "id": "chatcmpl-glm-fixture", "created": 1793692629,
+               "usage": {"prompt_tokens": 4211, "completion_tokens": 8192, "total_tokens": 12403, "prompt_tokens_details": None}}
+        shape = "chat items=message parts=text thought=0 status=length reason=-"
+        variants = [(glm, "output_truncated"),
+                    ({"choices": [{"message": {"content": " "}, "finish_reason": "length"}]}, "output_truncated"),
+                    ({"choices": [{"message": {"content": [{"type": "text", "text": "```html\n<div><span>画到一半", "thought": False}]}, "finish_reason": "length"}]}, "artwork_incomplete")]
+        sent = []
+
+        def handler(request):
+            sent.append(json.loads(request.content))
+            return httpx.Response(200, json=variants[len(sent) - 1][0])
+
+        client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+
+        async def generate(job):
+            self.calls.append(job)
+            return await generate_artwork(SimpleNamespace(sub2api_url="https://sub2api.example.test"), SimpleNamespace(**(job | {"api_key": "ordinary-secret-key"})), client)
+
+        self.gallery.generate = generate
+        try:
+            for payload, code in variants:
+                with self.subTest(code=code):
+                    before = len(sent)
+                    work = await self.complete()
+                    self.assertEqual(len(sent) - before, 1, "exactly one paid request per run")
+                    self.assertEqual(work["status"], "failed")
+                    self.assertEqual(work["error"], FAILURE_MESSAGES[code])
+                    self.assertIn("不会自动重试", work["error"])
+                    self.assertIsNone(work["summary"], "a 200 response carries no gateway error to summarize")
+                    self.assertEqual(work["diagnostic"], shape)
+                    row = self.gallery.log(failures=True)["items"][0]
+                    self.assertEqual((row["id"], row["status"], row["reasoning_effort"], row["model"]), (work["id"], "failed", "high", "glm-5.4"))
+                    self.assertEqual((row["error"], row["diagnostic"], row["summary"]), (FAILURE_MESSAGES[code], shape, None))
+                    for forbidden in ("8192", "12403", "4211", "private chain", "画到一半", "chatcmpl-glm-fixture", "sub2api.example.test"):
+                        self.assertNotIn(forbidden, json.dumps(self.gallery.log(failures=False)) + json.dumps(self.gallery.view(1)) + json.dumps(self.gallery.groups()))
+                    # The request is unchanged: the configured level, the same output limit, no retry.
+                    body = sent[-1]
+                    self.assertEqual(body["reasoning_effort"], "high")
+                    self.assertEqual(body["max_tokens"], 8192)
+                    self.assertEqual((body["model"], body["stream"]), ("glm-5.4", False))
+                    self.assertEqual(len(self.calls), before + 1)
+            # No automatic retry: the scheduler does not start it again before its own interval.
+            self.configure(1, enabled=True, interval_minutes=5)
+            self.store.set_setting("modules", {"benchmark": True})
+            await self.gallery.tick()
+            self.assertEqual(len(sent), len(variants))
+            self.assertEqual(self.gallery.view(1)["group"]["last_error"], FAILURE_MESSAGES["artwork_incomplete"])
+            self.assertEqual(self.gallery.view(1)["stats"], {"success_24h": 0, "failed_24h": 3, "total": 0})
+        finally:
+            await client.aclose()
 
     async def test_old_database_defaults_effort_without_replaying_or_changing_schedule(self):
         self.configure(enabled=True)
@@ -1150,7 +1420,7 @@ class GalleryTests(unittest.IsolatedAsyncioTestCase):
         middle = await self.complete(1)
         self.clock.advance(minutes=1)
         newest = await self.complete(1)
-        self.configure(name="Renamed first", model="next-model", reasoning_effort="none")
+        self.configure(name="Renamed first", model="next-model", reasoning_effort="minimal")
         before = self.store._db.total_changes
         feed = self.gallery.feed()
         self.assertEqual([item["work"]["id"] for item in feed["items"]], [newest["id"], second["id"]])

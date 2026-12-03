@@ -24,6 +24,13 @@ FAILED = "生成失败，请检查模型、Key 权限或服务连接"
 INTERRUPTED = "生成已中断，结果未确认，本次请求不会自动重试"
 DEFAULT_PROMPT = "请生成一个精美、有创意、可交互的独立 HTML 或 SVG 作品。只输出完整代码，不使用外部资源。"
 FIELDS = {"name", "model", "key_id", "api_format", "reasoning_effort", "prompt", "enabled", "interval_minutes", "timeout_seconds"}
+# The fields two configs in one group must not share. They are compared after legacy conversion.
+SETUP_FIELDS = ("model", "key_id", "api_format", "reasoning_effort")
+# A legacy ``none`` effort is retired: it is used and reported as ``default`` (both protocols omit
+# the effort field) but stays stored until an administrator saves another level. That keeps a
+# converted setup that now equals a sibling's recognizable, so it is blocked instead of billed twice.
+CONFLICT = "旧的「关闭」思考强度现按「默认」使用，与同分组配置 {others} 的模型、Key、接口格式和档位重复；请为其中一个配置选择不同思考强度后再生成"
+ROUND_CONFLICT = "同题对比中的配置 {config} 因旧的「关闭」思考强度按「默认」使用而与同分组配置重复；请调整参测配置，或为其选择不同思考强度后再生成"
 # ``diagnostic`` and ``summary`` are management-only: the portal projects works through PUBLIC_WORK.
 METADATA_COLUMNS = "id,config_id,group_id,round_id,title,model,reasoning_effort,created_at,finished_at,latency_ms,status,kind,mime,error,diagnostic,storage_bytes-length(CAST(prompt AS BLOB)) AS content_bytes"
 PREVIEW_COLUMNS = METADATA_COLUMNS + ",CASE WHEN storage_bytes-length(CAST(prompt AS BLOB))<=131072 THEN content ELSE NULL END AS content"
@@ -50,6 +57,11 @@ def _decode_diagnostic(raw):
 def _diagnostics(row):
     detail, summary = _decode_diagnostic(row["diagnostic"])
     return {"diagnostic": detail, "summary": summary}
+
+
+def effective_config(cfg):
+    """The setup a request uses: a stored legacy ``none`` effort is the default (field omitted)."""
+    return cfg | {"reasoning_effort": "default"} if cfg.get("reasoning_effort") == "none" else cfg
 
 
 class GalleryError(RuntimeError):
@@ -126,7 +138,11 @@ class Gallery:
             raise GalleryError("生成超时应为 30～900 的整数秒，或留空使用服务端默认值")
         if not isinstance(cfg["api_format"], str) or cfg["api_format"] not in {"chat", "responses"}:
             raise GalleryError("模型接口格式无效")
-        if not isinstance(cfg["reasoning_effort"], str) or cfg["reasoning_effort"] not in REASONING_EFFORTS:
+        # A submitted ``none`` is no longer accepted. One inherited from a legacy config stays
+        # stored as it is, marking the conversion, and is validated and used as ``default``.
+        effort = cfg["reasoning_effort"]
+        inherited_none = effort == "none" and "reasoning_effort" not in data
+        if not isinstance(effort, str) or (effort not in REASONING_EFFORTS and not inherited_none):
             raise GalleryError("思考力度配置无效")
         if cfg["key_id"] is not None:
             _id(cfg["key_id"])
@@ -144,11 +160,36 @@ class Gallery:
             return self._job(config_id)["group_id"]
 
     def _check_duplicate(self, group_id, cfg, except_id=None):
-        fields = ("model", "key_id", "api_format", "reasoning_effort")
+        """Reject a setup equal to a sibling's, compared after legacy conversion.
+
+        configure() calls this only for a request that changes part of the setup: pausing or
+        renaming a legacy config leaves its stored marker in place, so a converted setup that
+        now equals a sibling's keeps being blocked instead of failing to pause.
+        """
         for row in self._db.execute("SELECT config_id,config FROM gallery_jobs WHERE group_id=?", (group_id,)):
-            other = json.loads(row["config"])
-            if row["config_id"] != except_id and all(other[field] == cfg[field] for field in fields):
+            other = effective_config(json.loads(row["config"]))
+            if row["config_id"] != except_id and all(other.get(field) == cfg[field] for field in SETUP_FIELDS):
                 raise GalleryError("该分组已有相同模型、Key、接口格式和思考力度的配置", 409)
+
+    def _conflicts(self):
+        """Blocked config ID -> the siblings whose setup equals its converted legacy ``none``.
+
+        Such a config keeps its record and history but never sends a request, alone or in
+        a round, until an administrator chooses another level or changes the participants.
+        The sibling it equals is not affected.
+        """
+        setups = {}
+        for row in self._db.execute("SELECT config_id,group_id,config FROM gallery_jobs ORDER BY config_id"):
+            stored = json.loads(row["config"])
+            cfg = effective_config(stored)
+            key = (row["group_id"],) + tuple(cfg.get(field) for field in SETUP_FIELDS)
+            setups.setdefault(key, []).append((row["config_id"], stored.get("reasoning_effort") == "none"))
+        return {config_id: [other for other, _ in members if other != config_id]
+                for members in setups.values() if len(members) > 1 for config_id, legacy in members if legacy}
+
+    @staticmethod
+    def _ids(values):
+        return "、".join(f"#{value}" for value in values)
 
     def create(self, group_id, data):
         if self._closed:
@@ -158,7 +199,7 @@ class Gallery:
             if self._db.execute("SELECT COUNT(*) FROM gallery_jobs").fetchone()[0] >= MAX_CONFIGS:
                 raise GalleryError("最多保存 32 个生成配置", 409)
             cfg = self._config(group_id, data)
-            self._check_duplicate(group_id, cfg)
+            self._check_duplicate(group_id, effective_config(cfg))
             cur = self._db.execute("INSERT INTO gallery_jobs(group_id,config,next_at,updated_at) VALUES (?,?,?,?)",
                                    (group_id, json.dumps(cfg), (now + timedelta(minutes=cfg["interval_minutes"])).timestamp(), now.isoformat()))
             return self.view(cur.lastrowid)
@@ -170,7 +211,8 @@ class Gallery:
         with self._lock, self._db:
             row = self._job(config_id)
             cfg = self._config(row["group_id"], data, json.loads(row["config"]))
-            self._check_duplicate(row["group_id"], cfg, except_id=config_id)
+            if any(field in data for field in SETUP_FIELDS):
+                self._check_duplicate(row["group_id"], effective_config(cfg), except_id=config_id)
             self._db.execute("UPDATE gallery_jobs SET config=?,next_at=?,updated_at=? WHERE config_id=?",
                              (json.dumps(cfg), (now + timedelta(minutes=cfg["interval_minutes"])).timestamp(), now.isoformat(), config_id))
             self._prune(now)
@@ -243,10 +285,17 @@ class Gallery:
         now = self._now(now)
         with self._lock:
             row = self._job(config_id)
-            cfg = json.loads(row["config"])
-            shared = self._comparison_fields(config_id, self._comparison_schedule())
-            group = cfg | shared | {"group_id": row["group_id"], "config_id": config_id, "next_at": datetime.fromtimestamp(row["next_at"], timezone.utc).isoformat() if cfg["enabled"] and not shared["comparison_member"] else None,
-                           "running": row["running_id"] is not None, "last_error": row["last_error"]}
+            cfg = effective_config(json.loads(row["config"]))
+            shared = self._comparison_schedule()
+            # A blocked legacy config, or a blocked round it belongs to, has no upcoming run to show.
+            conflicts = self._conflicts()
+            blocked_round = self._blocked_members(shared, conflicts)
+            comparison_fields = self._comparison_fields(config_id, shared, bool(blocked_round))
+            group = cfg | comparison_fields | {"group_id": row["group_id"], "config_id": config_id,
+                                    "next_at": datetime.fromtimestamp(row["next_at"], timezone.utc).isoformat()
+                                    if cfg["enabled"] and not comparison_fields["comparison_member"] and config_id not in conflicts else None,
+                                    "running": row["running_id"] is not None, "last_error": row["last_error"],
+                                    "conflicts": conflicts.get(config_id, [])}
             works, preview_bytes = [], 0
             for work in self._db.execute(f"SELECT {PREVIEW_COLUMNS} FROM gallery_runs WHERE config_id=? ORDER BY id DESC LIMIT 12", (config_id,)):
                 item = self._metadata(work)
@@ -265,13 +314,18 @@ class Gallery:
             summaries = []
             now = self._now()
             shared = self._comparison_schedule()
+            conflicts = self._conflicts()
+            blocked_round = bool(self._blocked_members(shared, conflicts))
             for row in self._db.execute("SELECT * FROM gallery_jobs"):
-                cfg = json.loads(row["config"])
+                cfg = effective_config(json.loads(row["config"]))
                 latest = self._db.execute(f"SELECT {METADATA_COLUMNS} FROM gallery_runs WHERE config_id=? ORDER BY id DESC LIMIT 1", (row["config_id"],)).fetchone()
                 # Catalog polling must not load stored artwork bodies.
-                comparison_fields = self._comparison_fields(row["config_id"], shared)
-                summaries.append(cfg | comparison_fields | {"group_id": row["group_id"], "config_id": row["config_id"], "next_at": datetime.fromtimestamp(row["next_at"], timezone.utc).isoformat() if cfg["enabled"] and not comparison_fields["comparison_member"] else None,
-                                       "running": row["running_id"] is not None, "last_error": row["last_error"],
+                comparison_fields = self._comparison_fields(row["config_id"], shared, blocked_round)
+                blocked = conflicts.get(row["config_id"], [])
+                summaries.append(cfg | comparison_fields | {"group_id": row["group_id"], "config_id": row["config_id"],
+                                       "next_at": datetime.fromtimestamp(row["next_at"], timezone.utc).isoformat()
+                                       if cfg["enabled"] and not comparison_fields["comparison_member"] and not blocked else None,
+                                       "running": row["running_id"] is not None, "last_error": row["last_error"], "conflicts": blocked,
                                        "stats": self._stats(row["config_id"], now), "latest_work": self._metadata(latest) if latest else None})
         return sorted(summaries, key=lambda item: (item["name"].casefold(), item["config_id"]))
 
@@ -372,9 +426,14 @@ class Gallery:
         if self.store.get_setting("modules", {}).get("benchmark") is True:
             shared = self._comparison_schedule()
             members = set(shared["config_ids"]) if shared else set()
-            if shared and shared["enabled"] and (ids & members) and shared["next_at"] > now.timestamp():
+            # Blocked legacy configs never run, so they advertise no deadline, nor does a round
+            # that holds one: it is refused until an administrator changes the participants.
+            conflicts = self._conflicts()
+            if (shared and shared["enabled"] and (ids & members) and shared["next_at"] > now.timestamp()
+                    and not set(shared["config_ids"]).intersection(conflicts)):
                 deadlines.append(shared["next_at"])
-            deadlines.extend(deadline for config_id, (cfg, deadline) in jobs.items() if cfg["enabled"] and config_id not in members and deadline > now.timestamp())
+            deadlines.extend(deadline for config_id, (cfg, deadline) in jobs.items()
+                             if cfg["enabled"] and config_id not in members and config_id not in conflicts and deadline > now.timestamp())
         return {"items": items, "next_at": datetime.fromtimestamp(min(deadlines), timezone.utc).isoformat() if deadlines else None}
 
     def _record_stat(self, config_id, now, status):
@@ -443,8 +502,12 @@ class Gallery:
                 if shared and config_id in shared["config_ids"]:
                     raise GalleryError("该分组参与共享 Prompt 对比，请从对比面板生成整轮作品", 409)
                 row = self._job(config_id)
-                cfg = json.loads(row["config"]) | {"prompt": shared["prompt"] if shared else DEFAULT_PROMPT}
+                # Every run uses the converted setup; a legacy config that now equals a sibling is not sent.
+                cfg = effective_config(json.loads(row["config"])) | {"prompt": shared["prompt"] if shared else DEFAULT_PROMPT}
                 self._ready(cfg)
+                conflicts = self._conflicts()
+                if config_id in conflicts:
+                    raise GalleryError(CONFLICT.format(others=self._ids(conflicts[config_id])), 409)
                 if self._tasks or self._db.execute("SELECT 1 FROM gallery_runs WHERE status='running' LIMIT 1").fetchone():
                     raise GalleryError("已有作品正在生成，请稍后再试", 409)
                 work_id = self._begin_work(config_id, cfg, now)
@@ -492,11 +555,17 @@ class Gallery:
         return json.loads(row["config"]) | {"next_at": row["next_at"]} if row else None
 
     @staticmethod
-    def _comparison_fields(config_id, shared):
+    def _comparison_fields(config_id, shared, blocked_round=False):
         member = bool(shared and config_id in shared["config_ids"])
         enabled = bool(member and shared["enabled"])
+        # A round that will be refused has no upcoming run to show, like a blocked config.
         return {"comparison_member": member, "comparison_enabled": enabled,
-                "comparison_next_at": datetime.fromtimestamp(shared["next_at"], timezone.utc).isoformat() if enabled else None}
+                "comparison_next_at": datetime.fromtimestamp(shared["next_at"], timezone.utc).isoformat() if enabled and not blocked_round else None}
+
+    @staticmethod
+    def _blocked_members(shared, conflicts):
+        """Members of a saved round whose converted legacy ``none`` setup equals a sibling's."""
+        return [config_id for config_id in shared["config_ids"] if config_id in conflicts] if shared else []
 
     def configure_comparison(self, data):
         if self._closed:
@@ -519,10 +588,14 @@ class Gallery:
             cfg["prompt"] = cfg["prompt"].strip()
             if type(cfg["enabled"]) is not bool or type(cfg["interval_minutes"]) is not int or not 5 <= cfg["interval_minutes"] <= 1440:
                 raise GalleryError("自动生成开关或间隔无效")
+            # A round containing a blocked legacy config is never requested, on a timer or by hand.
+            conflicts = self._conflicts()
             for config_id in ids:
                 group_cfg = json.loads(self._job(config_id)["config"])
                 if cfg["enabled"]:
                     self._ready(group_cfg)
+                    if config_id in conflicts:
+                        raise GalleryError(ROUND_CONFLICT.format(config=f"#{config_id}"), 409)
             previous_ids = set(json.loads(previous[0])["config_ids"]) if previous else set()
             self._db.execute("INSERT INTO gallery_comparison(id,config,next_at) VALUES (1,?,?) ON CONFLICT(id) DO UPDATE SET config=excluded.config,next_at=excluded.next_at",
                              (json.dumps(cfg), (now + timedelta(minutes=cfg["interval_minutes"])).timestamp()))
@@ -558,8 +631,10 @@ class Gallery:
             config = None
             if config_row:
                 cfg = json.loads(config_row["config"])
-                config = cfg | {"next_at": datetime.fromtimestamp(config_row["next_at"], timezone.utc).isoformat() if cfg["enabled"] else None,
-                                "running": bool(round_row and round_row["status"] == "running")}
+                # The saved switch stays as it is; a round that will be refused shows no next run.
+                blocked = self._blocked_members(cfg, self._conflicts())
+                config = cfg | {"next_at": datetime.fromtimestamp(config_row["next_at"], timezone.utc).isoformat() if cfg["enabled"] and not blocked else None,
+                                "running": bool(round_row and round_row["status"] == "running"), "conflicts": blocked}
             current = None
             if round_row:
                 current = {key: round_row[key] for key in ("id", "prompt", "status", "created_at", "finished_at")}
@@ -592,9 +667,12 @@ class Gallery:
                 if self._tasks or self._db.execute("SELECT 1 FROM gallery_runs WHERE status='running'").fetchone() or self._db.execute("SELECT 1 FROM gallery_rounds WHERE status='running'").fetchone():
                     raise GalleryError("已有作品或对比轮次正在生成，请稍后再试", 409)
                 cfg, items = json.loads(row["config"]), []
+                conflicts = self._conflicts()
                 for config_id in cfg["config_ids"]:
                     job = self._job(config_id)
-                    snapshot = json.loads(job["config"])
+                    if config_id in conflicts:
+                        raise GalleryError(ROUND_CONFLICT.format(config=f"#{config_id}"), 409)
+                    snapshot = effective_config(json.loads(job["config"]))
                     self._ready(snapshot)
                     snapshot.pop("prompt", None)
                     items.append({"config_id": config_id, "group_id": job["group_id"], "name": snapshot["name"], "model": snapshot["model"], "reasoning_effort": snapshot.get("reasoning_effort", "default"), "status": "queued", "config": snapshot})
@@ -676,6 +754,7 @@ class Gallery:
         module = self.store.get_setting("modules", {}).get("benchmark") is True
         with self._lock, self._db:
             members = self._comparison_members()
+            conflicts = self._conflicts()
             shared_due = False
             shared = self._db.execute("SELECT * FROM gallery_comparison WHERE id=1").fetchone()
             if shared and shared["next_at"] <= now.timestamp():
@@ -687,8 +766,9 @@ class Gallery:
             rows = self._db.execute("SELECT * FROM gallery_jobs WHERE next_at<=? ORDER BY next_at,config_id", (now.timestamp(),)).fetchall()
             due = []
             for row in rows:
-                cfg = json.loads(row["config"])
-                if row["config_id"] in members or not module or not cfg["enabled"] or now.timestamp() - row["next_at"] >= cfg["interval_minutes"] * 60:
+                cfg = effective_config(json.loads(row["config"]))
+                # A blocked legacy config is re-armed like a comparison member and never started.
+                if row["config_id"] in members or row["config_id"] in conflicts or not module or not cfg["enabled"] or now.timestamp() - row["next_at"] >= cfg["interval_minutes"] * 60:
                     self._db.execute("UPDATE gallery_jobs SET next_at=? WHERE config_id=?", ((now + timedelta(minutes=cfg["interval_minutes"])).timestamp(), row["config_id"]))
                 elif cfg["enabled"]:
                     due.append(row["config_id"])

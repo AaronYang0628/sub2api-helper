@@ -858,11 +858,12 @@ class GalleryApiTests(unittest.TestCase):
     def test_reasoning_effort_supports_the_documented_choices_and_defaults(self):
         self.configure()
         self.assertEqual(self.admin_view()["group"]["reasoning_effort"], "default")
-        for effort in ("default", "none", "minimal", "low", "medium", "high", "xhigh", "max"):
+        for effort in ("default", "minimal", "low", "medium", "high", "xhigh", "max"):
             with self.subTest(effort=effort):
                 self.configure(reasoning_effort=effort)
                 self.assertEqual(self.admin_view()["group"]["reasoning_effort"], effort)
-        for effort in ("auto", "HIGH", "very-high", None, 1):
+        # ``none`` is retired: it is refused like any other unknown level, before the model key is read.
+        for effort in ("none", "auto", "HIGH", "very-high", None, 1):
             with self.subTest(invalid=effort):
                 lookups = list(self.upstream.key_lookups)
                 response = self.client.put(f"/_helper/api/admin/gallery/configs/{self.config_ids[3]}", headers=self.auth, json=self.job(reasoning_effort=effort))
@@ -890,12 +891,21 @@ class GalleryApiTests(unittest.TestCase):
         self.assertEqual(work.json()["prompt"], DEFAULT_PROMPT)
         self.assertNotIn(MODEL_KEY, work.text)
 
+    def stored_effort(self, config_id, effort):
+        """Write a stored level directly, the way a database saved by an older release holds it."""
+        with self.store._lock, self.store._db:
+            row = self.store._db.execute("SELECT config FROM gallery_jobs WHERE config_id=?", (config_id,)).fetchone()
+            self.store._db.execute("UPDATE gallery_jobs SET config=? WHERE config_id=?", (json.dumps(json.loads(row[0]) | {"reasoning_effort": effort}), config_id))
+
+    def legacy_effort(self, config_id):
+        self.stored_effort(config_id, "none")
+
     def test_public_comparison_retains_each_visible_models_requested_reasoning_setting(self):
         self.configure_comparison()
         self.configure(3, model="fixture-claude", reasoning_effort="xhigh")
-        self.configure(4, model="fixture-kimi", reasoning_effort="none")
+        self.configure(4, model="fixture-kimi", reasoning_effort="minimal")
         completed = self.generate_comparison()
-        self.assertEqual({item["group_id"]: item["reasoning_effort"] for item in completed["items"]}, {3: "xhigh", 4: "none"})
+        self.assertEqual({item["group_id"]: item["reasoning_effort"] for item in completed["items"]}, {3: "xhigh", 4: "minimal"})
         self.configure(3, reasoning_effort="low")
         response = self.client.get("/_helper/api/portal/gallery/comparison", headers=self.portal())
         self.assertEqual(response.status_code, 200, response.text)
@@ -905,6 +915,116 @@ class GalleryApiTests(unittest.TestCase):
         self.assertEqual(item["work"]["reasoning_effort"], "xhigh")
         self.assertNotIn("fixture-kimi", response.text)
         self.assertNotIn("key_id", response.text)
+
+    def test_legacy_none_effort_is_reported_and_sent_as_default_while_history_keeps_none(self):
+        self.configure(reasoning_effort="low")
+        old = self.generate_one()
+        # A work and a log row written by an older release keep the level they were sent with.
+        self.legacy_effort(self.config_ids[3])
+        with self.store._lock, self.store._db:
+            self.store._db.execute("UPDATE gallery_runs SET reasoning_effort='none' WHERE id=?", (old["id"],))
+        view = self.admin_view()
+        self.assertEqual((view["group"]["reasoning_effort"], view["group"]["conflicts"]), ("default", []))
+        listing = self.client.get("/_helper/api/admin/gallery", headers=self.auth).json()
+        self.assertEqual([(group["reasoning_effort"], group["conflicts"]) for group in listing["groups"]], [("default", [])])
+        # The portal sees the converted level and never the management-only conflict field.
+        ordinary = self.portal()
+        portal = self.client.get("/_helper/api/portal/gallery", headers=ordinary)
+        self.assertEqual([(group["reasoning_effort"], "conflicts" in group) for group in portal.json()["groups"]], [("default", False)])
+        detail = self.client.get(f"/_helper/api/portal/gallery/configs/{self.config_ids[3]}/works/{old['id']}", headers=ordinary).json()
+        self.assertEqual(detail["reasoning_effort"], "none")
+        logs = self.client.get("/_helper/api/admin/gallery/logs?failures=false", headers=self.auth).json()["items"]
+        self.assertEqual(next(row["reasoning_effort"] for row in logs if row["id"] == old["id"]), "none")
+        # A run sends ``default`` on both protocols: the generator receives the converted level.
+        for api_format in ("chat", "responses"):
+            self.configure(api_format=api_format)
+            work = self.generate_one()
+            self.assertEqual((self.generated[-1]["reasoning_effort"], self.generated[-1]["api_format"]), ("default", api_format))
+            self.assertEqual(work["reasoning_effort"], "default")
+        # ``none`` is no longer accepted, on create or on edit, and no model key is read for it.
+        lookups = list(self.upstream.key_lookups)
+        for method, path, body in (("POST", "/_helper/api/admin/gallery/configs", self.job(reasoning_effort="none") | {"group_id": 3}),
+                                   ("PUT", f"/_helper/api/admin/gallery/configs/{self.config_ids[3]}", self.job(reasoning_effort="none"))):
+            response = self.client.request(method, path, headers=self.auth, json=body)
+            self.assertEqual(response.status_code, 422, response.text)
+            self.assertEqual(self.upstream.key_lookups, lookups)
+            self.assertNotIn(MODEL_KEY, response.text)
+        self.assertEqual(self.admin_view()["group"]["reasoning_effort"], "default")
+        # Saving any other level replaces the stored marker.
+        self.configure(reasoning_effort="medium")
+        self.assertEqual(self.admin_view()["group"]["reasoning_effort"], "medium")
+
+    def test_converted_legacy_none_that_equals_a_sibling_is_blocked_with_a_fixed_message(self):
+        legacy = self.create_config(3, model="fixture-glm")["group"]["config_id"]
+        sibling = self.create_config(3, model="fixture-glm", reasoning_effort="high")["group"]["config_id"]
+        # A pair only an older release could have saved: ``none`` beside ``default`` on one setup.
+        self.legacy_effort(legacy)
+        self.stored_effort(sibling, "default")
+        configs, comparison = "/_helper/api/admin/gallery/configs", "/_helper/api/admin/gallery/comparison"
+        # Management views name the conflict; both configs are kept and report the converted level.
+        groups = self.client.get("/_helper/api/admin/gallery", headers=self.auth).json()["groups"]
+        self.assertEqual({group["config_id"]: (group["reasoning_effort"], group["conflicts"]) for group in groups},
+                         {legacy: ("default", [sibling]), sibling: ("default", [])})
+        detail = self.client.get(f"{configs}/{legacy}", headers=self.auth).json()
+        self.assertEqual((detail["group"]["conflicts"], detail["group"]["reasoning_effort"]), ([sibling], "default"))
+        # A manual run of the blocked config is refused with fixed wording; nothing is requested.
+        lookups = len(self.upstream.key_lookups)
+        response = self.client.post(f"{configs}/{legacy}/run", headers=self.auth)
+        self.assertEqual(response.status_code, 409, response.text)
+        self.assertEqual(response.json(), {"detail": f"旧的「关闭」思考强度现按「默认」使用，与同分组配置 #{sibling} 的模型、Key、接口格式和档位重复；请为其中一个配置选择不同思考强度后再生成"})
+        self.assertEqual(len(self.upstream.key_lookups), lookups)
+        self.generator.assert_not_awaited()
+        self.assertEqual(self.client.get(f"{configs}/{legacy}", headers=self.auth).json()["works"], [])
+        # The sibling it equals is not affected.
+        self.generate_one(config_id=sibling)
+        # A round containing the blocked config is refused before any work, by hand or when enabled.
+        saved = self.comparison(config_ids=[legacy, sibling])
+        response = self.client.put(comparison, headers=self.auth, json=saved)
+        self.assertEqual(response.status_code, 200, response.text)
+        response = self.client.post(comparison + "/run", headers=self.auth)
+        self.assertEqual(response.status_code, 409, response.text)
+        self.assertEqual(response.json(), {"detail": f"同题对比中的配置 #{legacy} 因旧的「关闭」思考强度按「默认」使用而与同分组配置重复；请调整参测配置，或为其选择不同思考强度后再生成"})
+        self.assertIsNone(self.client.get(comparison, headers=self.auth).json()["round"])
+        response = self.client.put(comparison, headers=self.auth, json=saved | {"enabled": True})
+        self.assertEqual(response.status_code, 409, response.text)
+        self.assertFalse(self.client.get(comparison, headers=self.auth).json()["config"]["enabled"])
+        # A timer saved before the conversion is refused as well, and no feed advertises its deadline.
+        with self.store._lock, self.store._db:
+            row = self.store._db.execute("SELECT config FROM gallery_comparison WHERE id=1").fetchone()
+            self.store._db.execute("UPDATE gallery_comparison SET config=?,next_at=? WHERE id=1", (json.dumps(json.loads(row[0]) | {"enabled": True}), time.time() + 180))
+        for path, headers in (("/_helper/api/admin/gallery/feed", self.auth), ("/_helper/api/portal/gallery/feed", self.portal())):
+            response = self.client.get(path, headers=headers)
+            self.assertEqual(response.status_code, 200, response.text)
+            self.assertIsNone(response.json()["next_at"])
+            self.assertTrue(all(item["config_id"] == sibling for item in response.json()["items"]))
+        # Every read path agrees: the saved switch stays on, but a refused round shows no next run.
+        shared = self.client.get(comparison, headers=self.auth).json()["config"]
+        self.assertEqual((shared["enabled"], shared["next_at"], shared["conflicts"]), (True, None, [legacy]))
+        groups = self.client.get("/_helper/api/admin/gallery", headers=self.auth).json()["groups"]
+        self.assertEqual([group["comparison_next_at"] for group in groups], [None, None])
+        portal_shared = self.client.get("/_helper/api/portal/gallery/comparison", headers=self.portal()).json()["config"]
+        self.assertEqual((portal_shared["enabled"], portal_shared["next_at"]), (True, None))
+        self.assertNotIn("conflicts", portal_shared)
+        self.generator.assert_awaited_once()
+        # Pausing still works; saving or adding the converted setup again is an ordinary duplicate.
+        response = self.client.post(f"{configs}/{legacy}/pause", headers=self.auth)
+        self.assertEqual(response.status_code, 200, response.text)
+        for response in (self.client.put(f"{configs}/{legacy}", headers=self.auth, json=self.job(model="fixture-glm")),
+                         self.client.post(configs, headers=self.auth, json=self.job(model="fixture-glm") | {"group_id": 3})):
+            self.assertEqual(response.status_code, 409, response.text)
+        # The portal never learns about the conflict.
+        ordinary = self.portal()
+        for path in ("/_helper/api/portal/gallery", "/_helper/api/portal/gallery/feed", "/_helper/api/portal/gallery/comparison"):
+            text = self.client.get(path, headers=ordinary).text
+            self.assertNotIn("conflicts", text)
+            self.assertNotIn("关闭", text)
+        # Choosing another level for the legacy config restores it.
+        response = self.client.put(f"{configs}/{legacy}", headers=self.auth, json=self.job(model="fixture-glm", reasoning_effort="low"))
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(self.client.get(f"{configs}/{legacy}", headers=self.auth).json()["group"]["conflicts"], [])
+        recovered = self.client.get(comparison, headers=self.auth).json()["config"]
+        self.assertEqual(recovered["conflicts"], [])
+        self.assertIsNotNone(recovered["next_at"])
 
     def test_feed_literal_routes_require_their_own_auth_and_return_an_empty_snapshot(self):
         ordinary = self.portal()

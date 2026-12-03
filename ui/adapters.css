@@ -83,12 +83,6 @@
   .table td.sticky-col { @apply bg-white dark:bg-dark-800; }
   .table tbody tr:hover td.sticky-col { @apply bg-gray-50 dark:bg-dark-700; }
   /* Tint cells, not the row underneath them: the sticky cell must remain opaque while scrolling. */
-  .table tbody tr.metric-profit > td { @apply bg-red-50 dark:bg-red-950; }
-  .table tbody tr.metric-profit:hover > td { @apply bg-red-100 dark:bg-red-900; }
-  .table tbody tr.metric-loss > td { @apply bg-green-50 dark:bg-green-950; }
-  .table tbody tr.metric-loss:hover > td { @apply bg-green-100 dark:bg-green-900; }
-  .table .metric-profit > td[class~="text-red-600"] { @apply text-red-600 dark:text-red-400; }
-  .table .metric-loss > td[class~="text-green-600"] { @apply text-green-600 dark:text-green-400; }
   .table.metric-ranking .sticky-col { @apply lg:max-w-[22rem]; }
   .table tbody tr.metric-top-1 > td, .table tbody tr.reminded > td { @apply bg-amber-50 dark:bg-[#2b2726]; }
   .table tbody tr.metric-top-1:hover > td, .table tbody tr.reminded:hover > td { @apply bg-amber-100 dark:bg-[#403b33]; }

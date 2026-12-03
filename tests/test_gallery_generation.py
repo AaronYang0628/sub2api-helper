@@ -270,6 +270,9 @@ class GenerationTests(unittest.IsolatedAsyncioTestCase):
                 await self.run_with(handler)
 
     async def test_effort_uses_exact_protocol_field_without_provider_or_model_rewrites(self):
+        # ``none`` is retired from requests; every remaining level is sent as is.
+        self.assertNotIn("none", REASONING_EFFORTS)
+        self.assertEqual(REASONING_EFFORTS, frozenset({"default", "minimal", "low", "medium", "high", "xhigh", "max"}))
         for api_format in ("chat", "responses"):
             for effort in sorted(REASONING_EFFORTS - {"default"}):
                 self.request.api_format = api_format
@@ -293,11 +296,70 @@ class GenerationTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_invalid_effort_is_rejected_before_network(self):
         calls = []
-        for invalid in (None, True, [], {}, "", "HIGH", "ultra", "none\nsecret"):
+        for invalid in (None, True, [], {}, "", "HIGH", "ultra", "none\nsecret", "none", "None", " none "):
             self.request.reasoning_effort = invalid
-            with self.assertRaises(GalleryGenerationError):
+            with self.assertRaises(GalleryGenerationError) as failed:
                 await self.run_with(lambda request: calls.append(request))
+            self.assertEqual((failed.exception.code, failed.exception.detail), ("request_invalid", "config=effort"))
+            self.assertIn("本次未调用模型", str(failed.exception))
         self.assertEqual(calls, [])
+
+    async def test_retired_none_effort_is_never_sent_on_either_protocol(self):
+        # A stored legacy ``none`` must be converted by the caller; the request builder itself
+        # refuses it rather than sending it or silently picking another level.
+        for api_format in ("chat", "responses"):
+            self.request.api_format = api_format
+            calls = []
+            self.request.reasoning_effort = "none"
+            with self.subTest(api_format=api_format), self.assertRaises(GenerationFailure) as failed:
+                await self.run_with(lambda request: calls.append(request))
+            self.assertEqual((failed.exception.code, failed.exception.detail), ("request_invalid", "config=effort"))
+            self.assertIsNone(failed.exception.summary)
+            self.assertEqual(calls, [])
+
+    async def test_glm_length_cutoff_without_artwork_is_classified_from_a_single_unchanged_request(self):
+        # Offline stand-in for the reported glm-5.4 run: Chat Completions, effort "high",
+        # finish_reason=length, one text part without artwork and a reasoning field.
+        # It proves only that the gateway reported a length cut-off. The usage block and the
+        # unflagged reasoning text say nothing here about how many tokens were really spent.
+        self.request.model, self.request.reasoning_effort = "glm-5.4", "high"
+        shape = "chat items=message parts=text thought=0 status=length reason=-"
+        payloads = [
+            {"id": "chatcmpl-glm-fixture", "created": 1793692629, "model": "glm-5.4",
+             "choices": [{"index": 0, "message": {"role": "assistant", "content": [{"type": "text", "text": ""}],
+                                                   "reasoning_content": "private chain of thought"}, "finish_reason": "length"}],
+             "usage": {"prompt_tokens": 4211, "completion_tokens": 8192, "total_tokens": 12403,
+                       "prompt_tokens_details": None, "completion_tokens_details": None}},
+            {"choices": [{"message": {"role": "assistant", "content": ""}, "finish_reason": "length"}]},
+            {"choices": [{"message": {"role": "assistant", "content": [{"type": "text", "text": " \n"}]}, "finish_reason": "length"}]},
+            {"choices": [{"message": {"role": "assistant", "content": [{"type": "text", "text": "```html\n<div><span>画到一半"}]},
+                          "finish_reason": "length"}]},
+        ]
+        for payload, code in zip(payloads, ["output_truncated", "output_truncated", "output_truncated", "artwork_incomplete"]):
+            calls = []
+            stream = Stream([json.dumps(payload, ensure_ascii=False).encode()])
+
+            def handler(request):
+                calls.append(request)
+                return httpx.Response(200, stream=stream, headers={"Content-Type": "application/json"})
+
+            with self.subTest(code=code), self.assertRaises(GenerationFailure) as failed:
+                await self.run_with(handler)
+            self.assertEqual((failed.exception.code, failed.exception.detail), (code, shape))
+            self.assertEqual(str(failed.exception), FAILURE_MESSAGES[code])
+            self.assertIn("不会自动重试", str(failed.exception))
+            self.assertIn("降低思考强度", str(failed.exception))
+            self.assertIsNone(failed.exception.summary)
+            self.assertEqual(public_generation_detail(failed.exception), shape)
+            self.assertEqual(len(calls), 1, "a length cut-off is never retried")
+            self.assertTrue(stream.closed)
+            # The request is the same as before: the configured level and the unchanged output limit.
+            body = json.loads(calls[0].content)
+            self.assertEqual((body["model"], body["reasoning_effort"], body["max_tokens"], body["stream"]), ("glm-5.4", "high", 8192, False))
+            self.assertEqual(str(calls[0].url), "https://sub2api.test/v1/chat/completions")
+            durable = str(failed.exception) + (failed.exception.detail or "") + json.dumps(public_generation_summary(failed.exception))
+            for forbidden in ("private chain", "画到一半", "8192", "12403", "4211", "chatcmpl-glm-fixture", "ordinary-key"):
+                self.assertNotIn(forbidden, durable)
 
     async def test_rejected_explicit_effort_is_safe_closed_and_never_retried(self):
         self.request.reasoning_effort = "xhigh"

@@ -5,7 +5,9 @@ belongs to the administrator for that group. That listing already reflects accou
 the group's model allowlist and platform defaults, so it is what a client of the group sees.
 Nothing here enables or reads upstream's 可用渠道 feature, touches channel or pricing
 settings, or sends an inference request. Model facts and reference prices come from the
-public price catalog (helper.pricing_catalog.py), never from this site's own pricing.
+public price catalog (helper.pricing_catalog.py); where it carries no price for a listed
+model, the administrator's entered reference price is shown instead and labelled as entered
+(price_source "custom"). Never this site's own rates or computed site prices.
 """
 
 from __future__ import annotations
@@ -15,7 +17,7 @@ from datetime import datetime, timezone
 import time
 from typing import Any
 
-from .pricing_catalog import official_price
+from .pricing_catalog import display_price, official_price
 from .upstream import REASONING_EFFORT_ORDER, UpstreamError
 
 TTL_SECONDS = 300  # a listing that was read successfully is reused for this long
@@ -46,7 +48,10 @@ def reasoning_levels(entry: dict[str, Any]) -> list[str] | None:
     medium and high always belong to a reasoning model, minimal, low and none unless opted out,
     xhigh and max only when opted in. A model that only says supports_reasoning states no
     levels (None). A model without reasoning accepts none ([]).
-    """
+
+    `none` itself is never published here: a level the page offers must be a thinking level
+    the visitor can copy. When it was the only one, no other level is invented — the model
+    still says it reasons (None)."""
     supports = entry.get("supports_reasoning")
     if supports is False:
         return []
@@ -55,17 +60,20 @@ def reasoning_levels(entry: dict[str, Any]) -> list[str] | None:
         return []
     declared = entry.get("reasoning_effort_levels")
     if isinstance(declared, list):
-        return [level for level in REASONING_EFFORT_ORDER if level in {item for item in declared if isinstance(item, str)}]
-    if all(flag is None for flag in flags):
+        levels = [level for level in REASONING_EFFORT_ORDER if level in {item for item in declared if isinstance(item, str)}]
+    elif all(flag is None for flag in flags):
         return None
-    allowed = {"medium", "high"}
-    for level in ("minimal", "low", "none"):
-        if entry.get(_EFFORT_FLAGS[level]) is not False:
-            allowed.add(level)
-    for level in ("xhigh", "max"):
-        if entry.get(_EFFORT_FLAGS[level]) is True:
-            allowed.add(level)
-    return [level for level in REASONING_EFFORT_ORDER if level in allowed]
+    else:
+        allowed = {"medium", "high"}
+        for level in ("minimal", "low", "none"):
+            if entry.get(_EFFORT_FLAGS[level]) is not False:
+                allowed.add(level)
+        for level in ("xhigh", "max"):
+            if entry.get(_EFFORT_FLAGS[level]) is True:
+                allowed.add(level)
+        levels = [level for level in REASONING_EFFORT_ORDER if level in allowed]
+    # A list that stated only `none` still says the model reasons: no other level is invented for it.
+    return [level for level in levels if level != "none"] or (None if levels else [])
 
 
 def _modalities(value: Any) -> list[str] | None:
@@ -79,11 +87,18 @@ def _count(value: Any) -> int | None:
     return value if type(value) is int and value > 0 else None
 
 
-def model_profile(entry: Any, listed: dict[str, Any] | None = None, include_price: bool = True) -> dict[str, Any]:
+def model_profile(entry: Any, listed: dict[str, Any] | None = None, include_price: bool = True,
+                  custom: Any = None, *, lookup_price=None) -> dict[str, Any]:
     """What the public catalog states about one gateway-listed model. A fact the catalog does
     not carry stays None or empty; nothing is inferred from the model name. `listed` is the
     gateway's own entry: where it states reasoning efforts, they win over the catalog.
-    """
+
+    `price` is the four reference unit prices (US$ per million) and `price_source` says whose
+    they are: "catalog" for the verified public price, which wins whole even when it lacks a
+    category, otherwise "custom" for the administrator's entered price (also while the public
+    catalog cannot be read — that never claims the public list lacks the model). `custom` is a
+    CustomPrices of the saved model prices; an entered price states no other fact, so the
+    capability columns stay unknown."""
     entry = entry if isinstance(entry, dict) else None
     inputs = _modalities(entry.get("supported_modalities")) if entry else None
     if entry and inputs is None and any(key in entry for _, key in _INPUT_FLAGS):
@@ -92,7 +107,8 @@ def model_profile(entry: Any, listed: dict[str, Any] | None = None, include_pric
     levels = reasoning_levels(entry) if entry else None
     default = entry.get("default_reasoning_effort") if entry else None
     if listed and listed.get("efforts"):
-        levels = list(listed["efforts"])
+        # The gateway's own levels, minus none like the catalog's; a default of none is no default here.
+        levels = [level for level in listed["efforts"] if level != "none"] or None
         default = listed.get("default")
     if levels is None and not entry:
         reasoning = None  # unknown model: the catalog says nothing
@@ -110,7 +126,11 @@ def model_profile(entry: Any, listed: dict[str, Any] | None = None, include_pric
         "max_output_tokens": _count(entry.get("max_output_tokens")) if entry else None,
     }
     if include_price:
-        profile["price"] = official_price(entry)
+        # Facts use the closest name match, but the first priced public match may be its base model.
+        price, source = (lookup_price(listed["name"]) if lookup_price is not None else official_price(entry)), "catalog"
+        if price is None and custom is not None:
+            price, source = display_price(custom.lookup(listed["name"])), "custom"
+        profile.update(price=price, price_source=source if price is not None else None)
     return profile
 
 

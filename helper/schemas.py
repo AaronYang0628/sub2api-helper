@@ -111,6 +111,7 @@ class ModuleVisibility(Input):
     pricing: Literal["user", "admin"] = "user"
     ranking: Literal["user", "admin"] = "user"
     catalog: Literal["user", "admin"] = "user"
+    operations: Literal["user", "admin"] = "admin"
 
 
 class Modules(Input):
@@ -118,8 +119,8 @@ class Modules(Input):
     pricing: bool = False
     ranking: bool = False
     catalog: bool = False
-    # Reference prices from the public model catalog on the 可用模型 page. This site never
-    # computes, reads or sends its own prices there.
+    operations: bool = Field(default=False, strict=True)
+    # Show public or administrator-entered reference prices on 可用模型, never site billing rates.
     catalog_prices: bool = True
     ranking_admins: bool = Field(default=True, strict=True)
     visibility: ModuleVisibility = Field(default_factory=ModuleVisibility)
@@ -184,6 +185,20 @@ class PricingSettings(Input):
                     raise ValueError("模型名称不能重复")
                 seen.add(name)
         return value
+
+
+class PriceBasis(Input):
+    # 价格比较基准, set by the administrator and prefilled with nothing: how many site credits
+    # one yuan buys (credits_per_cny) and what one US dollar costs in yuan (cny_per_usd). Each
+    # value is a finite Decimal above zero; either may be left out, and a comparison needs both.
+    credits_per_cny: Decimal | None = Field(default=None, gt=0, le=1_000_000_000, max_digits=20, decimal_places=8)
+    cny_per_usd: Decimal | None = Field(default=None, gt=0, le=1_000_000_000, max_digits=20, decimal_places=8)
+
+    @field_validator("credits_per_cny", "cny_per_usd")
+    @classmethod
+    def plain_notation(cls, value):
+        # "1e2" is stored and shown as 100, not as an exponent the page would print verbatim.
+        return Decimal(format(value, "f")) if value is not None else None
 
 
 class Session(Input):

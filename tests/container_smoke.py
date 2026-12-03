@@ -91,7 +91,8 @@ def main():
         assert request("/_helper/api/admin/accounts")[0]["schedulable"] is True, "Schedule did not reconcile on restart"
         flags = {"benchmark": True, "pricing": True, "ranking": True, "catalog": True}
         saved = request("/_helper/api/admin/modules", "PUT", flags)
-        assert saved == {**flags, "catalog_prices": True, "ranking_admins": True, "visibility": {key: "user" for key in flags}}
+        assert saved == {**flags, "operations": False, "catalog_prices": True, "ranking_admins": True,
+                         "visibility": {**{key: "user" for key in flags}, "operations": "admin"}}
         assert b"feature.js" in request("/_helper/features/catalog")
         assert b"feature.js" in request("/_helper/features/ranking?token=fixture-user-jwt")
         assert b"gallery-view.js" in request("/_helper/features/benchmark")

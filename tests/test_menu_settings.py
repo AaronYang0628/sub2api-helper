@@ -65,8 +65,10 @@ class MenuSettingsTests(unittest.TestCase):
         self.assertTrue(view["ready"])
         self.assertEqual(view["origin_source"], "environment")
         self.assertEqual(view["sub2api_public_origin"], "https://sub2api.example.test")
-        self.assertEqual({item["key"] for item in view["menus"]}, {"benchmark", "pricing", "ranking", "catalog"})
-        self.assertTrue(all(item["visibility"] == "user" for item in view["menus"]), "existing deployments keep their user-side menus until an admin moves a page")
+        self.assertEqual({item["key"] for item in view["menus"]}, {"benchmark", "pricing", "ranking", "catalog", "operations"})
+        self.assertTrue(all(item["visibility"] == "user" for item in view["menus"] if item["key"] != "operations"))
+        operations = next(item for item in view["menus"] if item["key"] == "operations")
+        self.assertEqual((operations["enabled"], operations["visibility"]), (False, "admin"))
         for item in view["menus"]:
             self.assertEqual(item["url"], "https://helper.example.test/_helper/features/" + item["key"])
             self.assertEqual(urlsplit(item["url"]).scheme, "https")

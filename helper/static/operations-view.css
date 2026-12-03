@@ -1,0 +1,159 @@
+/* 运营流水 (operations ledger). Plain CSS (no Tailwind rebuild); light and dark.
+ * Chart hues are the validated data-viz palette: slots 1-2 are income, 3-8 expenses, a neutral for
+ * 其他 and one for the cash pool and its balancing flows. Dark values are the palette's own dark steps,
+ * selected for the dark card surface (see operations-view.js, TOUCH_OK). */
+.helper-ops { display: flex; flex-direction: column; gap: .75rem; min-width: 0;
+  --ov-1: #257de0; --ov-2: #f47230; --ov-3: #00b894; --ov-4: #f2a600; --ov-5: #ee7fac; --ov-6: #008a17; --ov-7: #6a4ce2; --ov-8: #ec4647;
+  --ov-other: #6b7280; --ov-pool: #334155;
+  --ov-ink: #111827; --ov-ink-2: #6b7280; --ov-line: #e5e7eb;
+  --ov-tip-bg: #111827; --ov-tip-ink: #fff; --ov-tip-muted: #d1d5db; --ov-focus: #0f766e; --ov-danger: #dc2626; --ov-balance-fill: .16; }
+.dark .helper-ops {
+  --ov-1: #338ced; --ov-2: #e76624; --ov-3: #00a888; --ov-4: #d28e05; --ov-5: #e24d8b; --ov-6: #0aac23; --ov-7: #9887ef; --ov-8: #eb6263;
+  --ov-other: #4e5a74; --ov-pool: #cbd5e1;
+  --ov-ink: #f8fafc; --ov-ink-2: #94a3b8; --ov-line: #334155;
+  --ov-tip-bg: #1e293b; --ov-tip-ink: #f8fafc; --ov-tip-muted: #cbd5e1; --ov-focus: #5eead4; --ov-danger: #f87171; --ov-balance-fill: .3; }
+.helper-ops [hidden] { display: none !important; }
+
+/* Toolbar: the period filter first, then the host's write shortcuts. */
+.ov-toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem .75rem; }
+.ov-actions { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem; margin-left: auto; }
+.ov-select { height: 2rem; padding: 0 .75rem; border: 1px solid #d1d5db; border-radius: .5rem; background: #fff; color: #374151; font: inherit; font-size: .875rem; font-weight: 500; }
+.dark .ov-select { background: #1e293b; border-color: #475569; color: #e2e8f0; }
+.ov-select:focus-visible, .helper-ops .btn:focus-visible, .helper-ops .ov-page-btn:focus-visible { outline: 2px solid var(--ov-focus); outline-offset: 2px; }
+
+.ov-muted { margin: 0; font-size: .75rem; line-height: 1.25rem; color: var(--ov-ink-2); overflow-wrap: anywhere; }
+.ov-basis { margin: 0; font-size: .75rem; line-height: 1.25rem; color: var(--ov-ink-2); overflow-wrap: anywhere; }
+.ov-basis .pill { margin-right: .25rem; }
+.ov-feedback { margin: 0; font-size: .8125rem; line-height: 1.25rem; color: var(--ov-ink); }
+.ov-error { color: var(--ov-danger); font-size: .875rem; line-height: 1.25rem; }
+
+/* While a period reloads, the previous figures stay in place at reduced opacity. */
+.ov-body { display: flex; flex-direction: column; gap: .75rem; min-width: 0; transition: opacity .15s ease; }
+.ov-body > .card { margin-bottom: 0; }
+.ov-body.is-loading { opacity: .55; pointer-events: none; }
+.ov-loading { padding: 3rem 0; text-align: center; }
+
+/* Flow card: three figures, the diagram, and the legend that carries every exact amount. */
+.ov-flow-card { padding: 1rem; }
+.ov-stats { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: .75rem; }
+.ov-stat-label { margin: 0; font-size: .75rem; line-height: 1rem; color: var(--ov-ink-2); }
+.ov-stat-value { margin: .125rem 0 0; font-size: 1.125rem; line-height: 1.5rem; font-weight: 600; color: var(--ov-ink); overflow-wrap: anywhere; }
+.ov-chart { width: 100%; max-width: 60rem; min-width: 0; margin: .75rem auto 0; }
+.ov-svg { display: block; max-width: 100%; }
+.ov-fallback { padding: 1rem 0 .25rem; }
+.ov-fallback-net { margin: 0; font-size: 1.125rem; line-height: 1.5rem; font-weight: 600; color: var(--ov-ink); }
+.ov-fallback .ov-muted { margin-top: .25rem; }
+.ov-legend { display: grid; grid-template-columns: repeat(auto-fit, minmax(15rem, 1fr)); gap: .75rem 1.5rem; margin-top: .75rem; padding-top: .75rem; border-top: 1px solid var(--ov-line); }
+.ov-legend-note { grid-column: 1 / -1; }
+.ov-breakdown { width: 100%; border-collapse: collapse; font-size: .8125rem; line-height: 1.25rem; color: var(--ov-ink); }
+.ov-breakdown caption { margin-bottom: .25rem; text-align: left; font-size: .75rem; font-weight: 500; color: var(--ov-ink-2); }
+/* The column headings stay for assistive technology; the caption and the right-aligned amounts suffice. */
+.ov-breakdown thead { position: absolute; width: 1px; height: 1px; margin: -1px; padding: 0; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; border: 0; }
+.ov-breakdown td { padding: .25rem 0; vertical-align: top; }
+.ov-breakdown-name { vertical-align: middle; }
+.ov-breakdown-detail { display: block; margin-left: 1.125rem; font-size: .75rem; line-height: 1rem; color: var(--ov-ink-2); overflow-wrap: anywhere; }
+.ov-num { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.ov-strong { font-weight: 600; }
+
+/* Marks. Category fills are a wash so that thickness, not ink, carries the amount; the neutral 其他
+ * keeps more of its fill because gray at the same wash would vanish. The balancing flows (盈余, 资金缺口)
+ * are outlines: they are differences that make the diagram balance, not categories. */
+.helper-ops .ov-slot-1 { fill: var(--ov-1); background-color: var(--ov-1); }
+.helper-ops .ov-slot-2 { fill: var(--ov-2); background-color: var(--ov-2); }
+.helper-ops .ov-slot-3 { fill: var(--ov-3); background-color: var(--ov-3); }
+.helper-ops .ov-slot-4 { fill: var(--ov-4); background-color: var(--ov-4); }
+.helper-ops .ov-slot-5 { fill: var(--ov-5); background-color: var(--ov-5); }
+.helper-ops .ov-slot-6 { fill: var(--ov-6); background-color: var(--ov-6); }
+.helper-ops .ov-slot-7 { fill: var(--ov-7); background-color: var(--ov-7); }
+.helper-ops .ov-slot-8 { fill: var(--ov-8); background-color: var(--ov-8); }
+.helper-ops .ov-other { fill: var(--ov-other); background-color: var(--ov-other); }
+.helper-ops .ov-pool { fill: var(--ov-pool); }
+.helper-ops .ov-balance { background-color: transparent; }
+.ov-swatch { display: inline-block; width: .625rem; height: .625rem; margin-right: .5rem; border-radius: .25rem; vertical-align: .0625rem; }
+.ov-swatch.ov-balance { border: 1.5px solid var(--ov-pool); }
+.ov-dot { display: inline-block; width: .5rem; height: .5rem; margin-right: .5rem; border-radius: 9999px; vertical-align: .0625rem; }
+.ov-dot.ov-balance { border: 1.5px solid var(--ov-pool); }
+.helper-ops .ov-ribbon { fill-opacity: .62; stroke: none; transition: fill-opacity .12s ease; }
+.helper-ops .ov-ribbon.ov-other { fill-opacity: .85; }
+.helper-ops .ov-ribbon.ov-balance { fill: var(--ov-pool); fill-opacity: var(--ov-balance-fill); stroke: var(--ov-pool); stroke-width: 1.25; }
+.helper-ops .ov-ribbon.is-active { fill-opacity: .95; }
+.helper-ops .ov-ribbon.ov-balance.is-active { fill-opacity: .4; }
+.helper-ops .ov-ribbon.is-focused { stroke: var(--ov-focus); stroke-width: 1.5; }
+.helper-ops .ov-node { stroke: none; }
+.helper-ops .ov-node.ov-balance { fill: none; stroke: var(--ov-pool); stroke-width: 1.5; }
+.helper-ops .ov-hit { fill: none; stroke: transparent; stroke-width: 14; pointer-events: all; outline: none; cursor: default; }
+.helper-ops .ov-tip { pointer-events: none; }
+.helper-ops .ov-tip-box { fill: var(--ov-tip-bg); stroke: rgba(255, 255, 255, .08); }
+.helper-ops .ov-text { font-size: 12px; font-weight: 500; fill: var(--ov-ink); }
+.helper-ops .ov-text-2 { font-size: 12px; font-weight: 400; fill: var(--ov-ink-2); font-variant-numeric: tabular-nums; }
+.helper-ops .ov-tip-value { font-size: 13px; font-weight: 600; fill: var(--ov-tip-ink); }
+.helper-ops .ov-tip-line { font-size: 12px; fill: var(--ov-tip-muted); }
+
+/* Ledger list: the upstream table at the caption size, scrolling sideways inside the card on a phone. */
+.helper-ops .ov-table th, .helper-ops .ov-table td { padding: .625rem 1rem; vertical-align: top; white-space: nowrap; }
+.helper-ops .ov-table th { background: #f9fafb; color: var(--ov-ink-2); font-size: .75rem; font-weight: 500; text-transform: uppercase; letter-spacing: .05em; }
+.dark .helper-ops .ov-table th { background: #1e293b; }
+.helper-ops .ov-table tbody tr:hover td { background: #f9fafb; }
+.dark .helper-ops .ov-table tbody tr:hover td { background: #1e293b; }
+.helper-ops .ov-table tbody tr:last-child td { border-bottom: 0; }
+.helper-ops .ov-table .ov-table-state { padding: 3rem 0; text-align: center; white-space: normal; color: var(--ov-ink-2); }
+.helper-ops .ov-note { white-space: normal; min-width: 10rem; max-width: 18rem; overflow-wrap: anywhere; }
+.ov-pill { margin-left: .5rem; }
+.ov-row-actions { white-space: nowrap; }
+.ov-row-actions .btn + .btn { margin-left: .5rem; }
+
+.helper-ops .ov-table tr.is-voided td { color: var(--ov-ink-2); }
+.helper-ops .ov-table tr.is-voided .ov-num { text-decoration: line-through; font-weight: 400; }
+
+/* Unresolved orders (management only). */
+.ov-unresolved-card { padding: 1rem; }
+.ov-unresolved-title { margin: 0 0 .25rem; font-size: .875rem; line-height: 1.25rem; font-weight: 600; color: var(--ov-ink); }
+.ov-unresolved-card .ov-muted { margin-bottom: .75rem; }
+@media (min-width: 640px) { .ov-unresolved-card { padding: 1.25rem 1.5rem; } }
+
+/* Page bar, mirroring upstream Pagination.vue as on the other feature pages. */
+.ov-pagination { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: .5rem 1rem; padding: .75rem 1rem; border-top: 1px solid var(--ov-line); }
+.ov-page-info { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem 1rem; min-width: 0; }
+.ov-page-summary { margin: 0; font-size: .875rem; line-height: 1.25rem; color: #374151; }
+.dark .ov-page-summary { color: #d1d5db; }
+.ov-page-strong { font-weight: 500; }
+.ov-page-size-wrap { display: inline-flex; align-items: center; gap: .5rem; font-size: .875rem; color: #374151; }
+.dark .ov-page-size-wrap { color: #d1d5db; }
+.ov-page-size { width: auto; height: 2rem; padding: 0 .75rem; border-radius: .5rem; }
+.ov-page-nav { position: relative; z-index: 0; display: inline-flex; margin-left: auto; border-radius: .375rem; box-shadow: 0 1px 2px 0 rgba(0, 0, 0, .05); }
+.dark .ov-page-nav { box-shadow: 0 1px 2px 0 rgba(0, 0, 0, .4); }
+.ov-page-nav > :not([hidden]) ~ :not([hidden]) { margin-left: -1px; }
+.ov-page-btn, .ov-page-ellipsis { position: relative; display: inline-flex; align-items: center; justify-content: center; border: 1px solid #d1d5db; background: #fff; color: #374151; font-size: .875rem; font-weight: 500; line-height: 1.25rem; }
+.dark .ov-page-btn, .dark .ov-page-ellipsis { border-color: #475569; background: #1e293b; color: #d1d5db; }
+.ov-page-btn:hover:not(:disabled) { background: #f9fafb; }
+.dark .ov-page-btn:hover:not(:disabled) { background: #475569; }
+.ov-page-btn:disabled { cursor: not-allowed; opacity: .5; }
+.ov-page-step { padding: .5rem; color: #6b7280; }
+.dark .ov-page-step { color: #94a3b8; }
+.ov-page-step.is-prev { border-top-left-radius: .375rem; border-bottom-left-radius: .375rem; }
+.ov-page-step.is-next { border-top-right-radius: .375rem; border-bottom-right-radius: .375rem; }
+.ov-page-number { padding: .5rem 1rem; }
+.ov-page-number.is-active { z-index: 10; border-color: var(--ov-focus); background: #f0fdfa; color: #0d9488; }
+.dark .ov-page-number.is-active { background: rgba(19, 78, 74, .3); color: #2dd4bf; }
+.ov-page-ellipsis { padding: .5rem .75rem; color: #6b7280; cursor: default; }
+.dark .ov-page-ellipsis { color: #94a3b8; }
+.ov-page-icon { width: 1.25rem; height: 1.25rem; flex: none; }
+@media (min-width: 640px) {
+  .ov-flow-card { padding: 1.25rem 1.5rem; }
+  .ov-pagination { padding: .75rem 1.5rem; }
+  .ov-page-text { display: none; }
+}
+@media (max-width: 639px) {
+  .helper-ops .ov-table th, .helper-ops .ov-table td { padding: .5rem .75rem; }
+  .ov-page-icon, .ov-page-ellipsis, .ov-page-number:not(.is-active) { display: none; }
+  .ov-page-step { padding: .5rem 1rem; }
+  .ov-page-size-wrap > span { display: none; }
+  .ov-actions { width: 100%; margin-left: 0; }
+  /* Two figures per row; the net cash flow takes the whole second row. */
+  .ov-stats { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .ov-stat:last-child { grid-column: 1 / -1; }
+  .ov-stat-value { font-size: 1rem; line-height: 1.375rem; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .helper-ops .ov-ribbon, .ov-body { transition: none; }
+}

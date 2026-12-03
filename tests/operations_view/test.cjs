@@ -1,0 +1,419 @@
+/* Offline browser regression for the operations ledger view (helper/static/operations-view.js): the
+ * three-column cash-flow SVG, its legend, the period filter and the ledger list. The server sends the
+ * production Content-Security-Policy with the real stylesheets, so an inline style or injected markup
+ * would be refused and reported. No service, model, payment or mail is touched.
+ *
+ *   HELPER_PLAYWRIGHT_PATH=/path/to/playwright-core HELPER_CHROMIUM_PATH=/usr/bin/chromium \
+ *     node tests/operations_view/test.cjs
+ */
+'use strict';
+const assert = require('node:assert/strict');
+const fs = require('node:fs/promises');
+const http = require('node:http');
+const os = require('node:os');
+const path = require('node:path');
+const { createRequire } = require('node:module');
+const root = path.resolve(__dirname, '../..');
+const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.env.HELPER_PLAYWRIGHT_PATH || 'playwright-core');
+const CSP = "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'";
+const PAGE = '<!doctype html><html lang="zh-CN"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1"><link rel="icon" href="data:,"><title>operations view fixture</title>'
+  + '<script src="/_helper/static/icons.js" defer></script><script src="/_helper/static/payment-icons.js" defer></script><script src="/_helper/static/operations-view.js" defer></script>'
+  + '<link rel="stylesheet" href="/_helper/static/style.css"><link rel="stylesheet" href="/_helper/static/operations-view.css"></head>'
+  + '<body class="feature-body"><div class="feature-shell"><main id="feature-main" class="feature-main"></main></div></body></html>';
+// Fixtures are built inside the page (functions cannot cross the bridge). A category key and a note carry
+// markup: both must reach the document as text.
+const FIXTURES = String.raw`
+  window.__xss = '<img src=x onerror=window.PWNED=1>';
+  const row = (date, direction, category, amount, extra) => ({ date, direction, category, amount, person: '用户', ...extra });
+  // ¥300 received, ¥500 paid: a −¥200 net cash flow, whatever a price comparison says.
+  window.__balanced = {
+    period: '2026-11', timezone: 'Asia/Shanghai', currency: 'CNY', page: 1, page_size: 20, total: 3,
+    summary: { income: '300.00', expense: '500.00', net: '-200.00' },
+    categories: { income: [{ category: 'recharge', amount: '300.00' }], expense: [{ category: 'subscription', amount: '500.00' }] },
+    items: [row('2026-11-03', 'income', 'recharge', '300.00'), row('2026-11-05', 'expense', 'subscription', '500.00'), row('2026-11-06', 'expense', 'refund', '0.00')],
+    sync: { state: 'never', last_complete_at: null, review_count: 0 },
+  };
+  window.__rows = Array.from({ length: 25 }, (_, index) => row('2026-11-' + String(index % 28 + 1).padStart(2, '0'), index % 3 ? 'income' : 'expense', index % 3 ? 'recharge' : 'servers', index % 3 ? '12.00' : '7.50'));
+  // Exactness: amounts beyond what a float can add, an unknown expense category, and two private rows.
+  // A full month: every expense category, a sync that failed, and a funding gap.
+  window.__many = {
+    period: '2026', timezone: 'Asia/Shanghai', currency: 'CNY', page: 1, page_size: 20, total: 0,
+    summary: { income: '8000.00', expense: '9501.00', net: '-1501.00' },
+    categories: {
+      income: [{ category: 'recharge', amount: '7999.00' }, { category: 'other_income', amount: '1.00' }],
+      expense: [{ category: 'subscription', amount: '3000.00' }, { category: 'servers', amount: '2500.00' }, { category: 'network', amount: '1200.00' }, { category: 'electricity', amount: '800.00' }, { category: 'maintenance', amount: '2000.00' }, { category: 'refund', amount: '0.50' }, { category: 'fees', amount: '0.50' }],
+    },
+    items: [], sync: { state: 'failed', last_complete_at: '2026-09-30T16:00:00Z', review_count: 3, error: 'timeout', error_text: '读取订单超时，已保留上次完整快照', last_attempt_at: '2026-10-31T04:00:00Z' },
+  };
+  window.__rich = {
+    period: '2026', timezone: 'Asia/Shanghai', currency: 'CNY', page: 1, page_size: 20, total: 2,
+    summary: { income: '90071992547410.03', expense: '1251.35', net: '90071992546158.68' },
+    categories: {
+      income: [{ category: 'recharge', amount: '90071992547409.93' }, { category: 'other_income', amount: '0.10' }],
+      expense: [{ category: 'fees', amount: '0.10' }, { category: 'other_expense', amount: '0.07' }, { category: window.__xss, amount: '1.00' }, { category: 'servers', amount: '1200.18' }, { category: 'maintenance', amount: '50.00' }],
+    },
+    items: [
+      row('2026-01-02', 'income', 'recharge', '90071992547409.93', { id: 7, revision: 2, source: 'order', payment_icon: 'alipay', payment_method: '支付宝', note: window.__xss, reference: 'INV-1' }),
+      row('2026-02-03', 'expense', 'maintenance', '50.00', { source: 'manual', payment_icon: 'unknown-mark', payment_method: '', note: '', reference: '' }),
+      row('2026-02-09', 'expense', 'servers', '9.90', { id: 9, revision: 3, source: 'manual', payment_icon: '', payment_method: '', note: '重复登记', reference: '', voided: true }),
+    ],
+    sync: { state: 'ok', last_complete_at: '2026-10-31T04:00:00Z', review_count: 2, error: '', error_text: '', last_attempt_at: '2026-10-31T04:00:00Z' },
+    unresolved: [
+      { order_id: 501, status: 'PAID', review: 'currency', review_text: '订单币种不是人民币或缺失，未自动入账', amount: '12.50', currency: 'USD', paid_date: '2026-01-04', entry_id: null, payment_type: 'stripe', updated_at: '2026-10-31T04:00:00Z' },
+      { order_id: 502, status: 'REFUNDED', review: 'refunded', review_text: '订单已发生退款，请按实际人民币金额登记退款支出', amount: null, currency: 'CNY', paid_date: '2026-01-05', entry_id: 7, payment_type: 'alipay', updated_at: '2026-10-31T04:00:00Z' },
+      { order_id: 503, status: 'PAID', review: 'amount', review_text: '订单实收金额或付款时间无法确认，未自动入账', amount: '30.00', currency: '', paid_date: '', entry_id: null, payment_type: '', updated_at: '2026-10-31T04:00:00Z' },
+    ],
+  };
+  // The embedded module's projection: the same ledger without any management field, even for an administrator.
+  window.__portal = { ...window.__rich, items: window.__rich.items.map(({ id, revision, source, payment_icon, payment_method, note, reference, voided, ...public }) => public) };
+  delete window.__portal.unresolved;
+  window.__portal.sync = { state: window.__rich.sync.state, last_complete_at: window.__rich.sync.last_complete_at, review_count: 2 };
+`;
+const MOUNT = async options => {
+  const request = async query => {
+    const key = String(query);
+    window.requests.push({ query: key, search: query instanceof URLSearchParams });
+    if (options.data === 'fail-september') { if (key.includes('period=2026-09')) throw new Error(''); return structuredClone(window.__balanced); }
+    if (options.data === 'paginate') {
+      const params = new URLSearchParams(query), page = Number(params.get('page')), size = Number(params.get('page_size'));
+      return structuredClone({ ...window.__balanced, total: 25, page, page_size: size, items: window.__rows.slice((page - 1) * size, page * size) });
+    }
+    const fixture = { balanced: window.__balanced, rich: window.__rich, many: window.__many, portal: window.__portal }[options.data];
+    return structuredClone(fixture || options.data);
+  };
+  const actions = {};
+  for (const name of ['create', 'sync', 'edit', 'void', 'review', 'console']) {
+    if (!(options.actions || []).includes(name)) continue;
+    actions[name] = async (...args) => { window.actionLog.push({ name, args }); return options.fail === name ? Promise.reject(new Error('fixture: refused')) : 'done'; };
+  }
+  if (options.consoleUrl) actions.console = options.consoleUrl;
+  window.requests = []; window.actionLog = [];
+  window.controller = helperOperationsView(document.getElementById('feature-main'), { request, admin: !!options.admin, actions, period: options.period, timezone: 'Asia/Shanghai' });
+  await window.controller.ready;
+};
+// Drive the production setup page, not a synthetic editor. Only its HTTP responses are fixtures.
+async function checkRefundForm(page, origin) {
+  const order = { order_id: 502, entry_id: 1, status: 'PARTIALLY_REFUNDED', review: 'refund_partial', review_text: '已登记部分退款', paid_date: '2026-12-01' };
+  const rows = [
+    { id: 1, source: 'order', direction: 'income', category: 'recharge', amount: '100.00', reference: '' },
+    { id: 2, source: 'manual', direction: 'expense', category: 'refund', amount: '10.00', reference: 'R-502-A' },
+  ].map(row => ({ ...row, order_id: order.order_id, date: order.paid_date, revision: 1 }));
+  const writes = [];
+  await page.route('**/_helper/api/admin/**', async route => {
+    const path = new URL(route.request().url()).pathname.split('/admin/')[1];
+    if (path === 'connection') return route.fulfill({ json: { configured: true } });
+    if (path === 'status') return route.fulfill({ json: { timezone: 'Asia/Shanghai' } });
+    if (path === 'operations') {
+      const expense = rows.length === 2 ? '10.00' : '20.00';
+      return route.fulfill({ json: { period: '2026-12', timezone: 'Asia/Shanghai', total: rows.length, items: rows, unresolved: [order],
+        summary: { income: '100.00', expense, net: rows.length === 2 ? '90.00' : '80.00' },
+        categories: { income: [{ category: 'recharge', amount: '100.00' }], expense: [{ category: 'refund', amount: expense }] },
+        sync: { state: 'ok', review_count: 1 } } });
+    }
+    if (path === 'operations/entries' && route.request().method() === 'POST') {
+      const body = route.request().postDataJSON();
+      writes.push({ body, key: route.request().headers()['idempotency-key'] });
+      if (rows.some(row => row.order_id === body.order_id && row.reference === body.reference)) {
+        return route.fulfill({ status: 409, json: { detail: '该订单下的退款凭证已登记' } });
+      }
+      rows.push({ ...body, id: 3, source: 'manual', revision: 1 });
+      return route.fulfill({ json: rows.at(-1) });
+    }
+    throw new Error(`Unexpected admin request: ${path}`);
+  });
+  await page.goto(origin + '/_helper/setup#operations');
+  await page.getByRole('button', { name: /查看待核对/ }).click();
+  const editor = page.locator('#editor[open]');
+  await editor.getByRole('button', { name: '登记实际退款' }).click();
+  const field = name => editor.locator(`[name="${name}"]`);
+  const save = editor.getByRole('button', { name: '保存' });
+  const evidence = editor.getByLabel(/凭证编号（仅管理端）/);
+  await editor.getByText(/关联订单 #502.*每笔填写各自的退款流水号/).waitFor();
+  await field('amount').fill('10.00'); await field('date').fill('2026-12-03');
+  await field('note').fill('第二笔部分退款');
+  await save.click();
+  assert.ok(await evidence.evaluate(node => node.validity.valueMissing));
+  await evidence.fill('   '); await save.click();
+  assert.ok(await evidence.evaluate(node => !node.validity.valid));
+  assert.equal(writes.length, 0, 'blank evidence cannot submit a linked refund');
+  await evidence.fill('R-502-A'); await save.click();
+  await editor.getByRole('alert').getByText('该订单下的退款凭证已登记').waitFor();
+  assert.deepEqual(await Promise.all(['amount', 'date', 'note', 'reference'].map(name => field(name).inputValue())), ['10.00', '2026-12-03', '第二笔部分退款', 'R-502-A']);
+  await evidence.fill('R-502-B'); await save.click(); await editor.waitFor({ state: 'hidden' });
+  assert.equal(writes.length, 2);
+  assert.match(writes[0].key, /^[a-f0-9]{32}$/); assert.equal(writes[1].key, writes[0].key);
+  assert.deepEqual(writes[1].body, { ...writes[0].body, reference: 'R-502-B' });
+  assert.equal(writes[1].body.order_id, order.order_id); assert.equal(writes[1].body.category, 'refund');
+  const refunds = page.locator('.ov-list-card tr').filter({ hasText: '退款' });
+  assert.deepEqual(await refunds.locator('.ov-reference').allTextContents(), ['R-502-A', 'R-502-B']);
+  assert.deepEqual(await refunds.locator('.ov-num').allTextContents(), ['¥10.00', '¥10.00']);
+  assert.equal(await refunds.getByText('订单 #502', { exact: true }).count(), 2);
+  await refunds.nth(1).getByRole('button', { name: '编辑' }).click();
+  assert.equal(await evidence.inputValue(), 'R-502-B');
+  await field('reason').fill('更正凭证'); await evidence.fill(''); await save.click();
+  assert.ok(await evidence.evaluate(node => node.validity.valueMissing));
+  assert.equal(await field('note').inputValue(), '第二笔部分退款');
+  await editor.getByRole('button', { name: '取消' }).click();
+  await page.getByRole('button', { name: '记一笔' }).click();
+  assert.equal(await evidence.evaluate(node => node.required), false, 'unlinked records still have optional evidence');
+}
+(async () => {
+  const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'helper-operations-view-'));
+  const server = http.createServer(async (req, res) => {
+    const url = new URL(req.url, 'http://localhost');
+    if (url.pathname === '/favicon.ico') { res.writeHead(204); res.end(); return; }
+    const content = url.pathname === '/view' ? PAGE : await fs.readFile(path.join(root, 'helper/static', url.pathname === '/_helper/setup' ? 'index.html' : path.basename(url.pathname)));
+    res.writeHead(200, { 'Content-Type': url.pathname.endsWith('.js') ? 'text/javascript' : url.pathname.endsWith('.css') ? 'text/css' : 'text/html', 'Content-Security-Policy': CSP });
+    res.end(content);
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  const origin = `http://127.0.0.1:${server.address().port}`;
+  const browser = await chromium.launch({ executablePath: process.env.HELPER_CHROMIUM_PATH || '/usr/bin/chromium', headless: true, args: ['--no-sandbox', '--disable-dev-shm-usage'] });
+  const checks = [];
+  const check = (name, condition) => { assert.ok(condition, name); checks.push(name); };
+  try {
+    const page = await browser.newPage({ viewport: { width: 1280, height: 1000 }, locale: 'zh-CN' }), errors = [];
+    page.on('pageerror', error => errors.push(error.message));
+    page.on('console', value => { if (['error', 'warning'].includes(value.type()) && !/Failed to load resource/.test(value.text())) errors.push(value.text()); });
+    // Just before December in UTC, already December in the site's Asia/Shanghai zone.
+    await page.clock.setFixedTime(new Date('2026-11-30T16:15:00Z'));
+    await page.goto(origin + '/view'); await page.waitForFunction(() => typeof helperOperationsView === 'function');
+    await page.evaluate(new Function(FIXTURES));
+    const mount = options => page.evaluate(MOUNT, options);
+    const settle = () => page.waitForFunction(() => document.querySelector('.ov-body') && !document.querySelector('.ov-body').classList.contains('is-loading'));
+    const requests = () => page.evaluate(() => window.requests.map(item => item.query));
+    const count = () => page.evaluate(() => window.requests.length);
+    const dom = () => page.evaluate(() => ({
+      inline: document.querySelectorAll('.helper-ops [style], .helper-ops style').length,
+      injected: document.querySelectorAll('.helper-ops script, .helper-ops iframe, .helper-ops img, .helper-ops object, .helper-ops embed, .helper-ops a[href^="javascript"]').length,
+      pwned: window.PWNED, text: document.querySelector('.helper-ops').textContent,
+    }));
+    const geometry = () => page.evaluate(() => {
+      const nodes = [...document.querySelectorAll('.ov-node')].map(node => ({ cls: node.getAttribute('class'), x: Number(node.getAttribute('x')), y: Number(node.getAttribute('y')), h: Number(node.getAttribute('height')) }));
+      const pool = nodes.find(node => node.cls.includes('ov-pool'));
+      const span = list => list.length ? Math.max(...list.map(node => node.y + node.h)) - Math.min(...list.map(node => node.y)) : null;
+      return { pool, left: nodes.filter(node => node.x < pool.x), right: nodes.filter(node => node.x > pool.x), leftSpan: span(nodes.filter(node => node.x < pool.x)), rightSpan: span(nodes.filter(node => node.x > pool.x)),
+        svg: Number(document.querySelector('.ov-svg').getAttribute('width')), frame: document.querySelector('.ov-chart').getBoundingClientRect().width,
+        labels: [...document.querySelectorAll('.ov-svg text')].map(node => ({ text: node.textContent, box: node.getBoundingClientRect().toJSON() })) };
+    });
+    const overlaps = labels => labels.some((a, i) => labels.slice(i + 1).some(b => a.box.left < b.box.right && b.box.left < a.box.right && a.box.top < b.box.bottom && b.box.top < a.box.bottom));
+    // The legend is the table view: every flow with its exact amount, in the order it is drawn.
+    const legend = () => page.evaluate(() => [...document.querySelectorAll('.ov-breakdown')].map(table => ({ title: table.querySelector('caption').textContent,
+      rows: [...table.querySelectorAll('tbody tr')].map(tr => ({ name: tr.querySelector('.ov-breakdown-name').textContent, detail: tr.querySelector('.ov-breakdown-detail')?.textContent || '', amount: tr.querySelector('.ov-num').textContent })) })));
+    const entry = (name, amount, detail = '') => ({ name, detail, amount });
+    const settleRequest = total => page.waitForFunction(expected => window.requests.length === expected, total).then(settle);
+    // Upstream cards fade to their dark surface; a screenshot or a colour read waits for the fade.
+    const setDark = async on => { await page.evaluate(on => document.documentElement.classList.toggle('dark', on), on); await page.waitForTimeout(450); };
+
+    // Public view: the acceptance example and the request contract.
+    await mount({ data: 'paginate' });
+    assert.deepEqual(await requests(), ['period=2026-12&page=1&page_size=20'], 'the first period is the current month in the site zone');
+    check('the query is a URLSearchParams of period, page and page_size', await page.evaluate(() => window.requests[0].search));
+    await settle();
+    let state = await dom();
+    check('no inline style and no injected markup; untrusted text never executes', state.inline === 0 && state.injected === 0 && state.pwned === undefined);
+    assert.deepEqual(await page.locator('.ov-stats .ov-stat-value').allTextContents(), ['¥300.00', '¥500.00', '−¥200.00']);
+    checks.push('figures: ¥300.00 in, ¥500.00 out, −¥200.00 net');
+    assert.deepEqual(await legend(), [{ title: '收入', rows: [entry('充值', '¥300.00'), entry('资金缺口', '¥200.00')] }, { title: '支出', rows: [entry('官方订阅', '¥500.00')] }]);
+    checks.push('the gap balances the diagram on the left: 资金缺口 ¥200.00 and no 盈余');
+    check('public statement, period and basis are stated', state.text.includes('本页展示已记录的费用分摊与收支情况') && state.text.includes('统计期间 2026 年 11 月') && state.text.includes('手工录入'));
+    assert.deepEqual(await page.locator('.ov-list-card .ov-table th').allTextContents(), ['日期', '分类', '金额', '用户']);
+    checks.push('the public list has only date, category, amount and person');
+    let shape = await geometry();
+    check('both columns are as tall as the pool: each side conserves the same total', shape.leftSpan === shape.pool.h && shape.rightSpan === shape.pool.h);
+    check('a ¥300 flow takes 60% of a ¥500 column', Math.abs(shape.left.find(node => node.cls.includes('ov-slot-1')).h / shape.pool.h - 0.6) < 0.02);
+    check('no two diagram labels overlap', !overlaps(shape.labels));
+    check('diagram text uses the page font, so canvas measurements match what is drawn', await page.locator('.ov-svg .ov-text').first().evaluate(node => getComputedStyle(node).fontFamily.includes('system-ui') || getComputedStyle(node).fontFamily.includes('PingFang')));
+
+    // Keyboard and hover show the same tooltip with the exact amount.
+    await page.locator('.ov-hit').first().focus();
+    check('focus shows the tooltip with the exact amount and share', await page.locator('.ov-tip').isVisible() && (await page.locator('.ov-tip').textContent()).replace(/\s+/g, '').includes('¥300.00充值·收入占期间收入100%'));
+    assert.equal(await page.locator('.ov-hit').first().getAttribute('aria-label'), '¥300.00，充值 · 收入，占期间收入 100%');
+    checks.push('the focusable mark is named for assistive technology');
+    check('the focused ribbon carries a focus stroke', await page.locator('.ov-ribbon.is-focused').count() === 1);
+    await page.keyboard.press('Escape');
+    check('Escape hides the tooltip and keeps focus', !(await page.locator('.ov-tip').isVisible()) && await page.evaluate(() => document.activeElement.classList.contains('ov-hit')));
+    await page.locator('.ov-hit').first().blur();
+    check('blur hides the tooltip and the stroke', !(await page.locator('.ov-tip').isVisible()) && await page.locator('.ov-ribbon.is-focused').count() === 0);
+    const hover = async locator => { const box = await locator.boundingBox(); await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2); };
+    await hover(page.locator('.ov-hit[aria-label*="资金缺口"]'));
+    check('hover lifts the ribbon and explains the balancing flow', await page.locator('.ov-ribbon.is-active').count() === 1 && (await page.locator('.ov-tip').textContent()).includes('不计入收入或支出'));
+    await page.mouse.move(2, 2);
+    check('leaving the mark hides the tooltip', !(await page.locator('.ov-tip').isVisible()));
+    await hover(page.locator('.ov-hit[aria-label*="期间现金池"]'));
+    check('the pool reads the cash that passed through it', (await page.locator('.ov-tip').textContent()).includes('¥500.00'));
+    await page.mouse.move(2, 2);
+    await page.screenshot({ path: path.join(directory, 'public-desktop-light.png'), fullPage: true });
+
+    // The period filter and pagination only read; the diagram never follows the list page. (A shorter
+    // page can drop the scrollbar and re-layout the width, so the flows are compared by what they show.)
+    const flowSignature = () => page.evaluate(() => JSON.stringify([...document.querySelectorAll('.ov-node')].map(node => [node.getAttribute('class'), node.getAttribute('height')])) + document.querySelector('.ov-legend').textContent + document.querySelector('.ov-stats').textContent);
+    const chartBefore = await flowSignature();
+    await page.getByRole('button', { name: '下一页', exact: true }).click(); await settleRequest(2);
+    assert.deepEqual(await requests(), ['period=2026-12&page=1&page_size=20', 'period=2026-11&page=2&page_size=20']);
+    checks.push('the next page requests page 2 of the period the server confirmed');
+    check('the diagram does not change with the list page', await flowSignature() === chartBefore && (await page.locator('.ov-list-card .ov-table tbody tr').count()) === 5);
+    check('the page bar shows the second range of 25 rows', (await page.locator('.ov-page-summary').textContent()).includes('第 21 到 25 条，共 25 条'));
+    await page.getByLabel('每页条数', { exact: true }).selectOption('10'); await settleRequest(3);
+    check('a new page size starts again from the first page', (await requests())[2] === 'period=2026-11&page=1&page_size=10');
+    await page.getByLabel('月', { exact: true }).selectOption('12'); await settleRequest(4);
+    check('choosing a month requests that month from the first page', (await requests())[3] === 'period=2026-12&page=1&page_size=10');
+    await page.getByLabel('月', { exact: true }).selectOption(''); await settleRequest(5);
+    check('choosing 全年 requests the year', (await requests())[4] === 'period=2026&page=1&page_size=10');
+    await page.getByLabel('年', { exact: true }).selectOption('2027'); await settleRequest(6);
+    check('choosing a year keeps the month the server confirmed', (await requests())[5] === 'period=2027-11&page=1&page_size=10');
+    await page.evaluate(() => window.controller.refresh()); await settleRequest(7);
+    check('refresh reloads the confirmed period and page', (await requests())[6] === 'period=2026-11&page=1&page_size=10');
+
+    // Exact integer sums, long amounts, an untrusted category key, and the data-quality line.
+    await mount({ data: 'rich' }); await settle();
+    state = await dom();
+    check('an untrusted category key and note stay text', state.pwned === undefined && state.injected === 0 && state.inline === 0);
+    assert.deepEqual(await page.locator('.ov-stats .ov-stat-value').allTextContents(), ['¥90,071,992,547,410.03', '¥1,251.35', '+¥90,071,992,546,158.68']);
+    checks.push('grouped figures with two decimals from integer fen');
+    assert.deepEqual(await legend(), [
+      { title: '收入', rows: [entry('充值', '¥90,071,992,547,409.93'), entry('其他收入', '¥0.10')] },
+      { title: '支出', rows: [entry('服务器', '¥1,200.18'), entry('维护', '¥50.00'), entry('其他支出', '¥1.17', `含 手续费、其他支出、<img src=x onerror=window.PWNED=1>`), entry('盈余', '¥90,071,992,546,158.68')] },
+    ]);
+    checks.push('0.10 + 0.07 + 1.00 join to ¥1.17 with their sources named; 盈余 is income minus expenses, exactly');
+    shape = await geometry();
+    check('the pool states the BigInt total of the income column, not a float sum', shape.labels.some(label => label.text === '¥90,071,992,547,410.03'));
+    check('the surplus takes every pixel left after the visible minimum of the three tiny flows', shape.right.length === 4 && shape.right.slice(0, 3).every(node => node.h === 3) && shape.right[3].h + 3 * 3 + 3 * 2 === shape.pool.h);
+    check('year period, synced basis with cutoff, and pending review are stated', state.text.includes('统计期间 2026 年') && state.text.includes('手工录入 + 已同步订单（截至 2026-10-31 12:00）') && state.text.includes('待核对 2 笔'));
+    check('a period reaching past the last complete sync says so', state.text.includes('该期间的订单可能尚未同步'));
+    check('a member has no write shortcuts and never sees private fields or unresolved orders', await page.locator('.helper-ops .btn, .helper-ops a').count() === 0 && !state.text.includes('INV-1') && !state.text.includes('支付宝') && !state.text.includes('未自动入账') && await page.locator('.ov-unresolved-card').count() === 0);
+    check('a wide card shows every amount in full; a 3px flow gets no label of its own and nothing overlaps', shape.labels.length === 6 && shape.labels.every(label => !label.text.endsWith('…')) && !overlaps(shape.labels));
+    await page.screenshot({ path: path.join(directory, 'public-rich-desktop-light.png'), fullPage: true });
+
+    // Dark mode selects the palette's own dark steps.
+    await setDark(true);
+    check('dark mode swaps slot 1 to its dark step', await page.locator('.ov-ribbon.ov-slot-1').evaluate(node => getComputedStyle(node).fill) === 'rgb(51, 140, 237)');
+    check('dark mode swaps the neutral 其他 as well', await page.locator('.ov-node.ov-other').evaluate(node => getComputedStyle(node).fill) === 'rgb(78, 90, 116)');
+    check('ink follows the theme: light figures on the dark card surface', await page.locator('.ov-stat-value').first().evaluate(node => getComputedStyle(node).color) === 'rgb(248, 250, 252)' && await page.locator('.card').first().evaluate(node => getComputedStyle(node).backgroundColor) === 'rgba(30, 41, 59, 0.5)');
+    await page.screenshot({ path: path.join(directory, 'public-rich-desktop-dark.png'), fullPage: true });
+    await setDark(false);
+
+    // Every category at once: the documented slot order is a safe arrangement, fees join 其他, and a failed
+    // sync with a funding gap is stated in fixed words.
+    await mount({ data: 'many' }); await settle();
+    assert.deepEqual(await legend(), [
+      { title: '收入', rows: [entry('充值', '¥7,999.00'), entry('其他收入', '¥1.00'), entry('资金缺口', '¥1,501.00')] },
+      { title: '支出', rows: [entry('官方订阅', '¥3,000.00'), entry('服务器', '¥2,500.00'), entry('网络', '¥1,200.00'), entry('电费', '¥800.00'), entry('维护', '¥2,000.00'), entry('退款', '¥0.50'), entry('其他支出', '¥0.50', '含 手续费')] },
+    ]);
+    checks.push('all eight slots in their documented order, 手续费 in 其他, the ¥1,501 gap on the left');
+    shape = await geometry();
+    check('seven flows on the right keep the whole column balanced and their labels apart', shape.right.length === 7 && shape.rightSpan === shape.pool.h && shape.leftSpan === shape.pool.h && !overlaps(shape.labels));
+    check('a failed sync keeps the last complete cutoff in fixed words, without the administrator reason', (await page.locator('.ov-basis').textContent()).includes('订单同步失败，合计沿用截至 2026-10-01 00:00 的订单') && (await page.locator('.ov-basis').textContent()).includes('待核对 3 笔') && !(await page.locator('.ov-basis').textContent()).includes('读取订单超时'));
+    await page.screenshot({ path: path.join(directory, 'public-many-desktop-light.png'), fullPage: true });
+    await setDark(true);
+    await page.screenshot({ path: path.join(directory, 'public-many-desktop-dark.png'), fullPage: true });
+    await setDark(false);
+
+    // Only validated pairs touch: when no safe arrangement exists the smaller category joins 其他.
+    const merge = { ...JSON.parse(JSON.stringify(await page.evaluate(() => window.__balanced))), period: '2026-10' };
+    merge.summary = { income: '300.00', expense: '520.00', net: '-220.00' };
+    merge.categories.expense = [{ category: 'subscription', amount: '500.00' }, { category: 'refund', amount: '20.00' }];
+    merge.sync = { state: 'complete', last_complete_at: '2026-11-15T04:00:00Z', review_count: 0 };
+    await mount({ data: merge }); await settle();
+    assert.deepEqual(await legend(), [{ title: '收入', rows: [entry('充值', '¥300.00'), entry('资金缺口', '¥220.00')] }, { title: '支出', rows: [entry('官方订阅', '¥500.00'), entry('其他支出', '¥20.00', '含 退款')] }]);
+    checks.push('官方订阅 and 退款 cannot touch in both modes: the ¥20 refund joins 其他支出 and is named');
+    check('a period that ended before the last complete sync raises no pending warning', !(await page.locator('.ov-basis').textContent()).includes('尚未同步'));
+    merge.categories.expense.push({ category: 'maintenance', amount: '5.00' });
+    await mount({ data: merge }); await settle();
+    assert.equal(await page.evaluate(() => [...document.querySelectorAll('.ov-node[class*="ov-slot"]')].map(node => node.getAttribute('class')).join(',')), 'ov-node ov-slot-1,ov-node ov-slot-3,ov-node ov-slot-7,ov-node ov-slot-8');
+    checks.push('with 维护 present the documented order 官方订阅 → 维护 → 退款 is safe and nothing merges');
+
+    // Insufficient data is said, not drawn as zero.
+    const broken = { ...merge, categories: { income: [{ category: 'recharge', amount: '3OO.00' }], expense: [] }, summary: { income: '300.00', expense: '0.00', net: '300.00' } };
+    await mount({ data: broken }); await settle();
+    check('an unreadable amount states the recorded net and names the gap instead of drawing', (await page.locator('.ov-fallback').textContent()).includes('已记账净现金流 +¥300.00') && (await page.locator('.ov-fallback').textContent()).includes('金额无法识别') && await page.locator('.ov-svg').count() === 0);
+    await mount({ data: { ...broken, categories: { income: [], expense: [] }, summary: { income: '0.00', expense: '0.00', net: '0.00' }, items: [], total: 0 } }); await settle();
+    check('an empty period has an empty state in both the figure and the list', (await page.locator('.ov-fallback').textContent()).includes('该期间暂无收支记录') && (await page.locator('.ov-list-card .ov-table').textContent()).includes('该期间暂无收支记录') && await page.locator('.ov-svg').count() === 0);
+    state = await dom();
+    check('an empty list has no page bar and no stray text', await page.locator('.ov-pagination').count() === 0 && !state.text.includes('null'));
+    await mount({ data: { ...broken, categories: { income: [{ category: 'recharge', amount: '100.00' }], expense: [{ category: 'servers', amount: '40.00' }] }, summary: { income: '120.00', expense: '40.00', net: '80.00' } } }); await settle();
+    check('a summary that disagrees with its categories is flagged; the diagram follows the categories', (await page.locator('.ov-basis').textContent()).includes('分类合计与总计不一致，图按分类合计绘制') && (await legend())[1].rows.at(-1).amount === '¥60.00');
+
+    // Narrow screens: laid out again in real pixels, nothing scrolls the page sideways, light and dark.
+    for (const width of [320, 390]) {
+      await page.setViewportSize({ width, height: 800 });
+      await mount({ data: 'rich' });
+      await page.waitForFunction(() => document.querySelector('.ov-svg'));
+      shape = await geometry();
+      const scroll = await page.evaluate(() => [document.documentElement.scrollWidth, window.innerWidth]);
+      check(`${width}px: the page does not scroll sideways and the diagram fits its card`, scroll[0] <= scroll[1] && shape.svg <= Math.ceil(shape.frame) + 1);
+      check(`${width}px: diagram labels neither overlap nor leave the diagram`, !overlaps(shape.labels) && shape.labels.every(label => label.box.left >= 0 && label.box.right <= width));
+      check(`${width}px: a long amount is shortened with an ellipsis, and the legend keeps it whole`, shape.labels.some(label => label.text.endsWith('…')) && (await legend())[0].rows[0].amount === '¥90,071,992,547,409.93');
+      await page.screenshot({ path: path.join(directory, `public-rich-${width}-light.png`), fullPage: true });
+      await setDark(true);
+      await page.screenshot({ path: path.join(directory, `public-rich-${width}-dark.png`), fullPage: true });
+      await setDark(false);
+    }
+    await page.setViewportSize({ width: 1280, height: 1000 });
+    await page.waitForFunction(() => Number(document.querySelector('.ov-svg').getAttribute('width')) === 960);
+    assert.ok(shape.svg < 960, 'the narrow diagram was narrower than the cap');
+    checks.push('a resize lays the diagram out again; a wide card stops at the 60rem cap');
+
+    // Administrator: private columns, and write shortcuts that belong to the host.
+    await mount({ data: 'rich', admin: true, actions: ['create', 'sync', 'edit', 'void', 'review'], consoleUrl: '/_helper/setup#operations' }); await settle();
+    state = await dom();
+    assert.deepEqual(await page.locator('.ov-list-card .ov-table th').allTextContents(), ['日期', '分类', '金额', '用户', '来源', '支付方式', '备注', '凭证', '操作']);
+    checks.push('admin columns include source, payment, note, reference and actions');
+    check('admin sees private fields as text only', ['INV-1', '支付宝', '订单同步', '手工录入'].every(value => state.text.includes(value)) && state.pwned === undefined && state.inline === 0 && state.injected === 0);
+    check('a payment mark is shown with its saved label; an icon without a label shows a dash', await page.locator('.ov-payment svg').count() === 1 && (await page.locator('.ov-payment').first().textContent()) === '支付宝' && (await page.locator('.ov-payment').nth(1).textContent()) === '—');
+    const shortcuts = (await page.locator('.ov-actions').textContent()).replace(/\s+/g, ' ');
+    check('toolbar shortcuts and the link that leads an administrator to the console', ['记一笔', '同步订单', '查看待核对 2 笔', '前往管理台记账'].every(label => shortcuts.includes(label)) && await page.locator('.ov-actions a').getAttribute('href') === '/_helper/setup#operations');
+    let total = await count();
+    await page.getByRole('button', { name: '编辑', exact: true }).click(); await settleRequest(total + 1);
+    const logged = await page.evaluate(() => ({ name: window.actionLog[0].name, same: window.actionLog[0].args[0] === window.actionLog[0].args[1].items[0], row: window.actionLog[0].args[0] }));
+    check('edit receives its row and the loaded result, then the view refreshes', logged.name === 'edit' && logged.same && logged.row.id === 7 && logged.row.revision === 2 && (await requests())[total] === 'period=2026&page=1&page_size=20');
+    await page.getByRole('button', { name: '作废', exact: true }).click(); await settleRequest(total + 2);
+    await page.getByRole('button', { name: '同步订单', exact: true }).click(); await settleRequest(total + 3);
+    await page.getByRole('button', { name: '查看待核对 2 笔', exact: true }).click(); await settleRequest(total + 4);
+    check('void, sync and review receive the row, the result, and the period with its count', await page.evaluate(() => window.actionLog.length === 4 && window.actionLog[1].name === 'void' && window.actionLog[1].args[0].id === 7
+      && window.actionLog[2].args[0].period === '2026' && window.actionLog[3].args[0].period === '2026' && window.actionLog[3].args[0].count === 2 && window.actionLog[3].args[1].period === '2026'));
+    check('a row without an id has no row actions', await page.locator('.ov-list-card .ov-table tbody tr').nth(1).locator('.btn').count() === 0);
+    check('a voided record is marked, struck through and has no row actions', (await page.locator('.ov-list-card .ov-table tbody tr').nth(2).textContent()).includes('已作废') && (await page.locator('.ov-list-card .ov-table tbody tr.is-voided').count()) === 1 && await page.locator('.ov-list-card .ov-table tbody tr').nth(2).locator('.btn').count() === 0);
+    const unresolved = (await page.locator('.ov-unresolved-card').textContent()).replace(/\s+/g, ' ');
+    check('unresolved orders are listed for the administrator with their fixed reasons', unresolved.includes('待核对订单 3') && unresolved.includes('订单币种不是人民币或缺失，未自动入账') && unresolved.includes('12.50 USD') && unresolved.includes('30.00 币种未知') && !unresolved.includes('¥12.50') && !unresolved.includes('¥30.00') && unresolved.includes('订单已发生退款，请按实际人民币金额登记退款支出') && (await page.locator('.ov-unresolved-card tbody tr').nth(1).locator('td').nth(1).textContent()) === '—');
+    check('a review count does not claim every order is outside the totals: a refund review sits on a booked receipt', !unresolved.includes('未计入合计') && !(await page.locator('.ov-basis').textContent()).includes('未计入合计'));
+    await page.screenshot({ path: path.join(directory, 'admin-desktop-light.png'), fullPage: true });
+    await mount({ data: 'balanced', admin: true, actions: ['create'], fail: 'create' }); await settle();
+    await page.getByRole('button', { name: '记一笔', exact: true }).click(); await page.waitForFunction(() => !document.querySelector('.ov-feedback').hidden);
+    check('a refused shortcut shows its message and does not reload', (await page.locator('.ov-feedback').textContent()).includes('fixture: refused') && await count() === 1);
+    await mount({ data: 'balanced', admin: true, actions: [] }); await settle();
+    check('an administrator without host actions gets no shortcuts', await page.locator('.helper-ops .btn, .helper-ops a').count() === 0);
+    check('no unresolved orders, no card', await page.locator('.ov-unresolved-card').count() === 0);
+    await mount({ data: 'many', admin: true, actions: [] }); await settle();
+    check('an administrator sees the server\'s fixed reason for a failed sync', (await page.locator('.ov-basis').textContent()).includes('读取订单超时，已保留上次完整快照'));
+    // The embedded module: an administrator gets the public projection and only the link to the console.
+    await mount({ data: 'portal', admin: true, consoleUrl: '/_helper/setup#operations' }); await settle();
+    state = await dom();
+    assert.deepEqual(await page.locator('.ov-list-card .ov-table th').allTextContents(), ['日期', '分类', '金额', '用户']);
+    checks.push('an administrator on the embedded page sees the public columns only');
+    check('the embedded page still leads an administrator to the console and shows no unresolved orders', await page.locator('.ov-actions a').getAttribute('href') === '/_helper/setup#operations' && await page.locator('.ov-unresolved-card').count() === 0 && !state.text.includes('未自动入账'));
+    await setDark(true);
+    await page.screenshot({ path: path.join(directory, 'admin-balanced-desktop-dark.png'), fullPage: true });
+    await setDark(false);
+
+    // Failures and teardown.
+    await mount({ data: 'fail-september' }); await settle();
+    await page.getByLabel('月', { exact: true }).selectOption('09');
+    await page.waitForFunction(() => { const alert = document.querySelector('[role="alert"]'); return alert && !alert.hidden; });
+    check('a failed load clears the period and reports with role=alert', (await page.locator('[role="alert"]').textContent()).includes('收支数据读取失败') && await page.locator('.ov-svg').count() === 0 && await page.locator('.ov-list-card .ov-table').count() === 0);
+    await page.getByLabel('月', { exact: true }).selectOption('10');
+    await page.waitForFunction(() => document.querySelector('.ov-svg'));
+    check('choosing another period recovers', (await page.locator('.ov-stats .ov-stat-value').allTextContents())[2] === '−¥200.00');
+    total = await count();
+    await page.evaluate(() => { window.controller.destroy(); return window.controller.refresh(); });
+    await page.waitForTimeout(150);
+    check('after destroy a refresh does nothing', await count() === total);
+    await mount({ data: 'balanced' });
+    await page.evaluate(() => window.controller.destroy());
+    await checkRefundForm(page, origin);
+    checks.push('the real private editor requires per-refund evidence on create and edit; a rejected duplicate retains all inputs and two equal partial refunds remain distinct');
+    assert.deepEqual(errors, [], `browser errors: ${errors.join(' | ')}`);
+    checks.push('no console error or warning: the production CSP refused nothing');
+    console.log(JSON.stringify({ passed: true, screenshots: directory, checks }, null, 2));
+  } finally { await browser.close(); await new Promise(resolve => server.close(resolve)); }
+})().catch(error => { console.error(error); process.exitCode = 1; });

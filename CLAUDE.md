@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## 项目概述
 
-sub2api-helper 是为 [Wei-Shaw/sub2api](https://github.com/Wei-Shaw/sub2api)（LLM API 网关）提供的 FastAPI 边车服务：账号定时调度（跨午夜时间窗切换 `schedulable`）、用户邮件维护、自动化规则（闲置提醒、订阅倍率、月度余额奖励）、同步到 sub2api 自定义菜单的功能页（智商检测画廊、模型用量与费用统计、用户用量排名、可用模型），以及可选的原生列表行按钮试点。Helper 的页面、资源与 API 全部挂载在 `/_helper/`。版本号（helper/VERSION）与上游正式 Release 保持一致，不独立递增。
+sub2api-helper 是为 [Wei-Shaw/sub2api](https://github.com/Wei-Shaw/sub2api)（LLM API 网关）提供的 FastAPI 边车服务：账号定时调度（跨午夜时间窗切换 `schedulable`）、用户邮件维护、自动化规则（闲置提醒、订阅倍率、月度余额奖励）、同步到 sub2api 自定义菜单的功能页（智商检测画廊、模型用量与费用统计、用户用量排名、可用模型、运营流水），以及可选的原生列表行按钮试点。Helper 的页面、资源与 API 全部挂载在 `/_helper/`。版本号（helper/VERSION）与上游正式 Release 保持一致，不独立递增。
 
 ## 常用命令
 
@@ -41,7 +41,7 @@ python3 tests/container_smoke.py sub2api-helper:test
 python3 tests/ingress_smoke.py sub2api-helper:test
 ```
 
-浏览器回归（`tests/native_ui`、`benchmark_ui`、`gallery_ui`、`gallery_admin`、`console_ui`，各自 `node tests/<套件>/test.cjs`）需要 Chromium 与 `playwright-core`，可配置 `HELPER_CHROMIUM_PATH`、`HELPER_PLAYWRIGHT_PATH`、`HELPER_PYTHON_PATH`，步骤见 `tests/native_ui/README.md`。单元测试全部离线：`tests/mock_upstream.py` 提供假上游，无真实 Key、无付费模型调用。
+浏览器回归（`tests/native_ui`、`benchmark_ui`、`gallery_ui`、`gallery_admin`、`console_ui`、`operations_view`，各自 `node tests/<套件>/test.cjs`）需要 Chromium 与 `playwright-core`，可配置 `HELPER_CHROMIUM_PATH`、`HELPER_PLAYWRIGHT_PATH`、`HELPER_PYTHON_PATH`，步骤见 `tests/native_ui/README.md`。单元测试全部离线：`tests/mock_upstream.py` 提供假上游，无真实 Key、无付费模型调用。
 
 ## 架构
 
@@ -57,11 +57,19 @@ python3 tests/ingress_smoke.py sub2api-helper:test
 三种鉴权路径，session 均为内存态：
 - 管理端 `/_helper/api/admin/*`：`HELPER_ADMIN_TOKEN` 或绑定后的管理 Key 换取会话 token。
 - 原生行按钮 `/_helper/api/*`（native_api.py）：浏览器中已登录的 sub2api 管理员 JWT；要求上游 `session_binding_enabled` 明确为 `false`，且逐次向上游重新验证身份。
-- 用户门户 `/_helper/api/portal/*`（自定义菜单内嵌页）：sub2api 用户 JWT 换会话。普通用户看到去标识化榜单：邮箱或用户名掩码（本地部分保留首 2 个字符，不足 3 个字符时保留首 1 个，域名保留；掩码会等于原文时退回 `***`；既无邮箱也无用户名时为“用户 #N”），仅本人有 `is_me` 标记，响应不含 `user_id`、`email`、`username` 和完整地址；这是去标识化而非匿名；管理员看到完整邮箱；榜单上不显示也不返回任何能认出管理员的标记，管理员行与其他行完全相同；掩码不得等于整个用户目录（含未列出的用户）中任何地址或用户名；榜单窗口为规则时区的本自然月，列出可评奖的启用普通用户，以及「管理员参与排名」开启（默认）时的启用管理员，按结算排序给出 `rank` 与预计奖励 `reward`；排名页（`feature.js`）复刻上游 `UserTokenRanking.vue` 的用量表（请求数、输入/输出/缓存/总 Token、费用）并在末列追加「预计奖励」，页内排序与 Top N 只改变显示顺序，名次和奖励始终取自接口。响应另附只读的奖项摘要 `rewards`（金额、统计截止时间、模式，不含规则内部字段）；页面文案是“统计至月末 23:59:59，月结后自动发放”，截止时间不是到账时刻。价格页（`/portal/models`）按 `group_id` 对比实际与官方单价，官方价由 `helper/pricing_catalog.py` 从公开价格库拉取并校验 SHA-256，实际价为官方价 × (`actual_cost`/`cost`) 的推算值——脱敏面向的是已登录普通用户，不是匿名开放访问。管理员响应另含仅管理员可见的结余估算（每行的 `standard`、`balance`、`incomplete`、`price_source` 与汇总 `summary`）：标准价 = Σ 各类 Token × 参考单价，公开价格库优先，库中无价格的模型才用管理台「排名与奖励 → 定价与成本」补录的官方价，价格库不可用时不计算也不用补录价；成本项（名称、站点额度、日/月/年，以及可选、只作记录的支付图标、支付方式与支付时间 `YYYY-MM-DD`）按 30 天/月折算、只在「全部分组」时从结余中扣减得到净盈亏；普通用户响应不含这些字段。这是按当前单价的估算，不是账单。管理台「模型维度价格统计」（`GET /_helper/api/admin/analytics/models`）在透传上游每一行的基础上，用同一套参考单价附上 `official_standard` 与 `margin`（实付 − 标准价，与价格页「实际结余」同口径）及 `pricing.coverage`；`account_cost` 只是标注为「账号成本」的展示列，不参与任何计算。补录官方价的下拉来自 `GET /_helper/api/admin/pricing-models`（近 366 天有用量、各启用分组经 `GET /v1/models` 读到的清单与已有补录价的并集，去掉公开价格库已有价格的模型），只是界面辅助，不构成 `PUT pricing-settings` 的校验。
+- 用户门户 `/_helper/api/portal/*`（自定义菜单内嵌页）：sub2api 用户 JWT 换会话。普通用户看到去标识化榜单：邮箱或用户名掩码（本地部分保留首 2 个字符，不足 3 个字符时保留首 1 个，域名保留；掩码会等于原文时退回 `***`；既无邮箱也无用户名时为“用户 #N”），仅本人有 `is_me` 标记，响应不含 `user_id`、`email`、`username` 和完整地址；这是去标识化而非匿名；管理员看到完整邮箱；榜单上不显示也不返回任何能认出管理员的标记，管理员行与其他行完全相同；掩码不得等于整个用户目录（含未列出的用户）中任何地址或用户名；榜单窗口为规则时区的本自然月，列出可评奖的启用普通用户，以及「管理员参与排名」开启（默认）时的启用管理员，按结算排序给出 `rank` 与预计奖励 `reward`；排名页（`feature.js`）复刻上游 `UserTokenRanking.vue` 的用量表（请求数、输入/输出/缓存/总 Token、费用）并在末列追加「预计奖励」，页内排序与 Top N 只改变显示顺序，名次和奖励始终取自接口。响应另附只读的奖项摘要 `rewards`（金额、统计截止时间、模式，不含规则内部字段）；页面文案是“统计至月末 23:59:59，月结后自动发放”，截止时间不是到账时刻。
+
+价格页（`/portal/models`）与管理台（`/admin/analytics/models`）共用 `PriceComparison`。只比较指定按量分组、上游实际记为余额扣费（`billing_type=0`）的记录；普通用户的查询用本人 JWT。本站折算人民币 = `actual_cost` ÷ 每元额度；参考人民币 = Σ（各类 Token × 对应 USD 单价 / 百万）× 每美元人民币。折算基准由管理员在「定价与成本」维护，默认不预填。缺基准、用量不完整、缺价或订阅/混合口径时不下贵便宜结论。SHA-256 校验的公开价格优先，管理员补录只作参考、分开汇总。旧预算成本项保留，但不扣减价差，不当作现金；旧 `summary.net` 固定 `null`，`cost`、`account_cost` 不参与人民币价差计算。补录模型下拉来自 `GET /_helper/api/admin/pricing-models`，不构成 `PUT pricing-settings` 的校验。
 
 用户门户里的分组名称跟随访客的界面语言，与 sub2api 自己显示的一致：嵌入页 URL 的 `lang`（上游按其界面语言构造）由 `feature.js` 经 `X-Locale` 传给接口，`named_groups()` 对普通用户给上游带 `Accept-Language`，对管理员则用 `upstream.localized_group_name()` 按上游 `GroupI18n.Lookup` 的同一规则从 `i18n` 取名；只接受单个语言代码，译文表不透出。
 
-菜单同步（app.py `sync_menu_modules`）只管理 ID 为 `sub2api-helper-<key>` 的 custom_menu_items 项，保留其他菜单，写后回读确认；已有项在原位置就地更新（保留数组位置、`sort_order` 与未知字段，不打乱操作者在 sub2api 中排好的顺序），新启用的页面追加到末尾，下线的项删除且不重新编号，只有 Helper 自有字段与上游不一致时才写入。每个功能页可独立选择显示在**用户端**还是**管理员端**（`Modules.visibility`，写入菜单项的 `visibility`；上游是单值，用户端项目同时出现在管理员「我的账户」区）。`module_access(module, identity)` 是全部 portal 数据路由（含画廊作品详情与旧路由别名）的唯一闸门：未启用 404，管理员端页面对已登录普通用户 403，切换对现有会话的下一次请求立即生效。`PUT /modules` 对原有三个开关保持整体替换（`{}` 即全部下线），请求未提交的 `catalog`、`catalog_prices`、`ranking_admins`、`visibility` 保持原值，旧控制台不会重置它们；`ranking_admins` 不是模块开关，改动它不写上游菜单。
+菜单同步（app.py `sync_menu_modules`）只管理 ID 为 `sub2api-helper-<key>` 的 custom_menu_items 项，保留其他菜单，写后回读确认；已有项在原位置就地更新（保留数组位置、`sort_order` 与未知字段，不打乱操作者在 sub2api 中排好的顺序），新启用的页面追加到末尾，下线的项删除且不重新编号，只有 Helper 自有字段与上游不一致时才写入。每个功能页可独立选择显示在**用户端**还是**管理员端**（`Modules.visibility`，写入菜单项的 `visibility`；上游是单值，用户端项目同时出现在管理员「我的账户」区）。`module_access(module, identity)` 是全部 portal 数据路由（含画廊作品详情与旧路由别名）的唯一闸门：未启用 404，管理员端页面对已登录普通用户 403，切换对现有会话的下一次请求立即生效。`PUT /modules` 对原有三个开关保持整体替换（`{}` 即全部下线），请求未提交的 `catalog`、`catalog_prices`、`ranking_admins`、`operations`、`visibility` 保持原值，旧控制台不会重置它们；`ranking_admins` 不是模块开关，改动它不写上游菜单。
+
+### 运营流水（人民币现金，不是用量或利润估算）
+
+`operations` 默认关闭、显示位置默认管理员端；Helper 管理台可以在未发布菜单时记账。`operations_api.py` 的门户接口始终只读，即使访客是管理员也返回同一白名单：日期、方向、分类、人民币金额、脱敏名称。私有备注、凭证、订单关联、变更历史仅在管理鉴权接口可见。`operations.py` 复用 Store 的 SQLite 连接与锁，用独立的 `cashbook_*` 表按绑定的上游实例保存整数分；幂等新增，带版本及原因更正/作废，原值和新值同事务留存。折算基准、兑换额度、成本预算都不进入现金流水。
+
+管理员点「同步订单」才会访问上游；普通查看只读本地。仅核实 CNY 的余额订单按 `paid_at` 的站点当地日期计入实收，使用 `pay_amount` 而非 `amount`。v0.2.24 列表可能把未知币种回退为 CNY，多币种渠道即使显示 CNY 也需人工核对。分页或同步失败保留上次完整结果；退款状态与 `refund_amount` 不是人民币退款凭证。按年/月的汇总覆盖整段期间，不受明细分页影响；净现金流为收入减支出，桑基图的资金缺口或盈余只是两端之差。
 
 ### 可用模型页（纯展示）
 
@@ -69,7 +77,7 @@ python3 tests/ingress_smoke.py sub2api-helper:test
 
 - **模型名**：用该分组下**管理员名下的普通 API Key**（复用 `Upstream._benchmark_keys()`，经 `admin_model_keys()`，浏览器只拿 Key 名称与 ID）调用网关 `GET /v1/models`，即该分组客户端实际看到的清单（账号映射、分组白名单、平台默认值已应用）。`/v1/models` 走网关常规 Key 鉴权：订阅分组要求该 Key 的用户持有有效订阅，标准分组要求余额高于阈值。被 401/403 拒绝不回落旧清单；瞬时故障可沿用同一 Key 的上次清单并标 `stale`。鉴权可能刷新 Key 的最后使用时间或维护订阅窗口，文档不得承诺“上游零写入”。
 - **缓存**：按分组惰性缓存 5 分钟；失败或拒绝 60 秒内不重试；管理员 Key 列表 60 秒；每组单飞、最多 4 个并发、单次 8 秒超时；条目绑定产生它的 Key，Key 失效或重新绑定上游（`clear()`）即丢弃。**授权不缓存**：每次请求先按当前访客算出可见分组（普通用户取 `/api/v1/groups/available` 的 active 分组，管理员取全部分组中的 active 分组），只读取或刷新这些分组。
-- **模态、思考强度、上下文、参考价**：来自公开价格库（`pricing_catalog.py` 的 `entry_for()`，与 `lookup()` 同一套名称归一），缺失即显示“—”，不按名称猜测。思考档位优先用网关自述（Grok `reasoningEfforts`、Codex 清单 `supported_reasoning_levels`），否则按 LiteLLM 自己的推导（`resolve_supported_reasoning_efforts`，非 Azure 规则）：有档位字段 → `medium`/`high` + 未显式关闭的 `none`/`minimal`/`low` + 显式开启的 `xhigh`/`max`；只有 `supports_reasoning` → 仅显示「支持思考」。参考价只是公开库的厂商公开价，绝不使用 `actual_cost` 或倍率；控制台关闭「显示官方参考价」后服务端响应不再含 `price` 字段。
+- **模态、思考强度、上下文、参考价**：能力取最近匹配的公开目录项，缺失不按模型名猜测。思考档位优先取网关自述（Grok `reasoningEfforts`、Codex `supported_reasoning_levels`），否则按公开库的 LiteLLM 非 Azure 规则推导；不展示 `none`，点击其余档位复制原始英文值。参考价按 `PriceCatalog.lookup()` 匹配；无公开价（含目录不可用）时才采用整组管理员补录价，标注来源，不使用 `actual_cost` 或倍率。关闭展示后响应省略 `price` 和 `price_source`。
 - **分组三态**：`ok`、`empty`（网关返回空清单）、`unavailable`（没有可用的管理员 Key 或被网关拒绝）；`note`（原因）只发给管理员。**上线前提**：要展示的分组需有一个启用的管理员普通 Key，订阅分组还需管理员自己持有有效订阅。
 - **复制**：上游 iframe 没有 `allow="clipboard-write"`，`navigator.clipboard` 不可用或被拒时回退到隐藏 textarea + `execCommand('copy')`，再失败则选中模型名并提示手动复制。
 
@@ -86,7 +94,7 @@ Upstream 集中适配 sub2api 的管理与用户 API（含分页读取与菜单�
 ### 画廊与智商检测
 
 - `benchmark.py`：固定 5 题文字题的确定性冒烟（“固定题自检”），走 `/v1/chat/completions` 或 `/v1/responses`。
-- `gallery.py`：模型配置（分组 + 模型 + 该分组的管理员普通 Key + 接口格式 + 思考强度 + 间隔，默认 30 分钟；没有单独的创作提示词）持久化在 SQLite 中，同一分组可保存多条配置，以 `config_id` 标识并各自保留作品与统计；`group_id` 不可变，决定可用 Key 与门户访问权限，权限判断绝不使用 `config_id`。重启把进行中任务标记为中断、过期时段直接跳过不补跑（避免付费重试）。“同题对比”（`gallery_comparison`）让多个配置收到完全相同的提示词、各自用本配置的模型与 Key 生成同一轮（round）作品；全局同时只允许一个生成任务。单独生成（手动或定时）沿用「同题对比」已保存的统一提示词，未保存过同题设置时用 `DEFAULT_PROMPT`；实际提示词随作品存入 `gallery_runs.prompt`。
+- `gallery.py`：模型配置（分组 + 模型 + 该分组的管理员普通 Key + 接口格式 + 思考强度 + 间隔，默认 30 分钟；没有单独的创作提示词）持久化在 SQLite 中，同一分组可保存多条配置，以 `config_id` 标识并各自保留作品与统计；`group_id` 不可变，决定可用 Key 与门户访问权限，权限判断绝不使用 `config_id`。新配置不接受 `none`；旧配置的 `none` 等效 `default`，后续请求不传思考强度，历史值保持不变。若转换后与同组已有配置冲突，先在管理台调整后再生成，不能重复发付费请求。重启把进行中任务标记为中断、过期时段直接跳过不补跑（避免付费重试）。“同题对比”（`gallery_comparison`）让多个配置收到完全相同的提示词、各自用本配置的模型与 Key 生成同一轮（round）作品；全局同时只允许一个生成任务。单独生成（手动或定时）沿用「同题对比」已保存的统一提示词，未保存过同题设置时用 `DEFAULT_PROMPT`；实际提示词随作品存入 `gallery_runs.prompt`。
 - `gallery_generation.py`：模型输出经白名单净化（允许的 HTML/SVG 标签、CSS 属性与函数、本地引用），产物只有 html/text/image 三种；前端在空 `sandbox` iframe + 严格 CSP（`ARTWORK_CSP`）中渲染，绝不插入应用 DOM。
 - 生成日志：管理台「智商检测」页的「生成日志」面板读取 `GET /_helper/api/admin/gallery/logs`（仅元数据，不含提示词、作品与预览；`failures` 过滤先于条数上限，`before_id` 向前翻页），每条含公开错误文案、HTTP 状态、上游错误类型/代码、脱敏摘要与 Request ID，供管理员复制后转交开发人员。
 - 数据都在 `/data`（`helper.db` 与 `.key`），容器以 UID 10001 运行。

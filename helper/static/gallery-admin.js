@@ -3,7 +3,14 @@
 (() => {
   const DEFAULT_PROMPT = '请生成一个精美、有创意、可交互的独立 HTML 或 SVG 作品。只输出完整代码，不使用外部资源。';
   const fields = ['name', 'model', 'key_id', 'api_format', 'reasoning_effort', 'interval_minutes', 'timeout_seconds', 'enabled'];
-  const EFFORTS = { default: '默认', none: '无', minimal: '最低', low: '低', medium: '中', high: '高', xhigh: '超高', max: '最高' };
+  // ``none`` is retired: it is no longer offered or submitted. Past runs keep the level they were
+  // sent with, so history still renders it.
+  const EFFORTS = { default: '默认', minimal: '最低', low: '低', medium: '中', high: '高', xhigh: '超高', max: '最高' };
+  const EFFORT_LABELS = { ...EFFORTS, none: '无' };
+  const CONFLICT_LABEL = '档位重复';
+  const conflictIDs = group => Array.isArray(group?.conflicts) ? group.conflicts.map(id).filter(value => value !== null) : [];
+  const conflictNames = conflicts => conflicts.map(value => `#${value}`).join('、');
+  const selectableEffort = value => Object.hasOwn(EFFORTS, value) ? value : 'default';
   const id = value => (typeof value === 'number' || (typeof value === 'string' && /^[1-9][0-9]*$/.test(value)))
     && Number.isSafeInteger(Number(value)) && Number(value) > 0 ? Number(value) : null;
   function el(tag, attributes = {}, ...children) {
@@ -26,10 +33,10 @@
   const input = (name, value, attributes = {}) => el('input', { class: 'input', name, value, ...attributes });
   const detailGroup = detail => detail && typeof detail.group === 'object' && detail.group !== null ? detail.group : null;
   function configPayload(group) {
-    return Object.fromEntries(fields.map(key => [key, key === 'reasoning_effort' ? group[key] || 'default' : key === 'timeout_seconds' ? group[key] ?? null : group[key]]));
+    return Object.fromEntries(fields.map(key => [key, key === 'reasoning_effort' ? selectableEffort(group[key]) : key === 'timeout_seconds' ? group[key] ?? null : group[key]]));
   }
   function errorText(error) { return error?.message || '操作未完成，请稍后重试。'; }
-  function effortLabel(value) { return EFFORTS[value || 'default'] || String(value); }
+  function effortLabel(value) { return EFFORT_LABELS[value || 'default'] || String(value); }
   function logResult(row) {
     if (row.status === 'success') return ['成功', 'pill green'];
     if (row.status === 'running') return ['进行中', 'pill blue'];
@@ -237,9 +244,11 @@
     }
     function renderConfig(group) {
       const configID = id(group.config_id), groupID = id(group.group_id), key = liveKeys(groupID).find(item => id(item.id) === id(group.key_id));
+      const conflicts = conflictIDs(group), conflictTitle = `旧的「关闭」思考强度现按「默认」使用，与配置 ${conflictNames(conflicts)} 重复；请选择不同思考强度后再生成。`;
       const unavailable = state.optionsLoaded && !state.keyError && !key;
       const status = el('div', { class: 'helper-gallery-admin-row-status' });
       if (group.running) status.append(el('span', { class: 'pill blue' }, '生成中'));
+      if (conflicts.length) status.append(el('span', { class: 'pill amber', title: conflictTitle }, CONFLICT_LABEL));
       if (member(configID)) status.append(button(`同题${comparison.data?.config?.enabled ? '运行中' : '已暂停'}`, openComparison, 'button link'));
       else if (!group.running) status.append(el('span', { class: `pill ${group.enabled ? 'green' : ''}` }, group.enabled ? '独立定时' : '已暂停'));
       const edit = button('编辑', () => openEditor(group), 'button small', 'edit'); edit.setAttribute('aria-label', `编辑配置 #${configID} ${group.model}`);
@@ -248,6 +257,7 @@
       if (!member(configID)) {
         const run = button('生成一轮', () => runRow(group), 'button small ghost', 'play');
         run.dataset.runConfig = configID;
+        if (conflicts.length) run.title = conflictTitle;
         actions.append(run);
         if (group.enabled) actions.append(button('暂停', () => pauseRow(group), 'button small ghost', 'clock'));
       }
@@ -261,9 +271,11 @@
         cell('API Key', el('span', {}, key?.name || `Key #${group.key_id}`), unavailable ? el('small', { class: 'helper-gallery-admin-error' }, '当前不可用') : state.keyError ? el('small', {}, '名称暂不可用') : null),
         cell('思考强度', el('span', {}, effortLabel(group.reasoning_effort))), cell('状态', status), actions);
     }
+    const blockedConfig = configID => conflictIDs(findConfig(configID)).length > 0;
     function canRun(configID) {
       const config = findConfig(configID);
-      return !!config && !generationActive() && !member(configID) && !(state.configID === configID && state.dirty) && liveKey(config.key_id, id(config.group_id));
+      // A legacy ``none`` setup that now equals a sibling's is never requested from here.
+      return !!config && !generationActive() && !member(configID) && !blockedConfig(configID) && !(state.configID === configID && state.dirty) && liveKey(config.key_id, id(config.group_id));
     }
     function syncRowButtons() {
       for (const control of list.querySelectorAll('button')) control.disabled = state.busy || comparison.busy || control.dataset.blocked === 'true' || (control.dataset.runConfig && !canRun(id(control.dataset.runConfig)));
@@ -330,7 +342,8 @@
         if (state.configID === configID) closeEditor(true); else renderRows();
         comparisonChoices(chosenComparisonConfigs().filter(value => value !== configID));
         try {
-          await readComparison(comparison.revision, !comparison.dirty); await refreshGallery();
+          // The comparison is re-read here first; its fresh answer already reflects the deletion.
+          await readComparison(comparison.revision, !comparison.dirty); await refreshConflicts(false); await refreshGallery();
           if (!state.destroyed) say('配置和历史作品已删除。', 'success');
         } catch (_) {
           if (!state.destroyed) say('配置和历史作品已删除，但预览或同题列表未能刷新。请刷新分组。');
@@ -368,17 +381,21 @@
       syncComparison();
       if (!controls) return;
       const member = comparisonMember();
+      const conflicts = conflictIDs(state.saved);
       controls.fieldset.disabled = busy;
       controls.save.disabled = busy || !liveKey(controls.key.value) || (state.adding && !canAdd(state.groupID));
       controls.run.hidden = member; controls.switch.hidden = member; controls.intervalField.hidden = member; controls.scheduleNote.hidden = member;
       controls.costNote.textContent = member ? '此处可修改模型、Key 与生成超时；同题对比沿用各配置已保存的超时，提示词和生成间隔请在上方设置。' : '生成会实际调用所选模型并消耗该分组 Key 的额度。单独生成使用「同题对比」已保存的统一提示词，未保存过时用默认提示词。';
-      controls.run.disabled = busy || member || !state.saved || state.dirty || generationActive() || !liveKey(state.saved.key_id);
-      controls.toggle.disabled = busy || member || !state.saved || (!state.saved.enabled && (state.dirty || !liveKey(state.saved.key_id)));
+      // The conflict is read from the saved setup: an unsaved edit may be about to resolve it.
+      controls.conflictNote.textContent = conflicts.length ? `旧的「关闭」思考强度现按「默认」使用，与配置 ${conflictNames(conflicts)} 的模型、Key、接口格式和档位重复。此配置不会自动或手动生成，也不会参与同题轮次；请选择不同思考强度后保存。` : '';
+      controls.run.disabled = busy || member || !state.saved || state.dirty || generationActive() || !liveKey(state.saved.key_id) || conflicts.length > 0;
+      controls.toggle.disabled = busy || member || !state.saved || (!state.saved.enabled && (state.dirty || !liveKey(state.saved.key_id) || conflicts.length > 0));
       controls.toggle.checked = typeof state.pendingEnabled === 'boolean' ? state.pendingEnabled : state.saved?.enabled === true;
       controls.toggleLabel.textContent = state.saved?.enabled ? '自动生成已开启' : '自动生成已暂停';
       controls.status.replaceChildren(
         el('span', { class: `pill ${state.saved?.running || member ? 'blue' : state.saved?.enabled ? 'green' : ''}` }, state.saved?.running ? '正在生成' : member ? '参与同题对比' : state.saved?.enabled ? '定时已开启' : '已暂停'),
-        el('span', { class: 'caption' }, member ? '使用上方的统一提示词与定时设置，不再单独生成。' : state.saved?.enabled ? `下次生成：${formatDate(state.saved.next_at)} · ${state.timezone}` : '关闭定时后仍可手动生成一轮。'));
+        ...(conflicts.length ? [el('span', { class: 'pill amber', title: controls.conflictNote.textContent }, CONFLICT_LABEL)] : []),
+        el('span', { class: 'caption' }, conflicts.length ? '此配置不会自动或手动生成，直到保存不同的思考强度。' : member ? '使用上方的统一提示词与定时设置，不再单独生成。' : state.saved?.enabled ? `下次生成：${formatDate(state.saved.next_at)} · ${state.timezone}` : '关闭定时后仍可手动生成一轮。'));
       const latestFailed = state.detail?.works?.[0]?.status === 'failed' && String(state.detail.works[0].error || '') === String(state.saved?.last_error || '') ? state.detail.works[0] : null;
       controls.lastError.textContent = state.saved?.last_error ? `最近生成失败：${String(state.saved.last_error)}${latestFailed?.diagnostic ? `（诊断：${String(latestFailed.diagnostic)}）` : ''}${latestFailed?.summary?.request_id ? ` · Request ID ${latestFailed.summary.request_id}` : ''}` : '';
       controls.keyHint.textContent = state.keyError ? 'API Key 目录暂不可用。请刷新后保存；已有定时任务仍可直接暂停。' : !liveKey(controls.key.value)
@@ -392,6 +409,27 @@
       if (!previous || previous.name !== group.name || previous.model !== group.model) syncLogConfigs();
       if (previous?.running && !group.running) invalidateLogs();
       renderRows();
+    }
+    // A conflict is decided by a pair of setups: saving or deleting the other configuration
+    // changes this row's answer too, so every saved row is re-read, not only the edited one.
+    // The saved comparison is re-read as well, without redrawing its form, so an unsaved draft stays.
+    async function refreshConflicts(rereadComparison = true) {
+      try {
+        const catalog = await request('/gallery');
+        if (state.destroyed || !Array.isArray(catalog?.groups)) return;
+        for (const summary of catalog.groups) {
+          const index = state.groups.findIndex(item => id(item.config_id) === id(summary?.config_id));
+          // Only the pair-dependent fields are taken, so a row changed meanwhile keeps its own values.
+          if (index < 0) continue;
+          const paired = { conflicts: conflictIDs(summary), next_at: summary.next_at ?? null, comparison_next_at: summary.comparison_next_at ?? null };
+          state.groups[index] = { ...state.groups[index], ...paired };
+          if (id(state.saved?.config_id) === id(summary.config_id)) state.saved = { ...state.saved, ...paired };
+        }
+        // A failed comparison read must not skip the rows: they already hold the server's answer.
+        if (rereadComparison) await readComparison(comparison.revision).catch(() => {});
+        if (state.destroyed) return;
+        renderRows(); comparisonChoices(); syncControls();
+      } catch (_) { /* The next refresh or save shows the server's answer, which still refuses a blocked run. */ }
     }
     function comparisonRunning() { return comparison.data?.config?.running === true || comparison.data?.round?.status === 'running'; }
     function comparisonEligible(configID) {
@@ -409,7 +447,7 @@
       for (const configID of selected) if (!choices.has(configID)) choices.set(configID, { name: `配置 #${configID}` });
       controls.choices.replaceChildren(...[...choices].map(([configID, group]) => {
         const checkbox = input('gallery_comparison_config_ids', configID, { type: 'checkbox', checked: selected.includes(configID) }); checkbox.className = '';
-        return el('label', { class: 'check-chip' }, checkbox, el('span', {}, `${group.name || '模型配置'} · ${group.model || '尚未配置模型'} · #${configID}${comparisonEligible(configID) ? '' : '（当前不可用）'}`));
+        return el('label', { class: 'check-chip' }, checkbox, el('span', {}, `${group.name || '模型配置'} · ${group.model || '尚未配置模型'} · #${configID}${comparisonEligible(configID) ? '' : '（当前不可用）'}${conflictIDs(group).length ? `（${CONFLICT_LABEL}）` : ''}`));
       }));
       syncComparison();
     }
@@ -417,26 +455,31 @@
       const controls = comparison.controls; if (!controls) return;
       const groups = chosenComparisonConfigs(), valid = groups.length >= 2 && groups.length <= 32 && groups.every(comparisonEligible);
       const config = comparison.data?.config, busy = comparison.busy || state.busy;
-      comparisonSummary.textContent = config ? `${(config.config_ids || []).length} 个参与配置 · ${config.enabled ? '定时已开启' : '定时已暂停'}` : '共用一个提示词比较不同配置的模型；保存后可开启定时。';
+      // The server names the saved participants whose converted legacy ``none`` setup equals a
+      // sibling's: they are never requested, so the round shows no next run either.
+      const blocked = conflictIDs(config);
+      comparisonSummary.textContent = config ? `${(config.config_ids || []).length} 个参与配置 · ${config.enabled ? '定时已开启' : '定时已暂停'}${blocked.length ? ` · ${CONFLICT_LABEL}` : ''}` : '共用一个提示词比较不同配置的模型；保存后可开启定时。';
       controls.fields.disabled = busy || !comparison.loaded;
       for (const checkbox of controls.choices.querySelectorAll('input')) checkbox.disabled = !comparisonEligible(id(checkbox.value)) && !checkbox.checked;
       controls.save.disabled = busy || comparisonRunning() || !comparison.loaded || !valid;
-      controls.run.disabled = busy || !config || comparison.dirty || generationActive() || !(config.config_ids || []).every(value => comparisonEligible(id(value)));
+      controls.run.disabled = busy || !config || comparison.dirty || generationActive() || blocked.length > 0 || !(config.config_ids || []).every(value => comparisonEligible(id(value)));
       controls.clear.hidden = !config; controls.clear.disabled = busy || comparisonRunning();
-      controls.toggle.disabled = busy || !config || (!config.enabled && (comparison.dirty || !(config.config_ids || []).every(value => comparisonEligible(id(value)))));
+      controls.toggle.disabled = busy || !config || (!config.enabled && (comparison.dirty || blocked.length > 0 || !(config.config_ids || []).every(value => comparisonEligible(id(value)))));
       controls.toggle.checked = typeof comparison.pendingEnabled === 'boolean' ? comparison.pendingEnabled : config?.enabled === true;
       controls.toggleLabel.textContent = config?.enabled ? '同题定时已开启' : '同题定时已暂停';
       controls.count.textContent = `已选 ${groups.length} 个配置 · 至少选择 2 个有可用 Key 的模型配置，可来自同一分组。`;
+      controls.conflictHint.textContent = blocked.length ? `配置 ${conflictNames(blocked)} 的旧「关闭」思考强度现按「默认」使用，与同分组另一配置的模型、Key、接口格式和档位重复；本轮不会生成，也不会开启定时。请调整参测配置，或为其选择不同思考强度。` : '';
       const round = comparison.data?.round, items = Array.isArray(round?.items) ? round.items : [];
       const finished = items.filter(item => ['success', 'failed', 'interrupted'].includes(item.status)).length;
       // The status line and the round list follow the shared data only. Standalone run polling calls
       // this on every tick; re-rendering here would close an opened round each time. Only the
       // displayed fields take part, never the preview bodies the items also carry.
-      const paint = JSON.stringify([comparisonRunning(), config?.enabled, config?.next_at, state.timezone, round?.id, round?.status, items.map(item => [item.name, item.group_id, item.model, item.status])]);
+      const paint = JSON.stringify([comparisonRunning(), config?.enabled, config?.next_at, blocked, state.timezone, round?.id, round?.status, items.map(item => [item.name, item.group_id, item.model, item.status])]);
       if (paint === comparison.painted) return;
       comparison.painted = paint;
       controls.status.replaceChildren(el('span', { class: `pill ${comparisonRunning() ? 'blue' : config?.enabled ? 'green' : ''}` }, comparisonRunning() ? '本轮正在生成' : config?.enabled ? '同题定时已开启' : '同题定时已暂停'),
-        el('span', { class: 'caption' }, config?.enabled ? `下次同题对比：${formatDate(config.next_at)}` : '暂停仅停止后续定时轮次，当前一轮会继续完成。'));
+        ...(blocked.length ? [el('span', { class: 'pill amber' }, CONFLICT_LABEL)] : []),
+        el('span', { class: 'caption' }, blocked.length ? '参测配置的旧「关闭」档位与同分组另一配置重复，本轮不会按定时生成；请调整参测配置或为其选择不同档位。' : config?.enabled ? `下次同题对比：${formatDate(config.next_at)}` : '暂停仅停止后续定时轮次，当前一轮会继续完成。'));
       controls.round.replaceChildren(...(round ? [el('details', { class: 'helper-gallery-admin-round-details' }, el('summary', { class: 'caption' }, `最近一轮 · 已完成 ${finished} / ${items.length}`), el('div', { class: 'helper-gallery-comparison-items' }, items.map(item => {
         const names = { queued: '等待生成', running: '正在生成', success: '已完成', failed: '生成失败', interrupted: '已中断' };
         return el('div', { class: 'helper-gallery-comparison-item' }, el('span', {}, `${item.name || `分组 #${item.group_id}`} · ${item.model || '未设置模型'}`), el('span', { class: `pill ${item.status === 'success' ? 'green' : ['failed', 'interrupted'].includes(item.status) ? 'red' : ''}` }, names[item.status] || '等待结果'));
@@ -457,13 +500,14 @@
       const toggle = input('gallery_comparison_enabled', '', { type: 'checkbox', checked: config?.enabled === true }); toggle.className = '';
       const toggleLabel = el('span'); toggle.addEventListener('change', () => toggleComparison(toggle.checked));
       const feedback = el('p', { class: 'helper-gallery-admin-feedback', role: 'status', 'aria-live': 'polite' });
+      const conflictHint = el('p', { class: 'caption helper-gallery-admin-conflict', role: 'status' });
       const status = el('div', { class: 'helper-gallery-admin-status', role: 'status' }), round = el('div', { class: 'helper-gallery-comparison-round' });
       const fields = el('fieldset', { class: 'helper-gallery-admin-fields' }, el('div', { class: 'field' }, el('span', {}, '参与配置'), choices), count,
         field('统一提示词', prompt, '所有选中的模型配置收到完全相同的提示词，并保留各自的模型与 Key。此提示词会随作品向用户展示。'),
         field('同题生成间隔（分钟）', interval, '默认 30 分钟；首次保存保持暂停。'),
         el('div', { class: 'helper-gallery-admin-actions' }, el('div', { class: 'button-group' }, save, run, clear), toggleControl(toggle, toggleLabel)),
         el('p', { class: 'caption' }, '每轮会调用所选配置的模型并消耗额度。智商检测菜单上线后才执行定时生成；参与配置的单独定时和手动生成会停用。'));
-      const form = el('form', { class: 'helper-gallery-comparison-form' }, status, fields, feedback, round);
+      const form = el('form', { class: 'helper-gallery-comparison-form' }, status, conflictHint, fields, feedback, round);
       const changed = event => { if (event.target !== toggle) { comparison.dirty = true; syncComparison(); } };
       form.addEventListener('input', changed); form.addEventListener('change', changed);
       form.addEventListener('submit', async event => {
@@ -474,7 +518,7 @@
         }
         await mutateComparison('PUT', '', { config_ids, prompt: text, interval_minutes: minutes, enabled: comparison.data?.config?.enabled === true }, '同题设置已保存。');
       });
-      comparison.controls = { choices, count, prompt, interval, save, run, clear, toggle, toggleLabel, feedback, status, round, fields };
+      comparison.controls = { choices, count, prompt, interval, save, run, clear, toggle, toggleLabel, feedback, conflictHint, status, round, fields };
       comparison.painted = null; comparison.dirty = false; comparisonBody.replaceChildren(form); comparisonChoices((config?.config_ids || []).map(id).filter(Boolean));
     }
     function acceptComparison(data, replaceForm) {
@@ -576,7 +620,8 @@
       const format = el('select', { class: 'input', name: 'gallery_api_format' }, el('option', { value: 'chat' }, 'Chat Completions'), el('option', { value: 'responses' }, 'Responses'));
       format.value = group.api_format === 'responses' ? 'responses' : 'chat';
       const effort = el('select', { class: 'input', name: 'gallery_reasoning_effort' }, Object.entries(EFFORTS).map(([value, label]) => el('option', { value }, label)));
-      effort.value = Object.hasOwn(EFFORTS, group.reasoning_effort) ? group.reasoning_effort : 'default';
+      // A saved legacy ``none`` is offered and submitted as the default it now runs as.
+      effort.value = selectableEffort(group.reasoning_effort);
       const interval = input('gallery_interval_minutes', group.interval_minutes ?? 30, { type: 'number', min: 5, max: 1440, step: 1, required: true });
       const timeout = input('gallery_timeout_seconds', group.timeout_seconds ?? '', { type: 'number', min: 30, max: 900, step: 1, placeholder: `默认 ${state.defaultTimeout} 秒` });
       const save = el('button', { type: 'submit', class: 'button primary' }, icon('checkCircle'), el('span', {}, '保存配置'));
@@ -588,6 +633,7 @@
       toggle.addEventListener('change', () => toggleSchedule(toggle.checked));
       const status = el('div', { class: 'helper-gallery-admin-status', role: 'status' });
       const lastError = el('p', { class: 'helper-gallery-admin-error', role: 'status' });
+      const conflictNote = el('p', { class: 'caption helper-gallery-admin-conflict', role: 'status' });
       const intervalField = field('生成间隔（分钟）', interval, '默认 30 分钟，可设置 5～1440 分钟。');
       const scheduleNote = el('p', { class: 'caption' }, '智商检测菜单上线后才执行定时生成。');
       const switchControl = toggleControl(toggle, toggleLabel), costNote = el('p', { class: 'caption' });
@@ -596,7 +642,7 @@
           field('接口格式', format), field('思考强度', effort, '默认不发送额外参数。其他档位按模型与网关支持情况生效，可能被映射或忽略。'),
           field('生成超时（秒）', timeout, `30～900 秒（最长 15 分钟）；留空使用服务端默认 ${state.defaultTimeout} 秒。同题对比沿用此设置；仅对保存后的新任务生效，超时不自动重试。上游可能有更短时限。`), intervalField), keyHint,
         el('div', { class: 'helper-gallery-admin-actions' }, el('div', { class: 'button-group' }, save, cancel, run), switchControl), scheduleNote, costNote);
-      const form = el('form', { class: 'helper-gallery-admin-form' }, status, lastError, fieldset);
+      const form = el('form', { class: 'helper-gallery-admin-form' }, status, lastError, conflictNote, fieldset);
       form.addEventListener('input', event => { if (event.target !== toggle) { state.dirty = true; syncControls(); } });
       form.addEventListener('change', event => { if (event.target !== toggle) { state.dirty = true; syncControls(); } });
       form.addEventListener('submit', async event => {
@@ -618,7 +664,7 @@
         }
         if (await mutate(state.adding ? 'POST' : 'PUT', '', state.adding ? { ...payload, group_id: state.groupID } : payload, '配置已保存。')) { closeEditor(true); say('配置已保存。', 'success'); }
       });
-      state.controls = { fieldset, name, model, key, format, effort, interval, timeout, save, run, toggle, toggleLabel, status, lastError, keyHint,
+      state.controls = { fieldset, name, model, key, format, effort, interval, timeout, save, run, toggle, toggleLabel, status, lastError, conflictNote, keyHint,
         intervalField, scheduleNote, switch: switchControl, costNote };
       configuration.replaceChildren(form); syncControls();
     }
@@ -652,6 +698,9 @@
         if (!suffix || !state.dirty) drawConfiguration(group, true);
         followRun(group, true);
         comparisonChoices();
+        // The success message is shown once every row's conflict answer is current, right before
+        // the editor closes, so it never lingers beside an older copy of itself.
+        await refreshConflicts();
         say(success, 'success');
         await refreshGallery();
         return true;

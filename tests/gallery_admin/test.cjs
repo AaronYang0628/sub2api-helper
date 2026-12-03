@@ -12,10 +12,33 @@ const malicious = '<img src=x onerror=window.PWNED=1>';
 const configs = new Map([
   [1, { config_id: 1, group_id: 1, name: malicious, model: 'old-model', key_id: 10, api_format: 'chat', interval_minutes: 30, enabled: false, prompt: '只返回完整 SVG 作品。', running: false }],
   [2, { config_id: 2, group_id: 2, name: '已撤销 Key 的分组', model: 'kept-model', key_id: 20, api_format: 'responses', reasoning_effort: 'high', interval_minutes: 30, enabled: true, prompt: '保留的创作提示词', running: false }],
+  // Pairs only an older release could have saved: a stored ``none`` beside ``default`` on one setup.
+  // Like the real API, the fixture reports the converted level and names the conflict instead of ``none``.
+  [61, { config_id: 61, group_id: 1, name: '旧关闭档位', model: 'legacy-model', key_id: 10, api_format: 'chat', reasoning_effort: 'none', interval_minutes: 30, enabled: true, running: false }],
+  [62, { config_id: 62, group_id: 1, name: '同组默认档位', model: 'legacy-model', key_id: 10, api_format: 'chat', reasoning_effort: 'default', interval_minutes: 30, enabled: true, running: false }],
+  [63, { config_id: 63, group_id: 1, name: '待对比的旧档位', model: 'second-legacy-model', key_id: 10, api_format: 'chat', reasoning_effort: 'none', interval_minutes: 30, enabled: false, running: false }],
+  [64, { config_id: 64, group_id: 1, name: '待对比的默认档位', model: 'second-legacy-model', key_id: 10, api_format: 'chat', reasoning_effort: 'default', interval_minutes: 30, enabled: false, running: false }],
+  [65, { config_id: 65, group_id: 1, name: '待删除对照的旧档位', model: 'third-legacy-model', key_id: 10, api_format: 'chat', reasoning_effort: 'none', interval_minutes: 30, enabled: false, running: false }],
+  [66, { config_id: 66, group_id: 1, name: '待删除的对照配置', model: 'third-legacy-model', key_id: 10, api_format: 'chat', reasoning_effort: 'default', interval_minutes: 30, enabled: false, running: false }],
 ]);
 const upstreamGroups = [1, 2, 3, 4].map(id => ({ id, name: `官方分组 ${id}`, platform: 'openai', status: 'active' }));
 let keys = [{ id: 10, name: 'Primary team key', group_id: 1, group_name: '第一组' }, { id: 30, name: 'New group key', group_id: 3, group_name: '第三组' }];
 const writes = [], errors = [], logRequests = [];
+const CONFLICT = others => `旧的「关闭」思考强度现按「默认」使用，与同分组配置 ${others.map(value => `#${value}`).join('、')} 的模型、Key、接口格式和档位重复；请为其中一个配置选择不同思考强度后再生成`;
+const ROUND_CONFLICT = config => `同题对比中的配置 #${config} 因旧的「关闭」思考强度按「默认」使用而与同分组配置重复；请调整参测配置，或为其选择不同思考强度后再生成`;
+const DUPLICATE = '该分组已有相同模型、Key、接口格式和思考力度的配置';
+// Mirror helper/gallery.py: the converted level, the sibling it equals, and duplicates compared after conversion.
+const effortOf = group => group.reasoning_effort === 'none' ? 'default' : (group.reasoning_effort ?? 'default');
+const sameSetup = (a, b) => a !== b && a.group_id === b.group_id && ['model', 'key_id', 'api_format'].every(key => a[key] === b[key]) && effortOf(a) === effortOf(b);
+const conflictsOf = group => group.reasoning_effort === 'none' ? [...configs.values()].filter(other => sameSetup(other, group)).map(other => other.config_id) : [];
+const servedGroup = group => ({ ...group, reasoning_effort: effortOf(group), conflicts: conflictsOf(group), next_at: conflictsOf(group).length ? null : group.next_at ?? null });
+// Like the real API: the saved switch stays, but a round that will be refused names the blocked
+// participants and shows no next run.
+const servedComparison = () => {
+  if (!comparisonConfig) return null;
+  const conflicts = comparisonConfig.config_ids.filter(configID => conflictsOf(configs.get(configID)).length);
+  return { ...comparisonConfig, conflicts, next_at: conflicts.length ? null : comparisonConfig.next_at };
+};
 const failedLog = { id: 4, config_id: 2, group_id: 2, round_id: null, config_name: '保留配置', model: 'kept-model', api_format: 'responses', reasoning_effort: 'high',
   created_at: '2026-11-19T05:00:00Z', finished_at: '2026-11-19T05:00:01Z', latency_ms: 1000, status: 'failed', error: '模型服务暂不可用', diagnostic: 'http=503',
   summary: { status: 503, type: 'server_error', code: 'busy', message: '服务繁忙，请稍后再试。', request_id: 'req-log-4', retry_after: 10, elapsed_ms: 980 } };
@@ -30,7 +53,11 @@ let nextConfigID = 51, rejectDelete = false, holdRun = null, rejectPause = false
 let failCatalog = false, failOptions = false, keyError = null, runReads = 0, rejectSave = false;
 let comparisonConfig = null, comparisonRound = null, comparisonReads = 0, rejectComparison = false;
 const member = configID => comparisonConfig?.config_ids.includes(configID) || false;
-function detail(configID) { return { group: { ...configs.get(configID), comparison_member: member(configID) }, stats: { success_24h: 1, failed_24h: 0, total: 1 }, works: configID === 2 ? [failedLog] : [] }; }
+function detail(configID) { return { group: { ...servedGroup(configs.get(configID)), comparison_member: member(configID) }, stats: { success_24h: 1, failed_24h: 0, total: 1 }, works: configID === 2 ? [failedLog] : [] }; }
+// Like the real API: ``none`` is refused before the Key is read, and setups are compared after conversion.
+const noneSubmitted = body => body.reasoning_effort === 'none';
+const duplicateSubmitted = (body, current) => ['model', 'key_id', 'api_format', 'reasoning_effort'].some(key => key in body)
+  && [...configs.values()].some(other => other !== current && other.group_id === (current ?? body).group_id && ['model', 'key_id', 'api_format'].every(key => other[key] === body[key]) && effortOf(other) === body.reasoning_effort);
 const fixture = `
 Object.defineProperty(navigator,'clipboard',{configurable:true,value:{writeText:async text=>{if(window.COPY_FAILS)throw new Error('denied');window.COPIED=text}}});
 const execCopy=document.execCommand.bind(document);document.execCommand=command=>command==='copy'&&window.COPY_FAILS?false:execCopy(command);
@@ -50,7 +77,7 @@ window.controller=helperGalleryAdmin(document.getElementById('admin'),{request})
       let output, status = 200;
       if (url.pathname === '/_helper/api/admin/gallery') {
         if (failCatalog) { status = 503; output = { detail: '已保存分组目录暂不可用，请稍后刷新。' }; }
-        else output = { groups: [...configs.values()].map(group => ({ ...group, comparison_member: member(group.config_id) })), timezone: 'Asia/Shanghai', default_timeout_seconds: 300 };
+        else output = { groups: [...configs.values()].map(group => ({ ...servedGroup(group), comparison_member: member(group.config_id) })), timezone: 'Asia/Shanghai', default_timeout_seconds: 300 };
       } else if (url.pathname === '/_helper/api/admin/gallery/logs') {
         const query = Object.fromEntries(url.searchParams); logRequests.push(query);
         if (failLogs || (failEarlier && query.before_id)) { status = 503; output = { detail: '记录暂时不可用。' }; }
@@ -64,11 +91,15 @@ window.controller=helperGalleryAdmin(document.getElementById('admin'),{request})
         else output = { groups: upstreamGroups, keys: keyError ? [] : keys, group_error: null, key_error: keyError };
       } else if (/^\/_helper\/api\/admin\/gallery\/comparison(?:\/(?:run|pause))?$/.test(url.pathname)) {
         if (req.method !== 'GET') writes.push({ path: url.pathname, method: req.method, body });
+        // Like the real API: a timer or a round holding a blocked legacy config is refused before any work.
+        const blockedMembers = (req.method === 'PUT' ? body.config_ids : comparisonConfig?.config_ids || []).filter(configID => conflictsOf(configs.get(configID)).length > 0);
         if (req.method === 'DELETE') comparisonConfig = null;
+        else if (req.method === 'PUT' && body.enabled && blockedMembers.length) { status = 409; output = { detail: ROUND_CONFLICT(blockedMembers[0]) }; }
         else if (req.method === 'PUT') {
           if (rejectComparison) { status = 422; output = { detail: '同题设置暂时无法保存，请重试。' }; }
           else comparisonConfig = { ...body, next_at: body.enabled ? '2026-11-19T00:00:00Z' : null, running: false };
         } else if (url.pathname.endsWith('/pause')) comparisonConfig.enabled = false;
+        else if (url.pathname.endsWith('/run') && blockedMembers.length) { status = 409; output = { detail: ROUND_CONFLICT(blockedMembers[0]) }; }
         else if (url.pathname.endsWith('/run')) {
           comparisonConfig.running = true; comparisonReads = 0;
           comparisonRound = { id: 1, prompt: comparisonConfig.prompt, status: 'running', items: comparisonConfig.config_ids.map((configID, index) => ({ config_id: configID, group_id: configs.get(configID).group_id, name: configs.get(configID).name, model: configs.get(configID).model, status: index ? 'queued' : 'running' })) };
@@ -76,10 +107,12 @@ window.controller=helperGalleryAdmin(document.getElementById('admin'),{request})
           comparisonRound.status = 'partial'; comparisonConfig.running = false;
           comparisonRound.items.forEach((item, index) => { item.status = index ? 'failed' : 'success'; });
         }
-        output ??= { config: comparisonConfig, round: comparisonRound, timezone: 'Asia/Shanghai' };
+        output ??= { config: servedComparison(), round: comparisonRound, timezone: 'Asia/Shanghai' };
       } else if (url.pathname === '/_helper/api/admin/gallery/configs' && req.method === 'POST') {
         writes.push({ path: url.pathname, method: req.method, body });
-        if (rejectSave) { status = 409; output = { detail: '所选 Key 已失效，请刷新后重试。' }; }
+        if (noneSubmitted(body)) { status = 422; output = { detail: [{ loc: ['body', 'reasoning_effort'], msg: 'Input should be one of the documented levels', type: 'literal_error' }] }; }
+        else if (rejectSave) { status = 409; output = { detail: '所选 Key 已失效，请刷新后重试。' }; }
+        else if (duplicateSubmitted(body, null)) { status = 409; output = { detail: DUPLICATE }; }
         else {
           const configID = nextConfigID++;
           configs.set(configID, { ...body, config_id: configID, running: false }); output = detail(configID);
@@ -95,10 +128,13 @@ window.controller=helperGalleryAdmin(document.getElementById('admin'),{request})
             if (comparisonRound) comparisonRound.items = comparisonRound.items.filter(item => item.config_id !== configID);
             output = { deleted: true };
           }
-        } else if (req.method === 'PUT') {
+        } else if (req.method === 'PUT' && noneSubmitted(body)) { status = 422; output = { detail: [{ loc: ['body', 'reasoning_effort'], msg: 'Input should be one of the documented levels', type: 'literal_error' }] }; }
+        else if (req.method === 'PUT') {
           if (rejectSave) { status = 422; output = { detail: '所选 Key 已失效，请刷新后重试。' }; }
+          else if (duplicateSubmitted(body, configs.get(configID))) { status = 409; output = { detail: DUPLICATE }; }
           else { configs.set(configID, { ...configs.get(configID), ...body, config_id: configID }); output = detail(configID); }
         } else if (match[2] === '/pause') { if (rejectPause) { status = 503; output = { detail: '暂停失败，请稍后重试。' }; } else { configs.get(configID).enabled = false; output = detail(configID); } }
+        else if (match[2] === '/run' && conflictsOf(configs.get(configID)).length) { status = 409; output = { detail: CONFLICT(conflictsOf(configs.get(configID))) }; }
         else if (match[2] === '/run') { if (holdRun) await holdRun; configs.get(configID).running = true; runReads = 0; output = { status: 'queued' }; }
         else {
           const group = configs.get(configID);
@@ -133,6 +169,35 @@ window.controller=helperGalleryAdmin(document.getElementById('admin'),{request})
     assert.match(await row(1).innerText(), /old-model/); assert.match(await row(1).innerText(), /Primary team key/); assert.match(await row(1).innerText(), /默认/);
     assert.match(await row(2).innerText(), /高/); assert.equal(await page.evaluate(() => window.PWNED), undefined); assert.equal(await page.locator('#admin img').count(), 0);
     await capture(page, 'saved-groups.png');
+    // ``none`` is retired: never offered, never submitted. A stored legacy ``none`` is shown and used as
+    // the default. One whose converted setup equals a sibling's is kept with its history but never run.
+    const effortOptions = () => page.locator('[name=gallery_reasoning_effort] option').evaluateAll(nodes => nodes.map(node => [node.value, node.textContent]));
+    const runButton = configID => row(configID).getByRole('button', { name: '生成一轮', exact: true });
+    const formRun = () => page.locator('.helper-gallery-admin-form').getByRole('button', { name: '生成一轮', exact: true });
+    assert.match(await row(61).innerText(), /默认/); assert.doesNotMatch(await row(61).innerText(), /无/); assert.match(await row(61).innerText(), /档位重复/);
+    assert.equal(await runButton(61).isDisabled(), true, 'a converted legacy setup equal to a sibling is never run');
+    assert.match(await runButton(61).getAttribute('title'), /与配置 #62 重复/);
+    assert.doesNotMatch(await row(62).innerText(), /档位重复/); assert.equal(await runButton(62).isDisabled(), false, 'the sibling it equals still runs');
+    assert.doesNotMatch(await row(63).innerText(), /无/);
+    await edit(61);
+    assert.deepEqual(await effortOptions(), [['default', '默认'], ['minimal', '最低'], ['low', '低'], ['medium', '中'], ['high', '高'], ['xhigh', '超高'], ['max', '最高']], 'the retired level is not offered');
+    assert.equal(await page.locator('[name=gallery_reasoning_effort]').inputValue(), 'default', 'a stored legacy ``none`` is offered as the default it runs as');
+    await page.getByText('旧的「关闭」思考强度现按「默认」使用，与配置 #62 的模型、Key、接口格式和档位重复。此配置不会自动或手动生成，也不会参与同题轮次；请选择不同思考强度后保存。', { exact: true }).waitFor();
+    assert.equal(await formRun().isDisabled(), true); assert.equal(await page.locator('[name=gallery_enabled]').isEnabled(), true, 'a running timer can still be switched off');
+    await capture(page, 'legacy-none-conflict.png');
+    // Saving the converted level again is an ordinary duplicate; the server message is shown as is.
+    await page.getByRole('button', { name: '保存配置', exact: true }).click();
+    await page.getByText('该分组已有相同模型、Key、接口格式和思考力度的配置', { exact: true }).waitFor();
+    assert.equal(configs.get(61).reasoning_effort, 'none', 'a refused save leaves the stored setup untouched');
+    assert.deepEqual(writes.at(-1).body, { name: '旧关闭档位', model: 'legacy-model', key_id: 10, api_format: 'chat', reasoning_effort: 'default', interval_minutes: 30, timeout_seconds: null, enabled: true });
+    // Choosing another level restores the configuration.
+    await page.locator('[name=gallery_reasoning_effort]').selectOption('low'); await page.getByRole('button', { name: '保存配置', exact: true }).click(); await page.getByText('配置已保存。', { exact: true }).waitFor();
+    assert.equal(configs.get(61).reasoning_effort, 'low'); assert.doesNotMatch(await row(61).innerText(), /档位重复/); assert.match(await row(61).innerText(), /低/);
+    assert.equal(await runButton(61).isDisabled(), false);
+    await edit(63); assert.equal(await formRun().isDisabled(), true); assert.equal(await page.locator('[name=gallery_enabled]').isDisabled(), true, 'a blocked config cannot switch its timer on'); await close();
+    // The list-area success message of this block must not linger for the later save checks: a refresh clears it.
+    await page.getByRole('button', { name: '刷新分组', exact: true }).click();
+    await page.waitForFunction(() => [...document.querySelectorAll('button')].some(node => node.textContent.includes('刷新分组') && !node.disabled));
     const logs = page.locator('details.helper-gallery-logs'), failures = logs.getByLabel('仅看失败'), filter = logs.getByLabel('配置', { exact: true });
     const earlier = logs.getByRole('button', { name: '加载更早记录' });
     assert.equal(logRequests.length, 0, 'a closed log panel never queries history');
@@ -195,7 +260,7 @@ window.controller=helperGalleryAdmin(document.getElementById('admin'),{request})
     await capture(page, 'group-timeout-600.png');
     await page.locator('[name=gallery_interval_minutes]').fill('45'); await page.getByRole('button', { name: '保存配置', exact: true }).click();
     await page.getByText('配置已保存。', { exact: true }).waitFor(); assert.equal(await page.locator('[name=gallery_model]').count(), 0);
-    assert.deepEqual(writes[0].body, { name: malicious, model: 'new-model', key_id: 10, api_format: 'responses', reasoning_effort: 'xhigh', interval_minutes: 45, timeout_seconds: 600, enabled: false });
+    assert.deepEqual(writes.find(value => value.path === '/_helper/api/admin/gallery/configs/1' && value.method === 'PUT').body, { name: malicious, model: 'new-model', key_id: 10, api_format: 'responses', reasoning_effort: 'xhigh', interval_minutes: 45, timeout_seconds: 600, enabled: false });
     assert.match(await row(1).innerText(), /new-model/); assert.match(await row(1).innerText(), /超高/); assert.equal(configs.get(2).model, 'kept-model', 'editing one row preserves other persisted jobs');
     await edit(1); assert.equal(await timeoutControl.inputValue(), '600');
     await page.locator('[name=gallery_enabled]').check(); await page.getByText('自动生成已开启。', { exact: true }).waitFor();
@@ -231,7 +296,7 @@ window.controller=helperGalleryAdmin(document.getElementById('admin'),{request})
     assert.equal(await page.locator('[name=gallery_key_id] option[value="30"]').count(), 0);
     await model.fill('same-group-model'); await page.getByRole('button', { name: '保存配置', exact: true }).click(); await row(52).waitFor();
     assert.equal(configs.get(52).group_id, 1); assert.equal(configs.get(52).key_id, 10);
-    assert.equal(await card(1).locator('[data-gallery-config-id]').count(), 2);
+    assert.equal(await card(1).locator('[data-gallery-config-id]').count(), 8);
     const slowPath = '**/_helper/api/admin/gallery/configs/1';
     let releaseDetail;
     await page.route(slowPath, route => { releaseDetail = () => route.fulfill({ json: detail(1) }); }, { times: 1 });
@@ -288,7 +353,7 @@ window.controller=helperGalleryAdmin(document.getElementById('admin'),{request})
     await page.route('**/_helper/api/admin/gallery/comparison', route => route.fulfill({ status: 503, json: { detail: '读取失败' } }), { times: 1 });
     await remove.click(); await page.getByText('配置和历史作品已删除，但预览或同题列表未能刷新。请刷新分组。', { exact: true }).waitFor();
     assert.equal(writes.at(-1).path, '/_helper/api/admin/gallery/configs/52'); assert.equal(writes.at(-1).method, 'DELETE'); assert.equal(configs.has(52), false); assert.equal(configs.get(1).model, 'new-model');
-    assert.equal(await card(1).locator('[data-gallery-config-id]').count(), 1);
+    assert.equal(await card(1).locator('[data-gallery-config-id]').count(), 7);
     await edit(1); await page.locator('[name=gallery_model]').fill('unsaved model retained'); await page.getByRole('button',{name:'刷新分组',exact:true}).click(); assert.equal(await page.locator('[name=gallery_model]').inputValue(),'unsaved model retained'); await close();
     configs.get(2).enabled=true; failOptions=true; await page.getByRole('button',{name:'刷新分组',exact:true}).click(); await page.getByText('分组目录暂不可用：',{exact:false}).waitFor(); assert.equal(await page.locator('[data-gallery-group-id]').count(),3); assert.equal(await page.getByRole('button',{name:'新增分组',exact:true}).isDisabled(),true);
     await row(2).getByRole('button',{name:'暂停',exact:true}).click(); await page.getByText('自动生成已暂停。',{exact:true}).waitFor(); assert.equal(configs.get(2).enabled,false,'options failure cannot prevent stopping an existing job');
@@ -351,9 +416,57 @@ window.controller=helperGalleryAdmin(document.getElementById('admin'),{request})
     await page.getByText('本轮生成已结束，可在下方查看作品。', { exact: true }).waitFor({ timeout: 8000 });
     assert.equal(await toggle.isChecked(), true, 'the failed pause leaves the schedule as it was');
     await close(); configs.get(1).running = false; runReads = 0;
+    // A round holding a blocked legacy config is never requested, by hand or when its timer is
+    // switched on. The panel names the configuration; adjusting the participants restores the round.
+    const sharedForm = page.locator('form.helper-gallery-comparison-form'), comparisonSummary = sharedPanel.locator(':scope > summary .caption');
+    if (await sharedPanel.getAttribute('open') === null) await sharedPanel.locator(':scope > summary').click();
+    await page.locator('[name=gallery_comparison_config_ids][value="63"]').check(); await page.locator('[name=gallery_comparison_config_ids][value="64"]').check();
+    assert.match(await page.locator('label.check-chip').filter({ has: page.locator('[name=gallery_comparison_config_ids][value="63"]') }).innerText(), /#63（档位重复）/);
+    await page.getByRole('button', { name: '保存同题设置', exact: true }).click(); await page.getByText('同题设置已保存。', { exact: true }).waitFor();
+    assert.deepEqual(comparisonConfig.config_ids, [63, 64]);
+    await sharedForm.getByText('配置 #63 的旧「关闭」思考强度现按「默认」使用，与同分组另一配置的模型、Key、接口格式和档位重复；本轮不会生成，也不会开启定时。请调整参测配置，或为其选择不同思考强度。', { exact: true }).waitFor();
+    assert.equal(await page.getByRole('button', { name: '同题生成一轮', exact: true }).isDisabled(), true);
+    assert.equal(await page.locator('[name=gallery_comparison_enabled]').isDisabled(), true);
+    // The saved switch and the next-run time agree with the refusal: no upcoming round is promised.
+    await page.getByText('参测配置的旧「关闭」档位与同分组另一配置重复，本轮不会按定时生成；请调整参测配置或为其选择不同档位。', { exact: true }).waitFor();
+    assert.match(await comparisonSummary.innerText(), /2 个参与配置 · 定时已暂停 · 档位重复$/);
+    await capture(page, 'legacy-none-comparison-conflict.png');
+    const comparisonRunsBefore = writes.filter(value => value.path.endsWith('/comparison/run')).length;
+    // Resolving the pair by the other setup's edit refreshes the saved round as well: the panel stops
+    // refusing and an unsaved draft survives, without leaving the comparison or reloading by hand.
+    // Nothing is generated here; only the button is checked.
+    await page.locator('[name=gallery_comparison_prompt]').fill(commonPrompt + ' 未保存草稿');
+    await edit(64); await page.locator('[name=gallery_reasoning_effort]').selectOption('high');
+    // The editor closes only after the save and the conflict refresh have both completed.
+    await page.getByRole('button', { name: '保存配置', exact: true }).click(); await page.locator('[name=gallery_model]').waitFor({ state: 'hidden', timeout: 8000 });
+    assert.equal(await sharedForm.locator('.helper-gallery-admin-conflict').innerText(), '');
+    assert.equal(await sharedForm.getByText('参测配置的旧「关闭」档位与同分组另一配置重复，本轮不会按定时生成；请调整参测配置或为其选择不同档位。', { exact: true }).count(), 0);
+    assert.doesNotMatch(await comparisonSummary.innerText(), /档位重复/);
+    assert.doesNotMatch(await row(63).innerText(), /档位重复/);
+    assert.equal(await page.locator('[name=gallery_comparison_prompt]').inputValue(), commonPrompt + ' 未保存草稿', 'an unsaved comparison draft survives the refresh');
+    // With an unsaved draft the run button stays disabled by design; committing the draft shows the round is allowed again.
+    await page.getByRole('button', { name: '保存同题设置', exact: true }).click();
+    await page.waitForFunction(() => [...document.querySelectorAll('button')].some(node => node.textContent.includes('同题生成一轮') && !node.disabled), null, { timeout: 8000 });
+    assert.deepEqual(comparisonConfig.config_ids, [63, 64]);
+    await page.getByRole('button', { name: '退出同题配置', exact: true }).click(); await page.getByText('已退出同题配置，作品已保留。', { exact: true }).waitFor(); assert.equal(comparisonConfig, null);
+    // Outside a comparison, deleting the other setup recovers the blocked row the same way.
+    assert.match(await row(65).innerText(), /档位重复/); assert.equal(await runButton(65).isDisabled(), true);
+    await row(66).getByRole('button', { name: '删除', exact: true }).click(); await page.getByText('配置和历史作品已删除。', { exact: true }).waitFor();
+    assert.equal(configs.has(66), false); assert.doesNotMatch(await row(65).innerText(), /档位重复/); assert.equal(await runButton(65).isDisabled(), false, 'the row blocked by the deleted setup recovers on its own');
+    assert.equal(writes.filter(value => value.path.endsWith('/comparison/run')).length, comparisonRunsBefore, 'no round was requested while a conflict was being resolved');
+    // Past runs keep the level they were sent with, including the retired one, in the row and in the copy.
+    const noneLog = { ...otherLog, id: 7, config_id: 61, config_name: '旧关闭档位', model: 'legacy-model', api_format: 'chat', reasoning_effort: 'none', status: 'failed', error: '模型输出在到达长度上限时被截断，未得到可展示的作品；可降低思考强度、缩短提示词或更换模型，本次不会自动重试', diagnostic: 'chat items=message parts=text thought=0 status=length reason=-', summary: null };
+    logItems.unshift(noneLog);
+    try {
+      await Promise.all([page.waitForResponse(response => response.url().includes('/gallery/logs?')), logs.locator('summary').click()]);
+      const historyRow = logs.getByRole('row').filter({ hasText: '旧关闭档位' }); await historyRow.waitFor();
+      assert.match(await historyRow.innerText(), /legacy-model · 无 · 当前接口 Chat Completions/);
+      await historyRow.getByRole('button', { name: '复制该条诊断' }).click();
+      assert.match(await page.evaluate(() => window.COPIED), /配置「旧关闭档位」#61（[\s\S]*思考强度 无[\s\S]*诊断：chat items=message parts=text thought=0 status=length reason=-$/);
+    } finally { logItems.shift(); if (await logs.getAttribute('open') !== null) await logs.locator('summary').click(); }
     configs.clear(); keys=[]; comparisonConfig=null; await page.reload(); await page.getByText('还没有配置模型分组',{exact:true}).waitFor(); await page.getByText('已读取 4 个上游分组，尚无可用的分组 API Key。',{exact:false}).waitFor(); assert.equal(await page.getByRole('button',{name:'新增分组',exact:true}).isEnabled(),true); await capture(page, 'empty-no-key.png');
     keyError='可用 Key 查询失败'; await page.getByRole('button',{name:'刷新分组',exact:true}).click(); await page.getByText('API Key 目录暂不可用，请刷新后确认可用的分组 Key。',{exact:true}).waitFor();
     assert.equal(await page.evaluate(()=>localStorage.length+sessionStorage.length),0); await page.locator('.helper-gallery-admin-preview > summary').click(); await page.waitForFunction(()=>window.VIEW_CREATED===true); await page.evaluate(()=>document.getElementById('admin').remove()); await page.waitForFunction(()=>window.VIEW_DESTROYED===true); assert.deepEqual(errors,[]);
-    console.log(JSON.stringify({passed:true,screenshots,checks:['persisted list without automatic form/grid','same-group add/edit/select by config ID and Key ownership', 'single run and in-flight guard', 'cancel, conflict and confirmed config deletion','scheduled run noticed on editor open releases the run buttons','opened round list survives run polling','stale poll read dropped after a pause','failed pause keeps polling the active run','Key names, reasoning strength and per-group timeout safe payload','native switch geometry','revoked-key and options-failure pause','official no-Key groups remain visible','new saves and failed edits retained','shared membership links and operations','refresh retains draft and jobs','catalog failure and retry','meaningful empty state','mobile/dark and lazy-view cleanup']},null,2));
+    console.log(JSON.stringify({passed:true,screenshots,checks:['persisted list without automatic form/grid','same-group add/edit/select by config ID and Key ownership', 'single run and in-flight guard', 'cancel, conflict and confirmed config deletion','scheduled run noticed on editor open releases the run buttons','opened round list survives run polling','stale poll read dropped after a pause','failed pause keeps polling the active run','Key names, reasoning strength and per-group timeout safe payload','native switch geometry','revoked-key and options-failure pause','official no-Key groups remain visible','new saves and failed edits retained','shared membership links and operations','refresh retains draft and jobs','catalog failure and retry','meaningful empty state','mobile/dark and lazy-view cleanup','retired none level is neither offered nor submitted','converted legacy none equal to a sibling is kept, named and never run','round holding a blocked config is refused until the participants change','history keeps the level a past run was sent with']},null,2));
   } finally { await browser.close(); await new Promise(resolve=>server.close(resolve)); }
 })().catch(error=>{console.error(error);process.exitCode=1});

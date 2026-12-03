@@ -81,6 +81,16 @@ class UpstreamTests(unittest.IsolatedAsyncioTestCase):
         adapter = await self.use_adapter(handler)
         self.assertIn("choices", await adapter.benchmark_completion("ordinary-api-key", "model-1", "question"))
 
+    async def test_price_comparison_filters_by_recorded_billing_type_before_grouping_models(self):
+        requests = []
+        adapter = await self.use_adapter(lambda req: requests.append(req) or success({"models": []}))
+        for token in (None, "user-jwt"):
+            await adapter.models("2026-11-01", "2026-11-17", token=token, group_id=3, balance_only=True)
+        await adapter.models("2026-11-01", "2026-11-17")
+        self.assertEqual([r.url.params.get("billing_type") for r in requests], ["0", "0", None])
+        self.assertEqual([r.url.params.get("group_id") for r in requests], ["3", "3", None])
+        self.assertNotIn("x-api-key", requests[1].headers)
+
     async def test_user_models_use_user_endpoint_and_timezone(self):
         def handler(request):
             self.assertEqual(request.url.path, "/api/v1/usage/dashboard/models")

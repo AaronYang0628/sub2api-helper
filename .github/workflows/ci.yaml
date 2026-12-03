@@ -81,7 +81,7 @@ jobs:
           HELPER_PYTHON_PATH: python
         run: |
           npm install --prefix "$RUNNER_TEMP/helper-browser" --no-save --no-package-lock --ignore-scripts playwright-core@1.65.1
-          for suite in native_ui benchmark_ui gallery_ui gallery_admin console_ui; do
+          for suite in native_ui benchmark_ui gallery_ui gallery_admin console_ui operations_view; do
             test_log="$RUNNER_TEMP/$suite.log"
             if ! node "tests/$suite/test.cjs" 2>&1 | tee "$test_log"; then
               detail=$(awk '/Error|error/ {print substr($0,1,280); exit}' "$test_log")

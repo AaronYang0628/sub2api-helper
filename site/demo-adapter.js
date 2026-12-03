@@ -222,6 +222,16 @@
     return data;
   }
   function findConfig(id) { return galleryConfigs.find(item => item.config_id === id); }
+  // Like the real API (helper/gallery.py): the retired ``none`` is refused, a stored one is used and
+  // reported as ``default``, and setups are compared after that conversion. A converted config that
+  // equals a sibling is kept but never run, alone or in a round, until its level or the participants change.
+  const EFFORTS = ['default', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'];
+  const effortOf = config => config.reasoning_effort === 'none' ? 'default' : (config.reasoning_effort ?? 'default');
+  const conflictsOf = config => config.reasoning_effort !== 'none' ? [] : galleryConfigs
+    .filter(other => other !== config && other.group_id === config.group_id && ['model', 'key_id', 'api_format'].every(key => other[key] === config[key]) && effortOf(other) === effortOf(config))
+    .map(other => other.config_id);
+  const conflictMessage = conflicts => `旧的「关闭」思考强度现按「默认」使用，与同分组配置 ${conflicts.map(id => `#${id}`).join('、')} 的模型、Key、接口格式和档位重复；请为其中一个配置选择不同思考强度后再生成`;
+  const roundConflictMessage = configId => `同题对比中的配置 #${configId} 因旧的「关闭」思考强度按「默认」使用而与同分组配置重复；请调整参测配置，或为其选择不同思考强度后再生成`;
   function galleryDetail(config) {
     const works = galleryWorks.get(config.config_id).map(workPreview);
     return { group: galleryGroup(config), stats: clone(galleryStats.get(config.config_id)), works };
@@ -230,9 +240,9 @@
     return { ...clone(work), preview: content };
   }
   function galleryGroup(group) {
-    const member = comparisonConfig?.config_ids.includes(group.config_id) || false;
-    return { ...clone(group), comparison_member: member, comparison_enabled: comparisonConfig?.enabled || false,
-      comparison_next_at: comparisonConfig?.next_at || null, next_at: member ? null : group.next_at };
+    const member = comparisonConfig?.config_ids.includes(group.config_id) || false, conflicts = conflictsOf(group);
+    return { ...clone(group), reasoning_effort: effortOf(group), conflicts, comparison_member: member, comparison_enabled: comparisonConfig?.enabled || false,
+      comparison_next_at: comparisonConfig?.next_at || null, next_at: member || conflicts.length ? null : group.next_at };
   }
   function savedComparisonRound(roundId) {
     const items = comparisonConfig.config_ids.map(configId => {
@@ -311,6 +321,8 @@
       if (!shared[1] && method === 'PUT') {
         if (!Array.isArray(data.config_ids) || data.config_ids.length < 2 || data.config_ids.length > 32 || new Set(data.config_ids).size !== data.config_ids.length || data.config_ids.some(id => !findConfig(id))) return bad('请选择至少两个不同的模型配置。');
         if (!data.prompt?.trim() || data.prompt.length > 8000 || !Number.isInteger(data.interval_minutes) || data.interval_minutes < 5 || data.interval_minutes > 1440 || typeof data.enabled !== 'boolean') return bad('请填写共享提示词，并设置有效的生成间隔。');
+        const blocked = data.config_ids.filter(id => conflictsOf(findConfig(id)).length);
+        if (data.enabled && blocked.length) return bad(roundConflictMessage(blocked[0]), 409);
         comparisonConfig = { ...clone(data), running: false, next_at: data.enabled ? new Date(Date.now() + data.interval_minutes * 60000).toISOString() : null };
         return comparisonDetail();
       }
@@ -321,10 +333,12 @@
       }
       if (shared[1] === 'run' && method === 'POST') {
         if (!comparisonConfig) return bad('请先保存共享同题设置。', 409);
+        const blocked = comparisonConfig.config_ids.filter(id => conflictsOf(findConfig(id)).length);
+        if (blocked.length) return bad(roundConflictMessage(blocked[0]), 409);
         const roundId = ++comparisonSequence, created = new Date().toISOString();
         for (const configId of comparisonConfig.config_ids) {
           const config = findConfig(configId), stats = galleryStats.get(configId), latency = 1200 + config.group_id * 193;
-          galleryWorks.get(configId).unshift({ id: ++gallerySequence, config_id: configId, group_id: config.group_id, round_id: roundId, title: `同题示例 · ${config.name}`, model: config.model, reasoning_effort: config.reasoning_effort, created_at: created,
+          galleryWorks.get(configId).unshift({ id: ++gallerySequence, config_id: configId, group_id: config.group_id, round_id: roundId, title: `同题示例 · ${config.name}`, model: config.model, reasoning_effort: effortOf(config), created_at: created,
             finished_at: new Date(Date.parse(created) + latency).toISOString(), latency_ms: latency, status: 'success', error: null, kind: 'html', content: comparisonScene(config.group_id, 0), mime: 'text/html', prompt: comparisonConfig.prompt });
           stats.success_24h++; stats.total++;
         }
@@ -346,9 +360,10 @@
         if (!galleryKeys.some(key => key.id === data.key_id && key.group_id === groupId)) return bad('请为该示例分组选择有效 Key。');
         if (!data.model?.trim() || !Number.isInteger(data.interval_minutes) || data.interval_minutes < 5 || data.interval_minutes > 1440) return bad('请输入示例模型和有效分钟数。');
         if (data.timeout_seconds != null && (!Number.isInteger(data.timeout_seconds) || data.timeout_seconds < 30 || data.timeout_seconds > 900)) return bad('生成超时应为 30～900 的整数秒。');
+        if (data.reasoning_effort !== undefined && !EFFORTS.includes(data.reasoning_effort)) return bad('思考强度配置无效。');
         const saved = { api_format: 'chat', reasoning_effort: 'default', ...clone(data) };
         delete saved.prompt; // Older clients may still send an unused per-config prompt.
-        if (galleryConfigs.some(row => row !== config && row.group_id === groupId && ['model', 'key_id', 'api_format', 'reasoning_effort'].every(key => row[key] === saved[key]))) return bad('该分组已有相同的模型配置。', 409);
+        if (galleryConfigs.some(row => row !== config && row.group_id === groupId && ['model', 'key_id', 'api_format'].every(key => row[key] === saved[key]) && effortOf(row) === effortOf(saved))) return bad('该分组已有相同的模型配置。', 409);
         if (create) {
           if (galleryConfigs.length >= 32) return bad('最多保存 32 个配置。', 409);
           config = { config_id: nextConfigId++, group_id: groupId };
@@ -368,8 +383,9 @@
       if (gallery[2] === 'pause' && method === 'POST') { config.enabled = false; config.next_at = null; return galleryDetail(config); }
       if (gallery[2] === 'run' && method === 'POST') {
         if (comparisonConfig?.config_ids.includes(configId)) return bad('此配置由共享同题计划管理，请从共享计划生成一轮。', 409);
+        if (conflictsOf(config).length) return bad(conflictMessage(conflictsOf(config)), 409);
         const stats = galleryStats.get(configId), created = new Date().toISOString();
-        works.unshift({ id: ++gallerySequence, config_id: configId, group_id: groupId, title: '本页生成 · 原创场景示例', model: config.model, reasoning_effort: config.reasoning_effort,
+        works.unshift({ id: ++gallerySequence, config_id: configId, group_id: groupId, title: '本页生成 · 原创场景示例', model: config.model, reasoning_effort: effortOf(config),
           created_at: created, finished_at: created, latency_ms: 1350, status: 'success', kind: 'html', content: comparisonScene(groupId, 0), mime: 'text/html', prompt: comparisonConfig?.prompt ?? defaultGalleryPrompt });
         stats.success_24h++; stats.total++;
         config.next_at = config.enabled ? new Date(Date.now() + config.interval_minutes * 60000).toISOString() : null;

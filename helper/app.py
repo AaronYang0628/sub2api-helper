@@ -38,18 +38,20 @@ from .mailer import MailConfigurationError, Mailer, PROBLEM_TEXT, SEND_FAILED
 from .model_catalog import MAX_GROUPS, ModelCatalog, model_profile
 from .native_proxy import NativeProxy, is_document_request
 from .native_api import install_native_api
-from .pricing_catalog import PriceCatalog, admin_models, console_analytics, model_row
-from .schemas import Automation, Benchmark, BenchmarkSelection, Connection, Email, EmailTemplate, Modules, PricingSettings, ReminderTest, Rule, Schedule, Session, SmtpPassword, Toggle, UserStatus
+from .operations_api import install_operations_api
+from .pricing_catalog import CustomPrices, PriceCatalog, PriceComparison, admin_models, comparison_scope, console_analytics, model_row
+from .schemas import Automation, Benchmark, BenchmarkSelection, Connection, Email, EmailTemplate, Modules, PriceBasis, PricingSettings, ReminderTest, Rule, Schedule, Session, SmtpPassword, Toggle, UserStatus
 from .store import Store
 from .upstream import Upstream, UpstreamError, USER_BREAKDOWN_LIMIT, localized_group_name, safe_locale
 
 BASELINE = json.loads((Path(__file__).resolve().parent.parent / "docs/upstream-baseline.json").read_text())["reviewed_commit"]
 STATIC = Path(__file__).parent / "static"
-MODULE_NAMES = {"benchmark": "智商检测", "pricing": "模型价格统计", "ranking": "用户用量排名", "catalog": "可用模型"}
+MODULE_NAMES = {"benchmark": "智商检测", "pricing": "模型价格统计", "ranking": "用户用量排名", "catalog": "可用模型",
+                "operations": "运营流水"}
 ACCOUNT_FIELDS = {"id", "name", "platform", "type", "status", "schedulable", "group_ids"}
 USER_FIELDS = {"id", "username", "email", "role", "status", "last_used_at", "last_active_at", "created_at"}
 HELPER_API_ROOTS = {"status", "connection", "accounts", "schedules", "users", "rules", "reminder-marks", "email-templates", "modules", "audit", "groups",
-                    "automations", "settlements", "analytics", "benchmark", "gallery", "portal", "compatibility", "menu-settings", "smtp-settings", "pricing-settings", "pricing-models"}
+                    "automations", "settlements", "analytics", "benchmark", "gallery", "portal", "compatibility", "menu-settings", "smtp-settings", "pricing-settings", "pricing-models", "price-comparison", "operations"}
 ADMIN_SESSION_COOKIE = "helper_admin_session"
 ADMIN_SESSION_TTL = 7 * 24 * 3600
 _REAL_WALL_TIME = time.time
@@ -105,7 +107,10 @@ MENU_ICONS = {'benchmark': '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0
             '0h.008v.008h-.008V8.25zm-12 0h.008v.008H5.25V8.25z"/></svg>',
  'catalog': '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" '
             'stroke-width="1.5"><path stroke-linecap="round" stroke-linejoin="round" d="M20 7l-8-4-8 '
-            '4m16 0l-8 4m8-4v10l-8 4m0-10L4 7m8 4v10M4 7v10l8 4"/></svg>'}
+            '4m16 0l-8 4m8-4v10l-8 4m0-10L4 7m8 4v10M4 7v10l8 4"/></svg>',
+ 'operations': '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" '
+               'stroke-width="1.5"><rect x="3" y="5" width="18" height="14" rx="2"/>'
+               '<path stroke-linecap="round" d="M3 10h18M7 15h4"/></svg>'}
 
 
 class MenuOrigin(BaseModel):
@@ -1083,6 +1088,57 @@ def create_app(config=None, upstream=None, store=None, mailer=None, background=T
             response.headers["ETag"] = pricing_etag(settings)
             return settings
 
+    def price_basis():
+        """The 价格比较基准 as stored. Nothing is prefilled; an unreadable document reads as unset,
+        so nothing is converted until an administrator has entered both values."""
+        stored = store.get_setting("price_basis", {})
+        stored = stored if isinstance(stored, dict) else {}
+        try:
+            value = PriceBasis.model_validate({key: stored.get(key) for key in ("credits_per_cny", "cny_per_usd")})
+        except ValidationError:
+            value = PriceBasis()
+        basis = value.model_dump(mode="json")
+        if basis["credits_per_cny"] is None and basis["cny_per_usd"] is None:
+            return {**basis, "effective_at": None}
+        effective_at = stored.get("effective_at")
+        return {**basis, "effective_at": effective_at if isinstance(effective_at, str) and len(effective_at) <= 40 else None}
+
+    def price_basis_etag(basis):
+        return '"' + hashlib.sha256(json.dumps(basis, sort_keys=True, separators=(",", ":")).encode()).hexdigest()[:32] + '"'
+
+    @admin_api.get("/price-comparison", dependencies=[Depends(admin)])
+    async def get_price_comparison(response: Response):
+        basis = price_basis()
+        response.headers["ETag"] = price_basis_etag(basis)
+        return basis
+
+    @admin_api.put("/price-comparison", dependencies=[Depends(admin)])
+    async def save_price_comparison(value: PriceBasis, request: Request, response: Response,
+                                    if_match: str | None = Header(default=None, alias="If-Match")):
+        limit(request, "price_basis.update", 20)
+        async with mutations:
+            current = price_basis()
+            if if_match is not None and if_match.strip() != price_basis_etag(current):
+                raise HTTPException(412, "价格比较基准已被其他管理员修改，请重新打开页面后重试")
+            basis = value.model_dump(mode="json")
+            # The same rate written 7.2 or 7.20 is the same value: keep the stored spelling and its day.
+            for key in ("credits_per_cny", "cny_per_usd"):
+                if basis[key] is not None and current[key] is not None and Decimal(basis[key]) == Decimal(current[key]):
+                    basis[key] = current[key]
+            effective_at = current["effective_at"]  # unchanged values keep the day they became effective
+            if basis["credits_per_cny"] is None and basis["cny_per_usd"] is None:
+                effective_at = None
+            elif any(basis[key] != current[key] for key in ("credits_per_cny", "cny_per_usd")):
+                effective_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
+            # Changing the basis converts nothing retroactively: usage is always converted with the
+            # basis current at the time of reading, and the response shows that basis and its date.
+            document = {**basis, "effective_at": effective_at}
+            store.set_setting("price_basis", document)
+            store.audit("price_basis.update", "pricing",
+                        detail=f"credits_per_cny={basis['credits_per_cny']}, cny_per_usd={basis['cny_per_usd']}")
+            response.headers["ETag"] = price_basis_etag(document)
+            return document
+
     @admin_api.get("/menu-settings", dependencies=[Depends(admin)])
     async def menu_settings(request: Request):
         return await menu_settings_view(request)
@@ -1122,7 +1178,7 @@ def create_app(config=None, upstream=None, store=None, mailer=None, background=T
             stored = previous.model_dump()
             for key in ("benchmark", "pricing", "ranking"):
                 stored[key] = submitted.get(key, False)
-            for key in ("catalog", "catalog_prices", "ranking_admins"):
+            for key in ("catalog", "catalog_prices", "ranking_admins", "operations"):
                 if key in submitted:
                     stored[key] = submitted[key]
             stored["visibility"].update(submitted.get("visibility") or {})
@@ -1241,13 +1297,27 @@ def create_app(config=None, upstream=None, store=None, mailer=None, background=T
             store.audit("automation.manual_run", item_id, detail=str(result.get("executed", 0)))
             return result
 
+    def comparison_for(scope, available):
+        return PriceComparison(price_catalog, pricing_settings()["model_prices"], available, price_basis(), scope)
+
     @admin_api.get("/analytics/models", dependencies=[Depends(admin)])
-    async def models(start_date: str | None = None, end_date: str | None = None):
-        payload = await upstream.models(*dates(start_date, end_date))
+    async def models(start_date: str | None = None, end_date: str | None = None,
+                     group_id: int | None = Query(default=None, gt=0)):
+        span = dates(start_date, end_date)
+        try:
+            groups = await upstream.list_groups()
+        except UpstreamError:
+            groups = []  # no group's billing type is known: nothing is judged
+        scope = comparison_scope(groups, group_id)
+        payload = await upstream.models(*span, group_id=group_id, balance_only=scope == "standard")
         if not isinstance(payload, dict) or not isinstance(payload.get("models"), list):
             raise HTTPException(502, "上游用量统计响应不兼容，请稍后重试")
         available = await price_catalog.ensure()
-        return console_analytics(payload, price_catalog, pricing_settings()["model_prices"], available)
+        body = console_analytics(payload, available, comparison_for(scope, available))
+        # The console's group selector: every group with how sub2api bills it, so a billed-by-usage group can be picked.
+        body["groups"] = [{key: row.get(key) for key in ("id", "name", "subscription_type")}
+                          for row in groups if isinstance(row, dict) and type(row.get("id")) is int]
+        return body
 
     @admin_api.get("/pricing-models", dependencies=[Depends(admin)])
     async def pricing_models():
@@ -1402,11 +1472,14 @@ def create_app(config=None, upstream=None, store=None, mailer=None, background=T
         if not is_admin:  # an ordinary user may only query and see the groups they can actually use
             rows = [row for row in rows if row.get("status") == "active"]
         allowed = None if is_admin else {row["id"] for row in rows}
-        groups = [{key: row.get(key) for key in ("id", "name", "platform")} for row in rows]
+        # subscription_type lets the page say which groups are billed by usage; only those can be compared.
+        groups = [{key: row.get(key) for key in ("id", "name", "platform", "subscription_type")} for row in rows]
         if group_id is not None and allowed is not None and group_id not in allowed:
             raise HTTPException(403, "无权查看该分组")
         start, end = dates(start_date, end_date)
-        result = await upstream.models(start, end, token=None if is_admin else identity["token"], group_id=group_id)
+        scope = comparison_scope(rows, group_id)
+        result = await upstream.models(start, end, token=None if is_admin else identity["token"], group_id=group_id,
+                                       balance_only=scope == "standard")
         # A missing or non-list `models` is an unreadable answer, not "no usage": for an
         # administrator it would otherwise be priced as a real loss. An explicit null is an empty list.
         stats = result.get("models") if isinstance(result, dict) else None
@@ -1415,13 +1488,15 @@ def create_app(config=None, upstream=None, store=None, mailer=None, background=T
             raise HTTPException(502, "上游用量统计响应不兼容，请稍后重试")
         has_catalog = await price_catalog.ensure()
         stats = [stat for stat in stats or [] if isinstance(stat, dict)]
+        # The same usage rows are converted with the basis current now, under the basis shown in the response.
+        comparison = comparison_for(scope, has_catalog)
         response = {"start_date": start, "end_date": end, "group_id": group_id, "groups": groups, "catalog": has_catalog}
         if is_admin:
-            days = (date.fromisoformat(end) - date.fromisoformat(start)).days + 1
-            models, response["summary"] = admin_models(stats, price_catalog, has_catalog, pricing_settings(), days, group_id is not None)
+            models, response["summary"] = admin_models(stats, price_catalog, has_catalog, comparison)
         else:
-            models = [model_row(stat, price_catalog) for stat in stats]
+            models = [model_row(stat, price_catalog, comparison) for stat in stats]
         models.sort(key=lambda row: (row["actual_cost"] is None, -(row["actual_cost"] or 0), row["model"]))
+        response["comparison"] = comparison.summary()
         return {**response, "models": models}
 
     @portal_api.get("/ranking")
@@ -1516,6 +1591,9 @@ def create_app(config=None, upstream=None, store=None, mailer=None, background=T
         listings = await model_catalog.listings(groups)
         has_catalog = await price_catalog.ensure()
         include_price = flags["catalog_prices"]
+        # The administrator's entered prices stand in where the public catalog carries none, labelled
+        # by price_source. Only those four unit prices leave, never the settings document itself.
+        custom = CustomPrices(pricing_settings()["model_prices"]) if include_price else None
 
         def catalog_group(group):
             listing = listings[group["id"]]
@@ -1525,7 +1603,8 @@ def create_app(config=None, upstream=None, store=None, mailer=None, background=T
             # Why a listing is missing is deployment detail for the administrator.
             if is_admin:
                 view["note"] = listing["note"]
-            view["models"] = [model_profile(price_catalog.entry_for(model["name"]), model, include_price)
+            view["models"] = [model_profile(price_catalog.entry_for(model["name"]), model, include_price, custom,
+                                            lookup_price=price_catalog.lookup)
                               for model in listing["models"]]
             return view
 
@@ -1604,6 +1683,7 @@ def create_app(config=None, upstream=None, store=None, mailer=None, background=T
 
     install_native_api(app, store, upstream, mailer, engine, lambda: config, native_admin, limit)
     install_gallery_api(admin_api, portal_api, gallery, upstream, lambda: config, admin, portal, module_access, limit, named_groups)
+    install_operations_api(admin_api, portal_api, store, upstream, lambda: config, admin, portal, module_access, limit)
     app.include_router(admin_api, prefix="/_helper/api/admin")
     app.include_router(portal_api, prefix="/_helper/api/portal")
     app.mount("/_helper/static", StaticFiles(directory=STATIC), name="static")

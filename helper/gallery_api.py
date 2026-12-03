@@ -17,7 +17,9 @@ class GalleryJob(Input):
     key_id: int = Field(gt=0)
     prompt: str | None = Field(default=None, min_length=1, max_length=8000)
     api_format: Literal["chat", "responses"] = "chat"
-    reasoning_effort: Literal["default", "none", "minimal", "low", "medium", "high", "xhigh", "max"] = "default"
+    # ``none`` is retired: requests carrying it are rejected here. A stored legacy ``none``
+    # is used and reported as ``default`` by helper.gallery.
+    reasoning_effort: Literal["default", "minimal", "low", "medium", "high", "xhigh", "max"] = "default"
     interval_minutes: int = Field(default=30, ge=5, le=1440)
     timeout_seconds: int | None = Field(default=None, strict=True, ge=30, le=900)
     enabled: bool = False

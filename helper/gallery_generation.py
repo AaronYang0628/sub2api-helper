@@ -28,7 +28,9 @@ MAX_ERROR_BYTES = 16 * 1024
 ERROR_BODY_TIMEOUT = 5
 MAX_PROMPT_BYTES = 32_000
 GENERATION_TIMEOUT = 240
-REASONING_EFFORTS = frozenset({"default", "none", "minimal", "low", "medium", "high", "xhigh", "max"})
+# ``none`` is retired: a new request never sends it. A stored ``none`` is used as ``default``
+# (the effort field is omitted) by helper.gallery before the request is built.
+REASONING_EFFORTS = frozenset({"default", "minimal", "low", "medium", "high", "xhigh", "max"})
 # Management diagnostics are built only from these characters (type names, status codes, counts).
 DETAIL_CHARS = frozenset(string.ascii_letters + string.digits + " =,-_.:")
 
@@ -820,6 +822,7 @@ async def generate_artwork(config, request, client=None):
     request supplies model, api_format (chat/responses), api_key and prompt.
     Optional reasoning_effort uses the standard gateway field for that protocol.
     The provider may map, ignore or reject explicit values. Default omits it.
+    A retired ``none`` is rejected here before any network: the caller converts it.
     Neither the management key nor the helper session is used for model calls.
     """
     prompt, model, api_format, key = (getattr(request, name, None) for name in ('prompt', 'model', 'api_format', 'api_key'))

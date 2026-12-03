@@ -15,7 +15,7 @@ import httpx
 from helper.app import MENU_ICONS, MODULE_NAMES, create_app
 from helper.config import Config
 from helper.model_catalog import ModelCatalog, model_profile, reasoning_levels
-from helper.pricing_catalog import PriceCatalog
+from helper.pricing_catalog import CustomPrices, PriceCatalog
 from helper.schemas import ModuleVisibility, Modules
 from helper.store import Store
 from helper.upstream import Upstream, UpstreamError
@@ -62,7 +62,7 @@ RAW = {
     KEY_FOUR: {"object": "list", "data": []},
     KEY_FIVE: {"object": "list", "data": [GROK_ITEM, {"id": "unknown-custom-model"}]},
 }
-GROUPS = {"benchmark": False, "pricing": False, "ranking": False, "catalog": False}
+GROUPS = {"benchmark": False, "pricing": False, "ranking": False, "catalog": False, "operations": False}  # every module off
 
 
 class ListingTests(unittest.IsolatedAsyncioTestCase):
@@ -143,27 +143,43 @@ class ListingTests(unittest.IsolatedAsyncioTestCase):
         adapter._benchmark_keys = lambda: asyncio.sleep(0, result=keys)
         self.assertEqual(await adapter.admin_model_keys(), keys)
 
+    async def test_available_group_rows_keep_how_each_group_is_billed(self):
+        # The price page judges only a group billed by usage, so the adapter must not drop the billing type.
+        envelope = {"code": 0, "message": "success", "data": [
+            {"id": 3, "name": "S", "subscription_type": "subscription", "rate_multiplier": 1.5, "secret": "x"},
+            {"id": 4, "name": "T", "subscription_type": "standard"}]}
+        adapter, seen = await self.adapter(httpx.Response(200, json=envelope))
+        rows = await adapter.available_group_rows("user-jwt")
+        self.assertEqual((seen[0].method, seen[0].url.path, seen[0].headers["authorization"]), ("GET", "/api/v1/groups/available", "Bearer user-jwt"))
+        self.assertNotIn("x-api-key", seen[0].headers)
+        self.assertEqual(rows, [{"id": 3, "name": "S", "platform": None, "status": None, "rate_multiplier": 1.5, "subscription_type": "subscription"},
+                                {"id": 4, "name": "T", "platform": None, "status": None, "rate_multiplier": None, "subscription_type": "standard"}])
+        self.assertNotIn("secret", json.dumps(rows))
+
 
 class ProfileTests(unittest.TestCase):
-    def test_levels_follow_the_public_catalogs_own_rule(self):
-        self.assertEqual(reasoning_levels(CATALOG["gpt-5.2"]), ["none", "low", "medium", "high", "xhigh"])
+    def test_levels_follow_the_public_catalogs_own_rule_without_none(self):
+        self.assertEqual(reasoning_levels(CATALOG["gpt-5.2"]), ["low", "medium", "high", "xhigh"])
         self.assertEqual(reasoning_levels(CATALOG["o3"]), ["low", "medium", "high"])
         self.assertIsNone(reasoning_levels(CATALOG["claude-opus-4-5"]), "supports_reasoning alone publishes no levels")
         self.assertEqual(reasoning_levels(CATALOG["deepseek-chat"]), [])
         self.assertEqual(reasoning_levels({}), [])
         self.assertEqual(reasoning_levels({"supports_reasoning": False, "supports_xhigh_reasoning_effort": True}), [])
-        self.assertEqual(reasoning_levels({"supports_xhigh_reasoning_effort": True}), ["none", "minimal", "low", "medium", "high", "xhigh"],
-                         "a level flag implies reasoning, and none/minimal/low are opt-out levels")
+        self.assertEqual(reasoning_levels({"supports_xhigh_reasoning_effort": True}), ["minimal", "low", "medium", "high", "xhigh"],
+                         "a level flag implies reasoning, and none is never published")
         self.assertEqual(reasoning_levels({"supports_reasoning": True, "supports_low_reasoning_effort": False, "supports_max_reasoning_effort": True}),
-                         ["none", "minimal", "medium", "high", "max"])
+                         ["minimal", "medium", "high", "max"])
         self.assertEqual(reasoning_levels({"supports_reasoning": True, "reasoning_effort_levels": ["high", "low", "bogus", {"effort": "low"}]}), ["low", "high"])
+        for entry in ({"supports_reasoning": True, "reasoning_effort_levels": ["none"]}, {"supports_reasoning": True, "reasoning_effort_levels": ["none", "bogus"]}):
+            self.assertIsNone(reasoning_levels(entry), "only none: no other level is invented, and the model still reasons")
+        self.assertEqual(reasoning_levels({"supports_reasoning": True, "reasoning_effort_levels": ["bogus"]}), [])
 
     def test_profile_reports_only_what_the_catalog_states(self):
         full = model_profile(CATALOG["gpt-5.2"], {"name": "gpt-5.2"})
         self.assertEqual(full, {"name": "gpt-5.2", "known": True, "mode": "responses", "input_modalities": ["text", "image"],
-                                "output_modalities": ["text"], "reasoning": {"supported": True, "default": "none",
-                                "efforts": ["none", "low", "medium", "high", "xhigh"]}, "context_tokens": 400000, "max_output_tokens": 128000,
-                                "price": {"input": 1.25, "output": 10.0, "cache_read": 0.125, "cache_write": None}})
+                                "output_modalities": ["text"], "reasoning": {"supported": True, "default": None,
+                                "efforts": ["low", "medium", "high", "xhigh"]}, "context_tokens": 400000, "max_output_tokens": 128000,
+                                "price": {"input": 1.25, "output": 10.0, "cache_read": 0.125, "cache_write": None}, "price_source": "catalog"})
         claude = model_profile(CATALOG["claude-opus-4-5"], {"name": "claude-opus-4-5"})
         self.assertEqual(claude["input_modalities"], ["text", "image"], "a vision flag still states the image input")
         self.assertEqual(claude["output_modalities"], [], "a missing output list states nothing")
@@ -178,12 +194,19 @@ class ProfileTests(unittest.TestCase):
     def test_unknown_models_carry_no_invented_facts(self):
         self.assertEqual(model_profile(None, {"name": "private-finetune"}), {
             "name": "private-finetune", "known": False, "mode": None, "input_modalities": [], "output_modalities": [],
-            "reasoning": None, "context_tokens": None, "max_output_tokens": None, "price": None})
+            "reasoning": None, "context_tokens": None, "max_output_tokens": None, "price": None, "price_source": None})
 
     def test_gateway_levels_win_over_the_public_catalog(self):
         listed = {"name": "grok-4.7", "efforts": ["low", "medium", "high", "xhigh"], "default": "high"}
         self.assertEqual(model_profile(CATALOG["o3"], listed)["reasoning"], {"supported": True, "default": "high", "efforts": listed["efforts"]})
         self.assertEqual(model_profile(None, listed)["reasoning"], {"supported": True, "default": "high", "efforts": listed["efforts"]})
+
+    def test_gateway_levels_lose_none_as_well(self):
+        base = {"name": "m"}
+        self.assertEqual(model_profile(None, base | {"efforts": ["none", "low"], "default": "none"})["reasoning"],
+                         {"supported": True, "efforts": ["low"], "default": None})
+        self.assertEqual(model_profile(CATALOG["o3"], base | {"efforts": ["none"], "default": "none"})["reasoning"],
+                         {"supported": True, "efforts": None, "default": None}, "only none from the gateway: it still reasons, no level is invented")
 
     def test_a_default_outside_the_published_levels_is_dropped(self):
         self.assertIsNone(model_profile({**CATALOG["o3"], "default_reasoning_effort": "none"}, {"name": "o3"})["reasoning"]["default"])
@@ -192,9 +215,35 @@ class ProfileTests(unittest.TestCase):
 
     def test_prices_are_public_reference_prices_per_million_or_absent(self):
         self.assertEqual(model_profile(CATALOG["gpt-image-1"], {"name": "gpt-image-1"})["price"], {"input": 5.0, "output": 40.0, "cache_read": None, "cache_write": None})
-        self.assertIsNone(model_profile({"mode": "chat"}, {"name": "m"})["price"])
-        self.assertNotIn("price", model_profile(CATALOG["gpt-5.2"], {"name": "gpt-5.2"}, include_price=False),
-                         "a switched-off price setting removes the field instead of nulling it")
+        self.assertEqual(model_profile(CATALOG["gpt-image-1"], {"name": "gpt-image-1"})["price_source"], "catalog")
+        self.assertEqual(model_profile({"mode": "chat"}, {"name": "m"}), {"name": "m", "known": True, "mode": "chat", "input_modalities": [],
+                         "output_modalities": [], "reasoning": {"supported": False, "efforts": [], "default": None}, "context_tokens": None,
+                         "max_output_tokens": None, "price": None, "price_source": None})
+        without = model_profile(CATALOG["gpt-5.2"], {"name": "gpt-5.2"}, include_price=False, custom=CustomPrices({"gpt-5.2": {"input": "9"}}))
+        self.assertNotIn("price", without, "a switched-off price setting removes the field instead of nulling it")
+        self.assertNotIn("price_source", without, "and its provenance with it")
+
+    def test_entered_prices_stand_in_where_the_public_catalog_has_none(self):
+        custom = CustomPrices({"private-finetune": {"input": "1.5", "output": None, "cache_read": "0.2", "cache_write": 0},
+                               "gpt-image-1": {"input": "9", "output": "9", "cache_read": "1", "cache_write": "1"},
+                               "gpt-5.2-2026-01-15": {"input": "3", "output": "4"}, "o3": {"input": "7"}, "text-embedding-3-small": {"input": "7"}})
+        entered = model_profile(None, {"name": "private-finetune"}, custom=custom)
+        self.assertEqual((entered["price"], entered["price_source"], entered["known"]),
+                         ({"input": 1.5, "output": None, "cache_read": 0.2, "cache_write": 0.0}, "custom", False))
+        self.assertEqual((entered["mode"], entered["reasoning"], entered["context_tokens"]), (None, None, None), "an entered price states no other fact")
+        # A public price is taken whole and wins; it is never completed from the entered one, category by category.
+        public = model_profile(CATALOG["gpt-image-1"], {"name": "gpt-image-1"}, custom=custom)
+        self.assertEqual((public["price"], public["price_source"]), ({"input": 5.0, "output": 40.0, "cache_read": None, "cache_write": None}, "catalog"))
+        dated = model_profile(CATALOG["gpt-5.2-2026-01-15"], {"name": "gpt-5.2-2026-01-15"}, custom=custom)
+        self.assertEqual((dated["price_source"], dated["price"]), ("catalog", {"input": 0.009, "output": None, "cache_read": None, "cache_write": None}))
+        self.assertEqual(model_profile(CATALOG["o3"], {"name": "openai/o3"}, custom=custom)["price_source"], "catalog")
+        self.assertEqual(model_profile(CATALOG["text-embedding-3-small"], {"name": "text-embedding-3-small"}, custom=custom)["price_source"], "catalog")
+        # An entry without any price, or a model the catalog does not know, takes the entered price, matched the same way.
+        self.assertEqual(model_profile({"mode": "chat"}, {"name": "gpt-5.2-2026-01-15"}, custom=custom)["price"], {"input": 3.0, "output": 4.0, "cache_read": None, "cache_write": None})
+        self.assertEqual(model_profile(CATALOG["claude-opus-4-5"], {"name": "provider/legacy-flagship"}, custom=custom)["price_source"], "catalog")
+        self.assertIsNone(model_profile(None, {"name": "unknown-custom-model"}, custom=custom)["price"])
+        self.assertIsNone(model_profile(None, {"name": "private-finetune"}, custom=CustomPrices({}))["price"])
+        self.assertIsNone(model_profile(None, {"name": "private-finetune"})["price"])
 
     def test_price_catalog_exposes_entries_without_prices_and_keeps_lookup_semantics(self):
         catalog = PriceCatalog("")
@@ -658,12 +707,12 @@ class CatalogApiTests(unittest.TestCase):
         body = self.read()[1]
         gpt, o3, grok = body["groups"][0]["models"]
         self.assertEqual(gpt, {"name": "gpt-5.2", "known": True, "mode": "responses", "input_modalities": ["text", "image"], "output_modalities": ["text"],
-                               "reasoning": {"supported": True, "default": "none", "efforts": ["none", "low", "medium", "high", "xhigh"]},
+                               "reasoning": {"supported": True, "default": None, "efforts": ["low", "medium", "high", "xhigh"]},
                                "context_tokens": 400000, "max_output_tokens": 128000,
-                               "price": {"input": 1.25, "output": 10.0, "cache_read": 0.125, "cache_write": None}})
+                               "price": {"input": 1.25, "output": 10.0, "cache_read": 0.125, "cache_write": None}, "price_source": "catalog"})
         self.assertEqual(o3["reasoning"], {"supported": True, "default": None, "efforts": ["low", "medium", "high"]})
         self.assertEqual(grok, {"name": "grok-4.7", "known": False, "mode": None, "input_modalities": [], "output_modalities": [],
-                                "reasoning": None, "context_tokens": None, "max_output_tokens": None, "price": None})
+                                "reasoning": None, "context_tokens": None, "max_output_tokens": None, "price": None, "price_source": None})
         gateway_grok, unknown = self.read("other-user-jwt")[1]["groups"][0]["models"]
         self.assertEqual(gateway_grok["reasoning"], {"supported": True, "default": "high", "efforts": ["low", "medium", "high", "xhigh"]}, "the gateway's own levels win")
         self.assertEqual(unknown["known"], False)
@@ -671,13 +720,15 @@ class CatalogApiTests(unittest.TestCase):
         self.assertEqual((body["catalog"], body["prices"]), (True, True))
         self.assertTrue(body["updated_at"])
 
-    def test_switching_reference_prices_off_removes_them_from_the_response(self):
+    def test_switching_reference_prices_off_removes_them_and_their_source_from_the_response(self):
         self.store.set_setting("modules", {**self.modules, "catalog_prices": False})
+        self.store.set_setting("pricing_settings", {"model_prices": {"grok-4.7": {"output": "8"}}})
         text, body = self.read()
         self.assertNotIn('"price"', text)
+        self.assertNotIn("price_source", text, "the provenance goes with the price")
         self.assertFalse(body["prices"])
-        self.assertTrue(all("price" not in model for item in body["groups"] for model in item["models"]))
-        self.assertEqual(body["groups"][0]["models"][0]["reasoning"]["efforts"], ["none", "low", "medium", "high", "xhigh"], "model facts remain")
+        self.assertTrue(all("price" not in model and "price_source" not in model for item in body["groups"] for model in item["models"]))
+        self.assertEqual(body["groups"][0]["models"][0]["reasoning"]["efforts"], ["low", "medium", "high", "xhigh"], "model facts remain")
         self.store.set_setting("modules", self.modules)
         self.assertIn('"price"', self.read()[0])
 
@@ -687,15 +738,56 @@ class CatalogApiTests(unittest.TestCase):
         body = self.read()[1]
         self.assertFalse(body["catalog"])
         self.assertEqual([model["name"] for model in body["groups"][0]["models"]], ["gpt-5.2", "o3", "grok-4.7"])
-        self.assertTrue(all(not model["known"] for model in body["groups"][0]["models"]))
+        self.assertTrue(all(not model["known"] and model["price"] is None and model["price_source"] is None for model in body["groups"][0]["models"]))
+
+    def test_entered_prices_are_shown_for_models_the_public_catalog_does_not_price(self):
+        self.store.set_setting("modules", self.modules)
+        self.store.set_setting("pricing_settings", {"cost_items": [{"name": "rent", "period": "month", "amount": "30"}],
+                                                    "model_prices": {"unknown-custom-model": {"input": "3", "output": "4"}, "grok-4.7": {"output": "8"},
+                                                                    "gpt-5.2": {"input": "99"}}})
+        text, body = self.read()
+        gpt, o3, grok = body["groups"][0]["models"]
+        self.assertEqual((gpt["price_source"], gpt["price"]["input"]), ("catalog", 1.25), "a public price is never replaced by an entered one")
+        self.assertEqual((grok["price_source"], grok["price"], grok["known"]), ("custom", {"input": None, "output": 8.0, "cache_read": None, "cache_write": None}, False))
+        gateway_grok, unknown = self.read("other-user-jwt")[1]["groups"][0]["models"]
+        self.assertEqual((gateway_grok["price_source"], gateway_grok["price"]), ("custom", {"input": None, "output": 8.0, "cache_read": None, "cache_write": None}))
+        self.assertEqual((unknown["price_source"], unknown["price"], unknown["reasoning"]), ("custom", {"input": 3.0, "output": 4.0, "cache_read": None, "cache_write": None}, None))
+        for forbidden in ("model_prices", "cost_items", "rent", "rate_multiplier", "server-only"):
+            self.assertNotIn(forbidden, text, "only the four unit prices leave, never the settings document or anything else in it")
+
+    def test_dated_model_keeps_its_own_capabilities_but_inherits_a_public_base_price_before_custom(self):
+        self.store.set_setting("modules", self.modules)
+        name = "gpt-5.2-2026-01-15"
+        self.prices.models[name] = {"max_input_tokens": 12345}
+        self.upstream.fake.answers[KEY_THREE] = [{"name": name}]
+        self.store.set_setting("pricing_settings", {"model_prices": {name: {"input": "99"}}})
+        row, = self.read()[1]["groups"][0]["models"]
+        self.assertEqual((row["context_tokens"], row["price_source"], row["price"]),
+                         (12345, "catalog", self.prices.lookup(name)))
+
+    def test_an_unreadable_public_catalog_shows_entered_prices_as_entered(self):
+        self.store.set_setting("modules", self.modules)
+        self.store.set_setting("pricing_settings", {"model_prices": {"gpt-5.2": {"input": "3"}}})
+        self.prices.models, self.prices.loaded_at, self.prices.retry_at = {}, None, float("inf")  # unavailable, and not re-fetched now
+        body = self.read()[1]
+        self.assertFalse(body["catalog"])
+        gpt, o3, grok = body["groups"][0]["models"]
+        self.assertEqual((gpt["known"], gpt["price_source"], gpt["price"]), (False, "custom", {"input": 3.0, "output": None, "cache_read": None, "cache_write": None}),
+                         "nothing claims the public list lacks the model; the entered price is labelled as entered")
+        self.assertEqual([(model["price_source"], model["price"]) for model in (o3, grok)], [(None, None)] * 2)
+        # Once the public catalog can be read again, its price wins over the entered one.
+        self.prices.models, self.prices.loaded_at = {name.lower(): entry for name, entry in CATALOG.items()}, 0.0
+        gpt = self.read()[1]["groups"][0]["models"][0]
+        self.assertEqual((gpt["known"], gpt["price_source"], gpt["price"]["input"]), (True, "catalog", 1.25))
 
     def test_module_settings_match_the_menu_and_schema(self):
         self.assertEqual(tuple(ModuleVisibility.model_fields), tuple(MODULE_NAMES))
         self.assertEqual(set(MENU_ICONS), set(MODULE_NAMES))
         self.assertIn("<svg", MENU_ICONS["catalog"])
-        self.assertEqual(Modules(**{"benchmark": True}).model_dump()["visibility"], {key: "user" for key in MODULE_NAMES})
+        self.assertEqual(Modules(**{"benchmark": True}).model_dump()["visibility"], ModuleVisibility().model_dump(),
+                         "each page keeps its own default placement; a new money module starts admin-only")
         self.assertEqual(self.client.get("/_helper/api/admin/modules", headers=self.auth).json(),
-                         {**GROUPS, "catalog_prices": True, "ranking_admins": True, "visibility": {key: "user" for key in MODULE_NAMES}})
+                         {**GROUPS, "catalog_prices": True, "ranking_admins": True, "visibility": ModuleVisibility().model_dump()})
 
     def test_an_admin_side_page_refuses_its_data_to_signed_in_users_on_every_portal_route(self):
         self.store.set_setting("modules", self.modules)
@@ -719,7 +811,7 @@ class CatalogApiTests(unittest.TestCase):
         for path in ("/catalog", "/ranking", "/models", "/gallery"):
             with self.subTest(path=path):
                 self.assertEqual(self.client.get("/_helper/api/portal" + path, headers=admin).status_code, 200)
-        self.assertEqual(self.client.get("/_helper/api/portal/modules", headers=admin).json(), self.modules)
+        self.assertEqual(self.client.get("/_helper/api/portal/modules", headers=admin).json(), {**self.modules, "operations": False})
         reads = len(self.upstream.fake.reads)
         self.client.get("/_helper/api/portal/catalog", headers=session)
         self.assertEqual(len(self.upstream.fake.reads), reads, "a refused request reads no group listing")
@@ -739,7 +831,7 @@ class CatalogApiTests(unittest.TestCase):
             client.__exit__(None, None, None)
 
     def test_partial_updates_keep_settings_an_older_client_cannot_know(self):
-        moved = {"benchmark": "user", "pricing": "user", "ranking": "admin", "catalog": "admin"}
+        moved = {"benchmark": "user", "pricing": "user", "ranking": "admin", "catalog": "admin", "operations": "admin"}
         self.store.set_setting("modules", {**self.modules, "catalog_prices": False, "ranking_admins": False, "visibility": moved})
         # An older console states the three original switches only.
         response = self.client.put("/_helper/api/admin/modules", json={"benchmark": True, "pricing": True, "ranking": True}, headers=self.auth)
@@ -752,7 +844,7 @@ class CatalogApiTests(unittest.TestCase):
         self.assertEqual((stored["benchmark"], stored["pricing"], stored["ranking"]), (False, False, False))
         self.assertEqual((stored["catalog"], stored["visibility"]["catalog"]), (True, "admin"))
         response = self.client.put("/_helper/api/admin/modules", json={"catalog": True, "visibility": {"catalog": "user"}}, headers=self.auth)
-        self.assertEqual(response.json()["visibility"], {"benchmark": "user", "pricing": "user", "ranking": "admin", "catalog": "user"})
+        self.assertEqual(response.json()["visibility"], {"benchmark": "user", "pricing": "user", "ranking": "admin", "catalog": "user", "operations": "admin"})
         self.assertEqual(response.json()["catalog_prices"], False)
         self.assertIs(response.json()["ranking_admins"], False)
         for body in ({"ranking_admins": "false"}, {"catalog_prices": 2}, {"visibility": {"catalog": "everyone"}}, {"visibility": {"unknown": "admin"}}, {"visibility": []}, {"catalog": None}):

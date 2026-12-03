@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 from datetime import date, datetime, timezone
 from decimal import Decimal
+import json
 import math
 import re
 from typing import Any
@@ -20,6 +21,11 @@ import httpx
 # Upstream caps user-breakdown at this many rows; a capped list may be incomplete.
 USER_BREAKDOWN_LIMIT = 200
 USER_BREAKDOWN_COUNTS = ("requests", "input_tokens", "output_tokens", "cache_tokens", "total_tokens")
+# Admin payment orders come at most 100 a page, newest first, and ignore date filters. One
+# sync reads the whole list within these bounds. Only the fields the cash book needs are kept.
+ORDER_PAGE_SIZE = 100
+ORDER_MAX_PAGES = 200
+ORDER_FIELDS = ("status", "order_type", "currency", "pay_amount", "paid_at", "refund_at", "payment_type", "provider_key", "user_name")
 # Reasoning efforts in the order the public model catalog advertises them (LiteLLM's
 # REASONING_EFFORT). The gallery accepts the same vocabulary.
 REASONING_EFFORT_ORDER = ("none", "minimal", "low", "medium", "high", "xhigh", "max")
@@ -90,6 +96,22 @@ def localized_group_name(row: dict[str, Any], locale: str | None) -> Any:
     return row.get("name")
 
 
+def _exact_json(text: str) -> Any:
+    """JSON with every number kept exactly as written. A float would already have rounded
+    an amount before the cash book could count it in fen."""
+    return json.loads(text, parse_float=Decimal)
+
+
+def _order_time(value: Any) -> datetime | None:
+    if not isinstance(value, str) or not 20 <= len(value) <= 64:
+        return None
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return parsed if parsed.tzinfo is not None else None
+
+
 class Upstream:
     def __init__(self, config: Any, client: httpx.AsyncClient | None = None):
         self.base_url = str(_setting(config, "upstream_url", "sub2api_url", "base_url", default="")).rstrip("/")
@@ -110,6 +132,7 @@ class Upstream:
         token: str | None = None,
         headers: dict[str, str] | None = None,
         accept_language: str | None = None,
+        exact: bool = False,
     ) -> Any:
         if accept_language is not None and safe_locale(accept_language) is None:
             raise ValueError("界面语言必须是单个语言代码")
@@ -160,7 +183,7 @@ class Upstream:
             }
             raise UpstreamError(messages.get(response.status_code, f"sub2api 请求失败（HTTP {response.status_code}）"), response.status_code)
         try:
-            payload = response.json()
+            payload = _exact_json(response.text) if exact else response.json()
         except ValueError:
             raise UpstreamError("sub2api 返回了非 JSON 响应，请检查反向代理与接口版本") from None
         if not isinstance(payload, dict):
@@ -364,11 +387,15 @@ class Upstream:
             raise ValueError("开始日期不得晚于结束日期")
         return {"start_date": start_date, "end_date": end_date, "timezone": self.timezone}
 
-    async def models(self, start_date: str, end_date: str, token: str | None = None, group_id: int | None = None) -> dict[str, Any]:
+    async def models(self, start_date: str, end_date: str, token: str | None = None, group_id: int | None = None,
+                     *, balance_only: bool = False) -> dict[str, Any]:
         path = "/api/v1/usage/dashboard/models" if token is not None else "/api/v1/admin/dashboard/models"
         params = self._dates(start_date, end_date)
         if group_id is not None:
             params["group_id"] = self._id(group_id)
+        if balance_only:
+            # A group may have been a subscription group earlier in the selected period.
+            params["billing_type"] = 0  # sub2api BillingTypeBalance, on the usage record itself
         return await self.request("GET", path, params=params, token=token)
 
     async def ranking(self, start_date: str, end_date: str, limit: int = 50) -> dict[str, Any]:
@@ -413,7 +440,8 @@ class Upstream:
         if not isinstance(rows, list) or any(not isinstance(row, dict) or type(row.get("id")) is not int
                                              or row["id"] <= 0 for row in rows):
             raise UpstreamError("上游可用分组响应不兼容")
-        return [{key: row.get(key) for key in ("id", "name", "platform", "status", "rate_multiplier")} for row in rows]
+        return [{key: row.get(key) for key in ("id", "name", "platform", "status", "rate_multiplier", "subscription_type")}
+                for row in rows]
 
     async def available_groups(self, token: str) -> set[int]:
         return {row["id"] for row in await self.available_group_rows(token) if row.get("status") == "active"}
@@ -576,3 +604,59 @@ class Upstream:
     async def close(self) -> None:
         if self._owns_client:
             await self.client.aclose()
+
+    async def payment_enabled(self) -> bool | None:
+        """Whether sub2api's own settings say online payment is on. None when the field is
+        missing or not a boolean: unknown is neither disabled nor zero income."""
+        enabled = (await self.settings()).get("payment_enabled")
+        return enabled if type(enabled) is bool else None
+
+    async def payment_orders(self, max_pages: int = ORDER_MAX_PAGES) -> list[dict[str, Any]]:
+        """Every payment order, newest first, from the read-only GET /api/v1/admin/payment/orders.
+
+        Upstream returns at most 100 rows a page, sorts by creation time and ignores date
+        filters, so the whole list is walked inside a page bound and refused when it changes,
+        repeats or ends early. Amounts keep the exact decimal text of the response. Only the
+        fields the cash book needs leave this method: no trade numbers, redeem codes, payment
+        URLs or payer details. The caller maps paid_at to the site's calendar.
+        A list that cannot be read completely is a conflict (409), telling it apart from an
+        unreachable upstream, which request() reports with 502."""
+        if type(max_pages) is not int or not 1 <= max_pages <= 1000:
+            raise ValueError("订单分页上限必须在 1 至 1000 之间")
+        orders: list[dict[str, Any]] = []
+        seen: set[int] = set()
+        expected_total: int | None = None
+        previous: datetime | None = None
+        for page in range(1, max_pages + 1):
+            payload = await self.request("GET", "/api/v1/admin/payment/orders", params={"page": page, "page_size": ORDER_PAGE_SIZE}, exact=True)
+            if (not isinstance(payload, dict) or not isinstance(payload.get("items"), list)
+                    or type(payload.get("total")) is not int or payload["total"] < 0 or len(payload["items"]) > ORDER_PAGE_SIZE):
+                raise UpstreamError("sub2api 订单分页响应不兼容，已停止同步", 409)
+            if expected_total is None:
+                expected_total = payload["total"]
+            if expected_total != payload["total"]:
+                raise UpstreamError("sub2api 订单列表在读取期间发生变化，请重试", 409)
+            pages = max(1, (expected_total + ORDER_PAGE_SIZE - 1) // ORDER_PAGE_SIZE)
+            if (type(payload.get("page")) is not int or payload["page"] != page
+                    or type(payload.get("page_size")) is not int or payload["page_size"] != ORDER_PAGE_SIZE
+                    or type(payload.get("pages")) is not int or payload["pages"] != pages or pages > max_pages
+                    or len(payload["items"]) != min(ORDER_PAGE_SIZE, expected_total - len(orders))):
+                raise UpstreamError("sub2api 订单分页不完整或超出上限，已停止同步", 409)
+            for item in payload["items"]:
+                if not isinstance(item, dict) or type(item.get("id")) is not int or not 0 < item["id"] < 2**63 or item["id"] in seen:
+                    raise UpstreamError("sub2api 订单缺少唯一 ID 或分页出现重复，请重试", 409)
+                seen.add(item["id"])
+                # Newest first: a newer order after an older one means rows shifted under the scan.
+                created = _order_time(item.get("created_at"))
+                if created is not None:
+                    if previous is not None and created > previous:
+                        raise UpstreamError("sub2api 订单列表在读取期间发生变化，请重试", 409)
+                    previous = created
+                orders.append({"id": item["id"], **{field: item.get(field) for field in ORDER_FIELDS}})
+            if len(orders) > expected_total:
+                raise UpstreamError("sub2api 订单分页对象数与总数不一致，请重试", 409)
+            if len(orders) == expected_total:
+                return orders
+            if not payload["items"]:
+                raise UpstreamError("sub2api 订单分页提前结束，已停止同步", 409)
+        raise UpstreamError("sub2api 订单数量超过安全上限，未返回完整列表", 409)
