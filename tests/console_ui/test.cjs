@@ -323,7 +323,9 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
     await catalogModule.locator('.module-option input').uncheck(); await page.getByText('已隐藏参考价', { exact: true }).waitFor();
     assert.equal(modules.catalog_prices, false); assert.equal(moduleWrite().catalog, true, 'hiding prices leaves the page itself online');
     await page.getByRole('button', { name: '关闭通知', exact: true }).click();
-    rejectModules = true; await page.locator('.module-placement').first().locator('input[value="admin"]').check();
+    // The rejected change is rolled back. click() drives the interaction without requiring
+    // the radio to remain checked after the mock server has already rejected the save.
+    rejectModules = true; await page.locator('.module-placement').first().locator('input[value="admin"]').click();
     await page.getByText('上游菜单回读不一致', { exact: true }).first().waitFor(); rejectModules = false;
     assert.equal(await page.locator('.module-placement').first().locator('input[value="user"]').isChecked(), true, 'an unconfirmed save restores the stored placement');
     assert.equal(modules.visibility.benchmark, 'user');
