@@ -10,7 +10,7 @@ import time
 from .gallery_migration import prepare_schema
 from .gallery_generation import (
     REASONING_EFFORTS, _bounded_detail, _valid_summary, public_generation_detail, public_generation_error,
-    public_generation_summary,
+    public_generation_summary, listed_efforts, UnsupportedReasoningEffort,
 )
 
 
@@ -36,27 +36,53 @@ METADATA_COLUMNS = "id,config_id,group_id,round_id,title,model,reasoning_effort,
 PREVIEW_COLUMNS = METADATA_COLUMNS + ",CASE WHEN storage_bytes-length(CAST(prompt AS BLOB))<=131072 THEN content ELSE NULL END AS content"
 
 
-def _encode_diagnostic(diagnostic, summary):
-    return json.dumps({"v": 1, "d": _bounded_detail(diagnostic), "e": _valid_summary(summary)}, separators=(",", ":"))
+def _effort_hint(value):
+    if not isinstance(value, dict):
+        return None
+    levels, key, fmt = (value.get(k) for k in ('levels', 'key_id', 'api_format'))
+    if (not isinstance(levels, list) or not 1 <= len(levels) < len(REASONING_EFFORTS) or
+            any(not isinstance(x, str) or x == 'default' or x not in REASONING_EFFORTS for x in levels) or
+            type(key) is not int or key <= 0 or fmt not in ('chat', 'responses')):
+        return None
+    return {'levels': list(dict.fromkeys(levels)), 'key_id': key, 'api_format': fmt}
 
 
-def _decode_diagnostic(raw):
-    if not isinstance(raw, str):
-        return None, None
-    if not raw.lstrip().startswith("{"):
-        return _bounded_detail(raw), None  # Legacy allowlisted string.
+def _encode_diagnostic(diagnostic, summary, hint=None):
+    record = {'v': 1, 'd': _bounded_detail(diagnostic), 'e': _valid_summary(summary)}
+    if (record['e'] or {}).get('status') in (400, 422):
+        record.update(v=2, h=_effort_hint(hint))
+    return json.dumps(record, separators=(',', ':'))
+
+
+def _read_diagnostic(raw):
+    if not isinstance(raw, str) or not raw.lstrip().startswith('{'):
+        return {'diagnostic': _bounded_detail(raw), 'summary': None}
     try:
         record = json.loads(raw)
     except (ValueError, RecursionError):
-        return None, None
-    if type(record.get("v")) is not int or record["v"] != 1:
-        return None, None
-    return _bounded_detail(record.get("d")), _valid_summary(record.get("e"))
+        record = {}
+    if type(record.get('v')) is not int or record['v'] not in (1, 2) or (record['v'] == 2 and 'h' not in record):
+        return {'diagnostic': None, 'summary': None}
+    projection = {'diagnostic': _bounded_detail(record.get('d')), 'summary': _valid_summary(record.get('e'))}
+    if record['v'] == 2 and (hint := _effort_hint(record.get('h'))):
+        projection['effort_hint'] = hint
+    elif record['v'] == 1 and (projection['summary'] or {}).get('status') in (400, 422):
+        if (levels := listed_efforts(projection['summary']['message'])):
+            projection['logged_efforts'] = levels  # No original Key or API snapshot in a legacy log.
+    return projection
+
+
+def _decode_diagnostic(raw):
+    value = _read_diagnostic(raw)
+    return value['diagnostic'], value['summary']
 
 
 def _diagnostics(row):
-    detail, summary = _decode_diagnostic(row["diagnostic"])
-    return {"diagnostic": detail, "summary": summary}
+    value = _read_diagnostic(row['diagnostic'])
+    if row['reasoning_effort'] not in REASONING_EFFORTS - {'default'}:
+        value.pop('logged_efforts', None)
+        value.pop('effort_hint', None)
+    return value
 
 
 def effective_config(cfg):
@@ -463,14 +489,14 @@ class Gallery:
                 if used <= MAX_HISTORY_BYTES:
                     break
 
-    def _finish(self, config_id, work_id, now, *, status, result=None, error=None, diagnostic=None, summary=None, latency_ms=0):
+    def _finish(self, config_id, work_id, now, *, status, result=None, error=None, diagnostic=None, summary=None, hint=None, latency_ms=0):
         row = self._db.execute("SELECT * FROM gallery_runs WHERE id=? AND config_id=? AND status='running'", (work_id, config_id)).fetchone()
         if row is None:
             return
         result = result or {}
         content = result.get("content")
         size = len(row["prompt"].encode("utf-8")) + (len(content.encode("utf-8")) if content else 0)
-        record = _encode_diagnostic(diagnostic, summary) if status == "failed" else None
+        record = _encode_diagnostic(diagnostic, summary, hint) if status == "failed" else None
         self._db.execute("UPDATE gallery_runs SET status=?,kind=?,mime=?,content=?,error=?,diagnostic=?,finished_at=?,latency_ms=?,storage_bytes=?,title=? WHERE id=? AND status='running'",
                          (status, result.get("kind"), result.get("mime"), content, error, record, now.isoformat(), latency_ms, size, result.get("title") or row["title"], work_id))
         self._record_stat(config_id, now, status)
@@ -542,8 +568,11 @@ class Gallery:
         except Exception as exc:
             with self._lock, self._db:
                 error = public_generation_error(exc) or FAILED
+                # Use only the request snapshot, never the mutable configuration joined by the log.
+                hint = ({'levels': exc.allowed, 'key_id': job['key_id'], 'api_format': job['api_format']}
+                        if isinstance(exc, UnsupportedReasoningEffort) and exc.allowed else None)
                 self._finish(config_id, work_id, self._now(), status="failed", error=error, diagnostic=public_generation_detail(exc),
-                             summary=public_generation_summary(exc), latency_ms=max(0, round((time.monotonic() - started) * 1000)))
+                             summary=public_generation_summary(exc), hint=hint, latency_ms=max(0, round((time.monotonic() - started) * 1000)))
         finally:
             self._tasks.pop(config_id, None)
 

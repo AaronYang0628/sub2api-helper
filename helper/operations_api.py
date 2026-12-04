@@ -7,7 +7,16 @@ from fastapi import Depends, Header, HTTPException, Path, Query, Request
 from pydantic import Field
 
 from .operations import Cashbook, CashbookError, Entry, EntryChange, EntryVoid
-from .schemas import Input
+from .schemas import CostCategoryId, Input
+
+
+class CategoryName(Input):
+    name: str = Field(min_length=1, max_length=40)
+
+
+class ReceiptCategory(Input):
+    category: CostCategoryId
+    revision: int = Field(gt=0, strict=True)
 
 
 class OrderReview(Input):
@@ -32,6 +41,26 @@ def install_operations_api(admin_api, portal_api, store, upstream, config_provid
         except CashbookError as exc:
             raise HTTPException(exc.status, str(exc)) from None
 
+    def category_call(method, *args):
+        try:
+            return method(*args)
+        except CashbookError as exc:
+            raise HTTPException(exc.status, exc.detail) from None
+
+    @admin_api.get('/operations/categories', dependencies=management)
+    async def categories():
+        return {'items': category_call(book.categories)}
+
+    @admin_api.post('/operations/categories', dependencies=management)
+    async def add_category(value: CategoryName, request: Request):
+        limit(request, 'operations.write', 30)
+        return category_call(book.add_category, value.name)
+
+    @admin_api.delete('/operations/categories/{category_id}', dependencies=management)
+    async def deactivate_category(category_id: str, request: Request):
+        limit(request, 'operations.write', 30)
+        return category_call(book.deactivate_category, category_id)
+
     @admin_api.get('/operations', dependencies=management)
     async def operations(period: str | None = Query(None, max_length=7), page: int = Query(1, ge=1, le=100000),
                          page_size: int = Query(20, ge=1, le=100), include_voided: bool = False):
@@ -46,6 +75,11 @@ def install_operations_api(admin_api, portal_api, store, upstream, config_provid
     async def operation_correct(value: EntryChange, request: Request, entry_id: int = Path(gt=0, lt=2**63)):
         limit(request, 'operations.write', 30)
         return await checked(book.update(entry_id, value))
+
+    @admin_api.put('/operations/entries/{entry_id}/cost-category', dependencies=management)
+    async def classify_cost(value: ReceiptCategory, request: Request, entry_id: int = Path(gt=0, lt=2**63)):
+        limit(request, 'operations.write', 30)
+        return await checked(book.classify_old_cost(entry_id, value.revision, value.category))
 
     @admin_api.post('/operations/entries/{entry_id}/void', dependencies=management)
     async def operation_void(value: EntryVoid, request: Request, entry_id: int = Path(gt=0, lt=2**63)):

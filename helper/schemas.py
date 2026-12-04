@@ -126,7 +126,17 @@ class Modules(Input):
     visibility: ModuleVisibility = Field(default_factory=ModuleVisibility)
 
 
+CostCategoryId = Annotated[str, Field(pattern=r'^[a-z][a-z0-9_]{0,63}$')]
+BillingDay = Annotated[int, Field(strict=True, ge=1, le=31)]
+
+
 class CostItem(Input):
+    category: CostCategoryId | None = None
+    recurring: bool = Field(default=False, strict=True)
+    billing_day: BillingDay | None = None
+    # Clients may round-trip these GET projections. Only server-side state determines due dates.
+    next_due: str | None = Field(default=None, max_length=10)
+    recurring_note: str | None = Field(default=None, max_length=300)
     name: str = Field(min_length=1, max_length=100)
     # Legacy rows hold only site credits. On currency rows all values except the
     # original currency and amount are server projections (accepted on a round trip).

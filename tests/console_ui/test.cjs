@@ -35,6 +35,7 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
   let delayPreviewMs = 0, holdMetrics = false, failSettlements = false, holdCompatibility = false;
   let metricRows = 12, metricCoverage = 'ok';
   let pricingSettings = { cost_items: [], model_prices: {} }, pricingConflict = false;
+  const costCategories = [{ id: 'servers', name: '服务器', active: true }, { id: 'network', name: '网络', active: true }, { id: 'custom_inactive', name: '旧分类', active: false }];
   let catalogCoverage = 'ok', catalogFailed = false;
   const metricFailure = {}, pendingCompatibility = [];
   // Twelve rows per metric: enough to page, and wide enough to scroll inside a phone. The JSON lists the
@@ -58,7 +59,8 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
       percent: status === 'ok' ? ['-20.00', '33.33', '0.00'][index] : null } };
   }
   const metricReply = (route, group = '1') => route === '/analytics/models'
-    ? { groups: [{ id: 1, name: '按量分组', subscription_type: 'standard' }], comparison: { scope: group ? 'standard' : 'mixed', basis: priceBasis, excluded: metricCoverage === 'ok' && group ? Math.max(0, metricRows - 3) : metricRows }, pricing: { coverage: metricCoverage }, models: Array.from({ length: metricRows }, (_, index) => ({
+    ? { start_date: '2026-11-01', end_date: '2026-11-30', groups: [{ id: 3, name: '订阅分组', subscription_type: 'subscription' }, { id: 1, name: '按量分组', subscription_type: 'standard' }], comparison: { scope: group ? 'standard' : 'mixed', basis: priceBasis,
+      official: group && metricCoverage === 'ok' && metricRows ? { rows: 3, site_cny: '13.20', reference_cny: '14.00', difference_cny: '-0.80', percent: '-5.71' } : null, excluded: metricCoverage === 'ok' && group ? Math.max(0, metricRows - 3) : metricRows }, pricing: { coverage: metricCoverage }, models: Array.from({ length: metricRows }, (_, index) => ({
       requests: 1250 + index, input_tokens: 1200000 + index, output_tokens: 1100000000 + index, cache_read_tokens: 5000 + index, cache_creation_tokens: index === metricRows - 1 ? 2000 + index : 0,
       total_tokens: 1101205000 + 3 * index + (index === metricRows - 1 ? 2000 + index : 0), cost: 0.5 + index, ...modelMetric(index, group),
       ...(metricCoverage === 'ok' ? { account_cost: 0.3 + index } : {}), model: index ? `fixture-model-${index + 1}` : 'fixture-model'
@@ -104,6 +106,15 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
         extraHeaders.ETag = '"basis-revision"';
         if (req.method === 'PUT') { assert.equal(req.headers['if-match'], '"basis-revision"'); priceBasis = { ...priceBasis, ...body }; }
         result = priceBasis;
+      } else if (route === '/operations/categories') {
+        if (req.method === 'POST') {
+          assert.deepEqual(body, { name: '托管设备' });
+          result = { id: 'custom_hosting', name: body.name, active: true }; costCategories.push(result);
+        } else result = { items: costCategories };
+      } else if (route === '/operations/categories/custom_hosting' && req.method === 'DELETE') {
+        result = costCategories.find(item => item.id === 'custom_hosting'); result.active = false;
+      } else if (route === '/operations/cost-items/preview-schedule') {
+        result = { next_due: `2026-12-${String(body.billing_day).padStart(2, '0')}` };
       } else if (route === '/operations/cost-items') {
         result = { items: pricingSettings.cost_items.map((item, index) => ({ ...item, index })) };
       } else if (route === '/operations') {
@@ -691,7 +702,14 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
       assert.equal(await card.locator('.table-page-nav [aria-current="page"]').textContent(), '1');
     }
     const modelRows = modelsCard.locator('tbody tr');
+    const modelGroup = modelsCard.getByRole('combobox', { name: '模型统计分组' });
+    const modelHeadline = modelsCard.getByRole('heading', { name: '预计节省 ¥0.80（5.71%）', exact: true });
+    await modelHeadline.waitFor();
+    await modelsCard.getByText('比较范围：按量分组 · 2026-11-01 至 2026-11-30 · 全站用户用量', { exact: true }).waitFor();
+    assert.equal(await modelGroup.inputValue(), '1');
+    await modelGroup.selectOption('');
     await modelsCard.getByText('请选择可确认按量计费的分组，以比较本站与参考价。', { exact: true }).waitFor();
+    assert.equal(await modelHeadline.count(), 0); assert.equal(await modelGroup.inputValue(), '');
     assert.deepEqual((await modelRows.first().locator('td').allTextContents()).slice(8, 11), ['请选择按量分组', '¥9.00', '请选择按量分组']);
     await modelsCard.getByRole('combobox', { name: '模型统计分组' }).selectOption('1');
     await modelsCard.getByText('比官方参考价便宜 ¥1.80（20%）', { exact: true }).waitFor();
@@ -744,6 +762,7 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
     await modelsCard.getByRole('button', { name: '下一页', exact: true }).click();
     await modelsCard.getByText('显示第 11 到 12 条，共 12 条', { exact: true }).waitFor();
     assert.equal(await modelsCard.locator('tbody tr').count(), 2, 'the last page shows the remaining rows');
+    assert(await modelHeadline.isVisible(), 'the complete official total remains on page two');
     assert.equal(await modelsCard.getByRole('button', { name: '下一页', exact: true }).isDisabled(), true, 'the last page has nothing after it');
     assert.equal(await modelsCard.locator('tbody td.sticky-col').first().textContent(), 'fixture-model-11');
     assert.equal(await rankingCard.locator('tbody tr').count(), 10, 'paging one card leaves the other where it was');
@@ -821,7 +840,7 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
     const lastPricingPut = () => writes.filter(w => w.path.endsWith('/pricing-settings') && w.method === 'PUT').at(-1).body;
     const submitPricing = () => dialog.getByRole('button', { name: '保存', exact: true }).click();
     await costCard.getByRole('button', { name: '新增成本项' }).click();
-    const submittedCost = { name: '机房', currency: 'USD', original_amount: '1.25', period: 'day', payment_icon: 'wechat', payment_method: '微信支付', paid_at: '2026-11-01' };
+    const submittedCost = { name: '机房', category: 'custom_hosting', currency: 'USD', original_amount: '1.25', period: 'day', payment_icon: 'wechat', payment_method: '微信支付', paid_at: '2026-11-01' };
     const cost = { ...submittedCost, entry_id: 10, entry_state: 'valid', cny_amount: '9.00', amount: '90.00' };
     const method = dialog.getByRole('combobox', { name: '支付方式', exact: true });
     const paymentId = dialog.locator('[name=payment_icon]');
@@ -840,6 +859,13 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
     assert.equal(await dialog.getByLabel('币种').inputValue(), 'CNY');
     await dialog.getByLabel('币种').selectOption('USD');
     await dialog.getByLabel('原币金额').fill(cost.original_amount);
+    const category = dialog.getByRole('combobox', { name: '成本分类' });
+    assert.equal(await category.inputValue(), ''); assert.equal(await category.locator('option[value=custom_inactive]').count(), 0);
+    await submitPricing(); assert.equal(await category.evaluate(node => node.validity.valueMissing), true);
+    await dialog.getByText('新建公开分类').click(); await dialog.getByLabel('公开分类名称', { exact: false }).fill('托管设备');
+    await dialog.getByRole('button', { name: '创建并选用' }).click();
+    await page.waitForFunction(() => document.querySelector('#editor [name=category]').value === 'custom_hosting');
+    assert.equal(await dialog.getByLabel('每月自动记账').isChecked(), false);
     await dialog.getByLabel('周期').selectOption(cost.period);
     await submitPricing(); assert.equal(await dialog.getByLabel('支付日期').evaluate(date => date.validity.valueMissing), true);
     await dialog.getByLabel('周期').selectOption('month'); assert.equal(await dialog.getByLabel('支付日期').evaluate(date => date.required), false);
@@ -851,8 +877,8 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
     cost.cost_id = lastPricingPut().cost_items[0].cost_id;
     assert.match(cost.cost_id, /^[a-f0-9]{32}$/);
     assert.deepEqual(lastPricingPut(), { cost_items: [{ ...submittedCost, cost_id: cost.cost_id }], model_prices: otherPrices });
-    assert.deepEqual((await costCard.locator('tbody td').allTextContents()).slice(0, 7), ['机房已入账', '日', 'USD 1.25', '90.00', '2700.00', cost.payment_method, cost.paid_at]);
-    assert.equal(await costCard.locator('tbody td').nth(5).locator('svg').evaluate(svg => svg.outerHTML === paymentIcon('wechat', 'h-5 w-5').outerHTML), true);
+    assert.deepEqual((await costCard.locator('tbody td').allTextContents()).slice(0, 8), ['机房已入账', '托管设备', '日', 'USD 1.25', '90.00', '2700.00', cost.payment_method, cost.paid_at]);
+    assert.equal(await costCard.locator('tbody td').nth(6).locator('svg').evaluate(svg => svg.outerHTML === paymentIcon('wechat', 'h-5 w-5').outerHTML), true);
     // The item's payment date alone can change between opening and saving, before ETag protection begins.
     await costCard.locator('tbody tr').getByRole('button', { name: '编辑' }).click();
     assert.equal(await method.inputValue(), cost.payment_method); assert.equal(await dialog.getByLabel('支付日期').inputValue(), cost.paid_at);
@@ -915,6 +941,7 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
     // refused with a readable reason, the editor stays open and the other change survives.
     await costCard.getByRole('button', { name: '新增成本项' }).click();
     await dialog.getByLabel('名称', { exact: true }).fill('并发冲突');
+    await category.selectOption('servers');
     await dialog.getByLabel('原币金额').fill('1');
     pricingConflict = true;
     await submitPricing(); await dialog.getByRole('alert').getByText('定价设置已被其他管理员修改，请重新打开页面后重试').waitFor();
@@ -936,6 +963,18 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
     await addPrice.click(); await dialog.getByText('模型清单读取失败：模型清单请求失败', { exact: true }).waitFor();
     assert.equal(await savePrice.isDisabled(), true);
     await dialog.getByRole('button', { name: '取消', exact: true }).click(); catalogFailed = false;
+    await costCard.getByRole('button', { name: '新增成本项' }).click();
+    await category.selectOption('custom_hosting'); await dialog.getByRole('button', { name: '停用当前分类' }).click();
+    await page.waitForFunction(() => !document.querySelector('#editor option[value=custom_hosting]'));
+    assert.equal(await category.inputValue(), ''); await category.selectOption('network');
+    await dialog.getByLabel('名称', { exact: true }).fill('内部合同名称');
+    const recurring = dialog.getByLabel('每月自动记账'); assert.ok(await recurring.isDisabled());
+    await dialog.getByLabel('原币金额').fill('12.34'); await recurring.check();
+    await dialog.getByLabel('每月记账日').selectOption('15'); await dialog.getByText('下次记账：2026-12-15 · ¥12.34').waitFor();
+    assert.ok(await dialog.getByLabel('支付日期').isDisabled()); await submitPricing();
+    await costCard.getByText('内部合同名称', { exact: true }).waitFor();
+    const template = lastPricingPut().cost_items.find(item => item.name === '内部合同名称');
+    assert.deepEqual([template.category, template.recurring, template.billing_day, template.original_amount, template.paid_at], ['network', true, 15, '12.34', null]);
     await page.setViewportSize({ width: 390, height: 844 }); await page.evaluate(() => document.documentElement.classList.add('dark'));
     await page.goto(origin + '/_helper/setup#analytics'); await page.locator('.helper-gallery-admin-catalog').waitFor(); await page.waitForLoadState('networkidle');
     assert.equal(await page.locator('#main .benchmark-form, #main .secondary-analytics').count(), 0);

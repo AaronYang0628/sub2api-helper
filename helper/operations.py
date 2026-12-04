@@ -14,7 +14,8 @@ import hashlib
 import json
 import re
 from typing import Literal
-from unicodedata import category as char_category
+from unicodedata import category as char_category, normalize
+from uuid import uuid4
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
@@ -42,6 +43,14 @@ PAID_STATUSES = CONFIRMED_STATUSES | REFUND_FINAL | REFUND_PENDING | {REFUND_FAI
 INCOME_CATEGORIES = ('recharge', 'other_income')
 EXPENSE_CATEGORIES = ('subscription', 'servers', 'network', 'electricity', 'maintenance', 'refund', 'fees', 'other_expense')
 CATEGORIES = {'income': INCOME_CATEGORIES, 'expense': EXPENSE_CATEGORIES}
+# Cost templates use concrete public expense labels, never private budget names.
+COST_CATEGORIES = {'subscription': '官方订阅', 'servers': '服务器', 'network': '网络', 'electricity': '电费',
+                   'maintenance': '运维', 'refund': '退款', 'fees': '手续费'}
+UNCLASSIFIED = 'unclassified'
+# Old versions assigned other_expense to every linked receipt without asking. Interpret
+# only those rows as unclassified when reading; don't rewrite receipts or their revisions.
+VIEW_CATEGORY = f"CASE WHEN source='cost_item' AND category='other_expense' THEN '{UNCLASSIFIED}' ELSE category END"
+CUSTOM_ID = re.compile(r'custom_[0-9a-f]{32}\Z')
 PUBLIC_FIELDS = ('date', 'direction', 'category', 'amount', 'person')
 ADMIN_FIELDS = PUBLIC_FIELDS + ('public_person', 'id', 'revision', 'source', 'payment_icon', 'payment_method', 'note', 'reference',
                                 'order_id', 'currency', 'original_amount', 'cny_per_usd')
@@ -79,6 +88,9 @@ SYNC_ERRORS = {
 }
 
 SCHEMA = (
+    '''CREATE TABLE IF NOT EXISTS expense_categories (
+        scope TEXT NOT NULL, id TEXT NOT NULL, name TEXT NOT NULL, normalized TEXT NOT NULL,
+        active INTEGER NOT NULL, PRIMARY KEY(scope,id), UNIQUE(scope,normalized))''',
     '''CREATE TABLE IF NOT EXISTS cashbook_entries (
         id INTEGER PRIMARY KEY AUTOINCREMENT, scope TEXT NOT NULL, date TEXT NOT NULL,
         direction TEXT NOT NULL, category TEXT NOT NULL, amount INTEGER NOT NULL,
@@ -322,7 +334,7 @@ class Entry(_Input):
     @field_validator('category')
     @classmethod
     def known_category(cls, value):
-        if value not in INCOME_CATEGORIES + EXPENSE_CATEGORIES:
+        if value not in INCOME_CATEGORIES + EXPENSE_CATEGORIES and not CUSTOM_ID.fullmatch(value):
             raise ValueError('收支分类无效')
         return value
 
@@ -354,7 +366,7 @@ class Entry(_Input):
 
     @model_validator(mode='after')
     def direction_matches_category(self):
-        if self.category not in CATEGORIES[self.direction]:
+        if self.category not in CATEGORIES[self.direction] and not (self.direction == 'expense' and CUSTOM_ID.fullmatch(self.category)):
             raise ValueError('收支方向与分类不匹配')
         return self
 
@@ -444,6 +456,50 @@ class Cashbook:
         except (ZoneInfoNotFoundError, ValueError):
             raise CashbookError('站点时区无效', 500) from None
 
+    def categories(self):
+        site = self._site()
+        with self._lock:
+            return ([{'id': key, 'name': label, 'active': True} for key, label in COST_CATEGORIES.items()] +
+                    [{'id': r['id'], 'name': r['name'], 'active': bool(r['active'])} for r in self._db.execute(
+                        'SELECT id,name,active FROM expense_categories WHERE scope=? ORDER BY rowid', (site,))])
+
+    def add_category(self, name):
+        site = self._site()
+        name = name.strip()
+        if not 1 <= len(name) <= 40 or not name.isprintable():
+            raise CashbookError('公开分类名称须为 1 至 40 个可见字符')
+        normalize_name = lambda label: normalize('NFKC', label).casefold()
+        key = normalize_name(name)
+        with self._lock, self._db:
+            if any(normalize_name(c['name']) == key for c in self.categories()) or key in {'未分类', '待选分类', '其他支出', '其他收入', '充值'}:
+                raise CashbookError('分类名称已存在或为保留名称', 409)
+            if self._db.execute('SELECT COUNT(*) FROM expense_categories WHERE scope=?', (site,)).fetchone()[0] >= 500:
+                raise CashbookError('本站自定义分类已达上限', 409)
+            ident = 'custom_' + uuid4().hex
+            self._db.execute('INSERT INTO expense_categories(scope,id,name,normalized,active) VALUES (?,?,?,?,1)', (site, ident, name, key))
+            self._audit('cashbook.category.create', ident)
+            return {'id': ident, 'name': name, 'active': True}
+
+    def deactivate_category(self, ident):
+        site = self._site()
+        with self._lock, self._db:
+            if ident in COST_CATEGORIES:
+                raise CashbookError('预设分类不能停用', 409)
+            row = self._db.execute('SELECT name,active FROM expense_categories WHERE scope=? AND id=?', (site, ident)).fetchone()
+            if not row:
+                raise CashbookError('分类不存在', 404)
+            if row['active']:
+                self._db.execute('UPDATE expense_categories SET active=0 WHERE scope=? AND id=?', (site, ident))
+                self._audit('cashbook.category.deactivate', ident)
+            return {'id': ident, 'name': row['name'], 'active': False}
+
+    def check_cost_category(self, site, ident, previous=None):
+        if ident in COST_CATEGORIES:
+            return
+        row = self._db.execute('SELECT active FROM expense_categories WHERE scope=? AND id=?', (site, ident)).fetchone()
+        if not row or (not row['active'] and ident != previous):
+            raise CashbookError('请选择本站启用的具体成本分类')
+
     # Pricing settings and the linked outgoing payment must share the caller's transaction.
     def _cost_receipt(self, site, cost_id):
         key = 'cost:' + hashlib.sha256(f'{site}\0{cost_id}'.encode()).hexdigest()
@@ -468,8 +524,15 @@ class Cashbook:
                   'note': item['name']}
         if not fields['date'] or fields['amount'] is None or fields['original_amount'] is None:
             raise CashbookError('成本付款需要有效的原币金额、人民币金额和付款日期')
+        if item.get('category'):
+            fields['category'] = item['category']
+        if old is None or (old['date'], old['amount']) != (fields['date'], fields['amount']):
+            if self._db.execute("""SELECT 1 FROM cashbook_entries WHERE scope=? AND date=? AND amount=?
+                                   AND direction='expense' AND source IN ('import','recurring_cost') AND state='valid' LIMIT 1""",
+                                (site, fields['date'], fields['amount'])).fetchone():
+                raise CashbookError('同日同额已有导入或定期支出，请先核对，未重复登记', 409)
         if old is None:
-            values = dict(fields, direction='expense', category=item.get('category', 'other_expense'), person_raw=None,
+            values = dict({'category': UNCLASSIFIED}, **fields, direction='expense', person_raw=None,
                           reference='', source='cost_item', order_id=None)
             entry_id = self._insert(site, values, now, key)
             self._revise(self._entry(entry_id), 'create', None, now, '成本项付款')
@@ -482,6 +545,28 @@ class Cashbook:
                 self._revise(self._entry(entry_id), 'update', old, now, '成本项付款更正')
                 self._audit('cashbook.cost.update', entry_id, '成本项付款更正')
         return {'entry_id': entry_id, 'entry_state': 'valid'}
+
+    def post_recurring_cost(self, site, row, due, snapshot):
+        """One new, immutable-origin expense; caller claims the period and advances the plan
+        in this same transaction. A matching receipt from elsewhere is not proof of identity."""
+        if not self._db.in_transaction or site != self._site():
+            raise CashbookError('站点已变更，请重新核对成本项', 409)
+        amount = cents(Decimal(snapshot['cny_amount']))
+        # Two distinct, explicitly scheduled costs can legitimately have the same price
+        # and day. Period claims deduplicate those; only independent receipts need review.
+        if self._db.execute("""SELECT 1 FROM cashbook_entries WHERE scope=? AND date=? AND amount=? AND direction='expense'
+                               AND source<>'recurring_cost' AND state='valid' LIMIT 1""", (site, due, amount)).fetchone():
+            raise CashbookError('同日同额已有支出，未重复登记。请核对原流水后跳过本期或停用计划', 409)
+        self.check_cost_category(site, row['category'])
+        now = utcnow()
+        ident = self._insert(site, {'date': due, 'direction': 'expense', 'category': row['category'], 'amount': amount,
+            'original_amount': cents(Decimal(snapshot['original_amount'])), 'currency': row['currency'],
+            'cny_per_usd': snapshot['cny_per_usd'], 'source': 'recurring_cost', 'person_raw': None,
+            'reference': '', 'order_id': None, 'payment_icon': row['payment_icon'], 'payment_method': row['payment_method'],
+            'note': row['name']}, now, None)
+        self._revise(self._entry(ident), 'create', None, now, '按计划登记，未核实实际扣款')
+        self._audit('cashbook.recurring.create', ident, due)
+        return ident
 
     # ---- reading ----
 
@@ -496,17 +581,21 @@ class Cashbook:
         with self._lock:
             totals = {'income': {}, 'expense': {}}
             for row in self._db.execute(
-                    f'''SELECT direction, category, SUM(amount) AS total FROM cashbook_entries
-                        WHERE {VISIBLE} AND date>=? AND date<? AND state='valid' GROUP BY direction, category''',
+                    f'''SELECT direction, {VIEW_CATEGORY} AS category, SUM(amount) AS total FROM cashbook_entries
+                        WHERE {VISIBLE} AND date>=? AND date<? AND state='valid' GROUP BY direction, {VIEW_CATEGORY}''',
                     (site, start, end)):
                 totals[row['direction']][row['category']] = row['total']
             total = self._db.execute(f'SELECT COUNT(*) FROM cashbook_entries WHERE {VISIBLE} AND date>=? AND date<? AND {state}',
                                      (site, start, end)).fetchone()[0]
             rows = self._db.execute(
-                f'''SELECT * FROM cashbook_entries WHERE {VISIBLE} AND date>=? AND date<? AND {state}
+                f'''SELECT {VIEW_CATEGORY} AS view_category, * FROM cashbook_entries WHERE {VISIBLE} AND date>=? AND date<? AND {state}
                     ORDER BY date DESC, id DESC LIMIT ? OFFSET ?''',
                 (site, start, end, page_size, (page - 1) * page_size)).fetchall()
             labels = self._labels(site)
+            used = set(totals['expense']) | {r['view_category'] for r in rows if r['direction'] == 'expense'}
+            category_labels = {c['id']: c['name'] for c in self.categories() if c['id'] in used and c['id'] not in COST_CATEGORIES}
+            if UNCLASSIFIED in used:
+                category_labels[UNCLASSIFIED] = '待选分类'
             income, expense = sum(totals['income'].values()), sum(totals['expense'].values())
             sync = self._db.execute('SELECT * FROM cashbook_sync WHERE scope=?', (site,)).fetchone()
             review_count = self._db.execute("SELECT COUNT(*) FROM cashbook_orders WHERE scope=? AND review<>''", (site,)).fetchone()[0]
@@ -514,13 +603,15 @@ class Cashbook:
                 'period': period, 'timezone': zone.key, 'currency': CURRENCY, 'page': page, 'page_size': page_size, 'total': total,
                 'summary': {'income': money(income), 'expense': money(expense), 'net': money(income - expense)},
                 'categories': {direction: [{'category': name, 'amount': money(totals[direction][name])}
-                                           for name in known if totals[direction].get(name)]
+                                           for name in (*known, *sorted(totals[direction].keys() - set(known))) if totals[direction].get(name)]
                                for direction, known in CATEGORIES.items()},
-                'items': [self._project(row, not public, labels) for row in rows],
+                'items': [{**self._project(row, not public, labels), 'category': row['view_category']} for row in rows],
                 'sync': {'state': sync['state'] if sync else 'never',
                          'last_complete_at': sync['last_complete_at'] if sync else None,
                          'review_count': review_count},
             }
+            if category_labels:
+                result['category_labels'] = category_labels
             if not public:
                 error = sync['error'] if sync else ''
                 result['sync'].update(error=error, error_text=SYNC_ERRORS.get(error, ''),
@@ -554,6 +645,8 @@ class Cashbook:
                 if existing['fingerprint'] != fingerprint or not self._visible(site, existing):
                     raise CashbookError('该请求已创建过另一条记录，请刷新后确认', 409)
                 return self._project(existing, True, self._labels(site))
+            if CUSTOM_ID.fullmatch(value.category):
+                self.check_cost_category(site, value.category)
             entry = {**self._booked_money(value), 'date': value.date, 'direction': value.direction, 'category': value.category,
                      'person_raw': value.person, 'payment_icon': value.payment_icon,
                      'payment_method': value.payment_method, 'note': value.note or '', 'reference': value.reference or '',
@@ -586,6 +679,8 @@ class Cashbook:
                 raise CashbookError('已作废的记录不能修改', 409)
             if entry['source'] == 'cost_item':
                 raise CashbookError('请从成本项编辑这笔付款，避免预算与流水不一致', 409)
+            if entry['source'] == 'recurring_cost' and (value.direction != 'expense' or value.order_id is not None):
+                raise CashbookError('定期支出不能改为收入或关联充值订单', 409)
             if value.revision != entry['revision']:
                 raise CashbookError('记录已被其他操作修改，请刷新后重试', 409)
             person = value.person if 'person' in value.model_fields_set else entry['person_raw']
@@ -594,6 +689,8 @@ class Cashbook:
                         (entry['date'], entry['direction'], entry['amount'], entry['order_id'])):
                     raise CashbookError('订单自动入账的金额、日期和关联订单不能直接修改；请作废后按实际金额重新登记', 409)
                 person = entry['person_raw']
+            if CUSTOM_ID.fullmatch(value.category):
+                self.check_cost_category(site, value.category, entry['category'])
             new = {**self._booked_money(value, entry), 'date': value.date, 'direction': value.direction, 'category': value.category,
                    'person_raw': person, 'payment_icon': value.payment_icon, 'payment_method': value.payment_method,
                    'note': value.note or '', 'reference': value.reference or '', 'order_id': value.order_id}
@@ -629,6 +726,22 @@ class Cashbook:
             if row is not None:
                 self._bind(site, self._order(site, new['order_id']), updated, now, entry)  # a release above may have changed the order
             self._audit('cashbook.update', entry_id, f'{_describe(updated)} reason={value.reason}')
+            return self._project(updated, True, self._labels(site))
+
+    async def classify_old_cost(self, entry_id, revision, category):
+        """Fill a previously unchosen receipt category without resaving its monetary template."""
+        site, now = self._site(), utcnow()
+        with self._lock, self._db:
+            old = self._visible_entry(site, _entry_id(entry_id))
+            if (old['source'] != 'cost_item' or old['category'] not in (UNCLASSIFIED, 'other_expense') or
+                    old['state'] != 'valid' or old['revision'] != revision):
+                raise CashbookError('仅可给尚未选择分类且未作废的成本付款补分类，请刷新后核对', 409)
+            self.check_cost_category(site, category)
+            self._db.execute('UPDATE cashbook_entries SET category=?,revision=revision+1,updated_at=? WHERE id=?',
+                             (category, now, entry_id))
+            updated = self._entry(entry_id)
+            self._revise(updated, 'update', old, now, '补选历史成本分类')
+            self._audit('cashbook.cost.classify', entry_id, '补选历史成本分类')
             return self._project(updated, True, self._labels(site))
 
     async def void(self, entry_id, value: EntryVoid) -> dict:

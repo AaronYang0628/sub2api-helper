@@ -297,6 +297,21 @@ window.controller=helperGalleryAdmin(document.getElementById('admin'),{request})
     await edit(1); assert.equal(await timeoutControl.inputValue(), ''); await close();
     await edit(2); assert.equal(await page.locator('.helper-gallery-admin-form .helper-gallery-admin-error').innerText(), '最近生成失败：模型服务暂不可用（诊断：http=503） · Request ID req-log-4');
     assert.equal(await page.getByRole('button', { name: '保存配置', exact: true }).isDisabled(), true); assert.equal(await page.locator('[name=gallery_enabled]').isEnabled(), true); await close();
+    const originalFailure = { ...failedLog };
+    Object.assign(failedLog, { reasoning_effort: 'medium', diagnostic: 'http=400', effort_hint: { key_id: 20, api_format: 'responses', levels: ['low','high','max'] } });
+    await edit(2);
+    const advice = page.locator('.helper-gallery-admin-form .helper-gallery-admin-error');
+    await advice.filter({ hasText: '本次请求为 medium；该次网关列出的档位：low、high、max' }).waitFor();
+    assert.equal(await page.locator('[name=gallery_reasoning_effort]').inputValue(), 'high', 'failure does not change the saved effort');
+    await model.fill('different-model'); assert.doesNotMatch(await advice.innerText(), /网关列出/);
+    await model.fill('kept-model'); await page.locator('[name=gallery_api_format]').selectOption('chat');
+    assert.doesNotMatch(await advice.innerText(), /网关列出/); await close();
+    failedLog.api_format = 'chat'; // the joined current config changed; the request snapshot did not
+    await logs.locator('summary').click(); await failedRow.getByText(/本次请求接口 Responses/).waitFor();
+    await failedRow.getByRole('button', { name: '复制该条诊断' }).click();
+    assert.match(await page.evaluate(() => window.COPIED), /本次请求接口 responses/);
+    await logs.locator('summary').click();
+    delete failedLog.effort_hint; Object.assign(failedLog, originalFailure);
     await row(2).getByRole('button', { name: '暂停', exact: true }).click(); await page.getByText('自动生成已暂停。', { exact: true }).waitFor(); assert.equal(configs.get(2).enabled, false);
     await page.getByRole('button', { name: '新增分组', exact: true }).click(); const picker = page.getByRole('combobox', { name: '选择要添加的分组', exact: true });
     assert.equal(await picker.locator('option[value="1"]').count(), 0, 'saved groups cannot be accidentally re-added'); await picker.selectOption('4');

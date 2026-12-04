@@ -30,7 +30,7 @@ from .automation import reward_amount_text
 from .benchmark import run_benchmark
 from .config import Config
 from .credentials import CredentialVault, SMTP_SETTING
-from .cost_items import CostEdit, CostSettings
+from .cost_items import CostEdit, CostSettings, SchedulePreview, SkipPeriod
 from .operations import CashbookError
 from .engine import Engine, eligible_user, reminder_mail
 from .gallery import Gallery, GalleryError
@@ -1090,9 +1090,25 @@ def create_app(config=None, upstream=None, store=None, mailer=None, background=T
         settings = pricing_settings()
         response.headers["ETag"] = costs.etag(settings)
         try:
-            return {"items": costs.list_items(settings)}
+            return {"items": costs.list_items(settings), "categories": book.categories()}
         except CashbookError as exc:
             raise HTTPException(exc.status, exc.detail) from None
+
+    @admin_api.post("/operations/cost-items/preview-schedule", dependencies=[Depends(admin)])
+    async def operation_cost_preview(value: SchedulePreview):
+        try:
+            return {"next_due": costs.preview(value)}
+        except CashbookError as exc:
+            raise HTTPException(exc.status, exc.detail) from None
+
+    @admin_api.post("/operations/cost-items/{cost_id}/skip-period", dependencies=[Depends(admin)])
+    async def operation_cost_skip(cost_id: str, value: SkipPeriod, request: Request):
+        limit(request, 'operations.write', 30)
+        async with mutations:
+            try:
+                return costs.skip(cost_id, value.next_due)
+            except CashbookError as exc:
+                raise HTTPException(exc.status, exc.detail) from None
 
     @admin_api.put("/operations/cost-items/{cost_id}", dependencies=[Depends(admin)])
     async def operation_cost_edit(cost_id: str, value: CostEdit, request: Request, response: Response,
@@ -1704,6 +1720,7 @@ def create_app(config=None, upstream=None, store=None, mailer=None, background=T
     install_gallery_api(admin_api, portal_api, gallery, upstream, lambda: config, admin, portal, module_access, limit, named_groups)
     book = install_operations_api(admin_api, portal_api, store, upstream, lambda: config, admin, portal, module_access, limit)
     costs = CostSettings(store, book, lambda: config.sub2api_url, price_basis)
+    engine.costs = costs
     app.include_router(admin_api, prefix="/_helper/api/admin")
     app.include_router(portal_api, prefix="/_helper/api/portal")
     app.mount("/_helper/static", StaticFiles(directory=STATIC), name="static")

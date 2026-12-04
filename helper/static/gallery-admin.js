@@ -37,6 +37,16 @@
   }
   function errorText(error) { return error?.message || '操作未完成，请稍后重试。'; }
   function effortLabel(value) { return EFFORT_LABELS[value || 'default'] || String(value); }
+  function effortAdvice(row) {
+    const levels = row?.effort_hint?.levels || row?.logged_efforts;
+    if (!Array.isArray(levels) || !levels.length || !levels.every(v => v !== 'default' && Object.hasOwn(EFFORTS, v))) return '';
+    return `本次请求为 ${row.reasoning_effort}；该次网关列出的档位：${levels.join('、')}。可手动选择后保存，不会自动重试。`;
+  }
+  function logFormat(row, pretty = false) {
+    const original = row.effort_hint?.api_format, format = original || row.api_format;
+    const label = pretty ? ({ chat: 'Chat Completions', responses: 'Responses' }[format]) : format;
+    return `${original ? '本次请求接口' : '当前接口'} ${label || '未知'}`;
+  }
   function logResult(row) {
     if (row.status === 'success') return ['成功', 'pill green'];
     if (row.status === 'running') return ['进行中', 'pill blue'];
@@ -48,8 +58,8 @@
     const parts = [result === '生成失败' ? '失败' : result];
     if (summary?.status != null) parts.push(`HTTP ${summary.status}`);
     for (const key of ['type', 'code', 'request_id']) if (summary?.[key]) parts.push(`${key}=${summary[key]}`);
-    return [`[${row.created_at}] 配置「${row.config_name || '未知'}」#${row.config_id}（分组 ${row.group_id}） 模型 ${row.model} · 思考强度 ${effortLabel(row.reasoning_effort)} · 当前接口 ${row.api_format || '未知'} · 耗时 ${row.latency_ms == null ? '—' : `${row.latency_ms}ms`}`,
-      `结果：${parts.join(' · ')}`, `原因：${row.error || '—'}`, `摘要：${summary?.message || '—'}`, ...(row.diagnostic ? [`诊断：${row.diagnostic}`] : [])].join('\n');
+    return [`[${row.created_at}] 配置「${row.config_name || '未知'}」#${row.config_id}（分组 ${row.group_id}） 模型 ${row.model} · 思考强度 ${effortLabel(row.reasoning_effort)} · ${logFormat(row)} · 耗时 ${row.latency_ms == null ? '—' : `${row.latency_ms}ms`}`,
+      `结果：${parts.join(' · ')}`, `原因：${row.error || '—'}`, `摘要：${summary?.message || '—'}`, ...(row.diagnostic ? [`诊断：${row.diagnostic}`] : []), ...(effortAdvice(row) ? [effortAdvice(row)] : [])].join('\n');
   }
   async function copyLogText(text) {
     try { await navigator.clipboard.writeText(text); return true; } catch (_) { /* unavailable or denied in this frame */ }
@@ -144,17 +154,16 @@
     }
     function logRow(row) {
       const s = row.summary, [label, pill] = logResult(row);
-      const api = { chat: 'Chat Completions', responses: 'Responses' }[row.api_format] || '未知';
       const cell = (...children) => el('td', { class: 'px-4 py-3 text-sm' }, ...children);
       const note = text => el('div', { class: 'caption' }, text);
       return el('tr', { class: 'transition-colors hover:bg-gray-50 dark:hover:bg-dark-700/40' },
         cell(el('time', { datetime: row.created_at, title: logs.timezone }, formatDate(row.created_at, logs.timezone))),
-        cell(row.config_name || '未知', note(`${row.model} · ${effortLabel(row.reasoning_effort)} · 当前接口 ${api}`)),
+        cell(row.config_name || '未知', note(`${row.model} · ${effortLabel(row.reasoning_effort)} · ${logFormat(row, true)}`)),
         el('td', { class: 'whitespace-nowrap px-4 py-3 text-right text-sm tabular-nums text-gray-500 dark:text-gray-400' }, row.latency_ms == null ? '—' : `${row.latency_ms}ms`),
         cell(el('span', { class: pill }, label), s?.status != null ? note(`HTTP ${s.status}`) : null),
         // The diagnostic is rendered so a manual selection covers what the copy button would copy.
         cell([s?.type, s?.code].filter(Boolean).join(' / ') || '—', row.diagnostic ? note(row.diagnostic) : null),
-        cell(row.error ? note(row.error) : null, el('div', { class: 'helper-gallery-log-message', title: s?.message || '网关未返回可识别的错误体' }, s?.message || '—')),
+        cell(row.error ? note(row.error) : null, el('div', { class: 'helper-gallery-log-message', title: s?.message || '网关未返回可识别的错误体' }, s?.message || '—'), effortAdvice(row) ? note(effortAdvice(row)) : null),
         cell(el('code', {}, s?.request_id || '—'), el('button', { class: 'button small ghost', type: 'button', title: '复制该条诊断', 'aria-label': '复制该条诊断', onclick: () => copyLogs([row]) }, icon('clipboard'))));
     }
     function logTable() {
@@ -398,6 +407,10 @@
         el('span', { class: 'caption' }, conflicts.length ? '此配置不会自动或手动生成，直到保存不同的思考强度。' : member ? '使用上方的统一提示词与定时设置，不再单独生成。' : state.saved?.enabled ? `下次生成：${formatDate(state.saved.next_at)} · ${state.timezone}` : '关闭定时后仍可手动生成一轮。'));
       const latestFailed = state.detail?.works?.[0]?.status === 'failed' && String(state.detail.works[0].error || '') === String(state.saved?.last_error || '') ? state.detail.works[0] : null;
       controls.lastError.textContent = state.saved?.last_error ? `最近生成失败：${String(state.saved.last_error)}${latestFailed?.diagnostic ? `（诊断：${String(latestFailed.diagnostic)}）` : ''}${latestFailed?.summary?.request_id ? ` · Request ID ${latestFailed.summary.request_id}` : ''}` : '';
+      const hint = latestFailed?.effort_hint;
+      const matches = hint && state.configID === id(latestFailed.config_id) && state.groupID === id(latestFailed.group_id)
+        && controls.model.value.trim() === latestFailed.model && id(controls.key.value) === hint.key_id && controls.format.value === hint.api_format;
+      if (matches) controls.lastError.textContent += ` · ${effortAdvice(latestFailed)}`;
       controls.keyHint.textContent = state.keyError ? 'API Key 目录暂不可用。请刷新后保存；已有定时任务仍可直接暂停。' : !liveKey(controls.key.value)
         ? '此分组尚无可用 API Key。请到 sub2api 管理员普通用户的 API 密钥页创建或启用对应分组 Key，再刷新。已有定时任务仍可暂停。'
         : state.dirty ? '有未保存的设置。保存后即可使用新配置生成。' : '密钥内容仅由服务端读取，不会发送到浏览器。';

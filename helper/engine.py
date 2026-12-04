@@ -103,6 +103,7 @@ class Engine:
         self.mailer = mailer
         self.automation = AutomationEngine(store, upstream)
         self.interval = interval
+        self.costs = None  # injected by the app; the local cost phase needs no Upstream
         self._rule_mail_cache = None
         self._stop = asyncio.Event()
         self._tick_lock = asyncio.Lock()
@@ -157,6 +158,12 @@ class Engine:
         now = now.astimezone(timezone.utc)
         async with self._tick_lock:
             self.status["last_error"] = None
+            if self.costs is not None:
+                try:
+                    self.costs.tick(now)
+                except Exception as exc:
+                    self.status['last_error'] = type(exc).__name__
+                    self.store.audit('recurring_cost', 'local', 'error', type(exc).__name__)
             for phase in (self._schedules, self._rules, self._automations):
                 try:
                     await phase(now)

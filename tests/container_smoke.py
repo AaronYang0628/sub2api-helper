@@ -103,6 +103,22 @@ def main():
         session = request("/_helper/api/portal/session", "POST", {"token": "fixture-user-jwt"})["session"]
         headers = {"Authorization": "", "X-Portal-Session": session}
         ranking = request("/_helper/api/portal/ranking", headers=headers)
+        # Public category labels are intentional; the private cost name and unreferenced
+        # categories must stay out of this embedded view. Exercise the real container routes.
+        categories = '/_helper/api/admin/operations/categories'
+        request(categories, 'POST', {'name': 'Model hosting'})
+        request(categories, 'POST', {'name': 'Unused category'})
+        chosen = next(c['id'] for c in request(categories)['items'] if c['name'] == 'Model hosting')
+        request('/_helper/api/admin/price-comparison', 'PUT', {'credits_per_cny': '10', 'cny_per_usd': '7.20'})
+        request('/_helper/api/admin/pricing-settings', 'PUT', {'cost_items': [{'name': 'private-contract-title', 'period': 'month',
+                'category': chosen, 'currency': 'USD', 'original_amount': '10', 'paid_at': '2026-11-02'}]})
+        request('/_helper/api/admin/modules', 'PUT', {**saved, 'operations': True, 'visibility': {**saved['visibility'], 'operations': 'user'}})
+        public_book = request('/_helper/api/portal/operations?period=2026-11', headers=headers)
+        assert public_book['category_labels'][chosen] == 'Model hosting'
+        assert public_book['summary']['expense'] == '72.00'
+        assert public_book['items'][0]['category'] == chosen
+        assert not any(s in json.dumps(public_book) for s in ('private-contract-title', 'Unused category'))
+        request('/_helper/api/admin/modules', 'PUT', saved)
         # The catalog lists the groups this user may use, read through the administrator's ordinary keys.
         catalog = request("/_helper/api/portal/catalog", headers=headers)
         assert [group["id"] for group in catalog["groups"]] == [3, 4] and all(group["status"] == "ok" for group in catalog["groups"])

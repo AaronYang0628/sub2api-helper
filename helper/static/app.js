@@ -664,7 +664,7 @@ function costChange(original, index, replacement) {
     }
     // Old rows in pricing-settings have no ID. The operations projection supplies a legacy handle
     // for the same row; check all old fields (the server verifies that handle when converting it).
-    const keys = ['name', 'period', 'amount', 'currency', 'original_amount', 'cny_amount', 'payment_icon', 'payment_method', 'paid_at', 'entry_id', 'entry_state'];
+    const keys = ['name', 'category', 'period', 'amount', 'currency', 'original_amount', 'cny_amount', 'payment_icon', 'payment_method', 'paid_at', 'entry_id', 'entry_state', 'recurring', 'billing_day'];
     const matches = row => row && (!row.cost_id && !original.currency || row.cost_id === original.cost_id)
       && keys.every(key => (row[key] ?? '') === (original[key] ?? ''));
     const candidates = cost_items.flatMap((row, i) => matches(row) ? [i] : []);
@@ -699,25 +699,69 @@ function costPaymentCell(item) {
   return label ? el('span', { class: 'inline-flex items-center gap-2' }, paymentIcon(item.payment_icon, 'h-5 w-5'), label) : '—';
 }
 function paymentAttemptId() { return Array.from(crypto.getRandomValues(new Uint8Array(16)), byte => byte.toString(16).padStart(2, '0')).join(''); }
+function costCategories() { return api('/operations/categories').then(data => data.items); }
+function costCategoryField(current) {
+  const select = el('select', { name: 'category', required: true }, el('option', { value: '' }, '请选择具体分类'));
+  const status = el('p', { class: 'caption', role: 'status' });
+  const name = input('', '', 'text', { maxlength: 40, autocomplete: 'off' });
+  let sequence = 0;
+  const manage = el('div', { class: 'button-group' });
+  const create = button('创建并选用', async () => {
+    const label = name.value.trim();
+    if (!label) { status.textContent = '请填写公开分类名称。'; name.focus(); return; }
+    create.disabled = true;
+    try {
+      const created = await api('/operations/categories', 'POST', { name: label });
+      await populate(created.id); name.value = ''; details.open = false; select.focus();
+    } catch (error) { status.textContent = errorText(error); }
+    finally { create.disabled = false; }
+  }, 'small');
+  const details = el('details', {}, el('summary', {}, '新建公开分类'), field('公开分类名称', name, '分类名可随流水向用户展示。请勿填写账单号、账号等私有信息。'), create);
+  const deactivate = button('停用当前分类', async () => {
+    const id = select.value, label = select.selectedOptions[0]?.textContent;
+    if (!id.startsWith('custom_') || !confirm(`停用公开分类「${label}」？历史记录保留，此分类不再供新成本选择。`)) return;
+    deactivate.disabled = true;
+    try { await api(`/operations/categories/${encodeURIComponent(id)}`, 'DELETE'); await populate(id); }
+    catch (error) { status.textContent = errorText(error); }
+    finally { deactivate.disabled = false; }
+  }, 'link danger');
+  const updateActions = () => { manage.hidden = !(select.value.startsWith('custom_') && select.selectedOptions[0]?.dataset.active === 'true'); };
+  select.addEventListener('change', updateActions); manage.append(deactivate); updateActions();
+  const retry = button('重新读取分类', () => populate().catch(showError), 'small', { hidden: true });
+  function showError(error) { status.textContent = `分类读取失败：${errorText(error)}`; retry.hidden = false; }
+  async function populate(selected = current) {
+    const request = ++sequence;
+    status.textContent = '正在读取分类…'; retry.hidden = true;
+    const items = await costCategories();
+    if (request !== sequence) return;
+    const options = items.filter(c => (c.active || c.id === current) && c.id !== 'other_expense');
+    select.replaceChildren(el('option', { value: '' }, '请选择具体分类'), ...options.map(c => el('option', { value: c.id, 'data-active': String(c.active) }, c.name + (c.active ? '' : '（已停用）'))));
+    select.value = selected || ''; if (!select.value) select.selectedIndex = 0;
+    updateActions(); status.textContent = '';
+  }
+  populate().catch(showError);
+  return el('div', {}, field('成本分类', select), details, manage, status, retry);
+}
 function editCostItem(item, index, refresh) {
   const costId = item?.cost_id || paymentAttemptId();
   const period = el('select', { name: 'period' }, Object.entries(costPeriods).map(([value, label]) => el('option', { value }, label)));
   period.value = item?.period || 'month';
   const date = input('paid_at', item?.paid_at || '', 'date', { min: '2000-01-01', max: '9998-12-31', required: period.value === 'day' || !!item?.entry_id });
-  period.addEventListener('change', () => { date.required = period.value === 'day' || !!item?.entry_id; });
+  const schedule = monthlyCostControl(item, period, date);
   modal(item ? '编辑成本项' : '新增成本项', [
     field('名称', input('name', item?.name, 'text', { required: true, maxlength: 100 })),
     item && item.original_amount == null ? notice(`旧记录只有 ${item.amount} 站点额度。请按原始凭证填写币种和金额，不要把额度当作人民币。`) : null,
     el('div', { class: 'field-row' }, currencyField(item?.currency || 'CNY'),
       field('原币金额', input('original_amount', item?.original_amount ?? '', 'number', { required: true, min: '0.01', max: '1000000000', step: '0.01' }))),
+    costCategoryField(item?.category),
     el('div', { class: 'field-row' }, field('周期', period), field('支付日期', date)),
-    paymentMethodField(item),
-    el('p', { class: 'caption' }, '后台按折算基准换算站点额度。日成本必填支付日期；月、年成本可留空作预算。填写支付日期后只计入该日一笔支出，不按周期重复记账。')
+    schedule.root, paymentMethodField(item),
+    el('p', { class: 'caption' }, '未开启每月自动记账时，填写支付日期只登记一笔支出。日成本必填日期；月、年成本可留空作预算。')
   ], async form => {
     const data = new FormData(form);
-    await costChange(item, index, { cost_id: costId, name: data.get('name').trim(),
+    await costChange(item, index, { cost_id: costId, name: data.get('name').trim(), category: data.get('category'),
       currency: data.get('currency'), original_amount: data.get('original_amount'), period: data.get('period'),
-      payment_icon: data.get('payment_icon'), payment_method: data.get('payment_method'), paid_at: data.get('paid_at') || null });
+      payment_icon: data.get('payment_icon'), payment_method: data.get('payment_method'), paid_at: schedule.paymentDate(), ...schedule.values() });
     if (refresh) await refresh();
   }, '保存', !refresh);
 }
@@ -782,16 +826,29 @@ function comparisonBasisCard(version) {
 // Both tabs edit the same document. The cashbook projection supplies the original settings index;
 // a dated cost is posted by the server as part of that single save (never POST a manual entry).
 function costItemsCard(version, load, refresh) {
-  return lazyCard(version, '成本项', '与「排名与奖励」共用。已填写原币金额和支付日期的成本按日期入账一次；没有支付日期的只作预算。',
-    '正在读取成本项…', load, items => items.length ? table(['名称', '周期', '原币金额', '站点额度', '折合每月（额度）', '支付方式', '支付日期', '操作'],
+  async function loadWithCategories() {
+    const items = await load();
+    const categories = items.some(item => item.category) ? await costCategories() : [];
+    return { items, names: new Map(categories.map(c => [c.id, c.name])) };
+  }
+  return lazyCard(version, '成本项', '两处管理页共用。公开流水展示分类，不展示成本名称。',
+    '正在读取成本项…', loadWithCategories, ({ items, names }) => items.length ? table(['名称', '分类', '周期', '原币金额', '站点额度', '折合每月（额度）', '支付方式', '支付日期', '自动记账', '操作'],
       items.map((item, i) => {
         const index = item.index ?? i;
         const remove = async () => { await costChange(item, index); if (refresh) await refresh(); };
         const actions = pricingActions(item.name, () => editCostItem(item, index, refresh), remove, !refresh,
-          item.entry_id ? '删除成本项不会作废已经登记的付款。' : '');
-        const state = item.original_amount == null ? '待补原币金额' : item.entry_state === 'voided' ? '付款已作废' : item.entry_id ? '已入账' : '预算';
-        return row([nameCell(item.name, state), costPeriods[item.period], item.original_amount == null ? '未记录' : `${item.currency} ${item.original_amount}`,
-          item.amount, monthlyAmount(item), costPaymentCell(item), item.paid_at || '—', actions]);
+          item.entry_id || item.recurring ? '已登记的付款会保留，不再产生新的定期流水。' : '');
+        const state = item.original_amount == null ? '待补原币金额' : item.entry_state === 'voided' ? '付款已作废' : item.entry_id ? '已入账' : item.recurring ? '定期成本' : '预算';
+        if (item.recurring_note && item.next_due) actions.append(button('核对并跳过', () => {
+          if (!confirm(`已核对「${item.name}」从 ${item.next_due} 起的待处理账期？跳过不会登记支出，请按实际凭证另行记账。`)) return;
+          run(async () => {
+            await api(`/operations/cost-items/${encodeURIComponent(item.cost_id)}/skip-period`, 'POST', { next_due: item.next_due });
+            if (refresh) await refresh();
+          }, '已跳过待处理账期', !refresh);
+        }, 'link'));
+        const schedule = item.recurring ? nameCell(`每月 ${item.billing_day} 日`, [item.next_due && `下次记账：${item.next_due}`, item.recurring_note].filter(Boolean).join(' · ')) : '—';
+        return row([nameCell(item.name, state), names.get(item.category) || '待选分类', costPeriods[item.period], item.original_amount == null ? '未记录' : `${item.currency} ${item.original_amount}`,
+          item.amount, monthlyAmount(item), costPaymentCell(item), item.paid_at || '—', schedule, actions]);
       })) : empty('暂无成本项'), [], button('＋ 新增成本项', () => editCostItem(null, null, refresh), 'primary'));
 }
 function pricingSection(version) {
@@ -811,7 +868,7 @@ function modelMetricsCard(version) {
   const group = el('select', { class: 'input', 'aria-label': '模型统计分组' }, el('option', { value: '' }, '全部分组'));
   group.hidden = true;
   let sequence = 0;
-  async function load() {
+  async function load(initial = false) {
     const current = ++sequence;
     const selected = group.value;
     try {
@@ -820,15 +877,27 @@ function modelMetricsCard(version) {
       const groups = Array.isArray(data.groups) ? data.groups : [];
       group.replaceChildren(el('option', { value: '' }, '全部分组'), ...groups.map(item => el('option', { value: String(item.id) }, item.name || `分组 #${item.id}`)));
       group.value = selected;
-      if (group.value !== selected) group.value = '';
+      if (group.value !== selected) { group.value = ''; return load(); }
       group.hidden = !groups.length;
-      body.replaceChildren(...metricsTable(data, 'models'));
+      if (initial) {
+        // Discover permitted groups once; a saved explicit 'all' is not a missing preference.
+        const saved = state.modelMetricSelection;
+        const preferred = saved && saved.site === state.status.upstream_url ? saved.group : undefined;
+        const first = groups.find(item => item.subscription_type === 'standard');
+        group.value = preferred === undefined ? String(first?.id ?? '') : preferred;
+        if (group.value) return load();
+        group.value = '';
+      }
+      body.replaceChildren(...metricsTable(data, 'models', group.selectedOptions[0].textContent));
     } catch (error) {
       if (version === generation && current === sequence) body.replaceChildren(el('div', { class: 'card-body' }, notice(errorText(error), 'error')));
     }
   }
-  group.addEventListener('change', () => { body.replaceChildren(el('div', { class: 'loading' }, '正在读取统计数据…')); load(); });
-  load();
+  group.addEventListener('change', () => {
+    state.modelMetricSelection = { site: state.status.upstream_url, group: group.value };
+    body.replaceChildren(el('div', { class: 'loading' }, '正在读取统计数据…')); load();
+  });
+  load(true);
   return card('模型维度价格统计', '折算估算，非个人实付；实际收支见「运营流水」。', body, group);
 }
 function rewardsPage() {
@@ -846,16 +915,22 @@ const OPERATION_CATEGORIES = {
   income: { recharge: '用户充值', other_income: '其他收入' },
   expense: { subscription: '官方订阅', servers: '服务器', network: '网络', electricity: '电费', maintenance: '运维', refund: '退款', fees: '手续费', other_expense: '其他支出' }
 };
-function editOperation(refresh, item = null, linked = null) {
+function editOperation(refresh, item = null, linked = null, labels = {}) {
   const select = (name, values, current) => {
     const control = el('select', { name, required: true }, Object.entries(values).map(([value, label]) => el('option', { value }, label)));
     control.value = current || Object.keys(values)[0];
     return control;
   };
   const direction = select('direction', { income: '收入', expense: '支出' }, item?.direction || linked?.direction);
-  const category = select('category', OPERATION_CATEGORIES[direction.value], item?.category || linked?.category);
+  const categories = { ...OPERATION_CATEGORIES, expense: { ...OPERATION_CATEGORIES.expense } };
+  // Keep a receipt's historical public category, even when no longer offered on new costs.
+  if (item?.direction === 'expense' && item.category && !Object.hasOwn(categories.expense, item.category)) {
+    categories.expense[item.category] = Object.hasOwn(labels, item.category) ? labels[item.category] : '待选分类';
+  }
+  const category = select('category', categories[direction.value], item?.category || linked?.category);
   if (linked) { direction.disabled = true; category.disabled = true; }
-  direction.addEventListener('change', () => category.replaceChildren(...Object.entries(OPERATION_CATEGORIES[direction.value]).map(([value, label]) => el('option', { value }, label))));
+  if (item?.source === 'recurring_cost') direction.disabled = true;
+  direction.addEventListener('change', () => category.replaceChildren(...Object.entries(categories[direction.value]).map(([value, label]) => el('option', { value }, label))));
   const orderId = linked?.order_id ?? item?.order_id;
   const reference = input('reference', item?.reference ?? '', 'text', { maxlength: 200 });
   const referenceField = field('凭证编号（仅管理端）', reference);
@@ -908,9 +983,9 @@ function operationsPage() {
     actions: {
       create() { editOperation(refresh); return false; },
       importBill() { openBillImport(refresh); return false; },
-      edit(item) {
-        if (item.source === 'cost_item') openLinkedCost(item.id);
-        else editOperation(refresh, item);
+      edit(item, data) {
+        if (item.source === 'cost_item') openLinkedCost(item);
+        else editOperation(refresh, item, null, data.category_labels);
         return false;
       },
       void(item) {
@@ -961,15 +1036,21 @@ function operationsPage() {
   const costs = el('div', { class: 'mt-3' });
   const loadCosts = () => api('/operations/cost-items').then(data => data.items);
   const drawCosts = () => costs.replaceChildren(costItemsCard(version, loadCosts, refreshCosts));
-  async function openLinkedCost(entryId) {
+  async function openLinkedCost(entry) {
     const body = el('div', { class: 'dialog-body', role: 'status' }, '正在读取关联成本项…');
     editor.replaceChildren(el('div', { class: 'dialog-header' }, el('h2', {}, '编辑成本项'), button('✕', () => editor.close(), 'ghost', { 'aria-label': '关闭' })), body);
     editor.showModal();
     const current = () => editor.open && editor.contains(body) && version === generation;
     try {
-      const found = (await loadCosts()).find(cost => cost.entry_id === entryId);
+      const found = (await loadCosts()).find(cost => cost.entry_id === entry.id);
       if (!current()) return;
-      if (found) editCostItem(found, found.index, refreshCosts);
+      if ((!found || found.billing_day) && entry.category === 'unclassified') {
+        modal('补选历史付款分类', [notice('只更正本笔流水的公开分类，不改金额、日期、汇率或未来的计划。'), costCategoryField(null)], async form => {
+          await api(`/operations/entries/${entry.id}/cost-category`, 'PUT', { category: new FormData(form).get('category'), revision: entry.revision });
+          await refreshCosts();
+        }, '保存', false);
+      } else if (found?.billing_day) body.replaceChildren(notice('这笔付款早于定期计划，编辑模板不会更正这笔流水。请关闭后在成本项中修改未来的计划；需要撤销本笔付款时请使用「作废」。'));
+      else if (found) editCostItem(found, found.index, refreshCosts);
       else body.replaceChildren(notice('关联成本项已移除。要撤销历史支出，请关闭后使用流水上的「作废」。'));
     } catch (error) { if (current()) body.replaceChildren(notice(errorText(error), 'error')); }
   }
@@ -1174,7 +1255,7 @@ function metricCell(item, key, pinned) {
   const text = typeof value === 'number' ? (/cost/.test(key) ? `$${value.toFixed(4)}` : value.toLocaleString('zh-CN', { maximumFractionDigits: 2 })) : String(value ?? '—');
   return el('td', pinned ? { class: 'sticky-col', title: text } : {}, text);
 }
-function metricsTable(data, kind) {
+function metricsTable(data, kind, groupName) {
   const source = extractRows(data, kind === 'ranking' ? ['ranking', 'users', 'items'] : ['models', 'items', 'stats']);
   const pricing = kind === 'models' ? data?.pricing : null;
   const comparison = kind === 'models' ? data?.comparison : null;
@@ -1187,6 +1268,26 @@ function metricsTable(data, kind) {
     comparison?.excluded > 0 && `${comparison.excluded} 个模型未计入比较。`]
     .filter(Boolean).map(message => el('p', { class: 'caption px-5 py-1' }, message));
   if (!source.length) return [empty('暂无统计数据'), ...captions];
+  const overview = [];
+  if (comparison) {
+    const range = data.start_date && data.end_date ? `${data.start_date} 至 ${data.end_date}` : '近 30 天';
+    const details = [el('p', { class: 'caption' }, `比较范围：${groupName} · ${range} · 全站用户用量`)];
+    const official = comparison.official;
+    const amount = v => (typeof v === 'number' || (typeof v === 'string' && v.trim() !== '')) && Number.isFinite(Number(v));
+    if (comparison.scope === 'standard' && hasBasis && official?.rows > 0 && [official.site_cny, official.reference_cny, official.difference_cny].every(amount)) {
+      const diff = Number(official.difference_cny), pct = Math.abs(Number(official.percent));
+      const share = Number(official.reference_cny) > 0 && amount(official.percent) ? `（${pct === 0 ? '＜0.01' : pct}%）` : '';
+      details.push(el('h3', { class: 'stat-value' }, diff === 0 ? '预计与官方持平' : `预计${diff < 0 ? '节省' : '多花'} ¥${String(official.difference_cny).replace(/^-/, '')}${share}`),
+        el('p', { class: 'caption' }, `官方参考 ¥${official.reference_cny} ｜ 本站折算 ¥${official.site_cny} · ${official.rows} 个模型`));
+    } else if (comparison.scope === 'standard' && hasBasis) {
+      details.push(el('p', { class: 'caption' }, '没有可与官方参考价完整比较的用量。'));
+    }
+    const custom = comparison.custom;
+    if (comparison.scope === 'standard' && custom?.rows > 0 && amount(custom.site_cny) && amount(custom.reference_cny)) {
+      details.push(el('p', { class: 'caption' }, `管理员补录 · 未核验为官方价：补录参考 ¥${custom.reference_cny} ｜ 本站折算 ¥${custom.site_cny}（不计入官方比较）`));
+    }
+    overview.push(el('div', { class: 'card-body' }, details));
+  }
   // The admin dashboard may return an ordered list without rank. Keep its order across pages;
   // this is a usage list, not the monthly reward ranking whose ranks are assigned by the portal API.
   const rows = kind === 'ranking' ? source.map((item, index) => ({ ...item, rank: item.rank ?? index + 1 })) : source.map(item => {
@@ -1233,7 +1334,7 @@ function metricsTable(data, kind) {
     if (refocus) numbers.querySelector('[aria-current="page"]')?.focus({ preventScroll: true });
   }
   paint();
-  return [el('div', { class: 'table-wrap' }, el('table', { class: kind === 'ranking' ? 'table metric-ranking' : 'table' }, el('thead', {}, el('tr', {}, columns.map(([key, label], index) => el('th', { class: index ? undefined : 'sticky-col', title: Object.hasOwn(MONEY_TITLES, key) ? MONEY_TITLES[key] : undefined }, label)))), tbody)), ...captions,
+  return [...overview, el('div', { class: 'table-wrap' }, el('table', { class: kind === 'ranking' ? 'table metric-ranking' : 'table' }, el('thead', {}, el('tr', {}, columns.map(([key, label], index) => el('th', { class: index ? undefined : 'sticky-col', title: Object.hasOwn(MONEY_TITLES, key) ? MONEY_TITLES[key] : undefined }, label)))), tbody)), ...captions,
     el('div', { class: 'table-pagination' }, el('div', { class: 'table-pagination-info' }, summary, el('label', { class: 'table-page-size' }, '每页条数', pageSize)),
       el('nav', { class: 'table-page-nav', 'aria-label': kind === 'ranking' ? '用户排名分页' : '模型统计分页' }, previous, numbers, next))];
 }

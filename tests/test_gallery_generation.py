@@ -390,6 +390,27 @@ class GenerationTests(unittest.IsolatedAsyncioTestCase):
             with self.subTest(status=status):
                 self.assertIsNone(UnsupportedReasoningEffort(status).detail)
 
+    async def test_message_only_enum_uses_exact_response_request_once(self):
+        self.request.reasoning_effort, self.request.api_format, self.request.model = 'medium', 'responses', 'glm-5.3'
+        message = "'reasoning_effort' must be one of: 'low', 'high', 'max'"
+        for msg, param, levels in ((message, None, ['low', 'high', 'max']),
+                                   (message.replace('reasoning_effort', 'reasoning.effort') + ", 'low'", None, ['low', 'high', 'max']),
+                                   (message, 'temperature', []), (message.replace('reasoning_effort', 'temperature'), None, []),
+                                   (message + ", 'higher'", None, []), (message + '<tag>', None, [])):
+            calls = []
+            def reject(request):
+                calls.append(request)
+                return httpx.Response(400, json={'error': {'message': msg, 'type': 'invalid_request_error',
+                                      'code': 'invalid_parameter_error', **({'param': param} if param else {})}})
+            with self.subTest(msg=msg, param=param), self.assertRaises(UnsupportedReasoningEffort if levels else GenerationFailure) as fail:
+                await self.run_with(reject)
+            request, = calls
+            self.assertEqual(request.url.path, '/v1/responses')
+            body = json.loads(request.content)
+            self.assertEqual(body['reasoning'], {'effort': 'medium'})
+            self.assertNotIn('reasoning_effort', body)
+            self.assertEqual(getattr(fail.exception, 'allowed', []), levels)
+
     async def test_default_rejection_and_permission_failure_do_not_claim_effort_error(self):
         for effort, status in (("default", 400), ("high", 403), ("high", 500)):
             self.request.reasoning_effort = effort

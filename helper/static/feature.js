@@ -120,19 +120,50 @@ function verdictText(difference, percent, custom) {
   return `${custom ? '相对' : '比'}${reference}${difference < 0 ? '便宜' : '贵'} ${cny(Math.abs(difference))}${percent === null ? '' : `（${percentText(percent)}）`}`;
 }
 function pricingHelp(id, lines) {
-  return node('span', { class: 'group relative ml-1 inline-flex items-center align-middle' },
-    node('button', { type: 'button', 'aria-label': '说明', 'aria-describedby': id },
-      strokeIcon('M13 16h-1v-4h-1m1-4h.01M21 12a9 9 0 11-18 0 9 9 0 0118 0z', 'h-4 w-4 cursor-help text-gray-400 transition-colors hover:text-primary-600 dark:text-gray-500 dark:hover:text-primary-400')),
-    node('div', { id, role: 'tooltip', class: 'fv-help-bubble hidden group-hover:block group-focus-within:block rounded-lg bg-gray-900 p-3 text-xs leading-relaxed text-white shadow-xl ring-1 ring-white/10 dark:bg-gray-800' },
-      lines.map(line => node('div', {}, line))));
+  const button = node('button', { type: 'button', 'aria-label': '说明', 'aria-describedby': id },
+    strokeIcon('M13 16h-1v-4h-1m1-4h.01M21 12a9 9 0 11-18 0 9 9 0 0118 0z', 'h-4 w-4 cursor-help text-gray-400 transition-colors hover:text-primary-600 dark:text-gray-500 dark:hover:text-primary-400'));
+  const bubble = node('span', { id, role: 'tooltip', hidden: true, class: 'fv-help-bubble rounded-lg bg-gray-900 p-3 text-xs leading-relaxed text-white shadow-xl ring-1 ring-white/10 dark:bg-gray-800' },
+    lines.map(line => node('span', {}, line)));
+  const anchor = node('span', { class: 'fv-help-anchor' }, button, bubble);
+  let listeners, pointerFocus = false;
+  function close() { bubble.hidden = true; listeners?.abort(); listeners = null; }
+  function place() {
+    const rect = button.getBoundingClientRect(), viewport = document.documentElement, pad = 8;
+    if (rect.bottom <= 0 || rect.top >= viewport.clientHeight) { close(); return; }
+    const below = viewport.clientHeight - rect.bottom - pad, above = rect.top - pad;
+    const upward = bubble.scrollHeight > below && above > below;
+    bubble.style.maxHeight = `${Math.max(0, upward ? above : below)}px`;
+    bubble.style.top = `${upward ? rect.top - bubble.offsetHeight : rect.bottom}px`;
+    bubble.style.left = `${Math.max(pad, Math.min(rect.left, viewport.clientWidth - bubble.offsetWidth - pad))}px`;
+  }
+  function open() {
+    if (!bubble.hidden) return;
+    bubble.hidden = false;
+    listeners = new AbortController();
+    const options = { signal: listeners.signal };
+    document.addEventListener('pointerdown', event => { if (!anchor.contains(event.target)) close(); }, { ...options, capture: true });
+    document.addEventListener('keydown', event => { if (event.key === 'Escape') close(); }, options);
+    window.addEventListener('resize', place, options);
+    window.addEventListener('scroll', place, { ...options, capture: true, passive: true });
+    window.addEventListener('blur', close, options);
+    place();
+  }
+  anchor.addEventListener('pointerenter', event => { if (event.pointerType === 'mouse') open(); });
+  anchor.addEventListener('pointerleave', event => { if (event.pointerType === 'mouse' && !button.matches(':focus-visible')) close(); });
+  button.addEventListener('pointerdown', () => { pointerFocus = true; });
+  button.addEventListener('pointercancel', () => { pointerFocus = false; });
+  button.addEventListener('focus', () => { if (!pointerFocus) open(); });
+  button.addEventListener('blur', () => { pointerFocus = false; close(); });
+  button.addEventListener('click', () => { pointerFocus = false; if (bubble.hidden) open(); else close(); });
+  return { anchor, close };
 }
 // The two conversion rates the administrator set, and when they took effect. Without them the page shows the
 // raw deduction and the USD estimate and says why there is nothing to compare.
-function basisStrip(comparison, admin) {
+function basisStrip(comparison, admin, help) {
   const basis = comparison?.basis;
   const credits = finiteNumber(basis?.credits_per_cny), rate = finiteNumber(basis?.cny_per_usd);
   const ready = basisReady(basis);
-  return node('p', { class: 'fv-basis' }, pricingHelp('fv-basis-help', BASIS_HELP),
+  return node('p', { class: 'fv-basis' }, help,
     ready
       ? [node('span', { class: 'fv-basis-label' }, '折算基准'), `每 ¥1 = ${plainNumber(credits)} 额度 · 每 US$1 = ${cny(rate)} · 生效 ${stamp(basis.effective_at)}`,
         node('span', { class: 'fv-basis-note' }, '折算估算，非个人实付')]
@@ -157,15 +188,19 @@ function comparisonSummary(data, models, admin, state) {
       if (paid === null || usdEstimate === null) return null;
       return node('div', {}, title, node('p', { class: 'fv-cmp-line' }, site !== null ? `本站折算 ${cny(site)}` : `本站扣费 ${usd(paid, 2)}`, divider(), `${custom ? '补录' : '官方'}参考估算 ${reference !== null ? cny(reference) : `${usd(usdEstimate, 2)}（USD）`}`));
     }
-    if (site === null || reference === null || difference === null) return null;
-    return node('div', {}, title,
-      node('p', { class: 'fv-cmp-line' }, `本站折算 ${cny(site)}`, divider(), `${custom ? '补录' : '官方'}参考估算 ${cny(reference)}`),
-      node('p', { class: 'fv-cmp-line fv-cmp-verdict' }, verdictText(difference, finiteNumber(totals.percent), custom)));
+    if (scope !== 'standard' || !(count > 0) || site === null || reference === null || difference === null) return null;
+    const percent = reference > 0 ? finiteNumber(totals.percent) : null;
+    if (custom) return node('div', {}, title,
+      node('p', { class: 'fv-cmp-line' }, `本站折算 ${cny(site)}`, divider(), `补录参考估算 ${cny(reference)}`),
+      node('p', { class: 'fv-cmp-line fv-cmp-verdict' }, verdictText(difference, percent, true)));
+    const headline = difference === 0 ? '预计与官方持平' : `预计${difference < 0 ? '节省' : '多花'} ${cny(Math.abs(difference))}${percent === null ? '' : `（${percentText(percent)}）`}`;
+    return node('div', {}, title, node('h2', { class: 'fv-savings' }, headline),
+      node('p', { class: 'fv-cmp-line' }, `官方参考 ${cny(reference)}`, divider(), `本站折算 ${cny(site)}`));
   };
   const official = block('公开参考价', comparison.official, false);
   const custom = block('管理员补录 · 未核验为官方价', comparison.custom, true);
   const excluded = countOf(comparison.excluded);
-  const name = (data.groups || []).find(group => String(group.id) === String(state.group_id))?.name || '全部分组';
+  const name = (data.groups || []).find(group => String(group.id) === String(state.group_id))?.name || (state.group_id ? `分组 #${state.group_id}` : '全部分组');
   const scopeLine = `比较范围：${name} · ${data.start_date || state.start_date} 至 ${data.end_date || state.end_date} · ${admin ? '全部用量' : '仅本人用量'}`
     + (comparison.reference_at ? ` · 参考价取价 ${stamp(comparison.reference_at)}` : '');
   if (!official && !custom) {
@@ -268,13 +303,14 @@ async function pricing(admin) {
         onPageSize: pageSize => { state.pageSize = pageSize; state.page = 1; draw(); } })),
       node('p', { class: 'fv-muted fv-foot' }, PRICE_FOOT));
   }
-  output.replaceChildren(node('section', { class: 'card fv-pricing-card' },
+  const help = pricingHelp('fv-basis-help', BASIS_HELP);
+  const loading = () => node('section', { class: 'card fv-pricing-card' },
     table(node('tbody', {}, node('tr', {}, node('td', { colspan: String(spanOf(false)), class: 'fv-table-state' },
-      node('span', { class: 'spinner', role: 'status', 'aria-label': '加载中' })))), { basis: false, account: false })));
+      node('span', { class: 'spinner', role: 'status', 'aria-label': '加载中' })))), { basis: false, account: false }));
   function drawControls() {
     // The server tells which groups bill by usage; a subscription group is named as what cannot be compared.
     const groupLabel = group => (group.name || `分组 #${group.id}`) + (group.subscription_type === 'subscription' ? '（订阅，暂不可比）' : '');
-    const groupSelect = node('select', { class: 'fv-input', 'aria-label': '分组', onchange: event => { state.group_id = event.target.value; load(); } },
+    const groupSelect = node('select', { class: 'fv-input', 'aria-label': '分组', onchange: event => { state.group_id = event.target.value; drawControls(); load(); } },
       node('option', { value: '' }, '全部分组'),
       groups.map(group => node('option', { value: String(group.id) }, groupLabel(group))));
     groupSelect.value = state.group_id;
@@ -288,9 +324,12 @@ async function pricing(admin) {
     const selected = groups.find(group => String(group.id) === state.group_id);
     controls.replaceChildren(...[groupSelect, selected ? groupBadge(selected) : null, rangeSelect, ...(state.range === 'custom' ? [date('start_date'), node('span', { class: 'fv-muted' }, '至'), date('end_date')] : [])].filter(Boolean));
   }
-  async function load() {
+  async function load(initial = false) {
     const pending = ++sequence;
-    // Every load follows a new group or date range, so the list is read from its first page again.
+    // Never leave the previous scope's verdict under a newly selected filter.
+    help.close();
+    strip.hidden = true;
+    output.replaceChildren(loading());
     state.page = 1;
     const query = new URLSearchParams({ start_date: state.start_date, end_date: state.end_date, ...(state.group_id ? { group_id: state.group_id } : {}) });
     try {
@@ -301,9 +340,14 @@ async function pricing(admin) {
       response = source;
       comparison = source.comparison || source.summary?.comparison || null;
       groups = Array.isArray(source.groups) ? source.groups : [];
+      const first = initial && groups.find(group => group.subscription_type === 'standard');
+      if (first) {
+        state.group_id = String(first.id);
+        drawControls();
+        return load(); // Only the initial discovery request may choose a group.
+      }
       models = Array.isArray(source.models) ? source.models : [];
-      // The basis line is rebuilt for every answer, and cleared with the rest when there is nothing to say.
-      if (comparison) strip.replaceChildren(basisStrip(comparison, admin)); else strip.replaceChildren();
+      if (comparison) strip.replaceChildren(basisStrip(comparison, admin, help.anchor)); else strip.replaceChildren();
       strip.hidden = !comparison;
       drawControls();
       draw();
@@ -314,7 +358,7 @@ async function pricing(admin) {
     }
   }
   drawControls();
-  await load();
+  await load(true);
 }
 // Pagination mirrors upstream Pagination.vue (components/common/Pagination.vue): the range shown, the page
 // size and page buttons with the first, the last and the pages around the current one. Nothing for an empty list.

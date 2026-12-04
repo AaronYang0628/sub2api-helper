@@ -49,7 +49,7 @@
 - `GET /analytics/models` 保留上游行，并与门户 `/portal/models` 共用 `comparison`。每行标明参考来源和可比状态；可比时返回 `site_cny`、`reference_usd`、`reference_cny`、`difference_cny` 及 `percent`（参考价为零时为 `null`）。按当前基准用 Decimal 折算同一批用量：`site_cny = actual_cost / credits_per_cny`；`reference_cny = Σ(各类 Token × 对应美元单价 / 10⁶) × cny_per_usd`；价差为前者减后者。`comparison.official` 与 `.custom` 各自先加总可比行，再求百分比，不平均各行百分比；`excluded` 标明未计入的行数。订阅、混合或未知范围不比较，缺计数、无效扣费或已使用的 Token 缺单价整行排除。缺折算基准时保留可计算的额度和美元值。`pricing.coverage` 只说明公开库是否可用；`cost` 和 `account_cost` 不进入价差。旧门户管理员 `summary.net` 固定为 `null`，不再计算或返回旧口径的净盈亏金额。
 - `GET/PUT /price-comparison` 单独读写 `credits_per_cny` 和 `cny_per_usd`。两者默认未设置，提供时必须是有限正数。`effective_at` 为当前数值生效时间；可用 `GET` 返回的 `ETag` 做 `If-Match` 条件更新，过期返回 412。设置只在 Helper 生效，不修改上游历史计费。
 - `GET /pricing-models` 合并近 366 天的全站模型用量、启用分组的网关清单与已有补录项，排除已有公开价的模型。每项只返回 `name,used,priced`，不返回 Key；分组超过 500、部分读取失败或使用旧清单时以 `incomplete,notes` 提示。价格库不可用时 `coverage=unavailable`，仅返回已有补录项。
-- `GET/PUT /pricing-settings` 读写本地文档，不依赖候选清单、不调用上游设置接口，也不改变历史计费。新成本项使用 `currency`/`original_amount` 及服务端折算快照，填写 `paid_at` 后同事务生成或维护唯一关联的现金支出。旧额度预算不会自动入账；管理端可在 `/operations/cost-items` 核对并补记原币实付。
+- `GET/PUT /pricing-settings` 读写本地文档，不依赖候选清单、不调用上游设置接口，也不改变历史计费。新成本项使用 `currency`/`original_amount` 及服务端折算快照，填写 `paid_at` 后同事务生成或维护唯一关联的现金支出。一次性付款与显式开启的月度记账计划分别处理；每期定期支出有自己的流水记录，不覆盖旧付款。两者都不调用支付平台。旧额度预算不会自动入账；管理端可在 `/operations/cost-items` 核对并补记原币实付。
 - `GET /users/{id}/reminder-preview?rule_id=N` 用已保存规则和新读的用户资料渲染，不发信、不写审计或台账；`POST /users/{id}/reminder-test` 提交 `rule_id,token`，重读资料并校验收件人及正文、主题，变化返回 409，需重新预览。停用规则、未闲置用户及管理员均可测试。仅 SMTP 确认发送后记录 `reminder-test:user:{id}`，`GET /reminder-marks` 提供各用户最后一次成功标记。测试不读写 `rule:` 台账、不修改用户状态；自动提醒不会因测试而取消或触发。
 
 ## 支付订单契约

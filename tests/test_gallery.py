@@ -268,6 +268,31 @@ class GalleryTests(unittest.IsolatedAsyncioTestCase):
         for snapshot in (self.gallery.view(1), self.gallery.groups(), self.gallery.feed(), self.gallery.comparison()):
             self.assertNotIn("ordinary-secret-key", json.dumps(snapshot))
 
+    async def test_listed_efforts_are_bound_to_original_request_and_private(self):
+        from helper.gallery_api import project_work
+        self.configure(model='glm-5.3', api_format='responses', reasoning_effort='medium')
+        message = "'reasoning_effort' must be one of: 'low', 'high', 'max'"
+        summary = {'status': 400, 'type': 'invalid_request_error', 'code': 'invalid_parameter_error',
+                   'message': message, 'request_id': None, 'retry_after': None, 'elapsed_ms': 443}
+        async def reject(job):
+            raise UnsupportedReasoningEffort(400, summary, ['low', 'high', 'max'])
+        self.gallery.generate = reject
+        work = await self.complete()
+        self.configure(key_id=9, api_format='chat', model='new-model')
+        logged, = self.gallery.log()['items']
+        self.assertEqual((logged['config_id'], logged['group_id'], logged['model'], logged['reasoning_effort']),
+                         (1, 1, 'glm-5.3', 'medium'))
+        self.assertEqual(logged['effort_hint'], {'levels': ['low', 'high', 'max'], 'key_id': 7, 'api_format': 'responses'})
+        for k in ('effort_hint', 'logged_efforts', 'key_id', 'summary', 'diagnostic'):
+            self.assertNotIn(k, project_work(work, detail=True))
+        # An old failure can explain the text in the log, but never knows the original Key.
+        with self.store._db:
+            self.store._db.execute('UPDATE gallery_runs SET diagnostic=? WHERE id=?',
+                                   (json.dumps({'v': 1, 'e': summary, 'd': 'http=400'}), work['id']))
+        old, = self.gallery.log()['items']
+        self.assertEqual(old['logged_efforts'], ['low', 'high', 'max'])
+        self.assertNotIn('effort_hint', old)
+
     def test_decode_legacy_unknown_version_and_malformed_diagnostics(self):
         self.assertEqual(_decode_diagnostic('http=503'), ('http=503', None))
         for raw in (None, '{"v":', '{"v":2,"d":"http=503"}', '{"v":true,"d":"http=503"}',

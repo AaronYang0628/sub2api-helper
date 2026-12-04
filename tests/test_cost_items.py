@@ -19,7 +19,7 @@ DAY = '2025-03-05'
 
 
 def cost(**change):
-    return {'name': 'License', 'period': 'day', 'currency': 'USD', 'original_amount': '1.01', 'paid_at': DAY, **change}
+    return {'name': 'License', 'category': 'subscription', 'period': 'day', 'currency': 'USD', 'original_amount': '1.01', 'paid_at': DAY, **change}
 
 
 class CostApiTests(unittest.TestCase):
@@ -65,6 +65,57 @@ class CostApiTests(unittest.TestCase):
         self.assertEqual(Decimal(row['amount']), Decimal('10.10'))
         self.assertNotEqual(row['entry_id'], 500)
         self.assertEqual(self.view()['summary']['expense'], '1.01')
+
+    def test_new_currency_cost_needs_concrete_category_even_from_an_old_client(self):
+        self.rates()
+        for missing in (None, 'other_expense'):
+            self.save([cost(category=missing)], 422)
+        row = cost()
+        del row['category']
+        self.save([row], 422)
+        self.assertEqual(self.view()['total'], 0)
+
+    def test_assign_concrete_category_without_repricing_or_duplicating_an_existing_payment(self):
+        self.rates()
+        unclassified, = self.save([cost()])['cost_items']
+        # Simulate upgrading a pre-category settings document and its linked receipt.
+        unclassified.pop('category')
+        self.store.set_setting('pricing_settings', {'cost_items': [unclassified]})
+        with self.store._db:
+            self.store._db.execute("UPDATE cashbook_entries SET category='other_expense' WHERE id=?", (unclassified['entry_id'],))
+        self.assertEqual(self.view()['items'][0]['category'], 'unclassified')
+        self.rates(usd='9')
+        changed = self.put(COSTS + '/' + unclassified['cost_id'], {'category': 'electricity'})
+        self.assertEqual(changed['entry_id'], unclassified['entry_id'])
+        old_client, = self.get(SETTINGS)['cost_items']
+        old_client.pop('category')
+        self.save([old_client])
+        self.assertEqual(self.get(COSTS)['items'][0]['category'], 'electricity')
+        view = self.view()
+        entry, = view['items']
+        self.assertEqual((entry['id'], entry['revision'], entry['original_amount'], entry['amount'], entry['cny_per_usd']),
+                         (changed['entry_id'], 2, '1.01', '7.32', '7.25'))
+        self.assertEqual(view['categories']['expense'], [{'category': 'electricity', 'amount': '7.32'}])
+        self.assertEqual(view['summary']['expense'], entry['amount'])
+        history = self.get(f"{OPERATIONS}/entries/{entry['id']}/history")
+        self.assertEqual(history[-1]['old']['category'], 'other_expense')
+        self.assertEqual(history[-1]['new']['category'], 'electricity')
+
+    def test_receipt_only_classification_reflects_on_an_unconverted_cost(self):
+        self.rates()
+        before, = self.save([cost()])['cost_items']
+        before.pop('category')
+        self.store.set_setting('pricing_settings', {'cost_items': [before]})
+        with self.store._db:
+            self.store._db.execute("UPDATE cashbook_entries SET category='other_expense' WHERE id=?", (before['entry_id'],))
+        self.put(f"{OPERATIONS}/entries/{before['entry_id']}/cost-category", {'revision': 1, 'category': 'network'})
+        self.assertEqual(self.get(COSTS)['items'][0]['category'], 'network')
+        self.assertEqual(self.get(SETTINGS)['cost_items'][0]['category'], 'network')
+        old_client = cost()
+        del old_client['category']
+        self.save([old_client])  # older currency editor, no ID or category
+        self.assertEqual(self.view()['items'][0]['revision'], 2)
+        self.assertEqual(self.view()['categories']['expense'], [{'category': 'network', 'amount': '7.32'}])
 
     def test_budget_then_payment_retries_and_authoritative_correction(self):
         self.rates()
@@ -117,6 +168,17 @@ class CostApiTests(unittest.TestCase):
         self.save(two, 409)
         self.assertEqual(self.view()['total'], 2)
 
+    def test_old_editor_cannot_guess_between_two_costs_with_different_categories(self):
+        self.rates()
+        saved = self.save([cost(category='servers'), cost(category='network')])
+        ambiguous = cost()
+        del ambiguous['category']
+        self.save([ambiguous], 409)
+        classic = ('name', 'amount', 'period', 'payment_icon', 'payment_method', 'paid_at')
+        self.save([{key: saved['cost_items'][0][key] for key in classic}], 409)
+        self.assertEqual(self.get(SETTINGS), saved)
+        self.assertEqual(len(self.view()['categories']['expense']), 2)
+
     def test_edit_without_payment_id_cannot_detach_an_existing_payment(self):
         self.rates()
         original = self.save([cost()])
@@ -141,7 +203,8 @@ class CostApiTests(unittest.TestCase):
             self.assertEqual(self.client.get(endpoint).status_code, 401)
         self.assertEqual(self.client.put(path, json={'currency': 'CNY', 'original_amount': '12.30'}).status_code, 401)
         self.put(path, {'currency': 'CNY'}, 422)
-        data = {'currency': 'CNY', 'original_amount': '12.30'}
+        self.put(path, {'currency': 'CNY', 'original_amount': '12.30'}, 422)
+        data = {'currency': 'CNY', 'original_amount': '12.30', 'category': 'electricity'}
         self.put(path, data, 412, headers={'If-Match': '"stale"'})
         item = self.put(path, data, headers={'If-Match': projection.headers['etag']})
         self.assertEqual((item['name'], item['paid_at'], item['payment_icon'], item['status']), ('electricity', DAY, 'alipay', 'booked'))
@@ -155,7 +218,7 @@ class CostApiTests(unittest.TestCase):
         self.save([legacy, legacy])
         first, second = self.get(COSTS)['items']
         for row in (first, second):
-            self.put(COSTS + '/' + row['cost_id'], {'currency': 'CNY', 'original_amount': '1'})
+            self.put(COSTS + '/' + row['cost_id'], {'currency': 'CNY', 'original_amount': '1', 'category': 'electricity'})
         self.assertEqual(self.view()['summary']['expense'], '2.00')
         self.assertEqual(len({row['entry_id'] for row in self.get(COSTS)['items']}), 2)
 

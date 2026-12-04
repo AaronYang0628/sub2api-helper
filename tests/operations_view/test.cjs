@@ -39,18 +39,20 @@ const FIXTURES = String.raw`
   window.__many = {
     period: '2026', timezone: 'Asia/Shanghai', currency: 'CNY', page: 1, page_size: 20, total: 0,
     summary: { income: '8000.00', expense: '9501.00', net: '-1501.00' },
+    category_labels: { custom_backup: '异地备份', custom_certificate: '证书托管' },
     categories: {
       income: [{ category: 'recharge', amount: '7999.00' }, { category: 'other_income', amount: '1.00' }],
-      expense: [{ category: 'subscription', amount: '3000.00' }, { category: 'servers', amount: '2500.00' }, { category: 'network', amount: '1200.00' }, { category: 'electricity', amount: '800.00' }, { category: 'maintenance', amount: '2000.00' }, { category: 'refund', amount: '0.50' }, { category: 'fees', amount: '0.50' }],
+      expense: [{ category: 'subscription', amount: '3000.00' }, { category: 'servers', amount: '2500.00' }, { category: 'network', amount: '1200.00' }, { category: 'electricity', amount: '800.00' }, { category: 'maintenance', amount: '2000.00' }, { category: 'refund', amount: '0.50' }, { category: 'fees', amount: '0.10' }, { category: 'custom_backup', amount: '0.12' }, { category: 'custom_certificate', amount: '0.28' }],
     },
-    items: [], sync: { state: 'failed', last_complete_at: '2026-09-30T16:00:00Z', review_count: 3, error: 'timeout', error_text: '读取订单超时，已保留上次完整快照', last_attempt_at: '2026-10-31T04:00:00Z' },
+    items: [row('2026-11-01', 'expense', 'custom_backup', '0.12', { source: 'recurring_cost', note: 'private backup invoice' })], sync: { state: 'failed', last_complete_at: '2026-09-30T16:00:00Z', review_count: 3, error: 'timeout', error_text: '读取订单超时，已保留上次完整快照', last_attempt_at: '2026-10-31T04:00:00Z' },
   };
   window.__rich = {
     period: '2026', timezone: 'Asia/Shanghai', currency: 'CNY', page: 1, page_size: 20, total: 2,
     summary: { income: '90071992547410.03', expense: '1251.35', net: '90071992546158.68' },
+    category_labels: { custom_text: window.__xss },
     categories: {
       income: [{ category: 'recharge', amount: '90071992547409.93' }, { category: 'other_income', amount: '0.10' }],
-      expense: [{ category: 'fees', amount: '0.10' }, { category: 'other_expense', amount: '0.07' }, { category: window.__xss, amount: '1.00' }, { category: 'servers', amount: '1200.18' }, { category: 'maintenance', amount: '50.00' }],
+      expense: [{ category: 'fees', amount: '0.10' }, { category: 'other_expense', amount: '0.07' }, { category: 'custom_text', amount: '1.00' }, { category: 'servers', amount: '1200.18' }, { category: 'maintenance', amount: '50.00' }],
     },
     items: [
       row('2026-01-02', 'income', 'recharge', '90071992547409.93', { id: 7, revision: 2, source: 'order', payment_icon: 'alipay', payment_method: '支付宝', note: window.__xss, reference: 'INV-1' }),
@@ -106,6 +108,12 @@ async function checkRefundForm(page, origin) {
     const path = new URL(route.request().url()).pathname.split('/admin/')[1];
     if (path === 'connection') return route.fulfill({ json: { configured: true } });
     if (path === 'status') return route.fulfill({ json: { timezone: 'Asia/Shanghai' } });
+    if (path === 'operations/categories') return route.fulfill({ json: { items: [{ id: 'servers', name: '服务器', active: true }, { id: 'network', name: '网络', active: true }] } });
+    if (path === 'operations/cost-items/preview-schedule') {
+      const { cost_id, billing_day } = route.request().postDataJSON();
+      assert.equal(cost_id, 'legacy-server-handle');
+      return route.fulfill({ json: { next_due: `2026-12-${String(billing_day).padStart(2, '0')}` } });
+    }
     if (path === 'operations/cost-items') {
       if (delayCosts) await delayCosts;
       return route.fulfill({ json: { items: settings.cost_items.map((row, index) => ({ ...row, index, cost_id: row.cost_id || 'legacy-server-handle' })) } });
@@ -116,7 +124,7 @@ async function checkRefundForm(page, origin) {
         const body = route.request().postDataJSON(); costWrites.push(body);
         const row = body.cost_items.find(item => item.cost_id === 'legacy-server-handle');
         settings.cost_items = body.cost_items.map(item => item === row ? { ...row, entry_id: 11, entry_state: 'valid', amount: '490.00', cny_amount: '49.00' } : item);
-        const entry = { id: 11, source: 'cost_item', direction: 'expense', category: 'other_expense', amount: '49.00', date: row.paid_at, note: row.name };
+        const entry = { id: 11, source: 'cost_item', direction: 'expense', category: row.category, amount: '49.00', date: row.paid_at, note: row.name };
         if (rows.some(r => r.id === entry.id)) Object.assign(rows.find(r => r.id === entry.id), entry); else rows.push(entry);
         if (failAfterCostCommit) { failAfterCostCommit = false; return route.fulfill({ status: 503, json: { detail: '响应中断' } }); }
       }
@@ -200,25 +208,64 @@ async function checkRefundForm(page, origin) {
   const month = page.getByRole('combobox', { name: '月', exact: true });
   await month.selectOption('11');
   const costs = page.locator('.card').filter({ has: page.getByRole('heading', { name: '成本项', exact: true }) });
-  await costs.getByText('待补原币金额').waitFor(); await costs.getByRole('button', { name: '编辑' }).click();
+  await costs.getByRole('button', { name: /新增成本项/ }).click();
+  assert.ok(await field('recurring').isDisabled(), 'a budget without a monetary amount cannot start a schedule');
+  await field('original_amount').fill('1.234'); assert.ok(await field('recurring').isDisabled());
+  await field('original_amount').fill('10.00'); await field('paid_at').fill('2026-12-23');
+  await page.route('**/operations/cost-items/preview-schedule', route => {
+    assert.deepEqual(route.request().postDataJSON(), { billing_day: 23 });
+    return route.fulfill({ json: { next_due: '2026-12-23' } });
+  }, { times: 1 });
+  await field('recurring').check(); await editor.getByText('下次记账：2026-12-23 · ¥10.00').waitFor();
+  await field('original_amount').fill(''); assert.ok(await field('recurring').isChecked());
+  await field('recurring').uncheck(); assert.ok(await field('recurring').isDisabled());
+  await editor.getByRole('button', { name: '取消' }).click();
+  await costs.getByText('待补原币金额').waitFor(); await costs.getByText('待选分类').waitFor(); await costs.getByRole('button', { name: '编辑' }).click();
   await editor.getByText(/旧记录只有 840.00 站点额度/).waitFor();
   assert.equal(await field('original_amount').inputValue(), '', 'never reuse legacy credits as yuan');
   assert.equal(await field('payment_method').inputValue(), '公司微信'); assert.equal(await field('payment_icon').inputValue(), 'wechat');
   await field('period').selectOption('day'); await field('currency').selectOption('USD'); await field('original_amount').fill('7.00');
   await save.click(); assert.ok(await field('paid_at').evaluate(node => node.validity.valueMissing));
   await field('paid_at').fill('2026-11-07');
+  await save.click(); assert.ok(await field('category').evaluate(node => node.validity.valueMissing));
+  await field('category').selectOption('servers');
   settings.cost_items.unshift({ name: '独立预算', period: 'year', amount: '50' }); // another editor inserts before this row
   const before = writes.length;
   await save.click(); await editor.getByText('响应中断').waitFor();
   await save.click(); await editor.waitFor({ state: 'hidden' });
   assert.equal(costWrites.length, 1, 'ambiguous save already booked; retry does not POST or PUT again');
   assert.deepEqual(costWrites[0].cost_items, [settings.cost_items[0], { cost_id: 'legacy-server-handle', name: '旧机房', currency: 'USD', original_amount: '7.00',
-    period: 'day', payment_method: '公司微信', payment_icon: 'wechat', paid_at: '2026-11-07' }]);
+    category: 'servers', period: 'day', payment_method: '公司微信', payment_icon: 'wechat', paid_at: '2026-11-07' }]);
   assert.equal(writes.length, before); assert.equal(lastPeriod, '2026-11'); assert.equal(await month.inputValue(), '11');
   const linked = ledger.locator('tr').filter({ hasText: '旧机房' }); assert.equal(await linked.count(), 1);
   await linked.getByRole('button', { name: '编辑' }).click();
   assert.equal(await field('name').inputValue(), '旧机房'); assert.equal(await field('original_amount').inputValue(), '7.00');
-  await editor.getByRole('button', { name: '取消' }).click();
+  const beforeCorrection = { count: rows.length, id: rows.at(-1).id, amount: rows.at(-1).amount };
+  await field('category').selectOption('network'); await save.click(); await editor.waitFor({ state: 'hidden' });
+  await linked.getByText('网络', { exact: true }).waitFor(); await costs.getByText('网络', { exact: true }).waitFor();
+  assert.deepEqual({ count: rows.length, id: rows.at(-1).id, amount: rows.at(-1).amount }, beforeCorrection);
+  assert.deepEqual(costWrites.at(-1).cost_items[1], { ...costWrites[0].cost_items[1], category: 'network' });
+  assert.equal(writes.length, before, 'correction updates the same cost ID, never POSTs a manual entry');
+  await costs.locator('tr').filter({ hasText: '旧机房' }).getByRole('button', { name: '编辑' }).click();
+  await field('period').selectOption('month'); assert.equal(await field('recurring').isChecked(), false);
+  await field('recurring').check(); await editor.getByText('下次记账：2026-12-07 · US$7.00').waitFor();
+  assert.equal(await field('paid_at').isDisabled(), true);
+  let releasePreview;
+  const gate = new Promise(resolve => { releasePreview = resolve; });
+  await page.route('**/operations/cost-items/preview-schedule', async route => {
+    await gate; await route.fulfill({ json: { next_due: '2026-12-01' } });
+  }, { times: 1 });
+  const firstPreview = page.waitForRequest(req => req.url().endsWith('/preview-schedule') && req.postDataJSON().billing_day === 1);
+  await field('billing_day').selectOption('1'); await firstPreview;
+  await field('billing_day').selectOption('15'); await editor.getByText('下次记账：2026-12-15 · US$7.00').waitFor();
+  const oldResponse = page.waitForResponse(res => res.url().endsWith('/preview-schedule') && res.request().postDataJSON().billing_day === 1);
+  releasePreview(); await (await oldResponse).finished();
+  await editor.getByText('下次记账：2026-12-15 · US$7.00').waitFor();
+  await save.click(); await editor.waitFor({ state: 'hidden' });
+  assert.deepEqual(costWrites.at(-1).cost_items[1], { ...costWrites[0].cost_items[1], category: 'network', period: 'month', recurring: true, billing_day: 15 });
+  assert.deepEqual({ count: rows.length, id: rows.at(-1).id, amount: rows.at(-1).amount }, beforeCorrection);
+  await linked.getByRole('button', { name: '编辑' }).click(); await editor.getByText(/编辑模板不会更正这笔流水/).waitFor();
+  assert.equal(await editor.getByRole('button', { name: '保存' }).count(), 0); await editor.getByRole('button', { name: '关闭' }).click();
   let release; delayCosts = new Promise(resolve => { release = resolve; });
   await linked.getByRole('button', { name: '编辑' }).click(); await editor.getByText('正在读取关联成本项…').waitFor();
   await editor.getByRole('button', { name: '关闭' }).click(); await page.getByRole('button', { name: '记一笔' }).click();
@@ -347,12 +394,12 @@ async function checkRefundForm(page, origin) {
     checks.push('grouped figures with two decimals from integer fen');
     assert.deepEqual(await legend(), [
       { title: '收入', rows: [entry('充值', '¥90,071,992,547,409.93'), entry('其他收入', '¥0.10')] },
-      { title: '支出', rows: [entry('服务器', '¥1,200.18'), entry('维护', '¥50.00'), entry('其他支出', '¥1.17', `含 手续费、其他支出、<img src=x onerror=window.PWNED=1>`), entry('盈余', '¥90,071,992,546,158.68')] },
+      { title: '支出', rows: [entry('服务器', '¥1,200.18'), entry('运维', '¥50.00'), entry('手续费', '¥0.10'), entry('其他支出', '¥0.07'), entry('<img src=x onerror=window.PWNED=1>', '¥1.00'), entry('盈余', '¥90,071,992,546,158.68')] },
     ]);
-    checks.push('0.10 + 0.07 + 1.00 join to ¥1.17 with their sources named; 盈余 is income minus expenses, exactly');
+    checks.push('each neutral category keeps its own name and fen; surplus is income minus expenses, exactly');
     shape = await geometry();
     check('the pool states the BigInt total of the income column, not a float sum', shape.labels.some(label => label.text === '¥90,071,992,547,410.03'));
-    check('the surplus takes every pixel left after the visible minimum of the three tiny flows', shape.right.length === 4 && shape.right.slice(0, 3).every(node => node.h === 3) && shape.right[3].h + 3 * 3 + 3 * 2 === shape.pool.h);
+    check('the surplus takes every pixel left after the visible minimum of the five tiny flows', shape.right.length === 6 && shape.right.slice(0, 5).every(node => node.h === 3) && shape.right[5].h + 5 * (3 + 2) === shape.pool.h);
     check('year period, synced basis with cutoff, and pending review are stated', state.text.includes('统计期间 2026 年') && state.text.includes('手工录入 + 已同步订单（截至 2026-10-31 12:00）') && state.text.includes('待核对 2 笔'));
     check('a period reaching past the last complete sync says so', state.text.includes('该期间的订单可能尚未同步'));
     check('a member has no write shortcuts and never sees private fields or unresolved orders', await page.locator('.helper-ops .btn, .helper-ops a').count() === 0 && !state.text.includes('INV-1') && !state.text.includes('支付宝') && !state.text.includes('未自动入账') && await page.locator('.ov-unresolved-card').count() === 0);
@@ -362,7 +409,7 @@ async function checkRefundForm(page, origin) {
     // Dark mode selects the palette's own dark steps.
     await setDark(true);
     check('dark mode swaps slot 1 to its dark step', await page.locator('.ov-ribbon.ov-slot-1').evaluate(node => getComputedStyle(node).fill) === 'rgb(51, 140, 237)');
-    check('dark mode swaps the neutral 其他 as well', await page.locator('.ov-node.ov-other').evaluate(node => getComputedStyle(node).fill) === 'rgb(78, 90, 116)');
+    check('dark mode swaps the neutral 其他 as well', await page.locator('.ov-node.ov-other').first().evaluate(node => getComputedStyle(node).fill) === 'rgb(78, 90, 116)');
     check('ink follows the theme: light figures on the dark card surface', await page.locator('.ov-stat-value').first().evaluate(node => getComputedStyle(node).color) === 'rgb(248, 250, 252)' && await page.locator('.card').first().evaluate(node => getComputedStyle(node).backgroundColor) === 'rgba(30, 41, 59, 0.5)');
     await page.screenshot({ path: path.join(directory, 'public-rich-desktop-dark.png'), fullPage: true });
     await setDark(false);
@@ -372,9 +419,14 @@ async function checkRefundForm(page, origin) {
     await mount({ data: 'many' }); await settle();
     assert.deepEqual(await legend(), [
       { title: '收入', rows: [entry('充值', '¥7,999.00'), entry('其他收入', '¥1.00'), entry('资金缺口', '¥1,501.00')] },
-      { title: '支出', rows: [entry('官方订阅', '¥3,000.00'), entry('服务器', '¥2,500.00'), entry('网络', '¥1,200.00'), entry('电费', '¥800.00'), entry('维护', '¥2,000.00'), entry('退款', '¥0.50'), entry('其他支出', '¥0.50', '含 手续费')] },
+      { title: '支出', rows: [entry('官方订阅', '¥3,000.00'), entry('服务器', '¥2,500.00'), entry('网络', '¥1,200.00'), entry('电费', '¥800.00'), entry('运维', '¥2,000.00'), entry('退款', '¥0.50'), entry('更多分类（3）', '¥0.50')] },
     ]);
-    checks.push('all eight slots in their documented order, 手续费 in 其他, the ¥1,501 gap on the left');
+    const more = page.locator('.ov-more');
+    await more.locator('summary').focus(); await page.keyboard.press('Enter');
+    assert.deepEqual(await more.locator('dl > div').allTextContents(), ['手续费¥0.10', '异地备份¥0.12', '证书托管¥0.28']);
+    check('overflow details expose exact amounts by keyboard without changing category names', await more.locator('dl').isVisible());
+    await page.keyboard.press('Space'); assert.equal(await more.locator('dl').isVisible(), false);
+    check('the public ledger shows the custom label without the private cost name or source', await page.locator('.ov-category').textContent() === '异地备份' && !(await dom()).text.includes('private backup invoice') && !(await dom()).text.includes('定期成本'));
     shape = await geometry();
     check('seven flows on the right keep the whole column balanced and their labels apart', shape.right.length === 7 && shape.rightSpan === shape.pool.h && shape.leftSpan === shape.pool.h && !overlaps(shape.labels));
     check('a failed sync keeps the last complete cutoff in fixed words, without the administrator reason', (await page.locator('.ov-basis').textContent()).includes('订单同步失败，合计沿用截至 2026-10-01 00:00 的订单') && (await page.locator('.ov-basis').textContent()).includes('待核对 3 笔') && !(await page.locator('.ov-basis').textContent()).includes('读取订单超时'));
@@ -389,8 +441,8 @@ async function checkRefundForm(page, origin) {
     merge.categories.expense = [{ category: 'subscription', amount: '500.00' }, { category: 'refund', amount: '20.00' }];
     merge.sync = { state: 'complete', last_complete_at: '2026-11-15T04:00:00Z', review_count: 0 };
     await mount({ data: merge }); await settle();
-    assert.deepEqual(await legend(), [{ title: '收入', rows: [entry('充值', '¥300.00'), entry('资金缺口', '¥220.00')] }, { title: '支出', rows: [entry('官方订阅', '¥500.00'), entry('其他支出', '¥20.00', '含 退款')] }]);
-    checks.push('官方订阅 and 退款 cannot touch in both modes: the ¥20 refund joins 其他支出 and is named');
+    assert.deepEqual(await legend(), [{ title: '收入', rows: [entry('充值', '¥300.00'), entry('资金缺口', '¥220.00')] }, { title: '支出', rows: [entry('官方订阅', '¥500.00'), entry('退款', '¥20.00')] }]);
+    checks.push('官方订阅 and 退款 cannot share adjacent hues: the ¥20 refund keeps its name on a neutral ribbon');
     check('a period that ended before the last complete sync raises no pending warning', !(await page.locator('.ov-basis').textContent()).includes('尚未同步'));
     merge.categories.expense.push({ category: 'maintenance', amount: '5.00' });
     await mount({ data: merge }); await settle();
@@ -411,6 +463,13 @@ async function checkRefundForm(page, origin) {
     // Narrow screens: laid out again in real pixels, nothing scrolls the page sideways, light and dark.
     for (const width of [320, 390]) {
       await page.setViewportSize({ width, height: 800 });
+      const longLabel = 'A'.repeat(40);
+      const many = await page.evaluate(() => structuredClone(window.__many)); many.category_labels.custom_backup = longLabel;
+      await mount({ data: many }); await page.locator('.ov-more summary').click();
+      assert.ok(await page.locator('.ov-more').getByText(longLabel, { exact: true }).isVisible());
+      const fit = await page.evaluate(() => ({ screen: window.innerWidth, scroll: document.documentElement.scrollWidth,
+        amounts: [...document.querySelectorAll('.ov-more dd')].map(dd => dd.getBoundingClientRect().right) }));
+      check(`${width}px: expanded concrete categories and exact amounts stay inside the screen`, fit.scroll <= fit.screen && fit.amounts.length === 3 && fit.amounts.every(right => right <= fit.screen));
       await mount({ data: 'rich' });
       await page.waitForFunction(() => document.querySelector('.ov-svg'));
       shape = await geometry();

@@ -17,7 +17,8 @@
   const GAP = 2;
   const MIN_FLOW = 3;
   // Entity -> palette slot, fixed: a category keeps its hue in every period. Slots 1-2 are income and
-  // 3-8 are expenses; the remaining expense keys share the neutral 其他.
+  // 3-8 are expenses. Additional categories use neutral marks, not a substitute category name.
+  const MAX_CATEGORY_FLOWS = 7;
   const CATEGORIES = new Map(Object.entries({
     recharge: { label: '充值', side: 'income', slot: 1 },
     other_income: { label: '其他收入', side: 'income', slot: 2 },
@@ -25,7 +26,7 @@
     servers: { label: '服务器', side: 'expense', slot: 4 },
     network: { label: '网络', side: 'expense', slot: 5 },
     electricity: { label: '电费', side: 'expense', slot: 6 },
-    maintenance: { label: '维护', side: 'expense', slot: 7 },
+    maintenance: { label: '运维', side: 'expense', slot: 7 },
     refund: { label: '退款', side: 'expense', slot: 8 },
     fees: { label: '手续费', side: 'expense', other: true },
     other_expense: { label: '其他支出', side: 'expense', other: true },
@@ -34,7 +35,7 @@
   // separation gates in both light and dark mode (dataviz validate_palette.js on this page's card
   // surfaces); the neutral 其他 and the pool colour clear them against every slot.
   const TOUCH_OK = { 1: [2, 3, 4, 5, 6, 8], 2: [1, 3, 7], 3: [1, 2, 4, 7], 4: [1, 3, 5, 7], 5: [1, 4, 6, 7], 6: [1, 5, 7], 7: [2, 3, 4, 5, 6, 8], 8: [1, 7] };
-  const SOURCE_LABELS = { manual: '手工录入', order: '订单同步', sync: '订单同步', import: '账单导入', cost_item: '成本项付款' };
+  const SOURCE_LABELS = { manual: '手工录入', order: '订单同步', sync: '订单同步', import: '账单导入', cost_item: '成本项付款', recurring_cost: '定期成本' };
   const SIDE_LABELS = { income: '收入', expense: '支出' };
   const PAGE_PATHS = { prev: 'M15.75 19.5L8.25 12l7.5-7.5', next: 'M8.25 4.5l7.5 7.5-7.5 7.5' };
 
@@ -175,7 +176,9 @@
   // Everything the diagram and the legend need, in integer fen. Invalid amounts never become zero:
   // they mark the data as not drawable and are reported instead.
   function buildModel(data) {
-    const coloured = { income: [], expense: [] }, other = { income: { keys: [], amount: 0n }, expense: { keys: [], amount: 0n } };
+    const labels = new Map(Object.entries(data.category_labels || {}));
+    const labelOf = key => CATEGORIES.get(key)?.label || labels.get(key) || '待选分类';
+    const coloured = { income: [], expense: [] }, neutral = { income: [], expense: [] };
     const problems = [];
     for (const side of ['income', 'expense']) {
       const rows = data.categories?.[side];
@@ -186,16 +189,21 @@
         if (amount === null) { problems.push(`${key || SIDE_LABELS[side]}的金额无法识别`); continue; }
         if (amount <= 0n) continue;
         const meta = CATEGORIES.get(key);
-        if (meta && meta.side === side && !meta.other) coloured[side].push({ kind: 'category', side, key, slot: meta.slot, label: meta.label, amount });
-        else { other[side].keys.push(key); other[side].amount += amount; }
+        const flow = { kind: 'category', side, key, label: labelOf(key), amount };
+        if (meta?.side === side && meta.slot) coloured[side].push({ ...flow, slot: meta.slot });
+        else neutral[side].push(flow);
       }
     }
-    const incomeOrder = safeOrder(coloured.income), expenseOrder = safeOrder(coloured.expense);
-    const left = [...incomeOrder.kept], right = [...expenseOrder.kept];
-    for (const [side, column, dropped, label] of [['income', left, incomeOrder.dropped, '其他收入'], ['expense', right, expenseOrder.dropped, '其他支出']]) {
-      const keys = [...other[side].keys, ...dropped.map(flow => flow.key)];
-      if (other[side].amount || dropped.length) column.push({ kind: 'other', side, label, keys, amount: other[side].amount + sum(dropped) });
+    function flowsFor(side) {
+      // Only the six fixed expense slots ever enter the subset search, never custom categories.
+      const { kept, dropped } = safeOrder(coloured[side]);
+      const rest = [...neutral[side], ...dropped.map(flow => ({ ...flow, slot: null }))];
+      if (kept.length + rest.length <= MAX_CATEGORY_FLOWS) return [...kept, ...rest];
+      const cutoff = MAX_CATEGORY_FLOWS - kept.length - 1;
+      const members = rest.slice(cutoff);
+      return [...kept, ...rest.slice(0, cutoff), { kind: 'group', side, members, label: `更多分类（${members.length}）`, amount: sum(members) }];
     }
+    const left = flowsFor('income'), right = flowsFor('expense');
     const incomeTotal = sum(left), expenseTotal = sum(right), balance = incomeTotal - expenseTotal;
     if (balance < 0n) left.push({ kind: 'balance', side: 'income', label: '资金缺口', amount: -balance });
     if (balance > 0n) right.push({ kind: 'balance', side: 'expense', label: '盈余', amount: balance });
@@ -205,11 +213,11 @@
     return {
       // The cash that passed through the pool: the larger side, which the balancing flow tops up.
       through: incomeTotal > expenseTotal ? incomeTotal : expenseTotal,
-      left, right, incomeTotal, expenseTotal, balance, summary, mismatch, problems,
+      left, right, incomeTotal, expenseTotal, balance, summary, mismatch, problems, labelOf,
       drawable: !problems.length && (incomeTotal > 0n || expenseTotal > 0n),
       colourOf(side, key) {
-        const meta = CATEGORIES.get(key);
-        return meta && meta.side === side && !meta.other && column(side).some(flow => flow.key === key) ? `ov-slot-${meta.slot}` : 'ov-other';
+        const slot = column(side).find(flow => flow.key === key)?.slot;
+        return slot ? `ov-slot-${slot}` : 'ov-other';
       },
     };
     function column(side) { return side === 'income' ? left : right; }
@@ -423,18 +431,21 @@
       const table = (title, column) => el('table', { class: 'ov-breakdown' },
         el('caption', {}, title),
         el('thead', {}, el('tr', {}, el('th', { scope: 'col' }, '分类'), el('th', { scope: 'col', class: 'ov-num' }, '金额'))),
-        el('tbody', {}, column.map(flow => el('tr', {},
-          el('td', {}, el('span', { class: `ov-swatch ${colourClass(flow)}`, 'aria-hidden': 'true' }),
-            el('span', { class: 'ov-breakdown-name' }, flow.label),
-            flow.kind === 'other' && flow.keys.length && !(flow.keys.length === 1 && flow.keys[0] === 'other_expense') ? el('span', { class: 'ov-breakdown-detail' }, `含 ${flow.keys.map(key => CATEGORIES.get(key)?.label || key).join('、')}`) : null),
-          el('td', { class: 'ov-num ov-strong' }, money(flow.amount))))));
+        el('tbody', {}, column.map(flow => {
+          const name = el('span', { class: 'ov-breakdown-name' }, flow.label);
+          if (flow.members) return el('tr', {}, el('td', { colspan: '2' }, el('details', { class: 'ov-more' },
+            el('summary', {}, name, el('span', { class: 'ov-num ov-strong' }, money(flow.amount))),
+            el('dl', {}, flow.members.map(member => el('div', {}, el('dt', {}, member.label), el('dd', { class: 'ov-num' }, money(member.amount))))))));
+          return el('tr', {}, el('td', {}, el('span', { class: `ov-swatch ${colourClass(flow)}`, 'aria-hidden': 'true' }), name),
+            el('td', { class: 'ov-num ov-strong' }, money(flow.amount)));
+        })));
       const balance = model.balance !== 0n;
       return el('div', { class: 'ov-legend' },
         el('div', {}, table('收入', model.left)),
         el('div', {}, table('支出', model.right)),
         balance ? el('p', { class: 'ov-muted ov-legend-note' }, '盈余与资金缺口是使收支相抵的差额，不计入收入或支出') : null);
     }
-    const colourClass = flow => flow.kind === 'category' ? `ov-slot-${flow.slot}` : flow.kind === 'other' ? 'ov-other' : 'ov-balance';
+    const colourClass = flow => flow.kind === 'balance' ? 'ov-balance' : flow.slot ? `ov-slot-${flow.slot}` : 'ov-other';
 
     // SVG elements have no `hidden` property: the attribute itself is toggled.
     function hideTip() { chart?.tip?.setAttribute('hidden', ''); }
@@ -556,8 +567,7 @@
         if (flow.kind === 'pool') return [value, '期间现金池', `收入 ${money(model.incomeTotal)} · 支出 ${money(model.expenseTotal)}`];
         if (flow.kind === 'balance') return [value, `${flow.label} · ${flow.side === 'income' ? '支出超过收入' : '收入超过支出'}的差额`, '不计入收入或支出'];
         const share = percent(flow.amount, flow.side === 'income' ? model.incomeTotal : model.expenseTotal);
-        const detail = flow.kind === 'other' && flow.keys.length && !(flow.keys.length === 1 && flow.keys[0] === 'other_expense') ? `（含 ${flow.keys.map(key => CATEGORIES.get(key)?.label || key).join('、')}）` : '';
-        return [value, `${flow.label}${detail} · ${side}`, share ? `占期间${side} ${share}` : ''];
+        return [value, `${flow.label} · ${side}`, share ? `占期间${side} ${share}` : ''];
       }
     }
 
@@ -574,13 +584,13 @@
       body.append(listCard);
     }
     function listRow(item, model, detail) {
-      const amount = toFen(item.amount), key = text(item.category), meta = CATEGORIES.get(key);
+      const amount = toFen(item.amount), key = text(item.category);
       const colour = model.colourOf(text(item.direction), key);
       // A voided record is listed by the management response for its trace; it is outside every total.
       const voided = item.voided === true;
       const cells = [
         el('td', {}, text(item.date) || '—'),
-        el('td', { class: 'ov-category' }, el('span', { class: `ov-dot ${colour}`, 'aria-hidden': 'true' }), meta ? meta.label : key || '—', voided ? el('span', { class: 'pill gray ov-pill' }, '已作废') : null),
+        el('td', { class: 'ov-category' }, el('span', { class: `ov-dot ${colour}`, 'aria-hidden': 'true' }), model.labelOf(key), voided ? el('span', { class: 'pill gray ov-pill' }, '已作废') : null),
         el('td', { class: 'ov-num ov-strong' }, amount === null ? text(item.amount) || '—' : money(amount), amount === null ? el('span', { class: 'pill gray ov-pill' }, '待核对') : null,
           detail && item.currency === 'USD' ? el('span', { class: 'secondary', title: `记账汇率：${text(item.cny_per_usd)} 元/美元` }, `US$${text(item.original_amount)}`) : null),
         el('td', { class: 'ov-person' }, text(item.person) || '—'),
@@ -592,7 +602,8 @@
         const rowButton = (name, label) => typeof actions[name] === 'function' && identified
           ? el('button', { type: 'button', class: 'btn btn-secondary btn-sm', onclick: () => run(name, item, state.result) }, label) : null;
         cells.push(
-          el('td', {}, source ? SOURCE_LABELS[source] || source : '—', item.order_id != null ? el('span', { class: 'secondary' }, `订单 #${item.order_id}`) : null),
+          el('td', {}, source ? SOURCE_LABELS[source] || source : '—', source === 'recurring_cost' ? el('span', { class: 'secondary' }, '按计划登记，未核实实际扣款') : null,
+            item.order_id != null ? el('span', { class: 'secondary' }, `订单 #${item.order_id}`) : null),
           el('td', { class: 'ov-payment' }, item.payment_icon && text(item.payment_method)
             ? el('span', { class: 'inline-flex items-center gap-2' }, typeof paymentIcon === 'function' ? paymentIcon(item.payment_icon, 'h-5 w-5') : null, text(item.payment_method))
             : text(item.payment_method) || '—'),

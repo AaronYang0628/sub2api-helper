@@ -249,6 +249,24 @@ async def _error_fields(response):
     return {}
 
 
+def listed_efforts(message):
+    """Recognize a whole enum rejection, not arbitrary words in a gateway's prose."""
+    if not isinstance(message, str) or not 0 < len(message) <= 256:
+        return []
+    match = re.fullmatch(r'''['"`]?(?:reasoning_effort|reasoning\.effort)['"`]?\s+must be one of\s*:\s*(.+?)\.?''',
+                         message.strip(), flags=re.IGNORECASE | re.ASCII)
+    if not match:
+        return []
+    result = []
+    for token in match[1].split(','):
+        part = re.fullmatch(r'''(['"`]?)([a-z]+)\1''', token.strip())
+        if not part or part[2] == 'default' or part[2] not in REASONING_EFFORTS:
+            return []  # Unknown or incomplete lists are not actionable guidance.
+        if part[2] not in result:
+            result.append(part[2])
+    return result
+
+
 def _http_failure(response, fields, key, host, started, effort, api_format):
     def safe_for_request(value):
         return value and key not in value and not any(
@@ -277,10 +295,11 @@ def _http_failure(response, fields, key, host, started, effort, api_format):
                'elapsed_ms': round((time.monotonic() - started) * 1000)}
     if effort != 'default' and status in (400, 422):
         wording = (message or '').lower()
-        if (param and param.lower() in {'reasoning_effort', 'reasoning.effort'}) or (
-                re.search(r'reasoning|effort|思考|推理', wording) and
+        explicit = param and param.lower() in {'reasoning_effort', 'reasoning.effort'}
+        allowed = listed_efforts(message) if message == fields.get('message') and (explicit or fields.get('param') is None) else []
+        if explicit or allowed or (fields.get('param') is None and re.search(r'reasoning|effort|思考|推理', wording) and
                 re.search(r'unsupported|not supported|does not support|invalid|unknown|not allowed|不支持|无效|未知|不允许|不合法', wording)):
-            return UnsupportedReasoningEffort(status, summary)
+            return UnsupportedReasoningEffort(status, summary, allowed)
     failure = {401: 'authentication', 403: 'authentication', 429: 'rate_limited', 503: 'unavailable'}.get(status)
     if failure is None:
         failure = 'request_rejected' if status in {400, 404, 405, 422} else 'gateway'
@@ -331,7 +350,8 @@ def public_generation_summary(error):
 class UnsupportedReasoningEffort(GalleryGenerationError):
     """A fixed error for a rejected explicit effort request, never auto-retried."""
 
-    def __init__(self, status=None, summary=None):
+    def __init__(self, status=None, summary=None, allowed=None):
+        self.allowed = allowed or []
         super().__init__("带思考力度设置的请求被模型或网关拒绝，请改用默认或检查接口，本次不会自动重试")
         self.detail = f"http={status}" if type(status) is int else None
         self.summary = _valid_summary(summary)

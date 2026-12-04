@@ -678,7 +678,7 @@ uvicorn.Server(uvicorn.Config(app, host='127.0.0.1', log_level='error', access_l
     const basis = () => page.locator('.fv-basis');
     const groupSelect = () => page.locator('select[aria-label="分组"]');
     // The basis line as its parts read, without its hidden explanation; the summary blocks as they read; one row's cells.
-    const basisText = () => basis().evaluate(node => [...node.childNodes].filter(child => !(child.nodeType === 1 && child.classList.contains('group'))).map(child => child.textContent.trim()).join(' '));
+    const basisText = () => basis().evaluate(node => [...node.childNodes].filter(child => !(child.nodeType === 1 && child.classList.contains('fv-help-anchor'))).map(child => child.textContent.trim()).join(' '));
     const readBlocks = () => compare().locator('.fv-cmp-grid > div').evaluateAll(nodes => nodes.map(node => [...node.children].map(p => p.textContent.replace(/\s+/g, ' ').trim())));
     const rowCells = row => row.locator('td').evaluateAll(nodes => nodes.map(node => node.textContent.replace(/\s+/g, ' ').trim()));
     const headRow = () => page.locator('.fv-pricing-table thead tr:first-child th').evaluateAll(nodes => nodes.map(node => [node.textContent.trim(), node.getAttribute('rowspan'), node.getAttribute('colspan')]));
@@ -687,7 +687,14 @@ uvicorn.Server(uvicorn.Config(app, host='127.0.0.1', log_level='error', access_l
     await page.setViewportSize({ width: 1280, height: 900 });
     await page.goto(origin + '/_helper/features/pricing?token=x&theme=light');
     await pricingRows.first().waitFor();
-    // No group named: the server judges none of a mixed scope, and the page says which kind of group to pick.
+    assert.equal(await groupSelect().inputValue(), '1', 'first open picks the first permitted standard group');
+    await compare().getByRole('heading', { name: '预计节省 ¥1,196.00（92.28%）', exact: true }).waitFor();
+    await groupSelect().selectOption('');
+    await compare().locator('.fv-cmp-notice').waitFor();
+    // Explicit all stays mixed, even on subsequent date changes.
+    await page.getByRole('combobox', { name: '时间段' }).selectOption('7');
+    await compare().locator('.fv-cmp-notice').waitFor();
+    assert.equal(await groupSelect().inputValue(), '');
     assert.equal(await basisText(), '折算基准 每 ¥1 = 10 额度 · 每 US$1 = ¥7.20 · 生效 2026-12-01 08:00 折算估算，非个人实付', 'both rates and their effective date are shown');
     assert.deepEqual((await rowCells(pricingRows.first())).slice(1, 4), ['请选择按量分组', '¥9.00', '未选定按量分组，暂不可比'], 'the default scope can estimate reference usage, not a site price');
     assert.equal(await noteTitle(pricingRows.first()), '只有选定一个按量计费的分组，才能确认这些用量都按量扣费；请选择按量计费的分组');
@@ -739,7 +746,7 @@ uvicorn.Server(uvicorn.Config(app, host='127.0.0.1', log_level='error', access_l
     assert.deepEqual((await rowCells(pricingRows.nth(8))).slice(1, 4), ['¥0.00022', '¥0.00054', '比官方便宜 ¥0.00032（59.26%）'], 'a sub-cent amount keeps the digits that make it visible');
     assert.match(await text(compare().locator('.fv-cmp-scope')), /^比较范围：OpenAI 主力 · \d{4}-\d{2}-\d{2} 至 \d{4}-\d{2}-\d{2} · 仅本人用量 · 参考价取价 2026-11-28 02:00$/);
     const judgedBlocks = [
-      ['公开参考价 · 20 个模型', '本站折算 ¥100.00 ｜ 官方参考估算 ¥1,296.00', '比官方便宜 ¥1,196.00（92.28%）'],
+      ['公开参考价 · 20 个模型', '预计节省 ¥1,196.00（92.28%）', '官方参考 ¥1,296.00 ｜ 本站折算 ¥100.00'],
       ['管理员补录 · 未核验为官方价 · 1 个模型', '本站折算 ¥1.50 ｜ 补录参考估算 ¥2.00', '相对补录参考价便宜 ¥0.50（25%）'],
       ['未计入 4 个模型', '2 个未收录参考价', '1 个无法完整比较', '1 个数据不全']];
     assert.deepEqual(await readBlocks(), judgedBlocks, 'public and entered totals stay apart, next to the rows the server left out');
@@ -767,7 +774,7 @@ uvicorn.Server(uvicorn.Config(app, host='127.0.0.1', log_level='error', access_l
     assert.equal(await bubble.isVisible(), false);
     await helpButton.hover(); await bubble.waitFor();
     const helpBox = await bubble.boundingBox(); assert(helpBox.x >= 0 && helpBox.x + helpBox.width <= 390, 'the explanation fits the phone width');
-    const lines = await bubble.locator(':scope > div').allTextContents();
+    const lines = await bubble.locator(':scope > span').allTextContents();
     assert.equal(lines.length, 5);
     assert.match(lines[0], /^本站折算价 = 站内扣费额度 ÷ 每 ¥1 对应的站内额度；官方参考估算 = 各类 Token 用量 × 参考单价（USD \/ 百万 Token）× 每 US\$1 对应的人民币。$/);
     assert.match(lines[2], /^折算估算，非个人实付：不从优惠充值、赠送额度或订阅推算实际现金成本；/);
@@ -780,7 +787,7 @@ uvicorn.Server(uvicorn.Config(app, host='127.0.0.1', log_level='error', access_l
     await groupSelect().selectOption('2');
     await page.waitForFunction(() => document.querySelectorAll('.fv-pricing-row').length === 3);
     assert.equal(await pricingPager.locator('.fv-page-summary').textContent(), '显示第 1 到 3 条，共 3 条', 'changing group resets pagination to page 1');
-    assert.deepEqual(await readBlocks(), [['公开参考价 · 20 个模型', '本站折算 ¥100.00 ｜ 官方参考估算 ¥1,296.00', '比官方便宜 ¥1,196.00（92.28%）'], ['未计入 1 个模型', '1 个未收录参考价']], 'a source without a judged row gets no block');
+    assert.deepEqual(await readBlocks(), [['公开参考价 · 20 个模型', '预计节省 ¥1,196.00（92.28%）', '官方参考 ¥1,296.00 ｜ 本站折算 ¥100.00'], ['未计入 1 个模型', '1 个未收录参考价']], 'a source without a judged row gets no block');
     // Without a basis nothing is converted: the raw deduction and the USD estimate stand in, and no verdict is drawn.
     pricingMode = 'no-basis';
     await groupSelect().selectOption('1');
@@ -802,13 +809,54 @@ uvicorn.Server(uvicorn.Config(app, host='127.0.0.1', log_level='error', access_l
     assert.equal(await compare().count(), 0); assert.equal(await basis().isVisible(), false);
     assert.deepEqual((await headLabels()).slice(0, 3), ['本站折算价', '官方参考估算', '与官方比较']);
     assert.deepEqual((await rowCells(pricingRows.first())).slice(1, 4), ['无折算数据', '无折算数据', '暂无法比较']);
+    // A compact server fixture exercises each direction at headline level, independent of table pagination.
+    const pricePath = '**/_helper/api/portal/models?*';
+    const dateFilter = page.getByRole('combobox', { name: '时间段' });
+    const contract = pricingContract(25);
+    const sampleTotals = { ...judged(72, 1.25), rows: 1, actual_cost: '72.00' };
+    let officialTotals = sampleTotals, standardAvailable = true;
+    const mockModels = async route => {
+      const query = new URL(route.request().url()).searchParams;
+      const groups = [{ id: 3, subscription_type: 'subscription', name: '订阅' }, { id: 2, name: '未知' }, ...(standardAvailable ? [{ id: 1, subscription_type: 'standard', name: '按量' }] : [])];
+      const scope = query.get('group_id') === '1' ? 'standard' : query.has('group_id') ? 'unknown' : 'mixed';
+      const models = scope === 'standard' ? contract.models : contract.models.map(r => ({ ...r, comparison: unjudged('scope') }));
+      return route.fulfill({ json: { groups, ...Object.fromEntries(query), models, comparison: { ...contract.comparison, scope,
+        official: scope === 'standard' ? officialTotals : null, custom: scope === 'standard' ? contract.comparison.custom : null } } });
+    };
+    await page.route(pricePath, mockModels);
+    await groupSelect().selectOption('1');
+    await compare().getByRole('heading', { name: '预计节省 ¥1.80（20%）', exact: true }).waitFor();
+    await compare().getByText('官方参考 ¥9.00 ｜ 本站折算 ¥7.20', { exact: true }).waitFor();
+    for (const [paid, ref, headline, range] of [[125, 1.25, '预计多花 ¥3.50（38.89%）', 'month'], [90, 1.25, '预计与官方持平', '30'], [20, 0, '预计多花 ¥2.00', '7']]) {
+      officialTotals = { ...judged(paid, ref), rows: 1 }; await dateFilter.selectOption(range);
+      await compare().getByRole('heading', { name: headline, exact: true }).waitFor();
+    }
+    officialTotals = null; await dateFilter.selectOption('30');
+    await compare().getByText('管理员补录 · 未核验为官方价 · 1 个模型', { exact: true }).waitFor();
+    assert.equal(await compare().getByRole('heading').count(), 0, 'no official verdict over entered prices');
+    // Delay a previous selection, then complete it after the current answer has painted.
+    let release, entered;
+    const waiting = new Promise(resolve => { entered = resolve; });
+    await page.route(pricePath, async route => { entered(); await new Promise(resolve => { release = resolve; }); await mockModels(route); }, { times: 1 });
+    officialTotals = sampleTotals;
+    await dateFilter.selectOption('month'); await waiting;
+    assert.equal(await compare().count(), 0, 'old summary is removed while loading');
+    await groupSelect().selectOption('2');
+    await compare().getByText(/无法确认该分组是否按量计费/).waitFor();
+    const slowReply = page.waitForResponse(res => res.url().includes('/portal/models?') && new URL(res.url()).searchParams.get('group_id') === '1');
+    release(); await (await slowReply).finished(); await page.evaluate(() => new Promise(requestAnimationFrame));
+    assert.equal(await groupSelect().inputValue(), '2'); assert.equal(await compare().getByRole('heading').count(), 0);
+    standardAvailable = false;
+    await page.goto(origin + '/_helper/features/pricing?token=x'); await compare().getByText(/请选择按量计费的分组/).waitFor();
+    assert.equal(await groupSelect().inputValue(), '', 'no permitted standard group: do not default to subscription or unknown');
+    await page.unroute(pricePath, mockModels);
     pricingMode = ''; pricingEmpty = true;
     await groupSelect().selectOption('');
     await page.getByText('当前条件下暂无使用记录', { exact: true }).waitFor();
     pricingEmpty = false;
     await page.goto(origin + '/_helper/features/pricing?token=x&theme=dark');
     await pricingRows.first().waitFor();
-    assert.deepEqual(await stickyColumns(pricingCard, '.fv-sticky-col', '.fv-table-scroll', ['.fv-sticky-col']), ['rgb(30, 41, 59)', 'rgb(15, 23, 42)']);
+    assert.deepEqual(await stickyColumns(pricingCard, '.fv-sticky-col', '.fv-table-scroll', ['.fv-sticky-col']), ['rgb(30, 41, 59)', 'rgb(16, 51, 41)']);
     // A subscription group is named in the picker and judged nothing of: its quota and overage cannot be told apart.
     assert.deepEqual(await groupSelect().locator('option').evaluateAll(nodes => nodes.map(node => node.textContent)), ['全部分组', 'OpenAI 主力', 'Claude 专线', 'Gemini 订阅（订阅，暂不可比）']);
     await groupSelect().selectOption('3');
@@ -825,12 +873,11 @@ uvicorn.Server(uvicorn.Config(app, host='127.0.0.1', log_level='error', access_l
     assert.deepEqual(await headRow(), [['模型', '2', null], ['价格比较（元）', null, '3'], ['用量统计', null, '3'], ['参考单价（$ / 1M）', null, '4'], ['实际单价（$ / 1M）', null, '4'], ['实际倍率', '2', null], ['站内标准计费', '2', null], ['上游账号记账成本', '2', null]]);
     assert.equal(await page.locator('.fv-pricing-stats,.grid > .card').count(), 0);
     for (const word of ['净盈亏', '实际结余', '盈利', '亏损']) assert.equal(await page.locator('#feature-main').getByText(word, { exact: false }).count(), 0, `the old margin vocabulary (${word}) is gone`);
-    assert.match(await text(compare().locator('.fv-cmp-scope')), /^比较范围：全部分组 · \d{4}-\d{2}-\d{2} 至 \d{4}-\d{2}-\d{2} · 全部用量 · 参考价取价 2026-11-28 02:00$/);
-    assert.deepEqual((await rowCells(pricingRows.nth(1))).slice(1, 4), ['请选择按量分组', '¥57.60管理员补录 · 未核验为官方价', '未选定按量分组，暂不可比']);
-    await groupSelect().selectOption('1');
+    assert.equal(await groupSelect().inputValue(), '1');
+    assert.match(await text(compare().locator('.fv-cmp-scope')), /^比较范围：OpenAI 主力 · \d{4}-\d{2}-\d{2} 至 \d{4}-\d{2}-\d{2} · 全部用量 · 参考价取价 2026-11-28 02:00$/);
     await compare().locator('.fv-cmp-grid').waitFor();
     assert.deepEqual(await readBlocks(), [
-      ['公开参考价 · 2 个模型', '本站折算 ¥0.25 ｜ 官方参考估算 ¥10.80', '比官方便宜 ¥10.55（97.69%）'],
+      ['公开参考价 · 2 个模型', '预计节省 ¥10.55（97.69%）', '官方参考 ¥10.80 ｜ 本站折算 ¥0.25'],
       ['管理员补录 · 未核验为官方价 · 1 个模型', '本站折算 ¥0.60 ｜ 补录参考估算 ¥57.60', '相对补录参考价便宜 ¥57.00（98.96%）'],
       ['未计入 3 个模型', '1 个无法完整比较', '1 个未收录参考价', '1 个数据不全']], 'a comparison inside an administrator summary is read the same way');
     const verdicts = pricingRows.locator('.fv-cmp-result');
@@ -996,7 +1043,7 @@ uvicorn.Server(uvicorn.Config(app, host='127.0.0.1', log_level='error', access_l
     const parentOrigin = `http://localhost:${server.address().port}`;
     realBackend = await startRealFeatureBackend(directory, parentOrigin);
     realBackendOrigin = realBackend.origin; liveIngress = true;
-    const livePage = await browser.newPage({ viewport: { width: 1280, height: 1100 } });
+    const livePage = await browser.newPage({ viewport: { width: 1280, height: 1100 }, hasTouch: true });
     const traffic = [], assetResponses = [], liveErrors = [];
     livePage.on('request', request => traffic.push({ url: request.url(), headers: request.headers() }));
     livePage.on('response', response => { if (new URL(response.url()).pathname.startsWith('/_helper/static/')) assetResponses.push({ path: new URL(response.url()).pathname, status: response.status(), type: response.headers()['content-type'] }); });
@@ -1054,6 +1101,32 @@ uvicorn.Server(uvicorn.Config(app, host='127.0.0.1', log_level='error', access_l
     assert.equal(await menu().getByText('模型价格统计', { exact: true }).count(), 0);
     assert((await menu().locator('#feature-main').textContent()).includes('gpt-sample'));
     assert((await frameTitle()).includes('模型价格统计'), 'feature identity remains accessible through document title');
+
+    // Use iframe-local coordinates: a bubble can fit the host page and still overflow its iframe.
+    const trigger = menu().getByRole('button', { name: '说明', exact: true }), tip = menu().getByRole('tooltip', { includeHidden: true });
+    const layout = () => trigger.evaluate(button => {
+      const rect = selector => { const { top, left, width, height } = document.querySelector(selector).getBoundingClientRect(); return [top, left, width, height]; };
+      return [rect('.fv-basis'), rect('.fv-pricing-table'), document.documentElement.scrollWidth];
+    });
+    for (const [width, dark] of [[320, false], [390, true], [1000, false]]) {
+      await livePage.locator('#feature-menu').evaluate((el, width) => { el.style.width = `${width}px`; el.style.height = '360px'; }, width);
+      await trigger.evaluate((button, dark) => document.documentElement.classList.toggle('dark', dark), dark);
+      // Key events belong to the active document; focus the iframe without focusing the tooltip.
+      const groupControl = menu().getByRole('combobox', { name: '分组', exact: true });
+      await groupControl.focus(); await groupControl.hover();
+      // The upstream card transitions its responsive padding after the iframe resize.
+      await trigger.evaluate(async () => { await new Promise(requestAnimationFrame); await Promise.all(document.getAnimations().filter(a => a.effect.getTiming().iterations !== Infinity).map(a => a.finished.catch(() => {}))); });
+      const before = await layout();
+      await trigger.hover(); assert(await tip.isVisible(), `mouse hover opens the explanation in the ${width}px iframe`);
+      assert.deepEqual(await layout(), before, `tooltip must not move or resize the basis, table or document at ${width}px`);
+      assert(await tip.evaluate(el => { const r = el.getBoundingClientRect(); return r.left >= 0 && r.right <= document.documentElement.clientWidth && r.top >= 0 && r.bottom <= innerHeight; }));
+      await livePage.keyboard.press('Escape'); await tip.waitFor({ state: 'hidden' });
+      await livePage.mouse.move(0, 0);
+      await menu().getByRole('combobox', { name: '时间段' }).focus(); await livePage.keyboard.press('Tab'); await tip.waitFor();
+      await livePage.keyboard.press('Escape'); await tip.waitFor({ state: 'hidden' });
+      await trigger.tap(); await tip.waitFor(); await trigger.tap(); await tip.waitFor({ state: 'hidden' });
+      await trigger.tap(); await tip.waitFor(); await menu().locator('.fv-basis-label').tap(); await tip.waitFor({ state: 'hidden' });
+    }
 
     // Ranking through the real portal API: upstream's usage table plus one 预计奖励 column.
     const openRanking = async auth => {
