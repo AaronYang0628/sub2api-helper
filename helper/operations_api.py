@@ -7,7 +7,8 @@ from fastapi import Depends, Header, HTTPException, Path, Query, Request
 from pydantic import Field
 
 from .operations import Cashbook, CashbookError, Entry, EntryChange, EntryVoid
-from .schemas import CostCategoryId, Input
+from .schemas import CostCategoryId, Input, SubscriptionPlatform
+from .subscription_platforms import SUBSCRIPTION_PLATFORMS
 
 
 class CategoryName(Input):
@@ -16,6 +17,7 @@ class CategoryName(Input):
 
 class ReceiptCategory(Input):
     category: CostCategoryId
+    subscription_platform: SubscriptionPlatform | None = None
     revision: int = Field(gt=0, strict=True)
 
 
@@ -49,7 +51,8 @@ def install_operations_api(admin_api, portal_api, store, upstream, config_provid
 
     @admin_api.get('/operations/categories', dependencies=management)
     async def categories():
-        return {'items': category_call(book.categories)}
+        return {'items': category_call(book.categories),
+                'subscription_platforms': [{'id': key, 'name': name} for key, name in SUBSCRIPTION_PLATFORMS.items()]}
 
     @admin_api.post('/operations/categories', dependencies=management)
     async def add_category(value: CategoryName, request: Request):
@@ -79,7 +82,7 @@ def install_operations_api(admin_api, portal_api, store, upstream, config_provid
     @admin_api.put('/operations/entries/{entry_id}/cost-category', dependencies=management)
     async def classify_cost(value: ReceiptCategory, request: Request, entry_id: int = Path(gt=0, lt=2**63)):
         limit(request, 'operations.write', 30)
-        return await checked(book.classify_old_cost(entry_id, value.revision, value.category))
+        return await checked(book.classify_old_cost(entry_id, value.revision, value.category, value.subscription_platform))
 
     @admin_api.post('/operations/entries/{entry_id}/void', dependencies=management)
     async def operation_void(value: EntryVoid, request: Request, entry_id: int = Path(gt=0, lt=2**63)):

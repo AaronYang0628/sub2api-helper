@@ -29,6 +29,7 @@ const FIXTURES = String.raw`
   window.__balanced = {
     period: '2026-11', timezone: 'Asia/Shanghai', currency: 'CNY', page: 1, page_size: 20, total: 3,
     summary: { income: '300.00', expense: '500.00', net: '-200.00' },
+    annual_summary: { year: 2026, income: '1300.00', expense: '1500.01', net: '-200.01', count: 8 },
     categories: { income: [{ category: 'recharge', amount: '300.00' }], expense: [{ category: 'subscription', amount: '500.00' }] },
     items: [row('2026-11-03', 'income', 'recharge', '300.00'), row('2026-11-05', 'expense', 'subscription', '500.00'), row('2026-11-06', 'expense', 'refund', '0.00')],
     sync: { state: 'never', last_complete_at: null, review_count: 0 },
@@ -90,7 +91,7 @@ const MOUNT = async options => {
   }
   if (options.consoleUrl) actions.console = options.consoleUrl;
   window.requests = []; window.actionLog = [];
-  window.controller = helperOperationsView(document.getElementById('feature-main'), { request, admin: !!options.admin, actions, period: options.period, timezone: 'Asia/Shanghai' });
+  window.controller = helperOperationsView(document.getElementById('feature-main'), { request, admin: !!options.admin, publicPage: !options.admin || !!options.consoleUrl, actions, period: options.period, timezone: 'Asia/Shanghai' });
   await window.controller.ready;
 };
 // Drive the production setup page, not a synthetic editor. Only its HTTP responses are fixtures.
@@ -337,7 +338,7 @@ async function checkRefundForm(page, origin) {
     checks.push('figures: ¥300.00 in, ¥500.00 out, −¥200.00 net');
     assert.deepEqual(await legend(), [{ title: '收入', rows: [entry('充值', '¥300.00'), entry('资金缺口', '¥200.00')] }, { title: '支出', rows: [entry('官方订阅', '¥500.00')] }]);
     checks.push('the gap balances the diagram on the left: 资金缺口 ¥200.00 and no 盈余');
-    check('public statement, period and basis are stated', state.text.includes('本页展示已记录的费用分摊与收支情况') && state.text.includes('统计期间 2026 年 11 月') && state.text.includes('手工录入'));
+    check('public statement, period and basis are stated', state.text.includes('本站以覆盖运行成本为目标') && state.text.includes('资金缺口') && state.text.includes('¥200.01') && state.text.includes('统计期间 2026 年 11 月') && state.text.includes('手工录入'));
     assert.deepEqual(await page.locator('.ov-list-card .ov-table th').allTextContents(), ['日期', '分类', '金额', '用户']);
     checks.push('the public list has only date, category, amount and person');
     let shape = await geometry();
@@ -385,6 +386,29 @@ async function checkRefundForm(page, origin) {
     check('choosing a year keeps the month the server confirmed', (await requests())[5] === 'period=2027-11&page=1&page_size=10');
     await page.evaluate(() => window.controller.refresh()); await settleRequest(7);
     check('refresh reloads the confirmed period and page', (await requests())[6] === 'period=2026-11&page=1&page_size=10');
+
+    // A public platform describes only a subscription row, not the category total. Private notes are never a fallback.
+    const subscriptions = await page.evaluate(() => ({ ...window.__balanced, items: [
+      { ...window.__balanced.items[1], amount: '300.00', subscription_platform: 'openai', subscription_platform_label: 'OpenAI', note: 'private invoice A' },
+      { ...window.__balanced.items[1], amount: '200.00', note: 'private invoice B' },
+      { ...window.__balanced.items[0], subscription_platform_label: 'unrelated platform label' },
+    ], unresolved: [] }));
+    const categoryCells = page.locator('.ov-list-card .ov-category');
+    for (const admin of [false, true]) {
+      await mount({ data: subscriptions, admin });
+      assert.deepEqual(await categoryCells.allTextContents(), ['官方订阅 · OpenAI', '官方订阅 · 平台未记录', '充值']);
+      assert.deepEqual((await legend())[1].rows, [entry('官方订阅', '¥500.00')]);
+      assert.equal((await dom()).text.includes('private invoice'), admin);
+    }
+    for (const width of [320, 390]) {
+      await page.setViewportSize({ width, height: 800 });
+      await mount({ data: subscriptions });
+      const label = categoryCells.first().getByText('OpenAI');
+      assert.ok(await label.isVisible());
+      assert.ok(await label.evaluate(node => node.getBoundingClientRect().right <= innerWidth && document.documentElement.scrollWidth <= innerWidth));
+    }
+    await page.setViewportSize({ width: 1280, height: 1000 });
+    checks.push('public and private lists show recorded subscription platforms or an explicit legacy fallback, without changing totals or leaking private notes; labels fit 320/390px');
 
     // Exact integer sums, long amounts, an untrusted category key, and the data-quality line.
     await mount({ data: 'rich' }); await settle();
@@ -459,6 +483,19 @@ async function checkRefundForm(page, origin) {
     check('an empty list has no page bar and no stray text', await page.locator('.ov-pagination').count() === 0 && !state.text.includes('null'));
     await mount({ data: { ...broken, categories: { income: [{ category: 'recharge', amount: '100.00' }], expense: [{ category: 'servers', amount: '40.00' }] }, summary: { income: '120.00', expense: '40.00', net: '80.00' } } }); await settle();
     check('a summary that disagrees with its categories is flagged; the diagram follows the categories', (await page.locator('.ov-basis').textContent()).includes('分类合计与总计不一致，图按分类合计绘制') && (await legend())[1].rows.at(-1).amount === '¥60.00');
+
+    const yearFixture = { ...broken, period: '2026', total: 0, items: [], categories: { income: [], expense: [] } };
+    for (const [annual, expected] of [[undefined, '全年汇总暂不可用'],
+      [{ year: 2026, count: 0, income: '0.00', expense: '0.00' }, '本年度暂无已记账流水'],
+      [{ year: 2026, count: 2, income: '1.01', expense: '1.01' }, '收支平衡']]) {
+      await mount({ data: { ...yearFixture, annual_summary: annual } });
+      await page.locator('.ov-annual').getByText(expected, { exact: true }).waitFor();
+      if (annual) assert.equal(await page.locator('.ov-stats').count(), 0, 'a year is not shown twice');
+    }
+    await mount({ data: { ...yearFixture, period: '2026-02', annual_summary: merge.annual_summary } });
+    await page.locator('.ov-list-card').getByText('该期间暂无收支记录').waitFor();
+    assert.match(await page.locator('.ov-annual').innerText(), /¥200\.01/);
+    checks.push('the selected calendar year remains visible in an empty month; no records, unavailable and balanced are distinct');
 
     // Narrow screens: laid out again in real pixels, nothing scrolls the page sideways, light and dark.
     for (const width of [320, 390]) {

@@ -103,7 +103,8 @@ catalog.models = {'gpt-sample': {'input_cost_per_token': 1e-06, 'output_cost_per
 catalog.loaded_at = 0.0
 catalog.ttl = float('inf')
 app = app_module.create_app(config, store=store, upstream=FixtureUpstream(), mailer=FakeMailer(), background=False, price_catalog=catalog)
-store.set_setting('modules', {'benchmark': True, 'pricing': True, 'ranking': True, 'catalog': True})
+store.set_setting('modules', {'benchmark': True, 'pricing': True, 'ranking': True, 'catalog': True,
+                              'operations': True, 'visibility': {'operations': 'user'}})
 # An enabled reward rule gives the portal ranking its 预计奖励 column and statistics cutoff.
 store.create('automations', {'name': 'Fixture monthly rewards', 'type': 'monthly_rewards', 'enabled': True, 'timezone': 'Asia/Shanghai', 'mode': 'automatic',
                              'rewards': [{'rank': 1, 'amount': 30}, {'rank': 2, 'amount': 20}, {'rank': 3, 'amount': 10}]})
@@ -703,14 +704,14 @@ uvicorn.Server(uvicorn.Config(app, host='127.0.0.1', log_level='error', access_l
     assert.equal(await compare().locator('.fv-cmp-label').textContent(), '未计入 25 个模型');
     await groupSelect().selectOption('1');
     await page.waitForFunction(() => document.querySelector('.fv-pricing-row')?.textContent.includes('¥7.20'));
-    assert.deepEqual(await headRow(), [['模型', '2', null], ['价格比较（元）', null, '3'], ['用量统计', null, '3'], ['参考单价（$ / 1M）', null, '4'], ['实际单价（$ / 1M）', null, '4'], ['实际倍率', '2', null]]);
+    assert.deepEqual(await headRow(), [['模型', '2', null], ['价格比较（元）', null, '3'], ['用量统计', null, '3'], ['参考单价（$ / 1M）', null, '4'], ['实际单价（$ / 1M）', null, '4']]);
     assert.deepEqual(await headLabels(), ['本站折算价', '官方参考估算', '与官方比较', '请求数', '总 Token', '站内扣费', '输入', '输出', '缓存读', '缓存写', '输入', '输出', '缓存读', '缓存写']);
     assert.equal(await page.locator('.fv-pricing-stats,.grid > .card').count(), 0, 'no margin tiles for anyone');
     for (const word of ['净盈亏', '实际结余', '盈利', '亏损']) assert.equal(await page.locator('#feature-main').getByText(word, { exact: false }).count(), 0, `the old margin vocabulary (${word}) is gone`);
     // The acceptance example: 72 credits at 10 per ¥1 against a US$1.25 reference at ¥7.20.
     const first = await rowCells(pricingRows.nth(0));
     assert.deepEqual(first.slice(0, 7), ['gpt-sample', '¥7.20', '¥9.00', '比官方便宜 ¥1.80（20%）', '1.0K', '1.5M', '$72.0000']);
-    assert.deepEqual(first.slice(7), ['$2', '$8', '$0.2', '—', '$1', '$4', '$0.1', '—', '×0.5'], 'the reference and paid unit prices stay readable');
+    assert.deepEqual(first.slice(7), ['$2', '$8', '$0.2', '—', '$1', '$4', '$0.1', '—'], 'the reference and paid unit prices stay readable');
     assert.equal(await pricingRows.nth(0).locator('td').nth(4).getAttribute('title'), '1,000');
     assert.equal(await pricingRows.nth(0).locator('td').nth(5).getAttribute('title'), '总 Token 1,503,701 · 输入 1,234,567 · 输出 234,567 · 缓存读 34,567 · 缓存写 0');
     assert.deepEqual((await rowCells(pricingRows.nth(1))).slice(1, 4), ['¥12.50', '¥9.00', '比官方贵 ¥3.50（38.89%）']);
@@ -741,7 +742,7 @@ uvicorn.Server(uvicorn.Config(app, host='127.0.0.1', log_level='error', access_l
     const partial = await rowCells(pricingRows.nth(6));
     assert.deepEqual([partial[3], partial[6], partial[10]], ['无法完整比较', '$46.0000', '—'], 'the raw deduction stays and the missing cache-write price stays missing');
     assert.equal(await noteTitle(pricingRows.nth(6)), '有 Token 用量的类别缺少参考单价，不按 0 计，未计入汇总');
-    assert.deepEqual(await (async () => { const cells = await rowCells(pricingRows.nth(7)); return [cells[3], cells[6], cells[15]]; })(), ['数据不全', '—', '—'], 'a missing payment is not a zero payment');
+    assert.deepEqual(await (async () => { const cells = await rowCells(pricingRows.nth(7)); return [cells[3], cells[6]]; })(), ['数据不全', '—'], 'a missing payment is not a zero payment');
     assert.equal(await noteTitle(pricingRows.nth(7)), '上游返回的用量或费用字段缺失或无效，未计入汇总');
     assert.deepEqual((await rowCells(pricingRows.nth(8))).slice(1, 4), ['¥0.00022', '¥0.00054', '比官方便宜 ¥0.00032（59.26%）'], 'a sub-cent amount keeps the digits that make it visible');
     assert.match(await text(compare().locator('.fv-cmp-scope')), /^比较范围：OpenAI 主力 · \d{4}-\d{2}-\d{2} 至 \d{4}-\d{2}-\d{2} · 仅本人用量 · 参考价取价 2026-11-28 02:00$/);
@@ -750,7 +751,7 @@ uvicorn.Server(uvicorn.Config(app, host='127.0.0.1', log_level='error', access_l
       ['管理员补录 · 未核验为官方价 · 1 个模型', '本站折算 ¥1.50 ｜ 补录参考估算 ¥2.00', '相对补录参考价便宜 ¥0.50（25%）'],
       ['未计入 4 个模型', '2 个未收录参考价', '1 个无法完整比较', '1 个数据不全']];
     assert.deepEqual(await readBlocks(), judgedBlocks, 'public and entered totals stay apart, next to the rows the server left out');
-    assert.equal(await text(page.locator('.fv-foot')), '参考单价与实际单价单位为 USD / 百万 Token；实际单价 = 参考单价 × 实际倍率（站内扣费 ÷ 站内标准计费）。');
+    assert.equal(await text(page.locator('.fv-foot')), '本站折算价与官方参考估算均以人民币比较；单价单位为美元 / 百万 Token。');
     assert.equal(await pricingRows.count(), 20, 'first page shows 20 models');
     assert.equal(await pricingPager.locator('.fv-page-summary').textContent(), '显示第 1 到 20 条，共 25 条');
     // Exercise the widest navigation window inside a real phone-width card, not just the two-page fixture.
@@ -793,7 +794,7 @@ uvicorn.Server(uvicorn.Config(app, host='127.0.0.1', log_level='error', access_l
     await groupSelect().selectOption('1');
     await page.waitForFunction(() => document.querySelector('.fv-basis')?.textContent.includes('未设置完整折算基准') && document.querySelectorAll('.fv-pricing-row').length === 20);
     assert.equal(await basisText(), '未设置完整折算基准，暂无法比较 未设额度兑换率 · 未设美元汇率');
-    assert.deepEqual(await headRow(), [['模型', '2', null], ['价格比较', null, '3'], ['用量统计', null, '3'], ['参考单价（$ / 1M）', null, '4'], ['实际单价（$ / 1M）', null, '4'], ['实际倍率', '2', null]]);
+    assert.deepEqual(await headRow(), [['模型', '2', null], ['价格比较', null, '3'], ['用量统计', null, '3'], ['参考单价（$ / 1M）', null, '4'], ['实际单价（$ / 1M）', null, '4']]);
     assert.deepEqual((await headLabels()).slice(0, 3), ['本站折算价', '官方参考估算', '与官方比较']);
     assert.deepEqual((await rowCells(pricingRows.nth(0))).slice(1, 4), ['未设额度兑换率', 'US$1.2500（未设美元汇率）', '未设置折算基准，暂无法比较']);
     assert.deepEqual((await rowCells(pricingRows.nth(5))).slice(1, 4), ['未设额度兑换率', '未收录参考价', '未收录参考价']);
@@ -870,7 +871,7 @@ uvicorn.Server(uvicorn.Config(app, host='127.0.0.1', log_level='error', access_l
     // fields; the old balance, net and profit colours are gone for them too.
     await page.goto(origin + '/_helper/features/pricing?token=fixture-admin-jwt&theme=light');
     await pricingRows.first().waitFor();
-    assert.deepEqual(await headRow(), [['模型', '2', null], ['价格比较（元）', null, '3'], ['用量统计', null, '3'], ['参考单价（$ / 1M）', null, '4'], ['实际单价（$ / 1M）', null, '4'], ['实际倍率', '2', null], ['站内标准计费', '2', null], ['上游账号记账成本', '2', null]]);
+    assert.deepEqual(await headRow(), [['模型', '2', null], ['价格比较（元）', null, '3'], ['用量统计', null, '3'], ['参考单价（$ / 1M）', null, '4'], ['实际单价（$ / 1M）', null, '4'], ['上游账号记账成本', '2', null]]);
     assert.equal(await page.locator('.fv-pricing-stats,.grid > .card').count(), 0);
     for (const word of ['净盈亏', '实际结余', '盈利', '亏损']) assert.equal(await page.locator('#feature-main').getByText(word, { exact: false }).count(), 0, `the old margin vocabulary (${word}) is gone`);
     assert.equal(await groupSelect().inputValue(), '1');
@@ -883,10 +884,9 @@ uvicorn.Server(uvicorn.Config(app, host='127.0.0.1', log_level='error', access_l
     const verdicts = pricingRows.locator('.fv-cmp-result');
     assert.deepEqual(await verdicts.allTextContents(), ['无法完整比较', '相对补录参考价便宜 ¥57.00（98.96%）', '比官方便宜 ¥10.65（98.61%）', '比官方贵 ¥0.10', '未收录参考价', '数据不全']);
     assert.deepEqual((await rowCells(pricingRows.nth(3))).slice(1, 4), ['¥0.10', '¥0.00', '比官方贵 ¥0.10'], 'a free reference is still compared, with no share against zero');
-    // cost and account_cost are shown as what they are: secondary fields, never a recharge or an invoice.
-    assert.deepEqual(await pricingRows.evaluateAll(rows => rows.map(row => { const cells = [...row.querySelectorAll('td')]; return [cells[6].textContent.trim(), cells.at(-2).textContent.trim(), cells.at(-1).textContent.trim()]; })),
-      [['$6.0000', '$2.0000', '$0.3000'], ['$6.0000', '$8.0000', '$0.9000'], ['$1.5000', '$1.5000', '$0.1000'], ['$1.0000', '$1.0000', '$0.0500'], ['$0.0000', '$5.0000', '$0.0000'], ['—', '$3.0000', '—']]);
-    assert.equal(await pricingCard.getByRole('columnheader', { name: '站内标准计费', exact: true }).getAttribute('title'), '按站点标准价计算的计费额度；仅作管理员排查字段，不进入比较');
+    // The optional account-cost column remains admin-only. There are no duplicate internal billing columns.
+    assert.deepEqual(await pricingRows.evaluateAll(rows => rows.map(row => { const cells = row.cells; return [cells.length, cells[6].textContent.trim(), cells[cells.length - 1].textContent.trim()]; })),
+      [[16, '$6.0000', '$0.3000'], [16, '$6.0000', '$0.9000'], [16, '$1.5000', '$0.1000'], [16, '$1.0000', '$0.0500'], [16, '$0.0000', '$0.0000'], [16, '—', '—']]);
     assert.equal(await pricingCard.getByRole('columnheader', { name: '上游账号记账成本', exact: true }).getAttribute('title'), '上游账号的记账成本；不是充值金额或采购发票');
     // The direction is carried by the words alone: a verdict has the colour of any other cell, in both themes.
     const styles = (locator, key) => locator.evaluateAll((nodes, key) => nodes.map(node => getComputedStyle(node)[key]), key);
@@ -1126,6 +1126,16 @@ uvicorn.Server(uvicorn.Config(app, host='127.0.0.1', log_level='error', access_l
       await livePage.keyboard.press('Escape'); await tip.waitFor({ state: 'hidden' });
       await trigger.tap(); await tip.waitFor(); await trigger.tap(); await tip.waitFor({ state: 'hidden' });
       await trigger.tap(); await tip.waitFor(); await menu().locator('.fv-basis-label').tap(); await tip.waitFor({ state: 'hidden' });
+    }
+
+    // Both portal roles see the published description; the management shortcut is not a private data view.
+    for (const auth of ['user', 'admin']) {
+      await livePage.goto(parentOrigin + `/real-menu?mode=cross&auth=${auth}&feature=operations`);
+      await menu().getByRole('heading', { name: '站点收支公开', exact: true }).waitFor();
+      assert((await frameTitle()).includes('站点收支公开'));
+      assert.equal(await menu().getByText(/本站以覆盖运行成本为目标/).count(), 1);
+      await menu().getByRole('heading', { name: /\d{4} 年度收支/ }).waitFor();
+      assert.equal(await menu().getByRole('button', { name: '记一笔' }).count(), 0);
     }
 
     // Ranking through the real portal API: upstream's usage table plus one 预计奖励 column.

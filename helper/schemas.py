@@ -4,7 +4,9 @@ from typing import Annotated, Literal
 from unicodedata import category
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import AfterValidator, BaseModel, ConfigDict, Field, field_validator, model_validator
+
+from .subscription_platforms import SUBSCRIPTION_PLATFORMS
 
 
 class Input(BaseModel):
@@ -128,12 +130,24 @@ class Modules(Input):
 
 CostCategoryId = Annotated[str, Field(pattern=r'^[a-z][a-z0-9_]{0,63}$')]
 BillingDay = Annotated[int, Field(strict=True, ge=1, le=31)]
+BillingMonth = Annotated[int, Field(strict=True, ge=1, le=12)]
+
+
+def _known_platform(value: str) -> str:
+    if value not in SUBSCRIPTION_PLATFORMS:
+        raise ValueError('请选择内置订阅平台')
+    return value
+
+
+SubscriptionPlatform = Annotated[str, AfterValidator(_known_platform)]
 
 
 class CostItem(Input):
     category: CostCategoryId | None = None
+    subscription_platform: SubscriptionPlatform | None = None
     recurring: bool = Field(default=False, strict=True)
     billing_day: BillingDay | None = None
+    billing_month: BillingMonth | None = None
     # Clients may round-trip these GET projections. Only server-side state determines due dates.
     next_due: str | None = Field(default=None, max_length=10)
     recurring_note: str | None = Field(default=None, max_length=300)

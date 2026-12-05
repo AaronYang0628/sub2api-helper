@@ -10,7 +10,7 @@ history.replaceState(null, '', location.pathname);
 let portalSession = '';
 const featureMain = document.querySelector('#feature-main');
 const feature = location.pathname.split('/').filter(Boolean).pop();
-const titles = { benchmark: '智商检测', pricing: '模型价格统计', ranking: '用户用量排名', catalog: '可用模型', operations: '运营流水' };
+const titles = { benchmark: '智商检测', pricing: '模型价格统计', ranking: '用户用量排名', catalog: '可用模型', operations: '站点收支公开' };
 function node(tag, attrs = {}, ...children) {
   const result = document.createElement(tag);
   for (const [key, value] of Object.entries(attrs)) {
@@ -69,7 +69,7 @@ function presetRange(kind) {
 // basis gets a note in place of a verdict, and a missing price is never shown as zero.
 const PRICE_KEYS = ['input', 'output', 'cache_read', 'cache_write'];
 const PRICE_LABELS = ['输入', '输出', '缓存读', '缓存写'];
-const PRICE_FOOT = '参考单价与实际单价单位为 USD / 百万 Token；实际单价 = 参考单价 × 实际倍率（站内扣费 ÷ 站内标准计费）。';
+const PRICE_FOOT = '本站折算价与官方参考估算均以人民币比较；单价单位为美元 / 百万 Token。';
 const BASIS_HELP = [
   '本站折算价 = 站内扣费额度 ÷ 每 ¥1 对应的站内额度；官方参考估算 = 各类 Token 用量 × 参考单价（USD / 百万 Token）× 每 US$1 对应的人民币。',
   '差价 = 本站折算价 − 官方参考估算；百分比 = 差价 ÷ 官方参考估算，官方估算为零时不计百分比。',
@@ -169,7 +169,7 @@ function basisStrip(comparison, admin, help) {
         node('span', { class: 'fv-basis-note' }, '折算估算，非个人实付')]
       : [node('span', { class: 'fv-basis-label' }, '未设置完整折算基准，暂无法比较'),
         [credits > 0 ? `每 ¥1 = ${plainNumber(credits)} 额度` : '未设额度兑换率', rate > 0 ? `每 US$1 = ${cny(rate)}` : '未设美元汇率'].join(' · '),
-        admin ? node('span', { class: 'fv-basis-note' }, '在 Helper 管理台「排名与奖励 → 定价与成本」设置') : null]);
+        admin ? node('span', { class: 'fv-basis-note' }, '在 Helper 管理台「排名与奖励 → 定价设置」设置') : null]);
 }
 // The totals over the same comparable rows, exactly as the server summed them: public and supplied prices stay
 // apart, the excluded rows are counted, and nothing is added up from the page on screen. Without a basis the
@@ -257,8 +257,6 @@ function pricingRow(row, admin, context) {
     deduction,
     PRICE_KEYS.map(key => node('td', { class: 'fv-num' }, unitPrice(referencePrices?.[key]))),
     PRICE_KEYS.map(key => node('td', { class: 'fv-num' }, unitPrice(row.actual?.[key]))),
-    node('td', { class: 'fv-num' }, row.multiplier !== null && row.multiplier !== undefined ? node('span', { class: 'pill blue' }, `×${Number(row.multiplier.toFixed(4))}`) : '—'),
-    admin ? node('td', { class: 'fv-num', title: '管理员排查字段：站内标准计费，不进入比较' }, usd(row.cost, 4)) : null,
     admin && context.account ? node('td', { class: 'fv-num', title: '管理员排查字段：上游账号记账成本，不是充值金额或采购发票' }, usd(row.account_cost, 4)) : null);
 }
 async function pricing(admin) {
@@ -268,7 +266,7 @@ async function pricing(admin) {
   let models = [], groups = [], response = null, comparison = null, sequence = 0;
   const current = () => ({ basis: basisReady(comparison?.basis), scope: String(comparison?.scope || ''),
     account: models.some(row => row.account_cost !== undefined && row.account_cost !== null) });
-  const spanOf = account => 3 + 3 + PRICE_KEYS.length * 2 + 1 + Number(admin) + Number(admin && account);
+  const loadingColumns = 1 + 3 + 3 + PRICE_KEYS.length * 2; // model, comparison, usage, reference and paid unit prices
   // Usage, reference and paid unit prices each get a title over their own columns; the comparison comes first.
   function table(body, context) {
     const comparisonHead = [['本站折算价', '余额扣费额度 ÷ 每 ¥1 对应的站内额度'], ['官方参考估算', '各类 Token 用量 × 参考单价；有美元汇率时折算为人民币，补录价单独标明'], ['与官方比较', '仅比较同一批余额扣费用量的两侧人民币金额']];
@@ -280,8 +278,6 @@ async function pricing(admin) {
         node('th', { colspan: '3', class: 'fv-group-head', scope: 'colgroup' }, '用量统计'),
         node('th', { colspan: '4', class: 'fv-group-head', scope: 'colgroup' }, '参考单价（$ / 1M）'),
         node('th', { colspan: '4', class: 'fv-group-head', scope: 'colgroup' }, '实际单价（$ / 1M）'),
-        node('th', { rowspan: '2', class: 'fv-num', scope: 'col', title: '站内扣费 ÷ 站内标准计费' }, '实际倍率'),
-        admin ? node('th', { rowspan: '2', class: 'fv-num', scope: 'col', title: '按站点标准价计算的计费额度；仅作管理员排查字段，不进入比较' }, '站内标准计费') : null,
         admin && context.account ? node('th', { rowspan: '2', class: 'fv-num', scope: 'col', title: '上游账号的记账成本；不是充值金额或采购发票' }, '上游账号记账成本') : null),
       node('tr', {}, [...comparisonHead, ...usageHead, ...PRICE_LABELS.map(label => [label, '']), ...PRICE_LABELS.map(label => [label, ''])]
         .map(([label, hint], index) => node('th', { class: `fv-num${index < 3 ? ' fv-cmp-cell' : ''}`, scope: 'col', title: hint || undefined }, label))));
@@ -305,7 +301,7 @@ async function pricing(admin) {
   }
   const help = pricingHelp('fv-basis-help', BASIS_HELP);
   const loading = () => node('section', { class: 'card fv-pricing-card' },
-    table(node('tbody', {}, node('tr', {}, node('td', { colspan: String(spanOf(false)), class: 'fv-table-state' },
+    table(node('tbody', {}, node('tr', {}, node('td', { colspan: String(loadingColumns), class: 'fv-table-state' },
       node('span', { class: 'spinner', role: 'status', 'aria-label': '加载中' })))), { basis: false, account: false }));
   function drawControls() {
     // The server tells which groups bill by usage; a subscription group is named as what cannot be compared.
@@ -708,7 +704,7 @@ async function initialize() {
     if (feature === 'operations') {
       const container = node('div'); featureMain.replaceChildren(container);
       const admin = session.role === 'admin';
-      await helperOperationsView(container, { request: query => request(`/operations?${query}`), admin,
+      await helperOperationsView(container, { request: query => request(`/operations?${query}`), publicPage: true, admin,
         actions: admin ? { console: '/_helper/setup#operations' } : {} }).ready;
     } else if (feature === 'pricing') await pricing(session.role === 'admin'); else if (feature === 'catalog') await catalog(); else await ranking();
   } catch (err) {

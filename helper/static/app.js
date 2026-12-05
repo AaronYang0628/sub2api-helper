@@ -664,7 +664,7 @@ function costChange(original, index, replacement) {
     }
     // Old rows in pricing-settings have no ID. The operations projection supplies a legacy handle
     // for the same row; check all old fields (the server verifies that handle when converting it).
-    const keys = ['name', 'category', 'period', 'amount', 'currency', 'original_amount', 'cny_amount', 'payment_icon', 'payment_method', 'paid_at', 'entry_id', 'entry_state', 'recurring', 'billing_day'];
+    const keys = ['name', 'category', 'period', 'amount', 'currency', 'original_amount', 'cny_amount', 'payment_icon', 'payment_method', 'paid_at', 'entry_id', 'entry_state', 'recurring', 'billing_day', 'billing_month', 'subscription_platform'];
     const matches = row => row && (!row.cost_id && !original.currency || row.cost_id === original.cost_id)
       && keys.every(key => (row[key] ?? '') === (original[key] ?? ''));
     const candidates = cost_items.flatMap((row, i) => matches(row) ? [i] : []);
@@ -699,9 +699,38 @@ function costPaymentCell(item) {
   return label ? el('span', { class: 'inline-flex items-center gap-2' }, paymentIcon(item.payment_icon, 'h-5 w-5'), label) : '—';
 }
 function paymentAttemptId() { return Array.from(crypto.getRandomValues(new Uint8Array(16)), byte => byte.toString(16).padStart(2, '0')).join(''); }
-function costCategories() { return api('/operations/categories').then(data => data.items); }
-function costCategoryField(current) {
+// Only the server's public platform IDs are selectable; never derive one from an account or private note.
+function subscriptionPlatformField(category, initial, legacyMissing = false) {
+  const select = el('select', { name: 'subscription_platform' });
+  const root = field('订阅平台（公开）', select);
+  let pending = initial || '', allowMissing = legacyMissing;
+  function sync() {
+    const visible = category.value === 'subscription';
+    root.hidden = !visible; select.disabled = !visible; select.required = visible && !allowMissing;
+    if (!visible) select.value = '';
+  }
+  function changed() {
+    allowMissing = false; pending = '';
+    sync();
+  }
+  category.addEventListener('change', changed);
+  function populate(platforms = []) {
+    const selected = select.value || pending;
+    select.replaceChildren(el('option', { value: '' }, allowMissing ? '平台未记录' : '请选择订阅平台'),
+      ...platforms.map(p => el('option', { value: p.id }, p.name)));
+    select.value = selected; if (!select.value) select.selectedIndex = 0;
+    pending = ''; sync();
+  }
+  sync();
+  return { root, sync, changed, populate };
+}
+function platformValue(data) {
+  const id = data.get('subscription_platform');
+  return id ? { subscription_platform: id } : {};
+}
+function costCategoryField(current, initialPlatform, { fixed = false } = {}) {
   const select = el('select', { name: 'category', required: true }, el('option', { value: '' }, '请选择具体分类'));
+  const platform = subscriptionPlatformField(select, initialPlatform, !fixed && current === 'subscription' && !initialPlatform);
   const status = el('p', { class: 'caption', role: 'status' });
   const name = input('', '', 'text', { maxlength: 40, autocomplete: 'off' });
   let sequence = 0;
@@ -732,35 +761,36 @@ function costCategoryField(current) {
   async function populate(selected = current) {
     const request = ++sequence;
     status.textContent = '正在读取分类…'; retry.hidden = true;
-    const items = await costCategories();
+    const { items, subscription_platforms } = await api('/operations/categories');
     if (request !== sequence) return;
     const options = items.filter(c => (c.active || c.id === current) && c.id !== 'other_expense');
     select.replaceChildren(el('option', { value: '' }, '请选择具体分类'), ...options.map(c => el('option', { value: c.id, 'data-active': String(c.active) }, c.name + (c.active ? '' : '（已停用）'))));
     select.value = selected || ''; if (!select.value) select.selectedIndex = 0;
-    updateActions(); status.textContent = '';
+    platform.populate(subscription_platforms); updateActions(); status.textContent = '';
   }
   populate().catch(showError);
-  return el('div', {}, field('成本分类', select), details, manage, status, retry);
+  if (fixed) select.disabled = true;
+  return el('div', {}, field('成本分类', select), platform.root, fixed ? null : [details, manage], status, retry);
 }
 function editCostItem(item, index, refresh) {
   const costId = item?.cost_id || paymentAttemptId();
   const period = el('select', { name: 'period' }, Object.entries(costPeriods).map(([value, label]) => el('option', { value }, label)));
   period.value = item?.period || 'month';
   const date = input('paid_at', item?.paid_at || '', 'date', { min: '2000-01-01', max: '9998-12-31', required: period.value === 'day' || !!item?.entry_id });
-  const schedule = monthlyCostControl(item, period, date);
+  const schedule = costScheduleControl(item, period, date);
   modal(item ? '编辑成本项' : '新增成本项', [
     field('名称', input('name', item?.name, 'text', { required: true, maxlength: 100 })),
     item && item.original_amount == null ? notice(`旧记录只有 ${item.amount} 站点额度。请按原始凭证填写币种和金额，不要把额度当作人民币。`) : null,
     el('div', { class: 'field-row' }, currencyField(item?.currency || 'CNY'),
       field('原币金额', input('original_amount', item?.original_amount ?? '', 'number', { required: true, min: '0.01', max: '1000000000', step: '0.01' }))),
-    costCategoryField(item?.category),
+    costCategoryField(item?.category, item?.subscription_platform),
     el('div', { class: 'field-row' }, field('周期', period), field('支付日期', date)),
     schedule.root, paymentMethodField(item),
-    el('p', { class: 'caption' }, '未开启每月自动记账时，填写支付日期只登记一笔支出。日成本必填日期；月、年成本可留空作预算。')
+    el('p', { class: 'caption' }, '不开启定期记账时，只在填写的支付日期登记一笔。日成本必填日期；月、年成本可留空作预算。折算基准在「排名与奖励 → 定价设置」维护。')
   ], async form => {
     const data = new FormData(form);
     await costChange(item, index, { cost_id: costId, name: data.get('name').trim(), category: data.get('category'),
-      currency: data.get('currency'), original_amount: data.get('original_amount'), period: data.get('period'),
+      ...platformValue(data), currency: data.get('currency'), original_amount: data.get('original_amount'), period: period.value,
       payment_icon: data.get('payment_icon'), payment_method: data.get('payment_method'), paid_at: schedule.paymentDate(), ...schedule.values() });
     if (refresh) await refresh();
   }, '保存', !refresh);
@@ -823,16 +853,15 @@ function comparisonBasisCard(version) {
         toast('价格比较基准已保存');
       }), 'small', { disabled: !etag })));
 }
-// Both tabs edit the same document. The cashbook projection supplies the original settings index;
-// a dated cost is posted by the server as part of that single save (never POST a manual entry).
+// A dated cost is posted by the server as part of the settings save; never POST a second manual entry.
 function costItemsCard(version, load, refresh) {
   async function loadWithCategories() {
     const items = await load();
-    const categories = items.some(item => item.category) ? await costCategories() : [];
-    return { items, names: new Map(categories.map(c => [c.id, c.name])) };
+    const data = items.some(item => item.category) ? await api('/operations/categories') : {};
+    return { items, names: new Map((data.items || []).map(c => [c.id, c.name])), platforms: new Map((data.subscription_platforms || []).map(p => [p.id, p.name])) };
   }
-  return lazyCard(version, '成本项', '两处管理页共用。公开流水展示分类，不展示成本名称。',
-    '正在读取成本项…', loadWithCategories, ({ items, names }) => items.length ? table(['名称', '分类', '周期', '原币金额', '站点额度', '折合每月（额度）', '支付方式', '支付日期', '自动记账', '操作'],
+  return lazyCard(version, '成本项', '公开流水展示分类与订阅平台，不展示私有成本名称。',
+    '正在读取成本项…', loadWithCategories, ({ items, names, platforms }) => items.length ? table(['名称', '分类', '周期', '原币金额', '站点额度', '折合每月（额度）', '支付方式', '支付日期', '自动记账', '操作'],
       items.map((item, i) => {
         const index = item.index ?? i;
         const remove = async () => { await costChange(item, index); if (refresh) await refresh(); };
@@ -846,18 +875,18 @@ function costItemsCard(version, load, refresh) {
             if (refresh) await refresh();
           }, '已跳过待处理账期', !refresh);
         }, 'link'));
-        const schedule = item.recurring ? nameCell(`每月 ${item.billing_day} 日`, [item.next_due && `下次记账：${item.next_due}`, item.recurring_note].filter(Boolean).join(' · ')) : '—';
-        return row([nameCell(item.name, state), names.get(item.category) || '待选分类', costPeriods[item.period], item.original_amount == null ? '未记录' : `${item.currency} ${item.original_amount}`,
+        const cadence = item.billing_month ? `每年 ${item.billing_month} 月 ${item.billing_day} 日` : `每月 ${item.billing_day} 日`;
+        const schedule = item.recurring ? nameCell(cadence, [item.next_due && `下次记账：${item.next_due}`, item.recurring_note].filter(Boolean).join(' · ')) : '—';
+        const label = item.category === 'subscription' ? `官方订阅 · ${platforms.get(item.subscription_platform) || '平台未记录'}` : names.get(item.category) || '待选分类';
+        return row([nameCell(item.name, state), label, costPeriods[item.period], item.original_amount == null ? '未记录' : `${item.currency} ${item.original_amount}`,
           item.amount, monthlyAmount(item), costPaymentCell(item), item.paid_at || '—', schedule, actions]);
       })) : empty('暂无成本项'), [], button('＋ 新增成本项', () => editCostItem(null, null, refresh), 'primary'));
 }
 function pricingSection(version) {
   const settings = api('/pricing-settings'), load = () => settings;
   return el('section', { id: 'rewards-pricing', class: 'rules-section' },
-    el('div', { class: 'rules-section-head' }, el('div', {}, el('h2', {}, '定价与成本'), el('p', {}, '折算基准用于模型价格比较、成本项和外币流水，不改变站点计费。'))),
-    comparisonBasisCard(version),
-    el('div', { class: 'overview-grid' },
-      costItemsCard(version, () => settings.then(data => data.cost_items)),
+    el('div', { class: 'rules-section-head' }, el('div', {}, el('h2', {}, '定价设置'), el('p', {}, '折算基准用于模型价格比较、成本项和外币流水，不改变站点计费。'))),
+    el('div', { class: 'overview-grid' }, comparisonBasisCard(version),
       lazyCard(version, '模型官方价补录', '单价按每 100 万 Token 计（$ / 1M）', '正在读取补录官方价…', load, ({ model_prices }) => {
         const entries = Object.entries(model_prices);
         return entries.length ? table(['模型', '输入', '输出', '缓存读', '缓存写 ($ / 1M)', '操作'], entries.map(([model, price]) => row([model, ...Object.keys(priceFields).map(key => price[key] ?? '—'), pricingActions(model, () => editModelPrice(model, price), () => modelPriceChange(model, price))]))) : empty('暂无补录官方价');
@@ -930,7 +959,24 @@ function editOperation(refresh, item = null, linked = null, labels = {}) {
   const category = select('category', categories[direction.value], item?.category || linked?.category);
   if (linked) { direction.disabled = true; category.disabled = true; }
   if (item?.source === 'recurring_cost') direction.disabled = true;
-  direction.addEventListener('change', () => category.replaceChildren(...Object.entries(categories[direction.value]).map(([value, label]) => el('option', { value }, label))));
+  const platform = subscriptionPlatformField(category, item?.subscription_platform, item?.category === 'subscription' && !item.subscription_platform);
+  const platformStatus = el('small', { class: 'caption', role: 'status' });
+  let platformsReady = false, platformPending = false;
+  async function refreshPlatforms() {
+    platform.sync();
+    platformStatus.hidden = category.value !== 'subscription';
+    if (platformStatus.hidden || platformsReady || platformPending) return;
+    platformPending = true;
+    try { const result = await api('/operations/categories'); platform.populate(result.subscription_platforms); platformsReady = true; platformStatus.textContent = ''; }
+    catch (error) { platformStatus.textContent = `平台读取失败：${errorText(error)}。请重新选择官方订阅重试。`; }
+    finally { platformPending = false; }
+  }
+  category.addEventListener('change', refreshPlatforms);
+  direction.addEventListener('change', () => {
+    category.replaceChildren(...Object.entries(categories[direction.value]).map(([value, label]) => el('option', { value }, label)));
+    platform.changed(); refreshPlatforms();
+  });
+  refreshPlatforms();
   const orderId = linked?.order_id ?? item?.order_id;
   const reference = input('reference', item?.reference ?? '', 'text', { maxlength: 200 });
   const referenceField = field('凭证编号（仅管理端）', reference);
@@ -952,7 +998,7 @@ function editOperation(refresh, item = null, linked = null, labels = {}) {
   const siteDate = new Intl.DateTimeFormat('sv-SE', { timeZone: state.status.timezone || 'Asia/Shanghai', year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date());
   let key;
   modal(item ? '编辑收支记录' : linked?.category === 'refund' ? '登记实际退款' : '记一笔', [
-    el('div', { class: 'field-row' }, field('收支方向', direction), field('分类', category)),
+    el('div', { class: 'field-row' }, field('收支方向', direction), field('分类', category)), platform.root, platformStatus,
     el('div', { class: 'field-row' }, currencyField(item?.currency || 'CNY'),
       field('原币金额', input('amount', item?.original_amount ?? (item?.currency === 'USD' ? '' : item?.amount) ?? '', 'text', { required: true, inputmode: 'decimal', pattern: '[0-9]+([.][0-9]{1,2})?' }))),
     el('div', { class: 'field-row' }, field('支付日期', input('date', item?.date ?? linked?.date ?? siteDate, 'date', { required: true })), paymentMethodField(item)),
@@ -963,7 +1009,7 @@ function editOperation(refresh, item = null, linked = null, labels = {}) {
   ], async form => {
     const data = new FormData(form);
     const value = Object.fromEntries(['currency', 'amount', 'date', 'payment_icon', 'payment_method', 'reference', 'note'].map(name => [name, String(data.get(name) ?? '').trim()]));
-    Object.assign(value, { direction: direction.value, category: category.value });
+    Object.assign(value, { direction: direction.value, category: category.value }, platformValue(data));
     if (orderId != null) value.order_id = orderId;
     if (item) await api(`/operations/entries/${encodeURIComponent(item.id)}`, 'PUT', { ...value, revision: item.revision, reason: data.get('reason') });
     else {
@@ -1044,9 +1090,12 @@ function operationsPage() {
     try {
       const found = (await loadCosts()).find(cost => cost.entry_id === entry.id);
       if (!current()) return;
-      if ((!found || found.billing_day) && entry.category === 'unclassified') {
-        modal('补选历史付款分类', [notice('只更正本笔流水的公开分类，不改金额、日期、汇率或未来的计划。'), costCategoryField(null)], async form => {
-          await api(`/operations/entries/${entry.id}/cost-category`, 'PUT', { category: new FormData(form).get('category'), revision: entry.revision });
+      const needsPlatform = entry.category === 'subscription' && !entry.subscription_platform;
+      if (needsPlatform || ((!found || found.billing_day) && entry.category === 'unclassified')) {
+        modal(needsPlatform ? '补选订阅平台' : '补选历史付款分类', [notice('只补选本笔流水的公开信息，不改金额、日期、汇率或未来的计划。'),
+          costCategoryField(needsPlatform ? 'subscription' : null, null, { fixed: needsPlatform })], async form => {
+          const data = new FormData(form);
+          await api(`/operations/entries/${entry.id}/cost-category`, 'PUT', { category: needsPlatform ? 'subscription' : data.get('category'), revision: entry.revision, ...platformValue(data) });
           await refreshCosts();
         }, '保存', false);
       } else if (found?.billing_day) body.replaceChildren(notice('这笔付款早于定期计划，编辑模板不会更正这笔流水。请关闭后在成本项中修改未来的计划；需要撤销本笔付款时请使用「作废」。'));
@@ -1166,7 +1215,7 @@ async function modulesPage() {
     finally { busy = false; paint(); }
   });
   form.append(field('用户访问域名', origin, '填写用户浏览器访问 sub2api 的域名与协议，不含 /_helper 路径。'), el('div', { class: 'button-group' }, detect, save, sync), feedback, status);
-  const definitions = [ ['benchmark', 'sparkles', '智商检测'], ['pricing', 'chartBar', '模型价格统计'], ['ranking', 'trophy', '用户用量排名'], ['catalog', 'cube', '可用模型'], ['operations', 'creditCard', '运营流水'] ];
+  const definitions = [ ['benchmark', 'sparkles', '智商检测'], ['pricing', 'chartBar', '模型价格统计'], ['ranking', 'trophy', '用户用量排名'], ['catalog', 'cube', '可用模型'], ['operations', 'creditCard', '站点收支公开'] ];
   const cards = el('div', { class: 'module-grid' }, definitions.map(([key, icon, title]) => {
     const toggle = switcher(state.modules[key], async value => {
         if (!confirm(`确认${value ? '上线' : '下线'}「${title}」并同步上游菜单？`)) throw new Error('已取消操作');

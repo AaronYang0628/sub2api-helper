@@ -269,14 +269,17 @@
     return monthKey(last, timezone) <= end;
   }
 
-  window.helperOperationsView = function helperOperationsView(container, { request, admin = false, actions = {}, period, timezone } = {}) {
+  window.helperOperationsView = function helperOperationsView(container, { request, admin = false, publicPage = false, actions = {}, period, timezone } = {}) {
     if (!(container instanceof Element) || typeof request !== 'function') throw new Error('Operations view requires a container and a request function');
     let destroyed = false, chart = null, sequence = 0, pending = null, busy = false;
     const now = new Date();
     const state = { period: validPeriod(period) || monthKey(now, timezone), page: 1, pageSize: DEFAULT_PAGE_SIZE, timezone: timezone || '', result: null };
-    const root = el('section', { class: 'helper-ops', 'aria-label': '运营流水' });
+    const root = el('section', { class: 'helper-ops', 'aria-label': publicPage ? '站点收支公开' : '运营流水' });
     const toolbar = el('div', { class: 'ov-toolbar' });
-    const description = el('p', { class: 'ov-muted' }, '本页展示已记录的费用分摊与收支情况');
+    const description = publicPage ? el('header', { class: 'ov-intro' },
+      el('h2', { class: 'ov-heading' }, '站点收支公开'),
+      el('p', {}, '本站以覆盖运行成本为目标，不以盈利为目的。这里公开已记账的充值收入，以及模型订阅、服务器、电费和手续费等支出。'))
+      : el('p', { class: 'ov-muted' }, '按记账日期查看收支；未付款预算不计入合计。');
     const basis = el('p', { class: 'ov-basis' });
     const feedback = el('p', { class: 'ov-feedback', role: 'status', 'aria-live': 'polite', hidden: true });
     const alertBox = el('div', { class: 'ov-error', role: 'alert', hidden: true });
@@ -284,7 +287,7 @@
     const flowCard = el('section', { class: 'card ov-flow-card', 'aria-label': '期间现金流' });
     const listCard = el('section', { class: 'card ov-list-card', 'aria-label': '收支明细' });
     const unresolvedCard = el('section', { class: 'card ov-unresolved-card', 'aria-label': '待核对订单' });
-    root.append(toolbar, description, basis, feedback, alertBox, body);
+    root.append(description, toolbar, basis, feedback, alertBox, body);
     body.append(el('div', { class: 'card ov-loading' }, el('span', { class: 'spinner', role: 'status', 'aria-label': '加载中' })));
     container.replaceChildren(root);
     // The page font is read once the view is in the document, so labels are measured with the font they get.
@@ -403,7 +406,10 @@
     function drawFlow(model) {
       hideTip();
       chart?.observer.disconnect(); chart = null;
-      flowCard.replaceChildren(stats(model));
+      const annual = state.result.annual_summary;
+      flowCard.replaceChildren(annualStats(annual));
+      if (state.period.length !== 4) flowCard.append(el('h3', { class: 'ov-period-title' }, `${periodLabel(state.period)}收支`));
+      if (state.period.length !== 4 || !annual) flowCard.append(stats(model));
       if (!model.drawable) { flowCard.append(fallback(model)); body.replaceChildren(flowCard); return; }
       const frame = el('div', { class: 'ov-chart' });
       const canvas = svg('svg', { class: 'ov-svg', role: 'group', 'aria-label': '期间现金流：收入分类、现金池与支出分类' });
@@ -415,6 +421,21 @@
       instance.observer = new ResizeObserver(() => { cancelAnimationFrame(instance.frameId); instance.frameId = requestAnimationFrame(() => renderChart(instance)); });
       instance.observer.observe(frame);
       renderChart(instance);
+    }
+    function annualStats(summary) {
+      const year = Number(state.period.slice(0, 4));
+      const section = el('section', { class: 'ov-annual', 'aria-label': `${year} 年度收支` }, el('h3', { class: 'ov-heading' }, `${year} 年度收支`));
+      const income = toFen(summary?.income), expense = toFen(summary?.expense);
+      if (summary?.year !== year || !Number.isSafeInteger(summary.count) || summary.count < 0 || income === null || expense === null) {
+        section.append(el('p', { class: 'ov-muted' }, '全年汇总暂不可用')); return section;
+      }
+      if (!summary.count) { section.append(el('p', { class: 'ov-muted' }, '本年度暂无已记账流水')); return section; }
+      const net = income - expense;
+      const tile = (label, value) => el('div', {}, el('dt', { class: 'ov-stat-label' }, label), el('dd', { class: 'ov-stat-value' }, value));
+      section.append(el('dl', { class: 'ov-year-values' }, tile('已记账收入', money(income)), tile('已记账支出', money(expense)),
+        tile(net > 0n ? '已记账结余' : net < 0n ? '资金缺口' : '收支平衡', money(net < 0n ? -net : net))),
+        el('p', { class: 'ov-muted' }, '年度差额是已记账收入减支出，未扣除用户尚未使用的充值余额，不代表利润或可支配资金。'));
+      return section;
     }
     function stats(model) {
       const tile = (label, value) => el('div', { class: 'ov-stat' }, el('p', { class: 'ov-stat-label' }, label), el('p', { class: 'ov-stat-value' }, value));
@@ -586,11 +607,16 @@
     function listRow(item, model, detail) {
       const amount = toFen(item.amount), key = text(item.category);
       const colour = model.colourOf(text(item.direction), key);
+      // Only the server's public platform label qualifies a subscription. Never infer it from private notes.
+      const platform = key === 'subscription' && item.direction === 'expense'
+        ? el('span', { class: 'ov-platform' }, el('span', { class: 'ov-platform-separator' }, ' · '),
+          (typeof item.subscription_platform_label === 'string' && item.subscription_platform_label.trim()) || '平台未记录') : null;
       // A voided record is listed by the management response for its trace; it is outside every total.
       const voided = item.voided === true;
       const cells = [
         el('td', {}, text(item.date) || '—'),
-        el('td', { class: 'ov-category' }, el('span', { class: `ov-dot ${colour}`, 'aria-hidden': 'true' }), model.labelOf(key), voided ? el('span', { class: 'pill gray ov-pill' }, '已作废') : null),
+        el('td', { class: 'ov-category' }, el('span', { class: `ov-dot ${colour}`, 'aria-hidden': 'true' }), model.labelOf(key), platform,
+          !detail && item.planned === true ? el('small', { class: 'secondary' }, '按计划登记，未核实扣款') : null, voided ? el('span', { class: 'pill gray ov-pill' }, '已作废') : null),
         el('td', { class: 'ov-num ov-strong' }, amount === null ? text(item.amount) || '—' : money(amount), amount === null ? el('span', { class: 'pill gray ov-pill' }, '待核对') : null,
           detail && item.currency === 'USD' ? el('span', { class: 'secondary', title: `记账汇率：${text(item.cny_per_usd)} 元/美元` }, `US$${text(item.original_amount)}`) : null),
         el('td', { class: 'ov-person' }, text(item.person) || '—'),

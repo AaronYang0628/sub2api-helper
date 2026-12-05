@@ -62,6 +62,8 @@ def income(amount, date="2026-12-01", **fields):
 
 
 def expense(amount, date="2026-12-01", category="subscription", **fields):
+    if category == 'subscription':
+        fields.setdefault('subscription_platform', 'openai')
     return Entry(date=date, direction="expense", category=category, amount=amount, **fields)
 
 
@@ -187,7 +189,7 @@ class CashbookTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(set(item), set(PUBLIC_FIELDS))
         for item in admin["items"]:
             self.assertEqual(set(item), set(ADMIN_FIELDS))
-        self.assertEqual(set(public), {"period", "timezone", "currency", "page", "page_size", "total", "summary", "categories", "items", "sync"})
+        self.assertEqual(set(public), {"period", "timezone", "currency", "page", "page_size", "total", "summary", "annual_summary", "categories", "items", "sync"})
         self.assertEqual(set(public["sync"]), {"state", "last_complete_at", "review_count"})
         self.assertNotIn("unresolved", public)
         text = json.dumps(public, ensure_ascii=False)

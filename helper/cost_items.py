@@ -16,11 +16,12 @@ from typing import Literal
 from pydantic import Field, ValidationError
 
 from .operations import CashbookError, UNCLASSIFIED
-from .schemas import BillingDay, CostCategoryId, CostItem, Input, PricingSettings
+from .schemas import BillingDay, BillingMonth, CostCategoryId, CostItem, Input, PricingSettings, SubscriptionPlatform
 from .store import utcnow
 
 LEGACY = ('name', 'amount', 'period', 'payment_icon', 'payment_method', 'paid_at')
 WRITABLE = ('name', 'period', 'payment_icon', 'payment_method', 'paid_at', 'currency', 'original_amount')
+TEMPLATE_FIELDS = ('category', 'subscription_platform', 'recurring', 'billing_day', 'billing_month')
 NO_LINK = {'entry_id': None, 'entry_state': None}
 MAX = Decimal('1000000000')
 
@@ -28,8 +29,10 @@ MAX = Decimal('1000000000')
 class CostEdit(Input):
     """Only submit fields changed. A legacy confirmation needs both real monetary inputs."""
     category: CostCategoryId | None = None
+    subscription_platform: SubscriptionPlatform | None = None
     recurring: bool | None = Field(default=None, strict=True)
     billing_day: BillingDay | None = None
+    billing_month: BillingMonth | None = None
     name: str | None = Field(default=None, min_length=1, max_length=100)
     period: Literal['day', 'month', 'year'] | None = None
     payment_icon: str | None = Field(default=None, max_length=20)
@@ -46,14 +49,31 @@ class SkipPeriod(Input):
 class SchedulePreview(Input):
     cost_id: str | None = Field(default=None, pattern=r'^[a-zA-Z0-9_-]{1,64}$')
     billing_day: BillingDay
+    billing_month: BillingMonth | None = None
 
 
-def _due(month, day):
-    return month.replace(day=min(day, monthrange(month.year, month.month)[1]))
+def _due(period, day, billing_month):
+    # Keep Feb 29 on the template; only this occurrence is clamped in a common year.
+    month = billing_month or period.month
+    if billing_month and day > monthrange(2000, month)[1]:
+        raise CashbookError('续费月日无效，请选择实际存在的日期')
+    return date(period.year, month, min(day, monthrange(period.year, month)[1]))
 
 
-def _following(month):
-    return (month.replace(day=1) + timedelta(days=32)).replace(day=1)
+def _following(period, billing_month):
+    if billing_month:
+        return date(period.year + 1, 1, 1)
+    return (period.replace(day=1) + timedelta(days=32)).replace(day=1)
+
+
+def _period_key(day, billing_month):
+    # Existing monthly claims (including voided/skipped occurrences) stay untouched.
+    return day.isoformat()[:4 if billing_month else 7]
+
+
+def _on_or_after(first, day, billing_month):
+    due = _due(first, day, billing_month)
+    return due if due >= first else _due(_following(first, billing_month), day, billing_month)
 
 
 def _digest(value):
@@ -93,6 +113,9 @@ class CostSettings:
             self.db.execute('''CREATE TABLE IF NOT EXISTS cost_plans (
                 scope TEXT NOT NULL, cost_id TEXT NOT NULL, billing_day INTEGER NOT NULL,
                 next_due TEXT, note TEXT, PRIMARY KEY(scope,cost_id))''')
+            # NULL identifies a monthly plan, including all rows written before annual plans existed.
+            if 'billing_month' not in {r['name'] for r in self.db.execute('PRAGMA table_info(cost_plans)')}:
+                self.db.execute('ALTER TABLE cost_plans ADD COLUMN billing_month INTEGER')
             self.db.execute('CREATE INDEX IF NOT EXISTS idx_cost_plans_due ON cost_plans(scope,next_due) WHERE next_due IS NOT NULL')
             self.db.execute('''CREATE TABLE IF NOT EXISTS cost_periods (
                 scope TEXT NOT NULL, cost_id TEXT NOT NULL, month TEXT NOT NULL, entry_id INTEGER, snapshot TEXT,
@@ -118,22 +141,21 @@ class CostSettings:
     def _schedule_fields(self, site, cost_id):
         plan = self._plan(site, cost_id)
         return {'recurring': bool(plan and plan['next_due']), 'billing_day': plan['billing_day'] if plan else None,
+                'billing_month': plan['billing_month'] if plan else None,
                 'next_due': plan['next_due'] if plan else None, 'recurring_note': plan['note'] if plan else None}
 
     def _today(self, instant=None):
         return (instant or self.clock()).astimezone(self.book._zone()).date()
 
-    def _first_due(self, site, cost_id, day, today):
-        due = _due(today, day)
-        if due < today:
-            due = _due(_following(today), day)
+    def _first_due(self, site, cost_id, day, today, billing_month):
+        due = _on_or_after(today, day, billing_month)
         _, receipt = self.book._cost_receipt(site, cost_id) if cost_id else (None, None)
         while cost_id:
-            month = due.isoformat()[:7]
-            if not ((receipt and receipt['date'][:7] == month) or self.db.execute(
-                    'SELECT 1 FROM cost_periods WHERE scope=? AND cost_id=? AND month=?', (site, cost_id, month)).fetchone()):
+            key = _period_key(due, billing_month)
+            if not ((receipt and receipt['date'].startswith(key)) or self.db.execute(
+                    'SELECT 1 FROM cost_periods WHERE scope=? AND cost_id=? AND month=?', (site, cost_id, key)).fetchone()):
                 break
-            due = _due(_following(due), day)
+            due = _due(_following(due, billing_month), day, billing_month)
         return due.isoformat()
 
     def preview(self, value):
@@ -143,9 +165,11 @@ class CostSettings:
                 if not any(r['cost_id'] == value.cost_id for r in self._rows(self._read(site, self._document_key(site, bind=False)), site)):
                     raise CashbookError('成本项不存在', 404)
                 plan = self._plan(site, value.cost_id)
-                if plan and plan['next_due'] and plan['billing_day'] == value.billing_day:
+                if plan and bool(plan['billing_month']) != bool(value.billing_month):
+                    raise CashbookError('已建立计划的频率不能直接更换，请停用原计划后新建成本项', 409)
+                if plan and plan['next_due'] and (plan['billing_month'], plan['billing_day']) == (value.billing_month, value.billing_day):
                     return plan['next_due']
-            return self._first_due(site, value.cost_id, value.billing_day, self._today())
+            return self._first_due(site, value.cost_id, value.billing_day, self._today(), value.billing_month)
 
     def _read(self, site, key):
         try:
@@ -165,6 +189,7 @@ class CostSettings:
                 # After conversion, the receipt no longer determines the template's category.
                 if receipt and not row['billing_day'] and receipt['category'] not in ('other_expense', UNCLASSIFIED):
                     row['category'] = receipt['category']
+                    row['subscription_platform'] = receipt['subscription_platform'] if receipt['category'] == 'subscription' else None
         return data
 
     def read(self):
@@ -208,33 +233,58 @@ class CostSettings:
         if category:
             self.book.check_cost_category(site, category, old_category)
         row['category'] = category
+        old_platform = previous.get('subscription_platform') if previous and old_category == 'subscription' else None
+        platform = item.subscription_platform if 'subscription_platform' in supplied else old_platform
+        if category == 'subscription':
+            # Old subscription rows have no platform; keep them payable without inventing one.
+            if not platform and (old_category != 'subscription' or old_platform):
+                raise CashbookError('官方订阅需要选择订阅平台（公开）')
+            row['subscription_platform'] = platform
+        else:
+            row['subscription_platform'] = None
         # Once converted, no edit (including a legacy whole-document PUT after disabling)
         # can reinterpret the template's paid_at as a request to revise a historical receipt.
         if plan and not {'category', 'recurring', 'billing_day'}.intersection(supplied) and previous and any(
                 row[k] != previous[k] for k in WRITABLE):
             raise CashbookError('此成本已转为定期模板，请用新版编辑器修改', 409)
         if enabled or plan:
-            if enabled and (item.period != 'month' or not category):
-                raise CashbookError('每月自动记账需要月成本、明确的原币金额和具体分类')
+            old_month = plan['billing_month'] if plan else None
+            month = item.billing_month if 'billing_month' in supplied else old_month
+            if old_month and not ('billing_month' in supplied and month is not None):
+                # Legacy editors force a year template to recurring=false. Their unchanged
+                # echoes may preserve it, but they cannot actually edit or turn it off.
+                if (enabled != active or ('billing_day' in supplied and item.billing_day != plan['billing_day'])
+                        or category != old_category or row['subscription_platform'] != old_platform
+                        or any(row[k] != previous[k] for k in WRITABLE)):
+                    raise CashbookError('此成本已有年度计划，请使用新版运营流水编辑器', 409)
+                month = old_month
+            if plan and (bool(old_month) != bool(month) or (previous and item.period != previous['period'])):
+                raise CashbookError('已建立计划的频率不能直接更换，请停用原计划后新建成本项', 409)
+            if old_month and not enabled and month != old_month:
+                raise CashbookError('停用年费时请保留原续费月', 409)
+            if enabled and (item.period != ('year' if month else 'month') or not category):
+                raise CashbookError('请选择与成本周期一致的记账方式和具体分类；年费需要续费月份')
             if item.paid_at != (previous or {}).get('paid_at'):
                 raise CashbookError('定期模板与单笔付款分开保存，不能修改历史支付日期', 409)
             old_day = plan['billing_day'] if plan else None
             today = self._today()
             day = item.billing_day if 'billing_day' in supplied else old_day
             day = day or old_day or (int(item.paid_at[-2:]) if item.paid_at else today.day)
-            changed = not active or day != old_day
+            changed = not active or day != old_day or month != old_month
             if active and enabled and plan['next_due'] <= today.isoformat() and previous and (
-                    day != old_day or category != old_category or any(row[k] != previous[k] for k in WRITABLE)):
+                    changed or category != old_category or row['subscription_platform'] != old_platform
+                    or any(row[k] != previous[k] for k in WRITABLE)):
                 raise CashbookError('已有到期账期，请先核对或停用旧计划，再修改未来的模板', 409)
-            due = (self._first_due(site, cost_id, day, today) if changed else plan['next_due']) if enabled else None
+            due = (self._first_due(site, cost_id, day, today, month) if changed else plan['next_due']) if enabled else None
             note = plan['note'] if active and enabled and not changed else None
-            self.db.execute('''INSERT INTO cost_plans(scope,cost_id,billing_day,next_due,note) VALUES (?,?,?,?,?)
-                ON CONFLICT(scope,cost_id) DO UPDATE SET billing_day=excluded.billing_day,next_due=excluded.next_due,note=excluded.note''',
-                            (site, cost_id, day, due, note))
+            self.db.execute('''INSERT INTO cost_plans(scope,cost_id,billing_month,billing_day,next_due,note) VALUES (?,?,?,?,?,?)
+                ON CONFLICT(scope,cost_id) DO UPDATE SET billing_month=excluded.billing_month,
+                billing_day=excluded.billing_day,next_due=excluded.next_due,note=excluded.note''',
+                            (site, cost_id, month, day, due, note))
             row.update(self.book.cost_item_link(site, cost_id) or NO_LINK)
         else:
-            if item.billing_day:
-                raise CashbookError('请先启用每月自动记账，再选择记账日')
+            if item.billing_day or item.billing_month:
+                raise CashbookError('请先启用自动记账，再选择记账日期')
             if self.book.cost_item_link(site, cost_id) and not item.paid_at:
                 raise CashbookError('已入账的成本不能移除支付日期；如未付款，请在运营流水作废该笔支出', 409)
             if item.paid_at:
@@ -280,14 +330,14 @@ class CostSettings:
             for n, item in enumerate(value.cost_items):
                 row = doc['cost_items'][n]
                 if item.currency is None:
-                    if item.category or item.recurring or item.billing_day:
+                    if item.category or item.subscription_platform or item.recurring or item.billing_day or item.billing_month:
                         raise CashbookError('旧额度成本请先确认原币金额和币种')
                     row = {k: row[k] for k in LEGACY}
                     # An old editor may omit all fields added since it shipped. Preserve the
                     # full verified row when echoed unmodified; never downgrade it to credits.
                     candidates = [r for r in old_rows if r['status'] != 'legacy' and r['cost_id'] not in used
                                   and all(row[k] == r[k] for k in LEGACY)]
-                    if len({(r.get('category'), r['recurring'], r['billing_day']) for r in candidates}) > 1:
+                    if len({tuple(r.get(k) for k in TEMPLATE_FIELDS) for r in candidates}) > 1:
                         raise CashbookError('存在相似成本，请刷新后保留成本项标识', 409)
                     match = next(iter(candidates), None)
                     if match:
@@ -316,8 +366,8 @@ class CostSettings:
                     candidates = [r for r in old_rows if r['cost_id'] not in used and r.get('currency')
                                   and original == _original_key(r) and all(
                                       key not in item.model_fields_set or r.get(key) == row[key]
-                                      for key in ('category', 'recurring', 'billing_day'))]
-                    if len({(r.get('category'), r['recurring'], r['billing_day']) for r in candidates}) > 1:
+                                      for key in TEMPLATE_FIELDS)]
+                    if len({tuple(r.get(k) for k in TEMPLATE_FIELDS) for r in candidates}) > 1:
                         raise CashbookError('存在相似成本，请刷新后保留成本项标识', 409)
                     match = next(iter(candidates), None)
                     if match:
@@ -384,13 +434,16 @@ class CostSettings:
                         # Freeze an independent currency/rate snapshot for each occurrence.
                         # No ledger entry can be repriced by changing the template or rates.
                         snapshot = _snapshot(CostItem.model_validate(row), None, self.basis())
+                        month = plan['billing_month']
+                        key = _period_key(due, month)
                         if not self.db.execute('SELECT 1 FROM cost_periods WHERE scope=? AND cost_id=? AND month=?',
-                                               (site, cost_id, due.strftime('%Y-%m'))).fetchone():
+                                               (site, cost_id, key)).fetchone():
                             ident = self.book.post_recurring_cost(site, row, due.isoformat(), snapshot)
                             self.db.execute('INSERT INTO cost_periods(scope,cost_id,month,entry_id,snapshot) VALUES (?,?,?,?,?)',
-                                            (site, cost_id, due.strftime('%Y-%m'), ident,
-                                             json.dumps({**snapshot, 'currency': row['currency'], 'category': row['category']})))
-                        self._advance(site, plan, _following(due))
+                                            (site, cost_id, key, ident,
+                                             json.dumps({**snapshot, 'currency': row['currency'], 'category': row['category'],
+                                                         'subscription_platform': row['subscription_platform']})))
+                        self._advance(site, plan, _following(due, month))
                 except CashbookError as exc:
                     # Each blocked template rolls back independently. Keep the date, and
                     # avoid rewriting the same warning on every 30-second tick.
@@ -400,7 +453,7 @@ class CostSettings:
                             self.book._audit('cashbook.recurring.blocked', cost_id, exc.detail, 'warning')
 
     def _advance(self, site, plan, first):
-        due = self._first_due(site, plan['cost_id'], plan['billing_day'], first)
+        due = self._first_due(site, plan['cost_id'], plan['billing_day'], first, plan['billing_month'])
         self.db.execute('UPDATE cost_plans SET next_due=?,note=NULL WHERE scope=? AND cost_id=?',
                         (due, site, plan['cost_id']))
 
@@ -413,17 +466,16 @@ class CostSettings:
             if not plan or plan['next_due'] != expected_due or not plan['note']:
                 raise CashbookError('待核对账期已变更，请刷新后重试', 409)
             due, today = date.fromisoformat(expected_due), self._today()
-            # Claim every month explicitly acknowledged as missed. Editing the billing
-            # day later this month (or a clock rollback) must not resurrect a skipped month.
-            resume = max(_following(due), today)
-            stop = _due(resume, plan['billing_day'])
-            if stop < resume:
-                stop = _due(_following(resume), plan['billing_day'])
-            month = due.replace(day=1)
-            while month < stop.replace(day=1):
+            # Claim each acknowledged billing period, never each month of an annual plan.
+            # The first not-yet-due period remains available even after a multi-year outage.
+            month, day = plan['billing_month'], plan['billing_day']
+            resume = max(_following(due, month), today)
+            stop = _on_or_after(resume, day, month)
+            occurrence = due
+            while occurrence < stop:
                 self.db.execute('INSERT OR IGNORE INTO cost_periods(scope,cost_id,month,entry_id) VALUES (?,?,?,NULL)',
-                                (site, cost_id, month.isoformat()[:7]))
-                month = _following(month)
+                                (site, cost_id, _period_key(occurrence, month)))
+                occurrence = _due(_following(occurrence, month), day, month)
             self._advance(site, plan, resume)
             self.book._audit('cashbook.recurring.skip', cost_id, f'{expected_due} 至 {today.isoformat()} 核对后跳过，不补记')
             return self._schedule_fields(site, cost_id)

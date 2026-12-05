@@ -71,7 +71,7 @@ class MonthlyCostLifecycle(unittest.TestCase):
             with patch('helper.cost_items.datetime', Clock):
                 with TestClient(create_app(config, background=False)) as client:
                     api('PUT', admin + 'price-comparison', {'credits_per_cny': '10', 'cny_per_usd': '7.20'})
-                    row = {'name': 'private contract', 'period': 'month', 'category': 'servers',
+                    row = {'name': 'private contract', 'period': 'month', 'category': 'subscription', 'subscription_platform': 'openai',
                            'currency': 'USD', 'original_amount': '10.00', 'paid_at': '2026-12-01'}
                     api('PUT', admin + 'pricing-settings', {'cost_items': [row]})
                     december, = entries('2026-12')
@@ -79,7 +79,8 @@ class MonthlyCostLifecycle(unittest.TestCase):
                     history_path = f"{ops}/entries/{december['id']}/history"
                     history = api('GET', history_path)
                     api('PUT', admin + 'price-comparison', {'credits_per_cny': '10', 'cny_per_usd': '7.50'})
-                    future = edit(recurring=True, billing_day=1, original_amount='15.00', category='network')
+                    self.assertEqual(december['subscription_platform'], 'openai')
+                    future = edit(recurring=True, billing_day=1, original_amount='15.00', subscription_platform='zhipu')
                     self.assertEqual(future['next_due'], '2027-01-01')
                     self.assertEqual(entries('2026-12'), [december])
                     self.assertEqual(api('GET', history_path), history)
@@ -96,7 +97,8 @@ class MonthlyCostLifecycle(unittest.TestCase):
                         client.portal.call(client.app.state.engine.tick, now)
                     january, = entries('2027-01')
                     self.assertEqual((january['date'], january['source'], january['amount'], january['category']),
-                                     ('2027-01-01', 'recurring_cost', '112.50', 'network'))
+                                     ('2027-01-01', 'recurring_cost', '112.50', 'subscription'))
+                    self.assertEqual(january['subscription_platform'], 'zhipu')
                     self.assertNotEqual(january['id'], december['id'])
                     api('POST', f"{ops}/entries/{january['id']}/void", {'revision': january['revision'], 'reason': 'fixture'})
                     edit(recurring=False, billing_day=None)

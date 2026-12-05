@@ -49,7 +49,7 @@ from .upstream import Upstream, UpstreamError, USER_BREAKDOWN_LIMIT, localized_g
 BASELINE = json.loads((Path(__file__).resolve().parent.parent / "docs/upstream-baseline.json").read_text())["reviewed_commit"]
 STATIC = Path(__file__).parent / "static"
 MODULE_NAMES = {"benchmark": "智商检测", "pricing": "模型价格统计", "ranking": "用户用量排名", "catalog": "可用模型",
-                "operations": "运营流水"}
+                "operations": "站点收支公开"}
 ACCOUNT_FIELDS = {"id", "name", "platform", "type", "status", "schedulable", "group_ids"}
 USER_FIELDS = {"id", "username", "email", "role", "status", "last_used_at", "last_active_at", "created_at"}
 HELPER_API_ROOTS = {"status", "connection", "accounts", "schedules", "users", "rules", "reminder-marks", "email-templates", "modules", "audit", "groups",

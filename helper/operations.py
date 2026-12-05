@@ -20,8 +20,9 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
-from .schemas import PriceBasis
+from .schemas import PriceBasis, SubscriptionPlatform
 from .store import utcnow
+from .subscription_platforms import SUBSCRIPTION_PLATFORMS
 from .upstream import UpstreamError
 
 CURRENCY = 'CNY'
@@ -253,6 +254,14 @@ def _reason(value):
     return value.strip()
 
 
+def _entry_platform(category, platform, *, allow_missing=False):
+    if category != 'subscription':
+        return None
+    if platform in SUBSCRIPTION_PLATFORMS or (platform is None and allow_missing):
+        return platform
+    raise CashbookError('官方订阅需要选择订阅平台（公开）')
+
+
 def _request_key(value):
     if not isinstance(value, str) or not 1 <= len(value) <= 128 or any(not 33 <= ord(char) <= 126 for char in value):
         raise CashbookError('请求幂等键必须为 1 至 128 个可打印 ASCII 字符，且不含空格')
@@ -274,6 +283,8 @@ def _fingerprint(value):
     # Preserve pre-currency CNY request keys. Hash what the caller entered, not today's exchange rate.
     if value.currency != CURRENCY:
         parts.append(value.currency)
+    if value.category == 'subscription' and value.subscription_platform is not None:
+        parts.append(value.subscription_platform)
     return hashlib.sha256(json.dumps(parts, ensure_ascii=False, separators=(',', ':')).encode()).hexdigest()
 
 
@@ -305,6 +316,7 @@ class Entry(_Input):
     date: str
     direction: Literal['income', 'expense']
     category: str
+    subscription_platform: SubscriptionPlatform | None = None
     amount: Decimal = Field(gt=0, le=MAX_AMOUNT, max_digits=12, decimal_places=2)
     currency: Literal['CNY', 'USD'] = 'CNY'
     # Who paid or was paid, as the administrator knows them. Ordinary users only ever see it
@@ -408,7 +420,8 @@ class Cashbook:
             # A legacy amount is already exact CNY fen. Read it in place without a table rewrite,
             # and never alter the revision JSON or request fingerprints that predate this migration.
             columns = {row['name'] for row in self._db.execute('PRAGMA table_info(cashbook_entries)')}
-            for name, definition in [('currency', "TEXT NOT NULL DEFAULT 'CNY'"), ('original_amount', 'INTEGER'), ('cny_per_usd', 'TEXT')]:
+            for name, definition in [('currency', "TEXT NOT NULL DEFAULT 'CNY'"), ('original_amount', 'INTEGER'),
+                                     ('cny_per_usd', 'TEXT'), ('subscription_platform', 'TEXT')]:
                 if name not in columns:
                     self._db.execute(f'ALTER TABLE cashbook_entries ADD COLUMN {name} {definition}')
 
@@ -525,7 +538,11 @@ class Cashbook:
         if not fields['date'] or fields['amount'] is None or fields['original_amount'] is None:
             raise CashbookError('成本付款需要有效的原币金额、人民币金额和付款日期')
         if item.get('category'):
-            fields['category'] = item['category']
+            category = fields['category'] = item['category']
+            platform = item.get('subscription_platform')
+            if category == 'subscription' and old is not None and old['category'] == category and platform is None:
+                platform = old['subscription_platform']  # a receipt-only backfill survives an older template
+            fields['subscription_platform'] = _entry_platform(category, platform, allow_missing=True)
         if old is None or (old['date'], old['amount']) != (fields['date'], fields['amount']):
             if self._db.execute("""SELECT 1 FROM cashbook_entries WHERE scope=? AND date=? AND amount=?
                                    AND direction='expense' AND source IN ('import','recurring_cost') AND state='valid' LIMIT 1""",
@@ -563,6 +580,7 @@ class Cashbook:
             'original_amount': cents(Decimal(snapshot['original_amount'])), 'currency': row['currency'],
             'cny_per_usd': snapshot['cny_per_usd'], 'source': 'recurring_cost', 'person_raw': None,
             'reference': '', 'order_id': None, 'payment_icon': row['payment_icon'], 'payment_method': row['payment_method'],
+            'subscription_platform': _entry_platform(row['category'], row.get('subscription_platform'), allow_missing=True),
             'note': row['name']}, now, None)
         self._revise(self._entry(ident), 'create', None, now, '按计划登记，未核实实际扣款')
         self._audit('cashbook.recurring.create', ident, due)
@@ -580,11 +598,13 @@ class Cashbook:
         state = '1=1' if include_voided else "state='valid'"
         with self._lock:
             totals = {'income': {}, 'expense': {}}
+            valid_count = 0
             for row in self._db.execute(
-                    f'''SELECT direction, {VIEW_CATEGORY} AS category, SUM(amount) AS total FROM cashbook_entries
+                    f'''SELECT direction, {VIEW_CATEGORY} AS category, SUM(amount) AS total, COUNT(*) AS entries FROM cashbook_entries
                         WHERE {VISIBLE} AND date>=? AND date<? AND state='valid' GROUP BY direction, {VIEW_CATEGORY}''',
                     (site, start, end)):
                 totals[row['direction']][row['category']] = row['total']
+                valid_count += row['entries']
             total = self._db.execute(f'SELECT COUNT(*) FROM cashbook_entries WHERE {VISIBLE} AND date>=? AND date<? AND {state}',
                                      (site, start, end)).fetchone()[0]
             rows = self._db.execute(
@@ -597,11 +617,22 @@ class Cashbook:
             if UNCLASSIFIED in used:
                 category_labels[UNCLASSIFIED] = '待选分类'
             income, expense = sum(totals['income'].values()), sum(totals['expense'].values())
+            year = period[:4]
+            if period == year:
+                annual_income, annual_expense, annual_count = income, expense, valid_count
+            else:
+                annual_income, annual_expense, annual_count = self._db.execute(
+                    f'''SELECT COALESCE(SUM(CASE WHEN direction='income' THEN amount END),0),
+                               COALESCE(SUM(CASE WHEN direction='expense' THEN amount END),0), COUNT(*)
+                        FROM cashbook_entries WHERE {VISIBLE} AND date>=? AND date<? AND state='valid' ''',
+                    (site, *_period(year))).fetchone()
             sync = self._db.execute('SELECT * FROM cashbook_sync WHERE scope=?', (site,)).fetchone()
             review_count = self._db.execute("SELECT COUNT(*) FROM cashbook_orders WHERE scope=? AND review<>''", (site,)).fetchone()[0]
             result = {
                 'period': period, 'timezone': zone.key, 'currency': CURRENCY, 'page': page, 'page_size': page_size, 'total': total,
                 'summary': {'income': money(income), 'expense': money(expense), 'net': money(income - expense)},
+                'annual_summary': {'year': int(year), 'income': money(annual_income), 'expense': money(annual_expense),
+                                   'net': money(annual_income - annual_expense), 'count': annual_count},
                 'categories': {direction: [{'category': name, 'amount': money(totals[direction][name])}
                                            for name in (*known, *sorted(totals[direction].keys() - set(known))) if totals[direction].get(name)]
                                for direction, known in CATEGORIES.items()},
@@ -647,8 +678,9 @@ class Cashbook:
                 return self._project(existing, True, self._labels(site))
             if CUSTOM_ID.fullmatch(value.category):
                 self.check_cost_category(site, value.category)
+            platform = _entry_platform(value.category, value.subscription_platform)
             entry = {**self._booked_money(value), 'date': value.date, 'direction': value.direction, 'category': value.category,
-                     'person_raw': value.person, 'payment_icon': value.payment_icon,
+                     'subscription_platform': platform, 'person_raw': value.person, 'payment_icon': value.payment_icon,
                      'payment_method': value.payment_method, 'note': value.note or '', 'reference': value.reference or '',
                      'source': 'manual', 'order_id': value.order_id}
             row = None
@@ -691,8 +723,13 @@ class Cashbook:
                 person = entry['person_raw']
             if CUSTOM_ID.fullmatch(value.category):
                 self.check_cost_category(site, value.category, entry['category'])
+            same_subscription = entry['category'] == value.category == 'subscription'
+            platform = value.subscription_platform
+            if same_subscription and 'subscription_platform' not in value.model_fields_set:
+                platform = entry['subscription_platform']
+            platform = _entry_platform(value.category, platform, allow_missing=same_subscription and entry['subscription_platform'] is None)
             new = {**self._booked_money(value, entry), 'date': value.date, 'direction': value.direction, 'category': value.category,
-                   'person_raw': person, 'payment_icon': value.payment_icon, 'payment_method': value.payment_method,
+                   'subscription_platform': platform, 'person_raw': person, 'payment_icon': value.payment_icon, 'payment_method': value.payment_method,
                    'note': value.note or '', 'reference': value.reference or '', 'order_id': value.order_id}
             old_row = self._order(site, entry['order_id']) if entry['order_id'] else None
             row = self._known_order(site, new['order_id']) if new['order_id'] is not None else None
@@ -712,10 +749,10 @@ class Cashbook:
                 raise CashbookError('已登记的退款超过修改后的实收金额', 409)
             self._db.execute(
                 '''UPDATE cashbook_entries SET date=?,direction=?,category=?,amount=?,person_raw=?,payment_icon=?,payment_method=?,
-                   note=?,reference=?,order_id=?,currency=?,original_amount=?,cny_per_usd=?,revision=revision+1,updated_at=? WHERE id=?''',
+                   note=?,reference=?,order_id=?,currency=?,original_amount=?,cny_per_usd=?,subscription_platform=?,revision=revision+1,updated_at=? WHERE id=?''',
                 (new['date'], new['direction'], new['category'], new['amount'], new['person_raw'], new['payment_icon'],
                  new['payment_method'], new['note'], new['reference'], new['order_id'], new['currency'], new['original_amount'],
-                 new['cny_per_usd'], now, entry_id))
+                 new['cny_per_usd'], new['subscription_platform'], now, entry_id))
             updated = self._entry(entry_id)
             self._revise(updated, 'update', entry, now, value.reason)
             # A link an entry no longer has is released, and so is a refund or receipt that stopped being one.
@@ -728,20 +765,23 @@ class Cashbook:
             self._audit('cashbook.update', entry_id, f'{_describe(updated)} reason={value.reason}')
             return self._project(updated, True, self._labels(site))
 
-    async def classify_old_cost(self, entry_id, revision, category):
-        """Fill a previously unchosen receipt category without resaving its monetary template."""
+    async def classify_old_cost(self, entry_id, revision, category, subscription_platform=None):
+        """Complete a receipt's classification without changing its template or money."""
         site, now = self._site(), utcnow()
         with self._lock, self._db:
             old = self._visible_entry(site, _entry_id(entry_id))
-            if (old['source'] != 'cost_item' or old['category'] not in (UNCLASSIFIED, 'other_expense') or
-                    old['state'] != 'valid' or old['revision'] != revision):
-                raise CashbookError('仅可给尚未选择分类且未作废的成本付款补分类，请刷新后核对', 409)
+            unclassified = old['source'] == 'cost_item' and old['category'] in (UNCLASSIFIED, 'other_expense')
+            missing_platform = old['category'] == category == 'subscription' and old['subscription_platform'] is None
+            if not (unclassified or missing_platform) or old['state'] != 'valid' or old['revision'] != revision:
+                raise CashbookError('仅可给尚未选择分类或订阅平台且未作废的付款补选，请刷新后核对', 409)
             self.check_cost_category(site, category)
-            self._db.execute('UPDATE cashbook_entries SET category=?,revision=revision+1,updated_at=? WHERE id=?',
-                             (category, now, entry_id))
+            platform = _entry_platform(category, subscription_platform)
+            self._db.execute('UPDATE cashbook_entries SET category=?,subscription_platform=?,revision=revision+1,updated_at=? WHERE id=?',
+                             (category, platform, now, entry_id))
             updated = self._entry(entry_id)
-            self._revise(updated, 'update', old, now, '补选历史成本分类')
-            self._audit('cashbook.cost.classify', entry_id, '补选历史成本分类')
+            reason = '补选历史订阅平台' if missing_platform else '补选历史成本分类'
+            self._revise(updated, 'update', old, now, reason)
+            self._audit('cashbook.cost.classify', entry_id, reason)
             return self._project(updated, True, self._labels(site))
 
     async def void(self, entry_id, value: EntryVoid) -> dict:
@@ -1024,11 +1064,12 @@ class Cashbook:
         cur = self._db.execute(
             '''INSERT INTO cashbook_entries(
                  scope,date,direction,category,amount,person_raw,payment_icon,payment_method,note,reference,
-                 source,order_id,state,revision,request_key,fingerprint,created_at,updated_at,currency,original_amount,cny_per_usd)
-               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,'valid',1,?,?,?,?,?,?,?)''',
+                 source,order_id,state,revision,request_key,fingerprint,created_at,updated_at,currency,original_amount,cny_per_usd,subscription_platform)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,'valid',1,?,?,?,?,?,?,?,?)''',
             (site, entry['date'], entry['direction'], entry['category'], entry['amount'], entry['person_raw'],
              entry['payment_icon'], entry['payment_method'], entry['note'], entry['reference'], entry['source'], entry['order_id'],
-             key, fingerprint, now, now, entry.get('currency', CURRENCY), entry.get('original_amount', entry['amount']), entry.get('cny_per_usd')))
+             key, fingerprint, now, now, entry.get('currency', CURRENCY), entry.get('original_amount', entry['amount']), entry.get('cny_per_usd'),
+             entry.get('subscription_platform')))
         return cur.lastrowid
 
     def _entry(self, entry_id):
@@ -1082,11 +1123,17 @@ class Cashbook:
         # what it entered itself, never the upstream username behind an automatic receipt.
         raw = row['person_raw']
         shown = labels.get(raw, FALLBACK) if raw is not None and labels else None
+        item = {'date': row['date'], 'direction': row['direction'], 'category': row['category'],
+                'amount': money(row['amount']), 'person': shown or None}
+        # Never disclose a raw or unrecognised value as a public label, including old/corrupt rows.
+        platform = row['subscription_platform']
+        if row['category'] == 'subscription' and platform in SUBSCRIPTION_PLATFORMS:
+            item.update(subscription_platform=platform, subscription_platform_label=SUBSCRIPTION_PLATFORMS[platform])
         if not admin:
-            return {'date': row['date'], 'direction': row['direction'], 'category': row['category'],
-                    'amount': money(row['amount']), 'person': shown or None}
-        item = {'date': row['date'], 'direction': row['direction'], 'category': row['category'], 'amount': money(row['amount']),
-                'person': raw if row['source'] == 'manual' else None, 'public_person': shown or None}
+            if row['source'] == 'recurring_cost':
+                item['planned'] = True
+            return item
+        item.update(person=raw if row['source'] == 'manual' else None, public_person=shown or None)
         item.update(currency=row['currency'], original_amount=money(self._original_cents(row)), cny_per_usd=row['cny_per_usd'],
                     id=row['id'], revision=row['revision'], source=row['source'], payment_icon=row['payment_icon'],
                     payment_method=row['payment_method'], note=row['note'], reference=row['reference'], order_id=row['order_id'])

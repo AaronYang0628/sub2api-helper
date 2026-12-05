@@ -12,7 +12,9 @@ GitHub Pages 发布 `_site/` 即可；所有资源使用相对路径，支持 `/
 
 画廊预览沿用实际组件的空 `sandbox` iframe：没有脚本或同源权限，子页面限制外部资源与表单。画廊页面仅放开内联样式，以显示作品自带的 CSS；页面脚本仍只能来自本站。
 
-本地预览：
+单独预览「站点收支公开」时，可运行 `node site/build-cashbook-preview.mjs`，打开输出的 `.tmp/cashbook-preview.html`。这个文件内嵌生产流水组件和虚构账目，无需起服务也不会访问真实账本；可以切换年度、月份，查看公开订阅平台和计划记账标注。
+
+本地预览演示站：
 
 ```sh
 node site/build.mjs

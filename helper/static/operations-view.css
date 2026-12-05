@@ -35,6 +35,11 @@
 
 /* Flow card: three figures, the diagram, and the legend that carries every exact amount. */
 .ov-flow-card { padding: 1rem; }
+.ov-heading { margin: 0; color: var(--ov-ink); font-size: 1rem; font-weight: 600; }
+.ov-intro p { margin: .25rem 0 0; color: var(--ov-ink-2); font-size: .8125rem; line-height: 1.6; }
+.ov-annual { padding-bottom: .75rem; border-bottom: 1px solid var(--ov-line); margin-bottom: .75rem; }
+.ov-year-values { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 8rem), 1fr)); gap: .5rem; margin: .75rem 0; }
+.ov-period-title { margin: 0 0 .5rem; font-size: .875rem; color: var(--ov-ink); font-weight: 600; }
 .ov-stats { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: .75rem; }
 .ov-stat-label { margin: 0; font-size: .75rem; line-height: 1rem; color: var(--ov-ink-2); }
 .ov-stat-value { margin: .125rem 0 0; font-size: 1.125rem; line-height: 1.5rem; font-weight: 600; color: var(--ov-ink); overflow-wrap: anywhere; }
@@ -104,6 +109,7 @@
 .helper-ops .ov-table tbody tr:last-child td { border-bottom: 0; }
 .helper-ops .ov-table .ov-table-state { padding: 3rem 0; text-align: center; white-space: normal; color: var(--ov-ink-2); }
 .helper-ops .ov-note { white-space: normal; min-width: 10rem; max-width: 18rem; overflow-wrap: anywhere; }
+.ov-platform { font-size: .75rem; color: var(--ov-ink-2); }
 .ov-pill { margin-left: .5rem; }
 .ov-row-actions { white-space: nowrap; }
 .ov-row-actions .btn + .btn { margin-left: .5rem; }
@@ -151,6 +157,8 @@
 }
 @media (max-width: 639px) {
   .helper-ops .ov-table th, .helper-ops .ov-table td { padding: .5rem .75rem; }
+  .ov-platform { display: block; }
+  .ov-platform-separator { display: none; }
   .ov-page-icon, .ov-page-ellipsis, .ov-page-number:not(.is-active) { display: none; }
   .ov-page-step { padding: .5rem 1rem; }
   .ov-page-size-wrap > span { display: none; }

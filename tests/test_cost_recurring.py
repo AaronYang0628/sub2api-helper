@@ -55,8 +55,68 @@ class LocalCosts(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(self.costs.preview(SchedulePreview(cost_id=row['cost_id'], billing_day=31)), following)
             result = await self.book.view(current[:7], public=True)
             self.assertEqual((result['total'], result['summary']['expense']), (1, '72.00'))
-            self.assertEqual(set(result['items'][0]), set(PUBLIC_FIELDS))
+            self.assertEqual(set(result['items'][0]), set(PUBLIC_FIELDS) | {'planned'})
+            self.assertIs(result['items'][0]['planned'], True)
             self.assertNotIn('private contract', json.dumps(result))
+
+    async def test_annual_renewal_once_after_paid_year_and_legacy_echo(self):
+        self.now = instant('2026-06-15')
+        paid, = self.save(template(period='year', category='subscription', subscription_platform='openai', currency='CNY',
+                                   original_amount='1200', recurring=False, billing_day=None, paid_at='2026-06-15'))
+        original, = (await self.book.view('2026'))['items']
+        annual = self.edit(paid['cost_id'], recurring=True, billing_month=6, billing_day=15, original_amount='1500')
+        self.assertEqual(annual['next_due'], '2027-06-15')
+        self.tick('2027-06-14')
+        self.assertEqual((await self.book.view('2027'))['total'], 0)
+        for _ in range(2):
+            self.tick('2027-06-15')
+        entry, = (await self.book.view('2027'))['items']
+        self.assertEqual((entry['amount'], entry['date'], entry['subscription_platform']), ('1500.00', '2027-06-15', 'openai'))
+        self.assertEqual((await self.book.view('2026'))['items'], [original])
+        edited = self.edit(paid['cost_id'], billing_month=12, billing_day=26)
+        self.assertEqual(edited['next_due'], '2028-12-26')
+        old = {k:v for k,v in edited.items() if k != 'billing_month'}
+        self.assertEqual(self.save(old), [edited])
+        with self.assertRaises(CashbookError):
+            self.save({**old, 'recurring':False})
+        with self.assertRaises(CashbookError):
+            self.edit(paid['cost_id'], recurring=False, period='month')
+        await self.book.void(entry['id'], EntryVoid(revision=1, reason='fixture'))
+        self.edit(paid['cost_id'], recurring=False, billing_month=12)
+        self.assertEqual(self.edit(paid['cost_id'], recurring=True, billing_month=6, billing_day=15)['next_due'], '2028-06-15')
+        self.tick('2027-12-31')
+        self.assertEqual((await self.book.view('2027', include_voided=True))['total'], 1)
+        self.assertEqual((await self.book.view('2027'))['total'], 0)
+
+    async def test_month_plan_upgrade_keeps_its_due_date_and_claim(self):
+        monthly, = self.save(template(billing_day=3))
+        self.tick('2027-12-03')
+        before, = self.costs.read()['cost_items']
+        with self.store._db:
+            self.store._db.execute('ALTER TABLE cost_plans DROP COLUMN billing_month')
+        self.costs = CostSettings(self.store, self.book, lambda: self.site, lambda: self.basis, lambda: self.now)
+        self.assertEqual(self.costs.read()['cost_items'], [before])
+        self.assertEqual(self.costs.preview(SchedulePreview(cost_id=monthly['cost_id'], billing_day=3)), '2028-01-03')
+        self.tick('2027-12-03')
+        self.assertEqual((await self.book.view('2027-12'))['total'], 1)
+        with self.assertRaises(CashbookError):
+            self.edit(monthly['cost_id'], period='year', billing_month=12)
+
+    async def test_annual_calendar_clamps_leap_day_and_skip_claims_years(self):
+        self.assertEqual(self.costs.preview(SchedulePreview(billing_month=2, billing_day=29)), '2028-02-29')
+        with self.assertRaises(CashbookError):
+            self.costs.preview(SchedulePreview(billing_month=4, billing_day=31))
+        annual, = self.save(template(period='year', billing_month=2, billing_day=29))
+        self.tick('2028-02-29')
+        self.assertEqual(self.costs.read()['cost_items'][0]['next_due'], '2029-02-28')
+        self.tick('2030-04-15')
+        self.assertIn('跨月漏期', self.costs.read()['cost_items'][0]['recurring_note'])
+        skipped = self.costs.skip(annual['cost_id'], '2029-02-28')
+        self.assertEqual(skipped['next_due'], '2031-02-28')
+        self.assertEqual(self.edit(annual['cost_id'], billing_month=12)['next_due'], '2031-12-29')
+        self.edit(annual['cost_id'], billing_month=2)
+        self.tick('2031-02-28')
+        self.assertEqual(self.costs.read()['cost_items'][0]['next_due'], '2032-02-29')
 
     async def test_older_editor_cannot_rewrite_or_remove_converted_rows(self):
         december, = self.save(template(recurring=False, billing_day=None, paid_at='2027-12-01'))
@@ -116,6 +176,29 @@ class LocalCosts(unittest.IsolatedAsyncioTestCase):
         self.basis['cny_per_usd'] = '9'
         self.tick('2027-12-31')
         self.assertEqual((await self.book.view('2027'))['summary']['expense'], '85.00')
+
+    async def test_platform_is_frozen_per_occurrence_even_when_old_template_has_none(self):
+        draft = template(category='subscription', subscription_platform='openai', billing_day=3)
+        saved, = self.save(draft)
+        # Simulate a pre-platform settings document while retaining the live plan and its due date.
+        del saved['subscription_platform']
+        self.store.set_setting('pricing_settings', {'cost_items': [saved]})
+        self.assertIsNone(self.save(saved)[0]['subscription_platform'])
+        self.tick('2027-12-03')
+        ident = saved['cost_id']
+        self.edit(ident, subscription_platform='openai')
+        self.tick('2028-01-03')
+        self.edit(ident, subscription_platform='zhipu')
+        self.tick('2028-02-03')
+        booked = await self.book.view('2028', public=True)
+        self.assertEqual([(r['subscription_platform'], r['subscription_platform_label']) for r in booked['items']],
+                         [('zhipu', '智谱 GLM'), ('openai', 'OpenAI')])
+        self.assertEqual(booked['categories']['expense'], [{'category': 'subscription', 'amount': '144.00'}])
+        self.assertNotIn(draft['name'], json.dumps(booked))
+        old, = (await self.book.view('2027', public=True))['items']
+        self.assertIsNone(old.get('subscription_platform'))
+        snapshots = self.store._db.execute('SELECT snapshot FROM cost_periods WHERE cost_id=? ORDER BY month', (ident,))
+        self.assertEqual([json.loads(r[0])['subscription_platform'] for r in snapshots], [None, 'openai', 'zhipu'])
 
     async def test_import_matching_in_both_directions_and_explicit_skip(self):
         row, = self.save(template(billing_day=3, currency='CNY'))

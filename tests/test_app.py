@@ -204,7 +204,7 @@ class AppTests(unittest.TestCase):
             self.assertEqual(self.client.post(root + '/entries', headers={**identity, 'Idempotency-Key': 'receipt'}, json=entry).status_code, 401)
             self.assertEqual(self.client.post(root + '/sync', headers=identity).status_code, 401)
         # The console works without publishing the module; the user-facing page is never a second admin API.
-        for key, fields in [('receipt', entry), ('payment', entry | {'direction': 'expense', 'category': 'subscription', 'amount': '500.00'})]:
+        for key, fields in [('receipt', entry), ('payment', entry | {'direction': 'expense', 'category': 'subscription', 'subscription_platform': 'zhipu', 'amount': '500.00'})]:
             response = self.client.post(root + '/entries', headers={**self.auth, 'Idempotency-Key': key}, json=fields)
             self.assertEqual(response.status_code, 200, response.text)
         self.enable_modules(operations=True)
@@ -214,7 +214,10 @@ class AppTests(unittest.TestCase):
         body = self.client.get(portal, headers=user).json()
         self.assertEqual(masked, body)
         self.assertEqual(body['summary'], {'income': '300.00', 'expense': '500.00', 'net': '-200.00'})
-        self.assertTrue(all(set(row) == {'date', 'direction', 'category', 'amount', 'person'} for row in body['items']))
+        base_fields = {'date', 'direction', 'category', 'amount', 'person'}
+        for row in body['items']:
+            self.assertEqual(set(row), base_fields | ({'subscription_platform', 'subscription_platform_label'} if row['category'] == 'subscription' else set()))
+        self.assertEqual(body['annual_summary'], {'year': 2026, **body['summary'], 'count': 2})
         for private in ('Alice', 'private-note', 'private-slip', 'unresolved'):
             self.assertNotIn(private, str(body))
         self.assertEqual({row['reference'] for row in self.client.get(root + '?period=2026-11', headers=self.auth).json()['items']}, {'private-slip'})
@@ -678,6 +681,44 @@ class AppTests(unittest.TestCase):
             self.assertNotIn(hidden, response.text, "no profit, no account cost, no partial-zero flags")
         self.assertEqual(self.client.get("/_helper/api/admin/analytics/models", headers=self.auth).status_code, 200)
         self.assertEqual(self.upstream.model_tokens, ["user-jwt", None])
+
+    def test_pricing_totals_are_scoped_to_each_user_even_in_the_same_group(self):
+        self.enable_modules(pricing=True)
+        self.set_basis('10', '10')
+        own = self.usage('gpt-sample', 70, input_tokens=1_000_000, requests=3)
+        other = self.usage('gpt-sample', 120, input_tokens=2_000_000, requests=7)
+        all_users = self.usage('gpt-sample', 190, input_tokens=3_000_000, requests=10)
+        b_only = self.usage('b-only-model', 50, input_tokens=1_000_000, requests=1)
+        self.catalog.models['b-only-model'] = self.catalog.models['gpt-sample']
+
+        async def grouped(start, end, token=None, group_id=None, *, balance_only=False):
+            self.assertIn(group_id, (3, None))
+            self.assertEqual(balance_only, group_id == 3)
+            return {'models': {'user-jwt': [own], 'other-user-jwt': [other, b_only], None: [all_users, b_only]}[token]}
+
+        self.upstream.models = grouped
+        for token, fixture, diff, total_diff in [('user-jwt', own, '-3.00', '-3.00'),
+                                                 ('other-user-jwt', other, '-8.00', '-13.00'),
+                                                 ('admin-jwt', all_users, '-11.00', '-16.00')]:
+            headers = self.portal(token)
+            for query in ('', '?group_id=3'):
+                with self.subTest(token=token, query=query):
+                    response = self.client.get('/_helper/api/portal/models' + query, headers=headers)
+                    self.assertEqual(response.status_code, 200, response.text)
+                    data = response.json()
+                    rows = {item['model']: item for item in data['models']}
+                    self.assertEqual(set(rows), {'gpt-sample'} if token == 'user-jwt' else {'gpt-sample', 'b-only-model'})
+                    row = rows['gpt-sample']
+                    self.assertEqual((row['requests'], row['total_tokens'], row['actual_cost']),
+                                     (fixture['requests'], fixture['total_tokens'], fixture['actual_cost']))
+                    if query:
+                        self.assertEqual(row['comparison']['difference_cny'], diff)
+                        self.assertEqual(data['comparison']['official']['difference_cny'], total_diff)
+                    else:
+                        self.assertIsNone(data['comparison']['official'])
+                    if token != 'admin-jwt':
+                        self.assertNotIn('summary', data)
+                        self.assertNotIn('account_cost', row)
 
     def test_models_reject_groups_the_user_cannot_use_but_admin_may_query_any(self):
         self.enable_modules(pricing=True)
@@ -1450,6 +1491,21 @@ class AppTests(unittest.TestCase):
         response = self.client.put("/_helper/api/admin/modules", json={}, headers=self.auth)
         self.assertEqual(response.status_code, 200)
         self.assertEqual(self.upstream.settings_data["custom_menu_items"], [original])
+
+    def test_operations_menu_sync_renames_in_place_and_preserves_user_placement(self):
+        settings = {'operations': True, 'visibility': {'operations': 'user'}}
+        path = '/_helper/api/admin/modules'
+        self.assertEqual(self.client.put(path, json=settings, headers=self.auth).status_code, 200)
+        current = self.upstream.settings_data['custom_menu_items']
+        current[-1].update(label='运营流水', sort_order=21, future_option='keep')
+        expected = deepcopy(current)
+        expected[-1]['label'] = '站点收支公开'
+        writes_before = len(self.upstream.writes)
+        for _ in range(2):
+            response = self.client.post('/_helper/api/admin/menu-settings/sync', headers=self.auth)
+            self.assertEqual(response.status_code, 200, response.text)
+            self.assertEqual(self.upstream.settings_data['custom_menu_items'], expected)
+        self.assertEqual(len(self.upstream.writes), writes_before + 1)
 
     def test_unconfirmed_or_failed_menu_write_never_changes_local_visibility(self):
         self.upstream.menu_write_applies = False

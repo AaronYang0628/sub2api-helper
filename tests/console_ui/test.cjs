@@ -35,7 +35,7 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
   let delayPreviewMs = 0, holdMetrics = false, failSettlements = false, holdCompatibility = false;
   let metricRows = 12, metricCoverage = 'ok';
   let pricingSettings = { cost_items: [], model_prices: {} }, pricingConflict = false;
-  const costCategories = [{ id: 'servers', name: '服务器', active: true }, { id: 'network', name: '网络', active: true }, { id: 'custom_inactive', name: '旧分类', active: false }];
+  const costCategories = [{ id: 'subscription', name: '官方订阅', active: true }, { id: 'servers', name: '服务器', active: true }, { id: 'network', name: '网络', active: true }, { id: 'custom_inactive', name: '旧分类', active: false }];
   let catalogCoverage = 'ok', catalogFailed = false;
   const metricFailure = {}, pendingCompatibility = [];
   // Twelve rows per metric: enough to page, and wide enough to scroll inside a phone. The JSON lists the
@@ -81,7 +81,7 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
       { user_id: 104, rank: 1, amount: '50', month: '2026-09', status: 'skipped' }] }
   ];
   const writes = [], errors = [], resources = [], pendingMetrics = [], requests = [];
-  const labels = { benchmark: '智商检测', pricing: '模型价格统计', ranking: '用户用量排名', catalog: '可用模型', operations: '运营流水' };
+  const labels = { benchmark: '智商检测', pricing: '模型价格统计', ranking: '用户用量排名', catalog: '可用模型', operations: '站点收支公开' };
   const settings = () => ({ public_origin: publicOrigin, origin_source: 'stored', sub2api_public_origin: 'https://api.example.test', modules, menus: Object.entries(labels).map(([key, label]) => ({ key, id: `sub2api-helper-${key}`, label, url: `${publicOrigin}/_helper/features/${key}`, enabled: modules[key], icon_svg: '' })), ready: Boolean(publicOrigin), problems: [], in_sync: publicOrigin === syncedOrigin });
   const server = http.createServer(async (req, res) => {
     const url = new URL(req.url, 'http://localhost');
@@ -110,11 +110,11 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
         if (req.method === 'POST') {
           assert.deepEqual(body, { name: '托管设备' });
           result = { id: 'custom_hosting', name: body.name, active: true }; costCategories.push(result);
-        } else result = { items: costCategories };
+        } else result = { items: costCategories, subscription_platforms: [{ id: 'openai', name: 'OpenAI' }, { id: 'zhipu', name: '智谱 GLM' }] };
       } else if (route === '/operations/categories/custom_hosting' && req.method === 'DELETE') {
         result = costCategories.find(item => item.id === 'custom_hosting'); result.active = false;
       } else if (route === '/operations/cost-items/preview-schedule') {
-        result = { next_due: `2026-12-${String(body.billing_day).padStart(2, '0')}` };
+        result = { next_due: `${body.billing_month ? '2027-' + String(body.billing_month).padStart(2, '0') : '2026-12'}-${String(body.billing_day).padStart(2, '0')}` };
       } else if (route === '/operations/cost-items') {
         result = { items: pricingSettings.cost_items.map((item, index) => ({ ...item, index })) };
       } else if (route === '/operations') {
@@ -299,7 +299,7 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
     await page.getByRole('button', { name: '关闭通知', exact: true }).click();
     // Each page chooses where upstream lists it; the reference-price setting rides on the same verified save.
     const placements = page.locator('.module-placement');
-    assert.deepEqual(await page.locator('.module-card h2').allTextContents(), ['智商检测', '模型价格统计', '用户用量排名', '可用模型', '运营流水']);
+    assert.deepEqual(await page.locator('.module-card h2').allTextContents(), ['智商检测', '模型价格统计', '用户用量排名', '可用模型', '站点收支公开']);
     assert.equal(await placements.count(), 5);
     assert.deepEqual(await placements.locator('input[value="admin"]:checked').evaluateAll(inputs => inputs.map(input => input.name)), ['module-placement-operations']);
     assert.equal(await catalogModule.locator('.module-option input').getAttribute('aria-label'), '显示参考价');
@@ -652,10 +652,10 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
     assert.equal(await records.getByText('正在读取结算记录…', { exact: true }).count(), 0, 'settlement records do not wait for metrics');
     assert.equal(await records.locator('tbody tr').count(), 4, 'settlement history moved out of rules');
     const pricing = page.locator('#rewards-settlements + #rewards-pricing.rules-section');
-    await pricing.getByRole('heading', { name: '定价与成本' }).waitFor();
+    await pricing.getByRole('heading', { name: '定价设置' }).waitFor();
     await pricing.getByText('折算基准用于模型价格比较、成本项和外币流水，不改变站点计费。', { exact: true }).waitFor();
     await pricing.getByRole('button', { name: '编辑折算基准' }).waitFor();
-    await pricing.locator('.empty').getByText('暂无成本项').waitFor();
+    assert.equal(await pricing.getByRole('button', { name: '新增成本项' }).count(), 0, 'costs are managed only in operations');
     await pricing.locator('.empty').getByText('暂无补录官方价').waitFor();
     assert.deepEqual([...new Set(requests.map(r => r.path).filter(path => !['/status', '/gallery'].includes(path)))].sort(), ['/analytics/models', '/analytics/ranking', '/automations', '/price-comparison', '/pricing-settings', '/settlements'], 'rewards loads records, pricing settings and both metrics');
     assert((await rowText(0)).startsWith('2026-102026-10-01 — 2026-10-311#101$80$245.80已发放旧月度奖励规则'), 'latest month ranks first and resolves the originating rule');
@@ -836,7 +836,11 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
     }
     metricRows = 12;
     // Opening an editor does not freeze the other card's data: simulate another admin saving before submit.
-    const [costCard, priceCard] = ['成本项', '模型官方价补录'].map(name => pricing.locator('.card').filter({ has: page.getByRole('heading', { name, exact: true }) }));
+    const costCard = mainRegion.locator('.card').filter({ has: page.getByRole('heading', { name: '成本项', exact: true }) });
+    const priceCard = pricing.locator('.card').filter({ has: page.getByRole('heading', { name: '模型官方价补录', exact: true }) });
+    const openCosts = async () => { await page.goto(origin + '/_helper/setup#operations'); await costCard.getByRole('button', { name: '新增成本项' }).waitFor(); };
+    const openPrices = async () => { await page.goto(origin + '/_helper/setup#rewards'); await priceCard.getByRole('button', { name: '补录官方价' }).waitFor(); };
+    await openCosts();
     const lastPricingPut = () => writes.filter(w => w.path.endsWith('/pricing-settings') && w.method === 'PUT').at(-1).body;
     const submitPricing = () => dialog.getByRole('button', { name: '保存', exact: true }).click();
     await costCard.getByRole('button', { name: '新增成本项' }).click();
@@ -889,6 +893,7 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
     assert.equal(writes.length, writesBeforeStaleCost, 'a payment-only edit is not overwritten');
     await dialog.getByRole('button', { name: '取消', exact: true }).click();
     pricingSettings.cost_items[0].paid_at = cost.paid_at;
+    await openPrices();
     const alpha = priceCard.locator('tr').filter({ hasText: 'fixture-alpha' });
     await alpha.getByRole('button', { name: '编辑' }).click();
     const editedModel = dialog.getByRole('textbox', { name: '模型', exact: true });
@@ -899,10 +904,10 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
     await dialog.locator('[name=input]').fill('');
     const annual = { name: '域名', period: 'year', amount: '10.00' };
     pricingSettings.cost_items.unshift(annual);
-    await submitPricing(); await costCard.getByText(annual.name, { exact: true }).waitFor();
+    await submitPricing(); await dialog.waitFor({ state: 'hidden' });
     const changedPrices = { ...otherPrices, 'fixture-alpha': { ...price, input: null, output: '0' } };
     assert.deepEqual(lastPricingPut(), { cost_items: [annual, cost], model_prices: changedPrices });
-    await costCard.getByText('0.83333333', { exact: true }).waitFor();
+    assert.equal(await costCard.count(), 0, 'saving prices did not remount the operating budget on the rewards tab');
     const addPrice = priceCard.getByRole('button', { name: '补录官方价' });
     const chooseModel = dialog.getByRole('combobox', { name: '模型', exact: true });
     const savePrice = dialog.getByRole('button', { name: '保存', exact: true });
@@ -928,6 +933,7 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
     await submitPricing(); await dialog.getByRole('alert').getByText(/Input should be less than or equal to 1000000/).waitFor();
     assert.deepEqual(pricingSettings.model_prices, changedPrices, 'a 422 leaves the saved document untouched');
     await dialog.getByRole('button', { name: '取消', exact: true }).click();
+    await openCosts(); await costCard.getByText('0.83333333', { exact: true }).waitFor();
     // A newly inserted cost may shift the index of the item about to be deleted.
     const monthly = { name: '存储', period: 'month', amount: '8.00' };
     pricingSettings.cost_items.unshift(monthly);
@@ -952,7 +958,7 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
     assert(!pricingSettings.cost_items.some(item => item.name === '并发冲突'), 'the refused edit never replaced the stored document');
     assert(pricingSettings.cost_items.some(item => item.name === '他人新增'), 'the other administrator\'s edit survives');
     await dialog.getByRole('button', { name: '取消', exact: true }).click();
-    await addPrice.click(); await chooseModel.selectOption('fixture-other'); await dialog.locator('[name=input]').fill('1.75');
+    await openPrices(); await addPrice.click(); await chooseModel.selectOption('fixture-other'); await dialog.locator('[name=input]').fill('1.75');
     await submitPricing(); await priceCard.getByText('fixture-other', { exact: true }).waitFor();
     assert.deepEqual(lastPricingPut().model_prices, { ...changedPrices, 'fixture-other': { input: '1.75', output: null, cache_read: null, cache_write: null } }, 'saving uses the selected model name');
     catalogCoverage = 'unavailable';
@@ -963,6 +969,7 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
     await addPrice.click(); await dialog.getByText('模型清单读取失败：模型清单请求失败', { exact: true }).waitFor();
     assert.equal(await savePrice.isDisabled(), true);
     await dialog.getByRole('button', { name: '取消', exact: true }).click(); catalogFailed = false;
+    await openCosts();
     await costCard.getByRole('button', { name: '新增成本项' }).click();
     await category.selectOption('custom_hosting'); await dialog.getByRole('button', { name: '停用当前分类' }).click();
     await page.waitForFunction(() => !document.querySelector('#editor option[value=custom_hosting]'));
@@ -975,6 +982,22 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
     await costCard.getByText('内部合同名称', { exact: true }).waitFor();
     const template = lastPricingPut().cost_items.find(item => item.name === '内部合同名称');
     assert.deepEqual([template.category, template.recurring, template.billing_day, template.original_amount, template.paid_at], ['network', true, 15, '12.34', null]);
+    await costCard.getByRole('button', { name: '新增成本项' }).click();
+    await dialog.getByLabel('周期').selectOption('year'); await category.selectOption('subscription');
+    await dialog.getByLabel('名称', { exact: true }).fill('年度订阅');
+    await dialog.getByLabel('原币金额').fill('1500');
+    await submitPricing(); assert.ok(await dialog.getByLabel('订阅平台（公开）').evaluate(s => s.validity.valueMissing));
+    await dialog.getByLabel('订阅平台（公开）').selectOption('openai'); await dialog.getByLabel('每年自动记账').check();
+    await dialog.getByLabel('续费月份').selectOption('6'); await dialog.getByLabel('续费日', { exact: true }).selectOption('15');
+    await dialog.getByText('下次记账：2027-06-15 · ¥1500').waitFor(); await submitPricing();
+    const annualRow = costCard.locator('tr').filter({ hasText: '年度订阅' });
+    await annualRow.getByText('每年 6 月 15 日').waitFor(); await annualRow.getByText('官方订阅 · OpenAI').waitFor();
+    await annualRow.getByRole('button', { name: '编辑' }).click();
+    await dialog.getByText('下次记账：2027-06-15 · ¥1500').waitFor();
+    assert.equal(await dialog.getByLabel('订阅平台（公开）').inputValue(), 'openai');
+    await dialog.getByLabel('每年自动记账').uncheck(); await submitPricing(); await dialog.waitFor({ state: 'hidden' });
+    const disabled = lastPricingPut().cost_items.find(item => item.name === '年度订阅');
+    assert.deepEqual([disabled.period, disabled.recurring, disabled.billing_month, disabled.subscription_platform, disabled.paid_at], ['year', false, 6, 'openai', null]);
     await page.setViewportSize({ width: 390, height: 844 }); await page.evaluate(() => document.documentElement.classList.add('dark'));
     await page.goto(origin + '/_helper/setup#analytics'); await page.locator('.helper-gallery-admin-catalog').waitFor(); await page.waitForLoadState('networkidle');
     assert.equal(await page.locator('#main .benchmark-form, #main .secondary-analytics').count(), 0);
@@ -1019,6 +1042,12 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
     await page.locator('#editor [name=amount]').fill('0.01');
     await page.locator('#editor').getByRole('button', { name: '保存', exact: true }).click();
     await page.locator('.ov-table').getByText('¥0.01', { exact: true }).waitFor();
+    await page.getByRole('button', { name: '记一笔', exact: true }).click();
+    await dialog.locator('[name=direction]').selectOption('expense'); await dialog.locator('[name=category]').selectOption('subscription');
+    const publicPlatform = dialog.getByLabel('订阅平台（公开）');
+    await publicPlatform.selectOption('zhipu'); await dialog.locator('[name=amount]').fill('46.43');
+    await dialog.getByRole('button', { name: '保存', exact: true }).click(); await dialog.waitFor({ state: 'hidden' });
+    assert.deepEqual([cashRows.at(-1).category, cashRows.at(-1).subscription_platform], ['subscription', 'zhipu']);
     unverified = true;
     await page.evaluate(() => { document.body.style.zoom = ''; sessionStorage.removeItem('helper_setup_session'); });
     await page.goto(origin + '/_helper/setup#rules');

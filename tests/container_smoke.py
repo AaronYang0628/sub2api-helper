@@ -118,6 +118,17 @@ def main():
         assert public_book['summary']['expense'] == '72.00'
         assert public_book['items'][0]['category'] == chosen
         assert not any(s in json.dumps(public_book) for s in ('private-contract-title', 'Unused category'))
+        request('/_helper/api/admin/operations/entries', 'POST', {
+            'date': '2026-12-04', 'direction': 'expense', 'category': 'subscription', 'amount': '46.43',
+            'subscription_platform': 'openai', 'note': 'private-subscription-account', 'reference': 'private-voucher',
+        }, headers={'Idempotency-Key': 'smoke-subscription-platform'})
+        december = request('/_helper/api/portal/operations?period=2026-12', headers=headers)
+        empty_month = request('/_helper/api/portal/operations?period=2026-01', headers=headers)
+        assert not empty_month['items'] and empty_month['annual_summary'] == december['annual_summary']
+        assert december['summary']['expense'] == '46.43' and december['annual_summary']['expense'] == '118.43'
+        subscription, = december['items']
+        assert subscription['subscription_platform'] == 'openai' and subscription['subscription_platform_label'] == 'OpenAI'
+        assert not any(s in json.dumps(december) for s in ('private-subscription-account', 'private-voucher', 'private-contract-title'))
         request('/_helper/api/admin/modules', 'PUT', saved)
         # The catalog lists the groups this user may use, read through the administrator's ordinary keys.
         catalog = request("/_helper/api/portal/catalog", headers=headers)

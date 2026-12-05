@@ -19,7 +19,8 @@ DAY = '2025-03-05'
 
 
 def cost(**change):
-    return {'name': 'License', 'category': 'subscription', 'period': 'day', 'currency': 'USD', 'original_amount': '1.01', 'paid_at': DAY, **change}
+    platform = {'subscription_platform': 'openai'} if change.get('category', 'subscription') == 'subscription' else {}
+    return {'name': 'License', 'category': 'subscription', 'period': 'day', 'currency': 'USD', 'original_amount': '1.01', 'paid_at': DAY, **platform, **change}
 
 
 class CostApiTests(unittest.TestCase):
@@ -75,6 +76,33 @@ class CostApiTests(unittest.TestCase):
         self.save([row], 422)
         self.assertEqual(self.view()['total'], 0)
 
+    def test_platform_is_required_only_for_new_subscriptions_and_is_never_free_text(self):
+        self.rates()
+        old_input = cost()
+        del old_input['subscription_platform']
+        self.save([old_input], 422)
+        self.save([cost(subscription_platform='my private subscription')], 422)
+        row, = self.save([cost()])['cost_items']
+        self.assertEqual(self.save([old_input])['cost_items'], [row])
+        path = COSTS + '/' + row['cost_id']
+        self.put(path, {'subscription_platform': None}, 422)
+        self.assertIsNone(self.put(path, {'category': 'network'})['subscription_platform'])
+        self.assertIsNone(self.view()['items'][0].get('subscription_platform'))
+        self.put(path, {'category': 'subscription'}, 422)
+        self.put(path, {'category': 'subscription', 'subscription_platform': 'opencode_go'})
+        entry, = self.view()['items']
+        self.assertEqual((entry['id'], entry['subscription_platform']), (row['entry_id'], 'opencode_go'))
+
+    def test_unidentified_costs_that_only_differ_by_platform_cannot_be_guessed(self):
+        self.rates()
+        rows = [cost(), cost(subscription_platform='zhipu')]
+        saved = self.save(rows)
+        self.assertEqual(self.save(rows[::-1])['cost_items'], saved['cost_items'][::-1])
+        missing = cost()
+        del missing['subscription_platform']
+        self.save([missing], 409)
+        self.assertEqual(len(self.view()['items']), 2)
+
     def test_assign_concrete_category_without_repricing_or_duplicating_an_existing_payment(self):
         self.rates()
         unclassified, = self.save([cost()])['cost_items']
@@ -112,7 +140,7 @@ class CostApiTests(unittest.TestCase):
         self.assertEqual(self.get(COSTS)['items'][0]['category'], 'network')
         self.assertEqual(self.get(SETTINGS)['cost_items'][0]['category'], 'network')
         old_client = cost()
-        del old_client['category']
+        del old_client['category'], old_client['subscription_platform']
         self.save([old_client])  # older currency editor, no ID or category
         self.assertEqual(self.view()['items'][0]['revision'], 2)
         self.assertEqual(self.view()['categories']['expense'], [{'category': 'network', 'amount': '7.32'}])
@@ -172,7 +200,7 @@ class CostApiTests(unittest.TestCase):
         self.rates()
         saved = self.save([cost(category='servers'), cost(category='network')])
         ambiguous = cost()
-        del ambiguous['category']
+        del ambiguous['category'], ambiguous['subscription_platform']
         self.save([ambiguous], 409)
         classic = ('name', 'amount', 'period', 'payment_icon', 'payment_method', 'paid_at')
         self.save([{key: saved['cost_items'][0][key] for key in classic}], 409)
