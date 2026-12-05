@@ -877,7 +877,7 @@ function costItemsCard(version, load, refresh) {
         }, 'link'));
         const cadence = item.billing_month ? `每年 ${item.billing_month} 月 ${item.billing_day} 日` : `每月 ${item.billing_day} 日`;
         const schedule = item.recurring ? nameCell(cadence, [item.next_due && `下次记账：${item.next_due}`, item.recurring_note].filter(Boolean).join(' · ')) : '—';
-        const label = item.category === 'subscription' ? `官方订阅 · ${platforms.get(item.subscription_platform) || '平台未记录'}` : names.get(item.category) || '待选分类';
+        const label = item.category === 'subscription' ? el('span', {}, '官方订阅 · ', helperSubscriptionPlatform(item.subscription_platform, platforms.get(item.subscription_platform))) : names.get(item.category) || '待选分类';
         return row([nameCell(item.name, state), label, costPeriods[item.period], item.original_amount == null ? '未记录' : `${item.currency} ${item.original_amount}`,
           item.amount, monthlyAmount(item), costPaymentCell(item), item.paid_at || '—', schedule, actions]);
       })) : empty('暂无成本项'), [], button('＋ 新增成本项', () => editCostItem(null, null, refresh), 'primary'));
@@ -894,28 +894,25 @@ function pricingSection(version) {
 }
 function modelMetricsCard(version) {
   const body = el('div', {}, el('div', { class: 'loading' }, el('span', { class: 'spinner' }), '正在读取统计数据…'));
-  const group = el('select', { class: 'input', 'aria-label': '模型统计分组' }, el('option', { value: '' }, '全部分组'));
+  const group = el('select', { class: 'input', 'aria-label': 'API Key 所属分组' });
   group.hidden = true;
   let sequence = 0;
   async function load(initial = false) {
     const current = ++sequence;
     const selected = group.value;
     try {
-      const data = await api(`/analytics/models${selected ? `?group_id=${encodeURIComponent(selected)}` : ''}`);
+      const data = await api(`/analytics/models${selected ? `?group_id=${encodeURIComponent(selected)}` : ''}`, 'GET', undefined,
+        { headers: { 'X-Locale': launchParams.get('lang') || document.documentElement.lang || 'zh-CN' } });
       if (version !== generation || current !== sequence || !authorized) return;
       const groups = Array.isArray(data.groups) ? data.groups : [];
-      group.replaceChildren(el('option', { value: '' }, '全部分组'), ...groups.map(item => el('option', { value: String(item.id) }, item.name || `分组 #${item.id}`)));
-      group.value = selected;
-      if (group.value !== selected) { group.value = ''; return load(); }
+      group.replaceChildren(...groups.map(item => el('option', { value: String(item.id) }, item.name || `分组 #${item.id}`)));
+      group.value = String(data.group_id ?? '');
       group.hidden = !groups.length;
-      if (initial) {
-        // Discover permitted groups once; a saved explicit 'all' is not a missing preference.
-        const saved = state.modelMetricSelection;
-        const preferred = saved && saved.site === state.status.upstream_url ? saved.group : undefined;
-        const first = groups.find(item => item.subscription_type === 'standard');
-        group.value = preferred === undefined ? String(first?.id ?? '') : preferred;
-        if (group.value) return load();
-        group.value = '';
+      if (!groups.length) { body.replaceChildren(empty('暂无可用于价格统计的公开按量分组')); return; }
+      const saved = state.modelMetricSelection;
+      if (initial && saved?.site === state.status.upstream_url && saved.group !== group.value && groups.some(item => String(item.id) === saved.group)) {
+        group.value = saved.group;
+        return load();
       }
       body.replaceChildren(...metricsTable(data, 'models', group.selectedOptions[0].textContent));
     } catch (error) {
@@ -927,7 +924,7 @@ function modelMetricsCard(version) {
     body.replaceChildren(el('div', { class: 'loading' }, '正在读取统计数据…')); load();
   });
   load(true);
-  return card('模型维度价格统计', '折算估算，非个人实付；实际收支见「运营流水」。', body, group);
+  return card('模型维度价格统计', '按 API Key 所属分组合计全站余额用量，再按模型拆分；折算估算，非个人实付。', body, group);
 }
 function rewardsPage() {
   const version = generation;
@@ -1278,22 +1275,28 @@ function compactNumber(n) {
   if (n >= 1e3) return (n / 1e3).toFixed(1) + 'K';
   return String(n);
 }
-function metricCell(item, key, pinned) {
+function priceDetailButton(text, kind, row, summary) {
+  const trigger = el('button', { type: 'button' }, text);
+  helperPriceDetail.attach(trigger, kind, row, summary);
+  return trigger;
+}
+function metricCell(item, key, pinned, summary) {
   const comparison = item.comparison;
+  const explained = (kind, text) => el('td', {}, priceDetailButton(text, kind, item, summary));
   if (key === 'difference_cny') {
     if (comparison?.status !== 'ok' || comparison.site_cny == null || comparison.reference_cny == null || comparison.difference_cny == null) {
-      return el('td', {}, comparison?.missing?.site_cny || comparison?.missing?.reference_cny || '暂无法比较');
+      return explained('difference', comparison?.missing?.site_cny || comparison?.missing?.reference_cny || '暂无法比较');
     }
     const value = Number(comparison.difference_cny);
     const reference = comparison.source === 'custom' ? '补录参考价' : '官方参考价';
     const percent = comparison.percent == null ? '' : `（${Math.abs(Number(comparison.percent))}%）`;
-    return el('td', {}, value === 0 ? `与${reference}持平` : `比${reference}${value < 0 ? '便宜' : '贵'} ¥${comparison.difference_cny.replace(/^-/, '')}${percent}`);
+    return explained('difference', value === 0 ? `与${reference}持平` : `比${reference}${value < 0 ? '便宜' : '贵'} ¥${comparison.difference_cny.replace(/^-/, '')}${percent}`);
   }
   if (key === 'site_cny' || key === 'reference_cny') {
     const value = comparison?.[key];
     const reason = comparison?.missing?.[key] || '无折算数据';
     const amount = value != null ? `¥${value}` : key === 'reference_cny' && comparison?.reference_usd != null ? `US$${comparison.reference_usd}（${reason}）` : reason;
-    return el('td', {}, amount, key === 'reference_cny' && comparison?.source === 'custom' ? '（管理员补录）' : '');
+    return explained(key === 'site_cny' ? 'site' : 'reference', amount + (key === 'reference_cny' && comparison?.source === 'custom' ? '（管理员补录）' : ''));
   }
   // A user without an email on file is still named in the pinned column, whose title keeps the full text on hover.
   const value = pinned && key === 'email' ? item.email || item.username : item[key];
@@ -1326,14 +1329,15 @@ function metricsTable(data, kind, groupName) {
     if (comparison.scope === 'standard' && hasBasis && official?.rows > 0 && [official.site_cny, official.reference_cny, official.difference_cny].every(amount)) {
       const diff = Number(official.difference_cny), pct = Math.abs(Number(official.percent));
       const share = Number(official.reference_cny) > 0 && amount(official.percent) ? `（${pct === 0 ? '＜0.01' : pct}%）` : '';
-      details.push(el('h3', { class: 'stat-value' }, diff === 0 ? '预计与官方持平' : `预计${diff < 0 ? '节省' : '多花'} ¥${String(official.difference_cny).replace(/^-/, '')}${share}`),
-        el('p', { class: 'caption' }, `官方参考 ¥${official.reference_cny} ｜ 本站折算 ¥${official.site_cny} · ${official.rows} 个模型`));
+      const headline = diff === 0 ? '预计与官方持平' : `预计${diff < 0 ? '节省' : '多花'} ¥${String(official.difference_cny).replace(/^-/, '')}${share}`;
+      details.push(el('h3', { class: 'stat-value', 'aria-label': headline }, priceDetailButton(headline, 'total', { comparison: official, price_source: 'catalog' }, comparison)),
+        el('p', { class: 'caption' }, priceDetailButton(`官方参考 ¥${official.reference_cny} ｜ 本站折算 ¥${official.site_cny} · ${official.rows} 个模型`, 'total', { comparison: official, price_source: 'catalog' }, comparison)));
     } else if (comparison.scope === 'standard' && hasBasis) {
       details.push(el('p', { class: 'caption' }, '没有可与官方参考价完整比较的用量。'));
     }
     const custom = comparison.custom;
     if (comparison.scope === 'standard' && custom?.rows > 0 && amount(custom.site_cny) && amount(custom.reference_cny)) {
-      details.push(el('p', { class: 'caption' }, `管理员补录 · 未核验为官方价：补录参考 ¥${custom.reference_cny} ｜ 本站折算 ¥${custom.site_cny}（不计入官方比较）`));
+      details.push(el('p', { class: 'caption' }, priceDetailButton(`管理员补录 · 未核验为官方价：补录参考 ¥${custom.reference_cny} ｜ 本站折算 ¥${custom.site_cny}（不计入官方比较）`, 'total', { comparison: custom, price_source: 'custom' }, comparison)));
     }
     overview.push(el('div', { class: 'card-body' }, details));
   }
@@ -1364,7 +1368,7 @@ function metricsTable(data, kind, groupName) {
       const priced = kind === 'models' && c?.status === 'ok' && c.source === 'catalog'
         && [c.site_cny, c.reference_cny, c.difference_cny].every(v => (typeof v === 'number' || (typeof v === 'string' && v.trim() !== '')) && Number.isFinite(Number(v)));
       const tint = priced && Number(c.difference_cny) !== 0 ? (Number(c.difference_cny) < 0 ? 'price-cheaper' : 'price-dearer') : '';
-      return el('tr', { class: medal || tint }, columns.map(([key], index) => metricCell(item, key, index === 0)));
+      return el('tr', { class: medal || tint }, columns.map(([key], index) => metricCell(item, key, index === 0, comparison)));
     }));
     summary.replaceChildren('显示第 ', el('span', {}, from + 1), ' 到 ', el('span', {}, from + slice.length), ' 条，共 ', el('span', {}, total), ' 条');
     pageSize.value = String(view.size);

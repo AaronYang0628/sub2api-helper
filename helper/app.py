@@ -41,7 +41,7 @@ from .model_catalog import MAX_GROUPS, ModelCatalog, model_profile
 from .native_proxy import NativeProxy, is_document_request
 from .native_api import install_native_api
 from .operations_api import install_operations_api
-from .pricing_catalog import CustomPrices, PriceCatalog, PriceComparison, admin_models, comparison_scope, console_analytics, model_row
+from .pricing_catalog import CustomPrices, PriceCatalog, PriceComparison, admin_models, console_analytics, model_row
 from .schemas import Automation, Benchmark, BenchmarkSelection, Connection, Email, EmailTemplate, Modules, PriceBasis, PricingSettings, ReminderTest, Rule, Schedule, Session, SmtpPassword, Toggle, UserStatus
 from .store import Store
 from .upstream import Upstream, UpstreamError, USER_BREAKDOWN_LIMIT, localized_group_name, safe_locale
@@ -197,7 +197,8 @@ def create_app(config=None, upstream=None, store=None, mailer=None, background=T
     if not config.public_url:
         config = replace(config, public_url=_default_public_origin(config))
     upstream = upstream or Upstream(config)
-    price_catalog = price_catalog or PriceCatalog(config.price_catalog_url)
+    price_catalog = price_catalog or PriceCatalog(config.price_catalog_url,
+                                                 cache_dir=None if config.db_path == ":memory:" else Path(config.db_path).parent)
     model_catalog = model_catalog or ModelCatalog(upstream)
     if mailer is None:
         mailer = Mailer(config, upstream, vault)
@@ -457,7 +458,7 @@ def create_app(config=None, upstream=None, store=None, mailer=None, background=T
             raise HTTPException(403, "该功能仅管理员可用")
         return flags.model_dump()
 
-    async def named_groups(identity, locale):
+    async def named_groups(identity, locale, *, require_directory=False):
         """The groups the viewer may use, named as sub2api shows them to this viewer. Sub2api
         localises names for its user API by Accept-Language; its admin API returns the names
         with their translations, so those are localised here."""
@@ -465,6 +466,8 @@ def create_app(config=None, upstream=None, store=None, mailer=None, background=T
             try:
                 rows = await upstream.list_groups()
             except UpstreamError:
+                if require_directory:
+                    raise
                 rows = []
             return [{**row, "name": localized_group_name(row, safe_locale(locale))} for row in rows
                     if isinstance(row, dict) and type(row.get("id")) is int]
@@ -1332,27 +1335,39 @@ def create_app(config=None, upstream=None, store=None, mailer=None, background=T
             store.audit("automation.manual_run", item_id, detail=str(result.get("executed", 0)))
             return result
 
+    def public_pricing_groups(rows):
+        # /groups/available can include authorized exclusive and subscribed groups. Missing
+        # DTO fields are not evidence that a group is public, even for an administrator.
+        return [{key: row.get(key) for key in ("id", "name", "platform", "subscription_type")}
+                for row in rows if isinstance(row, dict) and type(row.get("id")) is int and row["id"] > 0
+                and row.get("status") == "active" and row.get("subscription_type") == "standard"
+                and row.get("is_exclusive") is False]
+
+    def pricing_selection(groups, requested_id):
+        if requested_id is not None and not any(group["id"] == requested_id for group in groups):
+            raise HTTPException(403, "该分组不可用于价格统计")
+        return groups, requested_id if requested_id is not None else (groups[0]["id"] if groups else None)
+
     def comparison_for(scope, available):
         return PriceComparison(price_catalog, pricing_settings()["model_prices"], available, price_basis(), scope)
 
     @admin_api.get("/analytics/models", dependencies=[Depends(admin)])
     async def models(start_date: str | None = None, end_date: str | None = None,
-                     group_id: int | None = Query(default=None, gt=0)):
+                     group_id: int | None = Query(default=None, gt=0),
+                     x_locale: str | None = Header(default=None, alias="X-Locale")):
         span = dates(start_date, end_date)
-        try:
-            groups = await upstream.list_groups()
-        except UpstreamError:
-            groups = []  # no group's billing type is known: nothing is judged
-        scope = comparison_scope(groups, group_id)
-        payload = await upstream.models(*span, group_id=group_id, balance_only=scope == "standard")
+        rows = await upstream.list_groups()
+        locale = safe_locale(x_locale)
+        groups, group_id = pricing_selection(public_pricing_groups(
+            [{**row, 'name': localized_group_name(row, locale)} for row in rows if isinstance(row, dict)]), group_id)
+        scope = "standard" if group_id is not None else "unknown"
+        payload = (await upstream.models(*span, group_id=group_id, balance_only=True)
+                   if group_id is not None else {"models": []})
         if not isinstance(payload, dict) or not isinstance(payload.get("models"), list):
             raise HTTPException(502, "上游用量统计响应不兼容，请稍后重试")
         available = await price_catalog.ensure()
         body = console_analytics(payload, available, comparison_for(scope, available))
-        # The console's group selector: every group with how sub2api bills it, so a billed-by-usage group can be picked.
-        body["groups"] = [{key: row.get(key) for key in ("id", "name", "subscription_type")}
-                          for row in groups if isinstance(row, dict) and type(row.get("id")) is int]
-        return body
+        return {**body, "groups": groups, "group_id": group_id}
 
     @admin_api.get("/pricing-models", dependencies=[Depends(admin)])
     async def pricing_models():
@@ -1503,18 +1518,17 @@ def create_app(config=None, upstream=None, store=None, mailer=None, background=T
                             x_locale: str | None = Header(default=None, alias="X-Locale")):
         module_access("pricing", identity)
         is_admin = identity["profile"].get("role") == "admin"
-        rows = await named_groups(identity, x_locale)
-        if not is_admin:  # an ordinary user may only query and see the groups they can actually use
-            rows = [row for row in rows if row.get("status") == "active"]
-        allowed = None if is_admin else {row["id"] for row in rows}
-        # subscription_type lets the page say which groups are billed by usage; only those can be compared.
-        groups = [{key: row.get(key) for key in ("id", "name", "platform", "subscription_type")} for row in rows]
-        if group_id is not None and allowed is not None and group_id not in allowed:
-            raise HTTPException(403, "无权查看该分组")
         start, end = dates(start_date, end_date)
-        scope = comparison_scope(rows, group_id)
-        result = await upstream.models(start, end, token=None if is_admin else identity["token"], group_id=group_id,
-                                       balance_only=scope == "standard")
+        groups = public_pricing_groups(await named_groups(identity, x_locale, require_directory=True))
+        # Admin usage is site-wide. For members intersect current bindings with current authorization;
+        # usage itself stays grouped by the binding recorded when each request was billed.
+        if groups and not is_admin:
+            bound = await upstream.user_key_group_ids(identity['token'], identity['profile']['id'])
+            groups = [group for group in groups if group['id'] in bound]
+        groups, group_id = pricing_selection(groups, group_id)
+        scope = "standard" if group_id is not None else "unknown"
+        result = (await upstream.models(start, end, token=None if is_admin else identity["token"], group_id=group_id,
+                                        balance_only=True) if group_id is not None else {"models": []})
         # A missing or non-list `models` is an unreadable answer, not "no usage": for an
         # administrator it would otherwise be priced as a real loss. An explicit null is an empty list.
         stats = result.get("models") if isinstance(result, dict) else None
@@ -1646,6 +1660,8 @@ def create_app(config=None, upstream=None, store=None, mailer=None, background=T
         updated = [listing["updated_at"] for listing in listings.values() if listing["updated_at"]]
         return {"groups": [catalog_group(group) for group in groups],
                 "catalog": has_catalog, "prices": include_price,
+                "catalog_verified_at": price_catalog.reference_at if has_catalog else None,
+                "catalog_stale": has_catalog and price_catalog.stale,
                 "updated_at": max(updated) if updated else None}
 
     async def check_compatibility():

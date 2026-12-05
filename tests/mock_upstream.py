@@ -1,6 +1,7 @@
 """Isolated Docker smoke-test fixture. Never point at a real deployment."""
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from datetime import datetime, timedelta, timezone
+import hashlib
 import json
 import re
 from urllib.parse import parse_qs, urlsplit
@@ -64,6 +65,14 @@ class Handler(BaseHTTPRequestHandler):
                 return self.reply(401, {})
         elif self.headers.get("x-api-key"):
             return self.reply(400, {"error": "management credential leaked"})
+        if path in ('/fixture-prices.json', '/fixture-prices.sha256'):
+            prices = b'{"fixture-model":{"input_cost_per_token":1e-6,"output_cost_per_token":2e-6}}'
+            payload = prices if path.endswith('.json') else hashlib.sha256(prices).hexdigest().encode('ascii')
+            self.send_response(200)
+            self.send_header('Content-Length', str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+            return
         if path.endswith("/accounts/1/schedulable"):
             ACCOUNT["schedulable"] = body["schedulable"]
             data = ACCOUNT
@@ -119,6 +128,9 @@ class Handler(BaseHTTPRequestHandler):
                 keys.append({"id": 9, "name": "第二分组 Key", "user_id": 1, "key": "fixture-other-model-key",
                              "group_id": 4, "status": "active", "quota": 0,
                              "group": {"id": 4, "name": "第二分组", "status": "active"}})
+            else:
+                keys.append({'id': 12, 'name': 'private-key-label-not-a-group', 'group_id': 4, 'user_id': owner,
+                             'status': 'inactive', 'group': {'id': 4, 'name': '第二分组'}})
             data = self.page(keys)
         elif path.endswith("/settings"):
             if self.command == "PUT":
@@ -133,7 +145,8 @@ class Handler(BaseHTTPRequestHandler):
         elif path == "/api/v1/groups/available":
             if self.headers.get("Authorization") != "Bearer fixture-user-jwt":
                 return self.reply(401, {})
-            data = [GROUP, {**GROUP, "id": 4, "name": "第二分组"}]
+            data = [{**GROUP, "is_exclusive": False}, {**GROUP, "id": 4, "name": "第二分组",
+                    "subscription_type": "standard", "is_exclusive": False}]
             # Like sub2api's user API: names come back in the interface language that was asked for.
             if self.headers.get("Accept-Language") == "en":
                 data = [{**group, "name": "Subscription group" if group["id"] == 3 else "Second group"} for group in data]
@@ -145,7 +158,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(200, MODEL_LISTS[key])
         elif path.endswith("/models"):
             data = {"models": [{"model": "fixture-model", "requests": 10, "input_tokens": 100,
-                                "output_tokens": 20, "total_tokens": 120, "actual_cost": 0.01}]}
+                                "output_tokens": 20, "cache_read_tokens": 0, "cache_creation_tokens": 0,
+                                "total_tokens": 120, "cost": 0.02, "actual_cost": 0.01}]}
         elif path == "/api/v1/admin/dashboard/user-breakdown":
             # Upstream defines total_tokens = input + output + cache (creation + read), so the rows follow that.
             data = {"users": [{"user_id": user_id, "email": email, "requests": requests, "input_tokens": input_tokens, "output_tokens": output_tokens,

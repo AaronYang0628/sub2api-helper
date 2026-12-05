@@ -7,10 +7,10 @@ const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const out = path.resolve(process.argv[2] || path.join(root, '.tmp/cashbook-preview.html'));
 const asset = name => readFile(path.join(root, 'helper/static', name), 'utf8');
 const css = (await Promise.all(['style.css', 'operations-view.css'].map(asset))).join('\n');
-const view = await asset('operations-view.js');
+const view = (await Promise.all(['subscription-platform.js', 'operations-view.js'].map(asset))).join('\n');
 // Fictional transactions in minor currency units. Only public fields enter the page.
 const entries = [
-  ['2026-12-19', 'expense', 'subscription', 4400, 'openai', 'OpenAI', true],
+  ['2026-12-19', 'expense', 'subscription', 10400, 'openai', 'OpenAI', true],
   ['2026-12-18', 'income', 'recharge', 6800],
   ['2026-12-12', 'expense', 'electricity', 1500],
   ['2026-12-07', 'expense', 'subscription', 2800, 'zhipu', '智谱 GLM'],

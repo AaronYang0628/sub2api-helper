@@ -22,11 +22,11 @@
 | 用户身份 | `GET /api/v1/user/profile` | 使用用户 JWT，验证真实 `id` 和 `role` |
 | 作品画廊分组可见性 | `GET /api/v1/groups/available` | 使用当前用户 JWT，取有效分组 `id`，详情也重新验证；可用模型页与价格页同样以它限定普通用户可见的分组。带 `Accept-Language: <界面语言>`，上游据此返回该语言的分组名称并清空 `i18n` |
 | 管理模型统计 | `GET /api/v1/admin/dashboard/models` | `data.models` |
-| 本人模型统计 | `GET /api/v1/usage/dashboard/models` | 使用用户 JWT，仅本人数据 |
+| 本人模型统计 | `GET /api/v1/keys`、`GET /api/v1/groups/available`、`GET /api/v1/usage/dashboard/models` | 每次用本人 JWT 分页取 Key 归属，只保留核实的 `user_id,group_id`，与可见的公开按量分组取交集，以分组名展示。同组 Key 合并；统计按用量记录的 `group_id` 过滤，不按单把 Key 或其当前归属重分历史。管理员仍按全站公开按量分组查看 |
 | 用量排名 | `GET /api/v1/admin/dashboard/users-ranking` | `data.ranking`、总成本、请求数与 token 数；最多 50 行，没有 token 拆分，只供管理端分析接口 `/_helper/api/admin/analytics/ranking` 读取 |
 | 用户用量明细 | `GET /api/v1/admin/dashboard/user-breakdown` | 传 `start_date,end_date,timezone,sort_by=actual_cost,limit=200`；Helper 只保留 `user_id,email,requests,input_tokens,output_tokens,cache_tokens,total_tokens,actual_cost`，`cost` 与 `account_cost` 绝不透出。门户排名页取规则时区的本自然月至今（日界使用规则时区，未启用规则时为配置时区），再用 `GET /api/v1/admin/users` 筛选启用且符合当前评奖资格的用户（管理员默认参与），并按结算顺序在服务端固定名次；普通用户看到掩码邮箱（无邮箱则用掩码用户名，两者皆无则显示“用户 #名次”），这是去标识化而非匿名 |
 | 模型统计（含分组过滤） | `GET /api/v1/admin/dashboard/models`、`GET /api/v1/usage/dashboard/models` | 用 `group_id` 过滤；只对单个当前 `subscription_type=standard` 的分组比较人民币用量价，并传 `billing_type=0` 按用量记录筛选余额扣费；分组若曾改过计费类型，不混入历史订阅记录。普通用户用本人 JWT，越权分组返回 403。不把 `cost`、`account_cost` 或预算成本当现金或用于计算价差 |
-| 官方模型价格 | 外部：`Wei-Shaw/model-price-repo` 的 `model_prices_and_context_window.json` 与同名 `.sha256` | 每 token 价格，Helper 换算为每百万 Token；先校验哈希再使用，6 小时内存缓存，失败时沿用旧缓存，不发送用户或部署信息 |
+| 官方模型价格 | 外部：`Wei-Shaw/model-price-repo` 的 `model_prices_and_context_window.json` 与同名 `.sha256` | 每 token 价格，Helper 换算为每百万 Token；先校验哈希再使用，可用模型页与价格统计共用上次通过 SHA-256 校验的公开价格表，持久缓存只保存目录，不保存任何人的用量。刷新失败时沿用旧价（有时间标记），无有效缓存时才报告目录暂不可用 |
 | 默认模型单价 | `GET /api/v1/admin/channels/model-pricing?model=...` | `found,input_price,output_price,cache_write_price,cache_read_price` |
 | 版本 | `GET /api/v1/admin/system/version` | `data.version` |
 | 模型检测 | `POST /v1/chat/completions` | 使用普通用户 API Key，OpenAI 兼容协议 |

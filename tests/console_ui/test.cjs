@@ -55,11 +55,11 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
     if (reference_cny == null) missing.reference_cny = metricCoverage === 'ok' ? '未收录参考价' : '参考价暂不可用';
     const source = reference_cny == null ? null : index === 3 ? 'custom' : 'catalog';
     const status = !group ? 'scope' : site_cny == null ? 'invalid' : reference_cny == null ? (metricCoverage === 'ok' ? 'unpriced' : 'unavailable') : 'ok';
-    return { actual_cost, comparison: { status, source, site_cny, reference_cny, missing, difference_cny: status === 'ok' ? ['-1.80', '1.00', '0.00'][index] : null,
+    return { actual_cost, calculation: { paid: actual_cost?.toString() ?? null, standard_cost: String(0.5 + index), parts: [] }, comparison: { status, source, site_cny, reference_cny, missing, difference_cny: status === 'ok' ? ['-1.80', '1.00', '0.00'][index] : null,
       percent: status === 'ok' ? ['-20.00', '33.33', '0.00'][index] : null } };
   }
   const metricReply = (route, group = '1') => route === '/analytics/models'
-    ? { start_date: '2026-11-01', end_date: '2026-11-30', groups: [{ id: 3, name: '订阅分组', subscription_type: 'subscription' }, { id: 1, name: '按量分组', subscription_type: 'standard' }], comparison: { scope: group ? 'standard' : 'mixed', basis: priceBasis,
+    ? { start_date: '2026-11-01', end_date: '2026-11-30', group_id: Number(group), groups: [{ id: 1, name: '按量分组', subscription_type: 'standard' }, { id: 2, name: '公开备用', subscription_type: 'standard' }], comparison: { scope: group ? 'standard' : 'mixed', basis: priceBasis,
       official: group && metricCoverage === 'ok' && metricRows ? { rows: 3, site_cny: '13.20', reference_cny: '14.00', difference_cny: '-0.80', percent: '-5.71' } : null, excluded: metricCoverage === 'ok' && group ? Math.max(0, metricRows - 3) : metricRows }, pricing: { coverage: metricCoverage }, models: Array.from({ length: metricRows }, (_, index) => ({
       requests: 1250 + index, input_tokens: 1200000 + index, output_tokens: 1100000000 + index, cache_read_tokens: 5000 + index, cache_creation_tokens: index === metricRows - 1 ? 2000 + index : 0,
       total_tokens: 1101205000 + 3 * index + (index === metricRows - 1 ? 2000 + index : 0), cost: 0.5 + index, ...modelMetric(index, group),
@@ -94,7 +94,7 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
       let result = {}, code = 200, extraHeaders = {};
       if (route.startsWith('/analytics/')) {
         if (holdMetrics) { pendingMetrics.push(res); return; }
-        if (metricFailure[route]) { code = metricFailure[route]; result = { detail: '此统计暂不可用' }; } else result = metricReply(route, url.searchParams.get('group_id'));
+        if (metricFailure[route]) { code = metricFailure[route]; result = { detail: '此统计暂不可用' }; } else result = metricReply(route, url.searchParams.get('group_id') ?? '1');
       }
       if (route === '/compatibility') { if (holdCompatibility) { pendingCompatibility.push(res); return; } result = { checks: [] }; }
       if (route === '/connection') result = { configured: true, upstream_url: 'https://api.example.test', public_url: publicOrigin };
@@ -702,17 +702,22 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
       assert.equal(await card.locator('.table-page-nav [aria-current="page"]').textContent(), '1');
     }
     const modelRows = modelsCard.locator('tbody tr');
-    const modelGroup = modelsCard.getByRole('combobox', { name: '模型统计分组' });
+    const modelGroup = modelsCard.getByRole('combobox', { name: 'API Key 所属分组' });
     const modelHeadline = modelsCard.getByRole('heading', { name: '预计节省 ¥0.80（5.71%）', exact: true });
     await modelHeadline.waitFor();
     await modelsCard.getByText('比较范围：按量分组 · 2026-11-01 至 2026-11-30 · 全站用户用量', { exact: true }).waitFor();
     assert.equal(await modelGroup.inputValue(), '1');
-    await modelGroup.selectOption('');
-    await modelsCard.getByText('请选择可确认按量计费的分组，以比较本站与参考价。', { exact: true }).waitFor();
-    assert.equal(await modelHeadline.count(), 0); assert.equal(await modelGroup.inputValue(), '');
-    assert.deepEqual((await modelRows.first().locator('td').allTextContents()).slice(8, 11), ['请选择按量分组', '¥9.00', '请选择按量分组']);
-    await modelsCard.getByRole('combobox', { name: '模型统计分组' }).selectOption('1');
+    assert.deepEqual(await modelGroup.locator('option').allTextContents(), ['按量分组', '公开备用']);
+    await modelGroup.selectOption('2');
+    await modelsCard.getByText('比较范围：公开备用 · 2026-11-01 至 2026-11-30 · 全站用户用量', { exact: true }).waitFor();
+    await modelsCard.getByRole('combobox', { name: 'API Key 所属分组' }).selectOption('1');
     await modelsCard.getByText('比官方参考价便宜 ¥1.80（20%）', { exact: true }).waitFor();
+    const siteTrigger = modelRows.first().locator('td').nth(8).getByRole('button');
+    await siteTrigger.hover();
+    const breakdown = page.locator('[role="tooltip"]:visible');
+    await breakdown.filter({ hasText: /72\s*额度.*10\s*额度\/元.*7\.20/ }).waitFor();
+    await siteTrigger.focus(); await page.keyboard.press('Escape'); await breakdown.waitFor({ state: 'hidden' });
+    assert.equal(await modelRows.first().locator('td').nth(1).getByRole('button').count(), 0, 'no calculation trigger on raw request counts');
     const presented = ['用量扣费（额度）', '本站折算价', '参考用量价', '价格对比', '站内标准计费', '上游账号记账成本'];
     for (const name of presented) assert((await modelsCard.getByRole('columnheader', { name, exact: true }).getAttribute('title')).length > 4);
     const firstCounts = await modelRows.first().locator('td').evaluateAll(cells => cells.slice(1, 7).map(cell => [cell.textContent, cell.title]));

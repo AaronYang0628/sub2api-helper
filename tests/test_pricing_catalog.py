@@ -3,8 +3,11 @@
 import asyncio
 import hashlib
 import json
+from pathlib import Path
+import tempfile
 import unittest
 from decimal import Decimal
+from unittest.mock import patch
 
 import httpx
 
@@ -52,6 +55,147 @@ def comparison(catalog, model_prices=None, available=True, basis=BASIS, scope="s
     return PriceComparison(catalog, model_prices, available, basis, scope)
 
 
+class SnapshotTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.dir.cleanup)
+        self.now = 1000
+        self.body, self.digest = body_and_digest()
+        self.calls = []
+        self.entered, self.release = asyncio.Event(), asyncio.Event()
+        self.release.set()
+        self.broken = False
+
+    async def handler(self, request):
+        self.calls.append(request.url.path)
+        self.entered.set()
+        await self.release.wait()
+        if self.broken:
+            return httpx.Response(503)
+        return httpx.Response(200, content=self.digest.encode() if request.url.path.endswith('.sha256') else self.body)
+
+    def instance(self, url=URL):
+        item = PriceCatalog(url, httpx.AsyncClient(transport=httpx.MockTransport(self.handler)), ttl=10,
+                            clock=lambda: self.now, wall_clock=lambda: self.now, cache_dir=self.dir.name)
+        self.addAsyncCleanup(item.close)
+        return item
+
+    def snapshot(self):
+        path, = Path(self.dir.name).glob('*.cache')
+        return path
+
+    async def test_cold_singleflight_and_cancelled_caller(self):
+        self.release.clear()
+        item = self.instance()
+        viewers = [asyncio.create_task(item.ensure()) for _ in range(10)]
+        await self.entered.wait()
+        viewers[0].cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await viewers[0]
+        self.release.set()
+        self.assertEqual(await asyncio.gather(*viewers[1:]), [True] * 9)
+        self.assertCountEqual(self.calls, ['/models.json', '/models.sha256'])
+        self.assertEqual(self.snapshot().read_bytes().split(b'\n', 1)[1], self.body)
+        self.assertEqual(self.snapshot().stat().st_mode & 0o777, 0o600)
+
+    async def test_restart_expiry_backoff_recovery_and_shutdown(self):
+        cold = self.instance()
+        self.assertTrue(await cold.ensure())
+        first = cold.reference_at
+        await cold.close()
+        self.now += 9
+        item = self.instance()
+        self.assertTrue(await item.ensure())
+        self.assertFalse(item.stale)
+        self.assertEqual(len(self.calls), 2, 'fresh disk snapshot does not fetch')
+        self.entered.clear()
+        self.release.clear()
+        self.now += 1
+        self.broken = True
+        self.assertEqual(await asyncio.wait_for(asyncio.gather(*(item.ensure() for _ in range(8))), 1), [True] * 8)
+        await self.entered.wait()
+        self.release.set()
+        await item._flight
+        self.assertEqual((item.reference_at, item.stale, len(self.calls)), (first, True, 3))
+        self.assertTrue(await item.ensure())
+        self.now += 299
+        self.assertTrue(await item.ensure())
+        self.assertEqual(len(self.calls), 3, 'failed refresh is throttled even with a usable old catalog')
+        self.now += 1
+        self.broken = False
+        self.body, self.digest = body_and_digest({'new': {'input_cost_per_token': 0.0}})
+        self.assertTrue(await item.ensure())
+        await item._flight
+        self.assertEqual(item.lookup('new')['input'], 0.0)
+        self.assertFalse(item.stale)
+        self.assertNotEqual(first, item.reference_at)
+        self.assertEqual(self.instance().lookup('new'), item.lookup('new'))
+        self.now += 12
+        self.entered.clear()
+        self.release.clear()
+        self.assertTrue(await item.ensure())
+        await self.entered.wait()
+        await asyncio.wait_for(item.close(), 1)
+        self.assertTrue(item.client.is_closed and item._flight.cancelled())
+
+    async def test_bad_refresh_never_replaces_a_good_snapshot(self):
+        item = self.instance()
+        self.assertTrue(await item.ensure())
+        path, first = self.snapshot(), item.reference_at
+        saved = path.read_bytes()
+        invalid = [b'{', b'[]', b'{}', b'{"error":{"message":"bad"}}', b'{"x":{"mode":"chat"}}',
+                   b'{"a":{"input_cost_per_token":1},"bad":{"input_cost_per_token":"invalid"}}',
+                   b'{"a":{"input_cost_per_token":1},"bad":false}', b'{"bad":{"input_cost_per_token":NaN}}']
+        for body, digest in [(self.body, '0' * 64)] + [(b, hashlib.sha256(b).hexdigest()) for b in invalid]:
+            with self.subTest(body=body[:60]):
+                self.now += 310
+                self.body, self.digest = body, digest
+                self.assertTrue(await item.ensure())
+                await item._flight
+                self.assertTrue(item.stale)
+                self.assertEqual((item.lookup('gpt-sample')['input'], item.reference_at, path.read_bytes()), (1.0, first, saved))
+
+    async def test_local_snapshot_is_checked_on_read_and_bound_to_source(self):
+        item = self.instance()
+        self.assertTrue(await item.ensure())
+        path = self.snapshot()
+        self.broken = True
+        other = self.instance('https://other.test/models.json')
+        self.assertFalse(await other.ensure())
+        other._path.write_bytes(path.read_bytes())  # copied file still belongs to its original URL
+        self.assertFalse(await self.instance(other.url).ensure())
+        header, raw = path.read_bytes().split(b'\n', 1)
+        for data in [header + b'\n' + raw.replace(b'1e-06', b'2e-06'), b'old-format',
+                     header.replace(self.digest.encode(), hashlib.sha256(b'{}').hexdigest().encode()) + b'\n{}']:
+            with self.subTest(data=data[:32]):
+                path.write_bytes(data)
+                rejected = self.instance()
+                self.assertFalse(await rejected.ensure())
+                self.assertIsNone(rejected.reference_at)
+                self.assertIsNone(rejected.lookup('gpt-sample'))
+        self.assertFalse(await self.instance('').ensure(), 'disabled source does not use a cache')
+
+    async def test_oversized_or_interrupted_store_preserves_previous_snapshot(self):
+        item = self.instance()
+        self.assertTrue(await item.ensure())
+        path, first = self.snapshot(), item.reference_at
+        previous = path.read_bytes()
+        self.now += 310
+        with patch('helper.pricing_catalog.MAX_BYTES', len(self.body) - 1):
+            self.assertFalse(self.instance().models, 'oversized disk snapshot is rejected')
+            self.assertTrue(await item.ensure())
+            await item._flight
+        self.assertEqual((first, previous), (item.reference_at, path.read_bytes()))
+        self.now += 310
+        self.body, self.digest = body_and_digest({'new': {'input_cost_per_token': 0}})
+        with patch.object(Path, 'replace', side_effect=OSError), self.assertLogs('helper.pricing_catalog', 'WARNING'):
+            self.assertTrue(await item.ensure())
+            await item._flight
+        self.assertEqual(list(path.parent.iterdir()), [path], 'no partial write is left')
+        self.assertEqual(path.read_bytes(), previous)
+        self.assertIsNotNone(item.lookup('new'), 'verified data is still usable in RAM')
+
+
 class PriceCatalogTests(unittest.TestCase):
     def test_verified_catalog_is_cached_and_prices_are_per_million(self):
         async def run():
@@ -89,9 +233,12 @@ class PriceCatalogTests(unittest.TestCase):
             catalog = PriceCatalog(URL, client_for(body, digest), ttl=10, clock=lambda: clock[0])
             self.assertTrue(await catalog.ensure())
             first = catalog.reference_at
+            await catalog.client.aclose()
             catalog.client = client_for(body, "f" * 64)
             clock[0] = 11.0
             self.assertTrue(await catalog.ensure())
+            await catalog._flight
+            self.assertGreater(catalog.retry_at, clock[0], "the attempted refresh actually failed")
             self.assertIsNotNone(catalog.lookup("gpt-sample"))
             self.assertEqual(catalog.reference_at, first, "the date belongs to the load still served")
             await catalog.close()
@@ -228,7 +375,7 @@ class ComparisonTests(unittest.TestCase):
         rows, summary = self.compare([stat])
         self.assertEqual(rows, [{"source": "catalog", "status": "ok", "site_cny": "7.20", "reference_usd": "1.25",
                                  "reference_cny": "9.00", "difference_cny": "-1.80", "percent": "-20.00"}])
-        self.assertEqual(summary, {"basis": BASIS, "reference_at": None, "excluded": 0, "scope": "standard",
+        self.assertEqual(summary, {"basis": BASIS, "break_even_credits_per_usd": "72", "reference_at": None, "excluded": 0, "scope": "standard",
                                    "official": {"rows": 1, "actual_cost": "72.00", "reference_usd": "1.25", "site_cny": "7.20",
                                                 "reference_cny": "9.00", "difference_cny": "-1.80", "percent": "-20.00"},
                                    "custom": None})
@@ -346,7 +493,7 @@ class ComparisonTests(unittest.TestCase):
                 self.assertTrue(all(row[key] is None for row in rows for key in ("site_cny", "difference_cny", "percent")))
                 self.assertEqual([(row["reference_usd"], row["reference_cny"]) for row in rows], [("1.00", "7.20"), (None, None)])
                 self.assertEqual(set(rows[1]["missing"]), {"reference_cny", "site_cny"})
-                self.assertEqual(summary, {"basis": BASIS, "reference_at": None, "official": None, "custom": None, "excluded": 2, "scope": scope})
+                self.assertEqual(summary, {"basis": BASIS, "break_even_credits_per_usd": "72", "reference_at": None, "official": None, "custom": None, "excluded": 2, "scope": scope})
 
     def test_rows_keep_the_unit_prices_and_carry_the_comparison(self):
         instance = comparison(self.catalog, {"local": {"input": "1.5", "output": "2"}})
@@ -386,7 +533,8 @@ class ComparisonTests(unittest.TestCase):
         body = console_analytics(payload, True, comparison(self.catalog, {"local": {"input": "1.5", "output": "2"}}))
         self.assertEqual((body["scope"], body["extra"]), ("admin", None))
         self.assertEqual(body["pricing"], {"coverage": "ok", "unpriced": 1, "estimated": 0})
-        self.assertEqual(body["models"][0], stats[0] | {"price_source": "catalog", "comparison": {
+        self.assertEqual(body["models"][0]["calculation"]["paid"], "72")
+        self.assertEqual({k: v for k, v in body["models"][0].items() if k != "calculation"}, stats[0] | {"price_source": "catalog", "comparison": {
             "source": "catalog", "status": "ok", "site_cny": "7.20", "reference_usd": "1.00", "reference_cny": "7.20", "difference_cny": "0.00", "percent": "0.00"}})
         self.assertEqual(body["models"][1]["comparison"]["difference_cny"], "-22.20")
         self.assertEqual(body["models"][2]["comparison"]["status"], "invalid")

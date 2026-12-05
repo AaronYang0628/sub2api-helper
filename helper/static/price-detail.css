@@ -1,0 +1,11 @@
+/* Derivation bubbles live outside their scrollable table; opening one does not move any row. */
+.price-detail-trigger { cursor: help; color: inherit; background: none; border: 0; border-radius: .125rem; padding: 0; font: inherit; text-align: inherit; line-height: inherit; text-decoration: underline dotted; text-decoration-color: #94a3b8; text-underline-offset: .2em; }
+.price-detail-trigger:focus-visible { outline: 2px solid #0f766e; outline-offset: 2px; }
+.price-detail-tip { box-sizing: border-box; position: fixed; z-index: 1000; width: max-content; max-width: min(27rem, calc(100% - 16px)); overflow-y: auto; overscroll-behavior: contain; overflow-wrap: anywhere; padding: .75rem; border-radius: .5rem; background: #111827; color: #f9fafb; box-shadow: 0 3px 12px rgb(0 0 0 / .22); font-size: .75rem; line-height: 1.4; font-variant-numeric: tabular-nums; }
+.price-detail-tip strong, .price-detail-tip small { display: block; }
+.price-detail-tip strong { font-size: .875rem; }
+.price-detail-tip small { font: inherit; color: #cbd5e1; }
+.price-detail-tip p { margin: .35rem 0 0; }
+.dark .price-detail-tip { background: #1e293b; color: #f8fafc; outline: 1px solid #475569; }
+.dark .price-detail-trigger:focus-visible { outline-color: #5eead4; }
+@media (forced-colors: active) { .price-detail-tip { border: 1px solid CanvasText; } }

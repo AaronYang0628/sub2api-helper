@@ -431,15 +431,19 @@
       }
       if (!summary.count) { section.append(el('p', { class: 'ov-muted' }, '本年度暂无已记账流水')); return section; }
       const net = income - expense;
-      const tile = (label, value) => el('div', {}, el('dt', { class: 'ov-stat-label' }, label), el('dd', { class: 'ov-stat-value' }, value));
-      section.append(el('dl', { class: 'ov-year-values' }, tile('已记账收入', money(income)), tile('已记账支出', money(expense)),
-        tile(net > 0n ? '已记账结余' : net < 0n ? '资金缺口' : '收支平衡', money(net < 0n ? -net : net))),
+      section.append(el('dl', { class: 'ov-year-values' }, statTile('已记账收入', income, 'income'), statTile('已记账支出', expense, 'expense'),
+        statTile(net > 0n ? '已记账结余' : net < 0n ? '资金缺口' : '收支平衡', net < 0n ? -net : net, net < 0n ? 'deficit' : '')),
         el('p', { class: 'ov-muted' }, '年度差额是已记账收入减支出，未扣除用户尚未使用的充值余额，不代表利润或可支配资金。'));
       return section;
     }
+    function statTile(label, amount, tone, format = money) {
+      return el('div', { class: 'ov-stat' }, el('dt', { class: 'ov-stat-label' }, label),
+        el('dd', { class: `ov-stat-value${amount && tone ? ` ov-${tone}` : ''}` }, format(amount)));
+    }
     function stats(model) {
-      const tile = (label, value) => el('div', { class: 'ov-stat' }, el('p', { class: 'ov-stat-label' }, label), el('p', { class: 'ov-stat-value' }, value));
-      return el('div', { class: 'ov-stats' }, tile('收入', money(model.summary.income)), tile('支出', money(model.summary.expense)), tile('净现金流', signed(model.summary.net)));
+      const { income, expense, net } = model.summary;
+      return el('dl', { class: 'ov-stats' }, statTile('收入', income, 'income'), statTile('支出', expense, 'expense'),
+        statTile('净现金流', net, net < 0n ? 'deficit' : '', signed));
     }
     // Without trustworthy numbers the figure is not drawn: the recorded net is stated and the gap named.
     function fallback(model) {
@@ -448,6 +452,8 @@
         el('p', { class: 'ov-fallback-net' }, empty ? '该期间暂无收支记录' : `已记账净现金流 ${signed(model.summary.net)}`),
         empty ? null : el('p', { class: 'ov-muted' }, '数据待核对，暂不绘制现金流图', model.problems.length ? `：${model.problems.join('、')}` : ''));
     }
+    // A balancing amount on the left is a deficit, never an income category.
+    const isDeficit = flow => flow.kind === 'balance' && flow.side === 'income';
     function legend(model) {
       const table = (title, column) => el('table', { class: 'ov-breakdown' },
         el('caption', {}, title),
@@ -458,7 +464,7 @@
             el('summary', {}, name, el('span', { class: 'ov-num ov-strong' }, money(flow.amount))),
             el('dl', {}, flow.members.map(member => el('div', {}, el('dt', {}, member.label), el('dd', { class: 'ov-num' }, money(member.amount))))))));
           return el('tr', {}, el('td', {}, el('span', { class: `ov-swatch ${colourClass(flow)}`, 'aria-hidden': 'true' }), name),
-            el('td', { class: 'ov-num ov-strong' }, money(flow.amount)));
+            el('td', { class: isDeficit(flow) ? 'ov-num ov-deficit' : 'ov-num ov-strong' }, money(flow.amount)));
         })));
       const balance = model.balance !== 0n;
       return el('div', { class: 'ov-legend' },
@@ -484,9 +490,10 @@
       const H = Math.min(384, Math.max(176, n * (labelBox + 10) + 12));
       const left = stack(model.left, H), right = stack(model.right, H);
       const amountOf = flow => `¥${yuan(flow.amount)}`;
+      const amountWeight = flow => isDeficit(flow) ? 700 : 400;
       const labelWidth = flow => twoLine
-        ? Math.max(measure(flow.label, 500), measure(amountOf(flow), 400))
-        : measure(`${flow.label} `, 500) + measure(amountOf(flow), 400);
+        ? Math.max(measure(flow.label, 500), measure(amountOf(flow), amountWeight(flow)))
+        : measure(`${flow.label} `, 500) + measure(amountOf(flow), amountWeight(flow));
       const leftWant = Math.max(0, ...left.map(segment => labelWidth(segment.flow)));
       const rightWant = Math.max(0, ...right.map(segment => labelWidth(segment.flow)));
       const room = W - 2 * pad - 3 * NODE_WIDTH - 2 * minSpan - 2 * labelGap;
@@ -544,16 +551,16 @@
         return svg('rect', { class: `ov-node ${colourClass(segment.flow)}`, x, y: top + segment.y0, width: NODE_WIDTH, height: Math.max(1, segment.y1 - segment.y0), rx: 2 });
       }
       function labelText(segment, x, anchor, max) {
-        const flow = segment.flow, amount = amountOf(flow);
+        const flow = segment.flow, weight = amountWeight(flow), shownAmount = truncate(amountOf(flow), max, measure, weight);
+        const amountClass = isDeficit(flow) ? 'ov-chart-deficit' : 'ov-text-2';
         if (twoLine) return [
           svg('text', { class: 'ov-text', x, y: segment.labelY - 6, 'text-anchor': anchor }, truncate(flow.label, max, measure, 500)),
-          svg('text', { class: 'ov-text-2', x, y: segment.labelY + 12, 'text-anchor': anchor }, truncate(amount, max, measure, 400)),
+          svg('text', { class: amountClass, x, y: segment.labelY + 12, 'text-anchor': anchor }, shownAmount),
         ];
         // One line: the exact amount is kept and the name gives way when both do not fit.
-        const shownAmount = truncate(amount, max, measure, 400);
-        const name = truncate(flow.label, max - measure(shownAmount, 400) - measure(' ', 500), measure, 500);
+        const name = truncate(flow.label, max - measure(shownAmount, weight) - measure(' ', 500), measure, 500);
         const line = svg('text', { class: 'ov-text', x, y: segment.labelY + 4, 'text-anchor': anchor });
-        line.append(document.createTextNode(`${name} `), svg('tspan', { class: 'ov-text-2' }, shownAmount));
+        line.append(document.createTextNode(`${name} `), svg('tspan', { class: amountClass }, shownAmount));
         return [line];
       }
       // The hit area is the ribbon plus a margin around it, and it is the keyboard target. Hover and
@@ -573,14 +580,15 @@
         return target;
       }
       function showTip(segment) {
-        const lines = tipLines(segment).filter(Boolean);
-        const widths = lines.map((line, index) => measure(line, index ? 400 : 600, index ? 12 : 13));
+        const lines = tipLines(segment).filter(Boolean), deficit = isDeficit(segment.flow);
+        const valueWeight = deficit ? 700 : 600;
+        const widths = lines.map((line, index) => measure(line, index ? 400 : valueWeight, index ? 12 : 13));
         const boxW = Math.min(260, W - 8, Math.max(...widths) + 20), boxH = lines.length * 17 + 12;
         const x = clamp(segment.tipX - boxW / 2, 4, W - boxW - 4);
         const y = clamp((segment.y0 + segment.y1) / 2 + top - boxH / 2, 2, top + H - boxH - 2);
         tooltip.replaceChildren(svg('rect', { class: 'ov-tip-box', x, y, width: boxW, height: boxH, rx: 6 }));
-        lines.forEach((line, index) => tooltip.append(svg('text', { class: index ? 'ov-tip-line' : 'ov-tip-value', x: x + 10, y: y + (index ? 21 + 17 * index : 18) },
-          truncate(line, boxW - 20, measure, index ? 400 : 600, index ? 12 : 13))));
+        lines.forEach((line, index) => tooltip.append(svg('text', { class: index ? 'ov-tip-line' : deficit ? 'ov-tip-value ov-tip-deficit' : 'ov-tip-value', x: x + 10, y: y + (index ? 21 + 17 * index : 18) },
+          truncate(line, boxW - 20, measure, index ? 400 : valueWeight, index ? 12 : 13))));
         tooltip.removeAttribute('hidden');
       }
       function tipLines(segment) {
@@ -610,14 +618,17 @@
       // Only the server's public platform label qualifies a subscription. Never infer it from private notes.
       const platform = key === 'subscription' && item.direction === 'expense'
         ? el('span', { class: 'ov-platform' }, el('span', { class: 'ov-platform-separator' }, ' · '),
-          (typeof item.subscription_platform_label === 'string' && item.subscription_platform_label.trim()) || '平台未记录') : null;
+          helperSubscriptionPlatform(item.subscription_platform, item.subscription_platform_label)) : null;
       // A voided record is listed by the management response for its trace; it is outside every total.
       const voided = item.voided === true;
       const cells = [
         el('td', {}, text(item.date) || '—'),
         el('td', { class: 'ov-category' }, el('span', { class: `ov-dot ${colour}`, 'aria-hidden': 'true' }), model.labelOf(key), platform,
           !detail && item.planned === true ? el('small', { class: 'secondary' }, '按计划登记，未核实扣款') : null, voided ? el('span', { class: 'pill gray ov-pill' }, '已作废') : null),
-        el('td', { class: 'ov-num ov-strong' }, amount === null ? text(item.amount) || '—' : money(amount), amount === null ? el('span', { class: 'pill gray ov-pill' }, '待核对') : null,
+        el('td', { class: 'ov-num ov-strong' }, amount === null ? text(item.amount) || '—' : el('span', {
+          class: !voided && amount > 0n && ['income', 'expense'].includes(item.direction) ? `ov-${item.direction}` : undefined,
+          title: item.direction === 'income' ? '收入' : item.direction === 'expense' ? '支出' : undefined,
+        }, money(amount)), amount === null ? el('span', { class: 'pill gray ov-pill' }, '待核对') : null,
           detail && item.currency === 'USD' ? el('span', { class: 'secondary', title: `记账汇率：${text(item.cny_per_usd)} 元/美元` }, `US$${text(item.original_amount)}`) : null),
         el('td', { class: 'ov-person' }, text(item.person) || '—'),
       ];

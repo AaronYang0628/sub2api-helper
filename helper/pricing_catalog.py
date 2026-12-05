@@ -1,18 +1,24 @@
 """Official model price catalog (same LiteLLM-derived list sub2api bills against).
 
 The catalog is fetched server-side, verified against its published SHA-256 and
-cached in memory. Nothing about users or this deployment is sent upstream.
+cached in memory and, when configured, beside the database. Only the public catalog
+is cached, never a viewer's usage, group listings or local price settings.
 """
 
 import asyncio
+from contextlib import suppress
 from datetime import datetime, timezone
 import hashlib
 import hmac
 import json
+import logging
 import math
+import os
+from pathlib import Path
 import re
+import tempfile
 import time
-from decimal import Decimal
+from decimal import Decimal, localcontext
 from typing import Any
 
 import httpx
@@ -85,128 +91,249 @@ def name_candidates(model):
 
 class PriceCatalog:
     def __init__(self, url: str = DEFAULT_URL, client: httpx.AsyncClient | None = None,
-                 ttl: float = TTL_SECONDS, clock=time.monotonic):
+                 ttl: float = TTL_SECONDS, clock=time.monotonic, *, cache_dir=None, wall_clock=time.time):
         self.url = url
         self.client = client
         self.ttl = ttl
-        self.clock = clock
+        self.clock, self.wall_clock = clock, wall_clock
         self.models: dict[str, Any] = {}
         self.loaded_at: float | None = None
-        self.reference_at: str | None = None  # wall-clock time of the last verified load
+        self.reference_at: str | None = None  # last verified download, not last disk read
         self.retry_at = 0.0
-        self.lock = asyncio.Lock()
+        self._flight: asyncio.Task | None = None
+        self._closed = False
+        self._source = hashlib.sha256(url.encode()).hexdigest()
+        self._path = Path(cache_dir) / f"price-catalog-{self._source}.cache" if cache_dir is not None and url else None
+        if self._path is not None:
+            self._restore()  # once, at app assembly; never read a cache file on the request path
+
+    @property
+    def stale(self):
+        return self.loaded_at is not None and self.clock() - self.loaded_at >= self.ttl
 
     @staticmethod
     def parse(body: bytes, digest_text: str) -> dict[str, Any]:
         expected = digest_text.strip().split()[0].lower() if digest_text.strip() else ""
         if not re.fullmatch(r"[0-9a-f]{64}", expected) or not hmac.compare_digest(hashlib.sha256(body).hexdigest(), expected):
             raise ValueError("价格库校验失败")
-        data = json.loads(body, parse_float=Decimal)
+        def reject_constant(_):
+            raise ValueError("价格库包含非 JSON 数值")
+
+        data = json.loads(body, parse_float=Decimal, parse_constant=reject_constant)
         if not isinstance(data, dict):
             raise ValueError("价格库格式不兼容")
-        return {str(name).lower(): entry for name, entry in data.items() if isinstance(entry, dict)}
+        models = {}
+        priced = False
+        for name, entry in data.items():
+            if name == "sample_spec":  # LiteLLM schema documentation, not a model
+                continue
+            if not name.strip() or not isinstance(entry, dict):
+                raise ValueError("价格库条目不兼容")
+            for key in PRICE_KEYS.values():
+                if (unit := entry.get(key)) is not None:
+                    if _per_million(unit) is None:
+                        raise ValueError("价格库单价格式不兼容")
+                    priced = True
+            models[name.lower()] = entry
+        if not priced:  # including {}, error envelopes and catalogs carrying no usable price
+            raise ValueError("价格库缺少有效单价")
+        return models
+
+    def _restore(self):
+        # A bounded versioned header + the exact published bytes (Decimal precision and digest).
+        # Bind the source inside the snapshot as well as its filename; never persist a URL or key.
+        try:
+            with self._path.open("rb") as snapshot:
+                version, source, timestamp, digest = snapshot.readline(512).decode("ascii").strip().split()
+                if version != "v1" or source != self._source:
+                    return
+                verified = int(timestamp)
+                age = self.wall_clock() - verified
+                if verified < 0 or age < 0:
+                    return
+                reference_at = datetime.fromtimestamp(verified, timezone.utc).isoformat(timespec="seconds")
+                body = snapshot.read(MAX_BYTES + 1)
+            if len(body) <= MAX_BYTES:
+                self.models = self.parse(body, digest)
+                self.reference_at = reference_at
+                self.loaded_at = self.clock() - age
+        except (OSError, ValueError, ArithmeticError, RecursionError):
+            pass  # missing, truncated or incompatible: try a cold load, not unverified prices
+
+    def _persist(self, body, digest, verified):
+        # Same filesystem; a short write, full disk or interruption leaves the old snapshot intact.
+        path = self._path
+        tmp = None
+        try:
+            with tempfile.NamedTemporaryFile(dir=path.parent, prefix=path.name + ".", delete=False) as stream:
+                tmp = Path(stream.name)
+                stream.write(f"v1 {self._source} {verified} {digest}\n".encode("ascii"))
+                stream.write(body)
+                stream.flush()
+                os.fsync(stream.fileno())
+            tmp.replace(path)
+        finally:
+            if tmp is not None:
+                tmp.unlink(missing_ok=True)
 
     async def close(self) -> None:
+        self._closed = True
+        if self._flight is not None:
+            self._flight.cancel()
+            with suppress(asyncio.CancelledError):
+                await self._flight
         if self.client is not None:
             await self.client.aclose()
 
-    async def _fetch(self, url: str) -> bytes:
+    async def _fetch(self, url: str, limit: int) -> bytes:
         if self.client is None:
             self.client = httpx.AsyncClient(timeout=httpx.Timeout(20.0, connect=8.0), follow_redirects=False)
         async with self.client.stream("GET", url) as response:
             response.raise_for_status()
             body = bytearray()
-            async for chunk in response.aiter_bytes():
-                body.extend(chunk)
-                if len(body) > MAX_BYTES:
+            async for chunk in response.aiter_bytes(chunk_size=65536):
+                if len(body) + len(chunk) > limit:
                     raise ValueError("价格库过大")
+                body.extend(chunk)
             return bytes(body)
 
-    async def refresh(self) -> None:
-        body, digest = await asyncio.gather(self._fetch(self.url), self._fetch(re.sub(r"\.json$", "", self.url) + ".sha256"))
-        self.models = self.parse(body, digest.decode("utf-8", "replace"))
-        self.loaded_at = self.clock()
-        self.reference_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    async def _refresh(self):
+        try:
+            async with asyncio.timeout(30):
+                digest = await self._fetch(re.sub(r"\.json$", "", self.url) + ".sha256", 4096)
+                body = await self._fetch(self.url, MAX_BYTES)
+            digest_text = digest.decode("ascii").strip()
+            models = await asyncio.to_thread(self.parse, body, digest_text)
+            verified = int(self.wall_clock())
+            if self._path is not None:
+                write = asyncio.create_task(asyncio.to_thread(self._persist, body, digest_text.split()[0], verified))
+                try:
+                    await asyncio.shield(write)
+                except asyncio.CancelledError:
+                    # A thread cannot be cancelled during rename: finish it before leaving shutdown.
+                    with suppress(OSError):
+                        await write
+                    raise
+                except OSError:
+                    logging.getLogger(__name__).warning("无法保存公开价格库缓存，本次使用内存缓存")
+            self.models = models
+            self.loaded_at = self.clock()
+            self.reference_at = datetime.fromtimestamp(verified, timezone.utc).isoformat(timespec="seconds")
+            self.retry_at = 0.0
+        except (httpx.HTTPError, TimeoutError, ValueError, ArithmeticError, RecursionError):
+            self.retry_at = self.clock() + RETRY_SECONDS  # keep both the data and its old verification time
 
     async def ensure(self) -> bool:
-        """Load or refresh when stale. Returns True when any catalog is available."""
-        if not self.url:
+        """Cold callers share one fetch; warm callers never wait for a network refresh."""
+        if not self.url or self._closed:
             return False
-        now = self.clock()
-        if self.loaded_at is not None and now - self.loaded_at < self.ttl:
-            return True
-        if now < self.retry_at:
+        if (self.loaded_at is not None and not self.stale) or self.clock() < self.retry_at:
             return bool(self.models)
-        async with self.lock:
-            now = self.clock()
-            if self.loaded_at is not None and now - self.loaded_at < self.ttl:
-                return True
-            try:
-                await self.refresh()
-            except (httpx.HTTPError, ValueError, UnicodeError):
-                self.retry_at = self.clock() + RETRY_SECONDS
+        # No await between checking and assigning: one task across both pages on this worker.
+        if self._flight is None or self._flight.done():
+            self._flight = asyncio.create_task(self._refresh())
+        if not self.models:
+            await asyncio.shield(self._flight)  # one disconnected viewer doesn't cancel the others' fetch
         return bool(self.models)
 
     def _entries(self, model: str):
-        """Catalog entries for a model name, best candidate first (see lookup)."""
+        """(Resolved key, entry), in match order. A dangling alias retains its own entry."""
         for candidate in name_candidates(model):
             entry = self.models.get(candidate)
             if isinstance(entry, dict):
-                if isinstance(entry.get("alias_of"), str):
-                    entry = self.models.get(entry["alias_of"].lower(), entry)
-                yield entry
+                alias = entry.get("alias_of")
+                if isinstance(alias, str) and alias.lower() in self.models:
+                    candidate = alias.lower()
+                    entry = self.models[candidate]
+                yield candidate, entry
 
-    def lookup(self, model: str, *, exact=False):
-        for entry in self._entries(model):
+    def match_price(self, model: str, *, exact=False):
+        for key, entry in self._entries(model):
             price = official_price(entry, exact=exact)
             if price:
-                return price
-        return None
+                return key, price
+        return None, None
+
+    def lookup(self, model: str, *, exact=False):
+        return self.match_price(model, exact=exact)[1]
 
     def entry_for(self, model: str) -> Any:
         """The public catalog entry behind lookup(): the same name matching, but the
         entry is returned even when it carries no price (modalities and reasoning levels)."""
-        return next(self._entries(model), None)
+        return next((entry for _, entry in self._entries(model)), None)
 
 
 class CustomPrices:
     def __init__(self, model_prices):
         self.prices = {str(name).strip().lower(): price for name, price in (model_prices or {}).items()}
 
+    def match_price(self, model):
+        return next(((key, self.prices[key]) for key in name_candidates(model) if key in self.prices), (None, None))
+
     def lookup(self, model):
-        return next((self.prices[key] for key in name_candidates(model) if key in self.prices), None)
+        return self.match_price(model)[1]
 
 
-def reference_price(stat, catalog, custom, catalog_available):
+def _reference_match(stat, catalog, custom, catalog_available):
     """The reference unit prices of one model, exact and per million: the verified public
     catalog's when it carries any, otherwise the administrator's entered price — also while
     the public catalog cannot be read. The source tells them apart; an entered price is
     never the vendor's and must be labelled as entered wherever it is shown."""
-    price = catalog.lookup(stat.get("model"), exact=True) if catalog_available else None
+    name = stat.get("model")
+    key, price = catalog.match_price(name, exact=True) if catalog_available else (None, None)
     if price is not None:
-        return price, "catalog"
-    price = custom.lookup(stat.get("model")) if custom is not None else None
-    return (price, "custom") if price is not None else (None, None)
+        return price, "catalog", key
+    key, price = custom.match_price(name) if custom is not None else (None, None)
+    return (price, "custom", key) if price is not None else (None, None, None)
+
+
+def reference_price(stat, catalog, custom, catalog_available):
+    return _reference_match(stat, catalog, custom, catalog_available)[:2]
 
 
 TOKEN_FIELDS = {"input": "input_tokens", "output": "output_tokens", "cache_read": "cache_read_tokens",
                 "cache_write": "cache_creation_tokens"}
 
 
+def _operand(value):
+    """Keep Decimal operands readable and unrounded (even below the display precision)."""
+    if value is None:
+        return None
+    if not value:
+        return "0"
+    if not -32 <= value.adjusted() <= 64:
+        return str(value)  # do not expand an extreme exponent into a huge response
+    text = format(value, "f")
+    return text.rstrip("0").rstrip(".") if "." in text else text
+
+
+def _reference_cost(stat, price):
+    """One reference estimate and its derivation. Count each billing bucket only once."""
+    standard, incomplete, invalid, parts = Decimal(0), [], False, []
+    for category, key in TOKEN_FIELDS.items():
+        raw = stat.get(key)
+        tokens = raw if type(raw) is int and raw >= 0 else None
+        unit = _decimal(price.get(category)) if price is not None else None
+        subtotal = None
+        if tokens is None:
+            invalid = True
+        elif unit is not None:
+            subtotal = tokens * unit / 1_000_000
+            standard += subtotal
+        elif tokens == 0:
+            subtotal = Decimal(0)  # no usage, not a claim that the unit price is zero
+        else:
+            incomplete.append(category)
+        parts.append({"kind": category, "tokens": str(tokens) if tokens is not None else None,
+                      "unit_usd_million": _operand(unit), "subtotal_usd": _operand(subtotal)})
+    if invalid or price is None:
+        return None, [], invalid, parts
+    return standard, incomplete, False, parts
+
+
 def admin_cost(stat, price):
     """Estimate reference USD from raw token counts, independent of how this usage was billed."""
-    if any(type(stat.get(key)) is not int or stat[key] < 0 for key in TOKEN_FIELDS.values()):
-        return None, [], True
-    if price is None:
-        return None, [], False
-    standard, incomplete = Decimal(0), []
-    for category, key in TOKEN_FIELDS.items():
-        unit = _decimal(price.get(category))
-        if unit is not None:
-            standard += stat[key] * unit / 1_000_000
-        elif stat[key]:
-            incomplete.append(category)
-    return standard, incomplete, False
+    return _reference_cost(stat, price)[:3]
 
 
 def _valid_actual(value):
@@ -218,6 +345,12 @@ def money_text(value: Decimal) -> str:
     whole, fraction = format(value, ".8f").split(".")
     fraction = fraction.rstrip("0").ljust(2, "0")
     return "0.00" if whole == "-0" and fraction == "00" else f"{whole}.{fraction}"
+
+
+def comparable_amount(value: Decimal) -> str:
+    """Preserve tiny nonzero operands: a rounded zero must not change the verdict or denominator."""
+    text = money_text(value)
+    return _operand(value) if text == "0.00" and value else text
 
 
 def percent_text(difference: Decimal, reference: Decimal) -> str | None:
@@ -290,7 +423,11 @@ def model_row(stat: dict[str, Any], catalog: PriceCatalog, comparison: "PriceCom
     one when that is the reference, and `actual` is the reference scaled by the observed
     multiplier actual_cost / cost (sub2api exposes only per-model cost totals). With a
     PriceComparison the row also carries the CNY comparison of the same usage."""
-    price, source = comparison.reference(stat) if comparison is not None else _public_reference(stat, catalog)
+    if comparison is None:
+        price, source = _public_reference(stat, catalog)
+    else:
+        price, compared, calculation = comparison.explain_row(stat)
+        source = compared["source"]
     official = units = None
     if source == "catalog":
         # The public display projection; the exact Decimal units behind it are for costing only.
@@ -303,7 +440,7 @@ def model_row(stat: dict[str, Any], catalog: PriceCatalog, comparison: "PriceCom
     if source == "custom":
         row["custom"] = units
     if comparison is not None:
-        row.update(price_source=source, comparison=comparison.row(stat))
+        row.update(price_source=source, comparison=compared, calculation=calculation)
     return row
 
 
@@ -318,10 +455,10 @@ def _amounts(paid, usd, basis):
     site = paid / credits if paid is not None and credits is not None else None
     reference = usd * rate if usd is not None and rate is not None else None
     difference = site - reference if site is not None and reference is not None else None
-    return {"site_cny": money_text(site) if site is not None else None,
-            "reference_usd": money_text(usd) if usd is not None else None,
-            "reference_cny": money_text(reference) if reference is not None else None,
-            "difference_cny": money_text(difference) if difference is not None else None,
+    return {"site_cny": comparable_amount(site) if site is not None else None,
+            "reference_usd": comparable_amount(usd) if usd is not None else None,
+            "reference_cny": comparable_amount(reference) if reference is not None else None,
+            "difference_cny": comparable_amount(difference) if difference is not None else None,
             "percent": percent_text(difference, reference) if difference is not None else None}
 
 
@@ -367,8 +504,12 @@ class PriceComparison:
         return reference_price(stat, self.catalog, self.custom, self.available)
 
     def row(self, stat) -> dict[str, Any]:
-        price, source = self.reference(stat)
-        standard, incomplete, invalid = admin_cost(stat, price)
+        return self.explain_row(stat)[1]
+
+    def explain_row(self, stat):
+        """Account for this row once, returning its chosen price, verdict, and formula operands."""
+        price, source, matched_key = _reference_match(stat, self.catalog, self.custom, self.available)
+        standard, incomplete, invalid, parts = _reference_cost(stat, price)
         # Diagnostics of the reference itself, counted whatever the scope.
         if self.available and price is None:
             self.unpriced += 1
@@ -412,13 +553,27 @@ class PriceComparison:
         result = {"source": source, "status": status, **_amounts(paid, standard, self.basis)}
         if missing:
             result["missing"] = missing
-        return result
+        standard_cost = stat.get("cost")
+        calculation = {"paid": _operand(paid),
+                       "standard_cost": _operand(Decimal(str(standard_cost))) if _valid_actual(standard_cost) else None,
+                       "reference_model": matched_key, "parts": parts}
+        if standard is not None and all(self.basis[k] is not None for k in BASIS_KEYS):
+            calculation["break_even_credits"] = _operand(standard * self.basis['cny_per_usd'] * self.basis['credits_per_cny'])
+        return price, result, calculation
 
     def summary(self) -> dict[str, Any]:
         """Call after the last row: the judged rows' amounts by source, and how many rows
         were left out of them."""
-        return {"basis": self.basis_document,
-                "reference_at": getattr(self.catalog, "reference_at", None) if self.available else None,
+        credits, cny = (self.basis[k] for k in BASIS_KEYS)
+        rate = {}
+        if credits is not None and cny is not None:
+            # Each validated rate can have 18 significant digits; don't round their product.
+            with localcontext() as ctx:
+                ctx.prec = max(ctx.prec, len(credits.as_tuple().digits) + len(cny.as_tuple().digits))
+                rate["break_even_credits_per_usd"] = _operand(credits * cny)
+        return {"basis": self.basis_document, **rate,
+                "reference_at": self.catalog.reference_at if self.available else None,
+                **({"reference_stale": True} if self.available and self.catalog.stale else {}),
                 "official": self.totals["catalog"].text(self.basis) if self.totals["catalog"].rows else None,
                 "custom": self.totals["custom"].text(self.basis) if self.totals["custom"].rows else None,
                 "excluded": self.excluded, "scope": self.scope}
@@ -452,8 +607,8 @@ def console_analytics(payload, available, comparison: PriceComparison):
     for stat in payload["models"]:
         if not isinstance(stat, dict):
             continue
-        compared = comparison.row(stat)
-        row = {**stat, "price_source": compared["source"], "comparison": compared}
+        _, compared, calculation = comparison.explain_row(stat)
+        row = {**stat, "price_source": compared["source"], "comparison": compared, "calculation": calculation}
         if not _valid_actual(stat.get("actual_cost")):
             row.update(actual_cost=None, invalid=True)  # unknown is not shown as a zero deduction
         rows.append(row)

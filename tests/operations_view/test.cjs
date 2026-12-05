@@ -17,7 +17,7 @@ const root = path.resolve(__dirname, '../..');
 const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.env.HELPER_PLAYWRIGHT_PATH || 'playwright-core');
 const CSP = "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'";
 const PAGE = '<!doctype html><html lang="zh-CN"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1"><link rel="icon" href="data:,"><title>operations view fixture</title>'
-  + '<script src="/_helper/static/icons.js" defer></script><script src="/_helper/static/payment-icons.js" defer></script><script src="/_helper/static/operations-view.js" defer></script>'
+  + '<script src="/_helper/static/icons.js" defer></script><script src="/_helper/static/payment-icons.js" defer></script><script src="/_helper/static/subscription-platform.js" defer></script><script src="/_helper/static/operations-view.js" defer></script>'
   + '<link rel="stylesheet" href="/_helper/static/style.css"><link rel="stylesheet" href="/_helper/static/operations-view.css"></head>'
   + '<body class="feature-body"><div class="feature-shell"><main id="feature-main" class="feature-main"></main></div></body></html>';
 // Fixtures are built inside the page (functions cannot cross the bridge). A category key and a note carry
@@ -109,7 +109,7 @@ async function checkRefundForm(page, origin) {
     const path = new URL(route.request().url()).pathname.split('/admin/')[1];
     if (path === 'connection') return route.fulfill({ json: { configured: true } });
     if (path === 'status') return route.fulfill({ json: { timezone: 'Asia/Shanghai' } });
-    if (path === 'operations/categories') return route.fulfill({ json: { items: [{ id: 'servers', name: '服务器', active: true }, { id: 'network', name: '网络', active: true }] } });
+    if (path === 'operations/categories') return route.fulfill({ json: { items: [{ id: 'servers', name: '服务器', active: true }, { id: 'network', name: '网络', active: true }], subscription_platforms: [{ id: 'openai', name: 'OpenAI' }] } });
     if (path === 'operations/cost-items/preview-schedule') {
       const { cost_id, billing_day } = route.request().postDataJSON();
       assert.equal(cost_id, 'legacy-server-handle');
@@ -230,7 +230,7 @@ async function checkRefundForm(page, origin) {
   await field('paid_at').fill('2026-11-07');
   await save.click(); assert.ok(await field('category').evaluate(node => node.validity.valueMissing));
   await field('category').selectOption('servers');
-  settings.cost_items.unshift({ name: '独立预算', period: 'year', amount: '50' }); // another editor inserts before this row
+  settings.cost_items.unshift({ name: '独立预算', period: 'year', amount: '50', category: 'subscription', subscription_platform: 'openai' }); // another editor inserts before this row
   const before = writes.length;
   await save.click(); await editor.getByText('响应中断').waitFor();
   await save.click(); await editor.waitFor({ state: 'hidden' });
@@ -238,6 +238,9 @@ async function checkRefundForm(page, origin) {
   assert.deepEqual(costWrites[0].cost_items, [settings.cost_items[0], { cost_id: 'legacy-server-handle', name: '旧机房', currency: 'USD', original_amount: '7.00',
     category: 'servers', period: 'day', payment_method: '公司微信', payment_icon: 'wechat', paid_at: '2026-11-07' }]);
   assert.equal(writes.length, before); assert.equal(lastPeriod, '2026-11'); assert.equal(await month.inputValue(), '11');
+  const costBadge = costs.locator('tr').filter({ hasText: '独立预算' }).locator('.ov-platform-badge');
+  assert.equal(await costBadge.innerText(), 'OpenAI');
+  assert.equal(await costBadge.locator('svg[aria-hidden="true"] path').count(), 1);
   const linked = ledger.locator('tr').filter({ hasText: '旧机房' }); assert.equal(await linked.count(), 1);
   await linked.getByRole('button', { name: '编辑' }).click();
   assert.equal(await field('name').inputValue(), '旧机房'); assert.equal(await field('original_amount').inputValue(), '7.00');
@@ -358,7 +361,12 @@ async function checkRefundForm(page, origin) {
     await page.locator('.ov-hit').first().blur();
     check('blur hides the tooltip and the stroke', !(await page.locator('.ov-tip').isVisible()) && await page.locator('.ov-ribbon.is-focused').count() === 0);
     const hover = async locator => { const box = await locator.boundingBox(); await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2); };
-    await hover(page.locator('.ov-hit[aria-label*="资金缺口"]'));
+    const gapMark = page.locator('.ov-hit[aria-label*="资金缺口"]');
+    await gapMark.focus();
+    assert.equal(await page.locator('.ov-tip-deficit').evaluate(node => getComputedStyle(node).fontWeight), '700');
+    await gapMark.blur();
+    await hover(gapMark);
+    assert.equal(await page.locator('.ov-tip-deficit').evaluate(node => getComputedStyle(node).fill), 'rgb(252, 165, 165)');
     check('hover lifts the ribbon and explains the balancing flow', await page.locator('.ov-ribbon.is-active').count() === 1 && (await page.locator('.ov-tip').textContent()).includes('不计入收入或支出'));
     await page.mouse.move(2, 2);
     check('leaving the mark hides the tooltip', !(await page.locator('.ov-tip').isVisible()));
@@ -391,21 +399,45 @@ async function checkRefundForm(page, origin) {
     const subscriptions = await page.evaluate(() => ({ ...window.__balanced, items: [
       { ...window.__balanced.items[1], amount: '300.00', subscription_platform: 'openai', subscription_platform_label: 'OpenAI', note: 'private invoice A' },
       { ...window.__balanced.items[1], amount: '200.00', note: 'private invoice B' },
-      { ...window.__balanced.items[0], subscription_platform_label: 'unrelated platform label' },
+      { ...window.__balanced.items[0], subscription_platform: 'openai', subscription_platform_label: 'unrelated platform label' },
+      { ...window.__balanced.items[1], subscription_platform: '__proto__', subscription_platform_label: '待识别平台' },
     ], unresolved: [] }));
     const categoryCells = page.locator('.ov-list-card .ov-category');
     for (const admin of [false, true]) {
       await mount({ data: subscriptions, admin });
-      assert.deepEqual(await categoryCells.allTextContents(), ['官方订阅 · OpenAI', '官方订阅 · 平台未记录', '充值']);
+      assert.deepEqual(await categoryCells.allTextContents(), ['官方订阅 · OpenAI', '官方订阅 · 平台未记录', '充值', '官方订阅 · 待识别平台']);
+      assert.equal(await categoryCells.locator('svg').count(), 1);
+      assert.equal(await categoryCells.first().locator('svg[aria-hidden="true"][focusable="false"] path').count(), 1);
       assert.deepEqual((await legend())[1].rows, [entry('官方订阅', '¥500.00')]);
       assert.equal((await dom()).text.includes('private invoice'), admin);
     }
+    const providers = ['anthropic', 'openai', 'gemini', 'antigravity', 'grok', 'kimi', 'zhipu', 'deepseek', 'minimax', 'opencode_go', 'typesafe', 'command_code', 'cline'];
+    await mount({ data: { ...subscriptions, total: providers.length, items: providers.map(id => ({ ...subscriptions.items[0], subscription_platform: id, subscription_platform_label: id })) } });
+    const shapes = await categoryCells.locator('.ov-platform-badge svg').evaluateAll(nodes => nodes.map(node => node.outerHTML));
+    assert.equal(new Set(shapes).size, providers.length);
+    assert.equal(await categoryCells.nth(providers.indexOf('command_code')).locator('g[transform] path').count(), 6);
+    assert.equal(await categoryCells.nth(providers.indexOf('cline')).locator('rect').count(), 2);
     for (const width of [320, 390]) {
       await page.setViewportSize({ width, height: 800 });
       await mount({ data: subscriptions });
       const label = categoryCells.first().getByText('OpenAI');
       assert.ok(await label.isVisible());
       assert.ok(await label.evaluate(node => node.getBoundingClientRect().right <= innerWidth && document.documentElement.scrollWidth <= innerWidth));
+      for (const dark of [false, true]) {
+        await setDark(dark);
+        const [income, expense, deficit] = dark ? ['rgb(134, 239, 172)', 'rgb(252, 211, 77)', 'rgb(252, 165, 165)'] : ['rgb(22, 101, 52)', 'rgb(133, 77, 14)', 'rgb(185, 28, 28)'];
+        for (const block of ['.ov-annual', '.ov-stats']) {
+          const tiles = page.locator(block + ' .ov-stat-value');
+          assert.deepEqual(await tiles.evaluateAll(nodes => nodes.map(node => getComputedStyle(node).color)), [income, expense, deficit]);
+          assert.equal(await tiles.nth(2).evaluate(node => getComputedStyle(node).fontWeight), '700');
+        }
+        assert.equal(await categoryCells.first().locator('svg').evaluate(node => node.getBoundingClientRect().width), 16);
+        assert.equal(await page.locator('.ov-list-card .ov-income').evaluate(node => getComputedStyle(node).color), income);
+        assert.equal(await page.locator('.ov-list-card .ov-expense').first().evaluate(node => getComputedStyle(node).color), expense);
+        assert.equal(await page.locator('.ov-legend .ov-deficit').evaluate(node => getComputedStyle(node).color), deficit);
+        assert.equal(await page.locator('.ov-chart-deficit').evaluate(node => getComputedStyle(node).fill), deficit);
+      }
+      await setDark(false);
     }
     await page.setViewportSize({ width: 1280, height: 1000 });
     checks.push('public and private lists show recorded subscription platforms or an explicit legacy fallback, without changing totals or leaking private notes; labels fit 320/390px');
@@ -434,7 +466,7 @@ async function checkRefundForm(page, origin) {
     await setDark(true);
     check('dark mode swaps slot 1 to its dark step', await page.locator('.ov-ribbon.ov-slot-1').evaluate(node => getComputedStyle(node).fill) === 'rgb(51, 140, 237)');
     check('dark mode swaps the neutral 其他 as well', await page.locator('.ov-node.ov-other').first().evaluate(node => getComputedStyle(node).fill) === 'rgb(78, 90, 116)');
-    check('ink follows the theme: light figures on the dark card surface', await page.locator('.ov-stat-value').first().evaluate(node => getComputedStyle(node).color) === 'rgb(248, 250, 252)' && await page.locator('.card').first().evaluate(node => getComputedStyle(node).backgroundColor) === 'rgba(30, 41, 59, 0.5)');
+    check('income follows the theme: light green on the dark card surface', await page.locator('.ov-stat-value').first().evaluate(node => getComputedStyle(node).color) === 'rgb(134, 239, 172)' && await page.locator('.card').first().evaluate(node => getComputedStyle(node).backgroundColor) === 'rgba(30, 41, 59, 0.5)');
     await page.screenshot({ path: path.join(directory, 'public-rich-desktop-dark.png'), fullPage: true });
     await setDark(false);
 
@@ -479,6 +511,7 @@ async function checkRefundForm(page, origin) {
     check('an unreadable amount states the recorded net and names the gap instead of drawing', (await page.locator('.ov-fallback').textContent()).includes('已记账净现金流 +¥300.00') && (await page.locator('.ov-fallback').textContent()).includes('金额无法识别') && await page.locator('.ov-svg').count() === 0);
     await mount({ data: { ...broken, categories: { income: [], expense: [] }, summary: { income: '0.00', expense: '0.00', net: '0.00' }, items: [], total: 0 } }); await settle();
     check('an empty period has an empty state in both the figure and the list', (await page.locator('.ov-fallback').textContent()).includes('该期间暂无收支记录') && (await page.locator('.ov-list-card .ov-table').textContent()).includes('该期间暂无收支记录') && await page.locator('.ov-svg').count() === 0);
+    assert.equal(await page.locator('.ov-stats .ov-income,.ov-stats .ov-expense,.ov-stats .ov-deficit').count(), 0);
     state = await dom();
     check('an empty list has no page bar and no stray text', await page.locator('.ov-pagination').count() === 0 && !state.text.includes('null'));
     await mount({ data: { ...broken, categories: { income: [{ category: 'recharge', amount: '100.00' }], expense: [{ category: 'servers', amount: '40.00' }] }, summary: { income: '120.00', expense: '40.00', net: '80.00' } } }); await settle();

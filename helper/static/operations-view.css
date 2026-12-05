@@ -6,11 +6,13 @@
   --ov-1: #257de0; --ov-2: #f47230; --ov-3: #00b894; --ov-4: #f2a600; --ov-5: #ee7fac; --ov-6: #008a17; --ov-7: #6a4ce2; --ov-8: #ec4647;
   --ov-other: #6b7280; --ov-pool: #334155;
   --ov-ink: #111827; --ov-ink-2: #6b7280; --ov-line: #e5e7eb;
+  --ov-income: #166534; --ov-expense: #854d0e; --ov-deficit: #b91c1c;
   --ov-tip-bg: #111827; --ov-tip-ink: #fff; --ov-tip-muted: #d1d5db; --ov-focus: #0f766e; --ov-danger: #dc2626; --ov-balance-fill: .16; }
 .dark .helper-ops {
   --ov-1: #338ced; --ov-2: #e76624; --ov-3: #00a888; --ov-4: #d28e05; --ov-5: #e24d8b; --ov-6: #0aac23; --ov-7: #9887ef; --ov-8: #eb6263;
   --ov-other: #4e5a74; --ov-pool: #cbd5e1;
   --ov-ink: #f8fafc; --ov-ink-2: #94a3b8; --ov-line: #334155;
+  --ov-income: #86efac; --ov-expense: #fcd34d; --ov-deficit: #fca5a5;
   --ov-tip-bg: #1e293b; --ov-tip-ink: #f8fafc; --ov-tip-muted: #cbd5e1; --ov-focus: #5eead4; --ov-danger: #f87171; --ov-balance-fill: .3; }
 .helper-ops [hidden] { display: none !important; }
 
@@ -43,6 +45,9 @@
 .ov-stats { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: .75rem; }
 .ov-stat-label { margin: 0; font-size: .75rem; line-height: 1rem; color: var(--ov-ink-2); }
 .ov-stat-value { margin: .125rem 0 0; font-size: 1.125rem; line-height: 1.5rem; font-weight: 600; color: var(--ov-ink); overflow-wrap: anywhere; }
+.ov-income { color: var(--ov-income); }
+.ov-expense { color: var(--ov-expense); }
+.ov-deficit { color: var(--ov-deficit); font-weight: 700; }
 .ov-chart { width: 100%; max-width: 60rem; min-width: 0; margin: .75rem auto 0; }
 .ov-svg { display: block; max-width: 100%; }
 .ov-fallback { padding: 1rem 0 .25rem; }
@@ -97,7 +102,10 @@
 .helper-ops .ov-tip-box { fill: var(--ov-tip-bg); stroke: rgba(255, 255, 255, .08); }
 .helper-ops .ov-text { font-size: 12px; font-weight: 500; fill: var(--ov-ink); }
 .helper-ops .ov-text-2 { font-size: 12px; font-weight: 400; fill: var(--ov-ink-2); font-variant-numeric: tabular-nums; }
+.helper-ops .ov-chart-deficit { fill: var(--ov-deficit); font-size: 12px; font-weight: 700; font-variant-numeric: tabular-nums; }
 .helper-ops .ov-tip-value { font-size: 13px; font-weight: 600; fill: var(--ov-tip-ink); }
+/* The tooltip has a dark surface in both themes. */
+.helper-ops .ov-tip-deficit { fill: #fca5a5; font-weight: 700; }
 .helper-ops .ov-tip-line { font-size: 12px; fill: var(--ov-tip-muted); }
 
 /* Ledger list: the upstream table at the caption size, scrolling sideways inside the card on a phone. */
@@ -110,6 +118,8 @@
 .helper-ops .ov-table .ov-table-state { padding: 3rem 0; text-align: center; white-space: normal; color: var(--ov-ink-2); }
 .helper-ops .ov-note { white-space: normal; min-width: 10rem; max-width: 18rem; overflow-wrap: anywhere; }
 .ov-platform { font-size: .75rem; color: var(--ov-ink-2); }
+.ov-platform-badge { display: inline-flex; align-items: center; gap: .25rem; vertical-align: middle; white-space: nowrap; }
+.ov-platform-badge svg { flex: none; }
 .ov-pill { margin-left: .5rem; }
 .ov-row-actions { white-space: nowrap; }
 .ov-row-actions .btn + .btn { margin-left: .5rem; }
@@ -165,7 +175,7 @@
   .ov-actions { width: 100%; margin-left: 0; }
   /* Two figures per row; the net cash flow takes the whole second row. */
   .ov-stats { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  .ov-stat:last-child { grid-column: 1 / -1; }
+  .ov-stats > .ov-stat:last-child { grid-column: 1 / -1; }
   .ov-stat-value { font-size: 1rem; line-height: 1.375rem; }
 }
 @media (prefers-reduced-motion: reduce) {

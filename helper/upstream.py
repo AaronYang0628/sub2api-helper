@@ -194,7 +194,8 @@ class Upstream:
             return payload["data"]
         return payload
 
-    async def _list(self, path: str, *, token: str | None = None, **filters: Any) -> list[dict[str, Any]]:
+    async def _list(self, path: str, *, token: str | None = None, fields: tuple[str, ...] | None = None,
+                    **filters: Any) -> list[dict[str, Any]]:
         items: list[dict[str, Any]] = []
         seen: set[int] = set()
         expected_total: int | None = None
@@ -213,7 +214,7 @@ class Upstream:
                 if not isinstance(item, dict) or type(item.get("id")) is not int or item["id"] <= 0 or item["id"] in seen:
                     raise UpstreamError("sub2api 列表对象缺少唯一 ID 或分页出现重复，请重试")
                 seen.add(item["id"])
-                items.append(item)
+                items.append(item if fields is None else {k: item.get(k) for k in fields})
             if len(items) > expected_total:
                 raise UpstreamError("sub2api 分页对象数与总数不一致，请重试")
             if len(items) == expected_total:
@@ -433,6 +434,23 @@ class Upstream:
     async def profile(self, token: str) -> dict[str, Any]:
         return await self.request("GET", "/api/v1/user/profile", token=token)
 
+    async def user_key_group_ids(self, token: str, owner_id: int) -> set[int]:
+        """Bindings from the viewer's API Keys page, not the names (or secrets) of the keys.
+        Inactive keys can have billable history too. Never cache bindings or use a management key."""
+        self._id(owner_id)
+        rows = await self._list('/api/v1/keys', token=token, fields=('user_id', 'group_id'))
+        groups = set()
+        for row in rows:
+            if type(row['user_id']) is not int or row['user_id'] != owner_id:
+                raise UpstreamError('上游 API Key 归属响应不一致，未读取用量')
+            gid = row['group_id']
+            if gid is None:  # upstream allows unbound keys
+                continue
+            if type(gid) is not int or gid <= 0:
+                raise UpstreamError('上游 API Key 分组响应不兼容，未读取用量')
+            groups.add(gid)
+        return groups
+
     async def available_group_rows(self, token: str, accept_language: str | None = None) -> list[dict[str, Any]]:
         # With an interface language sub2api answers with each group's name in that language,
         # as its own frontend asks for it.
@@ -440,8 +458,9 @@ class Upstream:
         if not isinstance(rows, list) or any(not isinstance(row, dict) or type(row.get("id")) is not int
                                              or row["id"] <= 0 for row in rows):
             raise UpstreamError("上游可用分组响应不兼容")
-        return [{key: row.get(key) for key in ("id", "name", "platform", "status", "rate_multiplier", "subscription_type")}
-                for row in rows]
+        fields = ("id", "name", "platform", "status", "rate_multiplier", "subscription_type")
+        return [{key: row.get(key) for key in fields}
+                | ({"is_exclusive": row["is_exclusive"]} if "is_exclusive" in row else {}) for row in rows]
 
     async def available_groups(self, token: str) -> set[int]:
         return {row["id"] for row in await self.available_group_rows(token) if row.get("status") == "active"}

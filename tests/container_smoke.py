@@ -32,7 +32,7 @@ def main():
                "-e", "NO_PROXY=" + os.environ.get("NO_PROXY", "") + ",upstream",
                "-e", "no_proxy=" + os.environ.get("no_proxy", "") + ",upstream",
                "-e", "SUB2API_URL=http://upstream:8000", "-e", "SUB2API_PUBLIC_URL=https://sub2api.example.invalid",
-               "-e", "HELPER_NATIVE_UI=false",
+               "-e", "HELPER_NATIVE_UI=false", "-e", "HELPER_PRICE_CATALOG_URL=http://upstream:8000/fixture-prices.json",
                "-e", "HELPER_PUBLIC_URL=https://helper.example.invalid", image)
         port = json.loads(docker("inspect", app))[0]["NetworkSettings"]["Ports"]["8080/tcp"][0]["HostPort"]
         base = "http://127.0.0.1:" + port
@@ -134,6 +134,7 @@ def main():
         catalog = request("/_helper/api/portal/catalog", headers=headers)
         assert [group["id"] for group in catalog["groups"]] == [3, 4] and all(group["status"] == "ok" for group in catalog["groups"])
         assert [model["name"] for model in catalog["groups"][0]["models"]] == ["fixture-model"], "listing keeps gateway order without duplicates"
+        assert catalog['groups'][0]['models'][0]['price_source'] == 'catalog', 'catalog view should use the verified fixture price'
         assert catalog["groups"][1]["models"][0]["reasoning"] == {"supported": True, "efforts": ["low", "high"], "default": "high"}
         assert "fixture-model-key" not in json.dumps(catalog) and "fixture-other-model-key" not in json.dumps(catalog)
         assert "note" not in json.dumps(catalog), "why a listing is missing is administrator detail"
@@ -193,7 +194,23 @@ def main():
         for item in result["items"]:
             detail = request(f"/_helper/api/portal/gallery/configs/{item['config_id']}/works/{item['work']['id']}", headers=headers)
             assert detail["prompt"] == shared_prompt and detail["round_id"] == round_id
-        assert request("/_helper/api/portal/models", headers=headers)["models"][0]["requests"] == 10
+        # User can access the subscription group (3) for catalog/benchmark, but not for price comparisons.
+        pricing = request('/_helper/api/portal/models?group_id=4', headers=headers)
+        assert [(g['id'], g['name']) for g in pricing['groups']] == [(4, '第二分组')]
+        assert 'private-key-label-not-a-group' not in json.dumps(pricing)
+        row, = pricing['models']
+        assert row['requests'] == 10 and row['comparison']['status'] == 'ok'
+        assert row['calculation']['reference_model'] == 'fixture-model' and row['calculation']['paid'] == '0.01'
+        assert [p['subtotal_usd'] for p in row['calculation']['parts']] == ['0.0001', '0.00004', '0', '0']
+        assert pricing['comparison']['break_even_credits_per_usd'] == '72'
+        for page in ('/_helper/features/pricing', '/_helper/setup'):
+            html = request(page)
+            assert b'/_helper/static/price-detail.js' in html and b'/_helper/static/price-detail.css' in html
+        try:
+            request('/_helper/api/portal/models?group_id=3', headers=headers)
+            raise AssertionError('Subscription group was accepted for pricing')
+        except urllib.error.HTTPError as exc:
+            assert exc.code == 403
         assert request("/_helper/api/admin/groups")[0]["id"] == 3
         rate_rule = request("/_helper/api/admin/automations", "POST", {"name": "到期倍率测试", "type": "subscription_multiplier",
                             "enabled": True, "group_id": 3, "expires_within_days": 2,

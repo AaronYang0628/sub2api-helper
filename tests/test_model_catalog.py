@@ -3,7 +3,8 @@
 import asyncio
 from copy import deepcopy
 from datetime import date
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
+import hashlib
 import json
 import tempfile
 import unittest
@@ -478,6 +479,8 @@ class CatalogUpstream(FakeUpstream):
                          {"id": 5, "name": "Grok 分组", "platform": "grok", "status": "active", "i18n": {"zh-CN": {"name": ""}}},
                          {"id": 6, "name": "无 Key 分组", "platform": "anthropic", "status": "active"},
                          {"id": 7, "name": "停用分组", "platform": "openai", "status": "inactive"}]
+        for group in self.directory:
+            group.update(subscription_type="standard", is_exclusive=False)
         self.allowed = {"user-jwt": [3, 4], "other-user-jwt": [5]}
         self.group_language = None
 
@@ -696,11 +699,14 @@ class CatalogApiTests(unittest.TestCase):
         other = {**self.portal("other-user-jwt"), "X-Locale": "zh-CN"}
         self.assertEqual([(group["id"], group["status"]) for group in self.client.get("/_helper/api/portal/catalog", headers=other).json()["groups"]],
                          [(5, "ok")], "the catalog leaves an inactive group out")
+        self.assertEqual(self.client.get("/_helper/api/portal/models", headers=other).json()["groups"], [],
+                         "available alone does not mean the user has a key bound to this group")
+        self.upstream.user_key_group_ids = AsyncMock(return_value={5, 7})
         self.assertEqual([group["id"] for group in self.client.get("/_helper/api/portal/models", headers=other).json()["groups"]], [5],
-                         "so does the price page's group list")
+                         "the price page still excludes inactive groups even when the user's key is bound")
         self.assertEqual(self.client.get("/_helper/api/portal/models?group_id=7", headers=other).status_code, 403)
-        self.assertEqual(self.client.get("/_helper/api/portal/models?group_id=7", headers=self.portal("admin-jwt")).status_code, 200,
-                         "an administrator may still query any group")
+        self.assertEqual(self.client.get("/_helper/api/portal/models?group_id=7", headers=self.portal("admin-jwt")).status_code, 403,
+                         "inactive groups are outside price statistics for administrators too")
 
     def test_model_facts_and_reference_prices_come_from_the_public_catalog(self):
         self.store.set_setting("modules", self.modules)
@@ -716,7 +722,8 @@ class CatalogApiTests(unittest.TestCase):
         gateway_grok, unknown = self.read("other-user-jwt")[1]["groups"][0]["models"]
         self.assertEqual(gateway_grok["reasoning"], {"supported": True, "default": "high", "efforts": ["low", "medium", "high", "xhigh"]}, "the gateway's own levels win")
         self.assertEqual(unknown["known"], False)
-        self.assertEqual(set(body) - {"groups"}, {"catalog", "prices", "updated_at"})
+        self.assertEqual(set(body) - {"groups"}, {"catalog", "prices", "updated_at", "catalog_verified_at", "catalog_stale"})
+        self.assertFalse(body["catalog_stale"])
         self.assertEqual((body["catalog"], body["prices"]), (True, True))
         self.assertTrue(body["updated_at"])
 
@@ -731,6 +738,68 @@ class CatalogApiTests(unittest.TestCase):
         self.assertEqual(body["groups"][0]["models"][0]["reasoning"]["efforts"], ["low", "medium", "high", "xhigh"], "model facts remain")
         self.store.set_setting("modules", self.modules)
         self.assertIn('"price"', self.read()[0])
+
+    def test_portal_pages_share_verified_disk_prices_but_never_cached_usage(self):
+        self.store.set_setting('modules', self.modules)
+        self.store.set_setting('price_basis', {'credits_per_cny': '10', 'cny_per_usd': '7'})
+        stat = {'model': 'gpt-5.2', 'requests': 1, 'input_tokens': 1_000_000, 'output_tokens': 0,
+                'cache_creation_tokens': 0, 'cache_read_tokens': 0, 'cost': 10, 'actual_cost': 10}
+        self.upstream.models = AsyncMock(return_value={'models': [stat]})
+
+        async def run():
+            raw = json.dumps(CATALOG).encode()
+            now = [1000]
+            calls, instances = [], []
+            release = asyncio.Event()
+
+            async def fetch(request):
+                calls.append(request.url.path)
+                if now[0] > 1000:
+                    await release.wait()
+                    return httpx.Response(503)
+                return httpx.Response(200, content=hashlib.sha256(raw).hexdigest().encode() if request.url.path.endswith('.sha256') else raw)
+
+            def new_catalog(url, *, cache_dir):  # exercise the app's production cache_dir/constructor path
+                item = PriceCatalog(url, httpx.AsyncClient(transport=httpx.MockTransport(fetch)), clock=lambda: now[0],
+                                    wall_clock=lambda: now[0], ttl=10, cache_dir=cache_dir)
+                instances.append(item)
+                return item
+
+            async def pages(restarted):
+                app = create_app(self.config, upstream=self.upstream, mailer=FakeMailer(), background=False)
+                async with app.router.lifespan_context(app), httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://test') as client:
+                    session = await client.post('/_helper/api/portal/session', json={'token': 'user-jwt'})
+                    headers = {'X-Portal-Session': session.json()['session']}
+                    async def read(path):
+                        response = await client.get('/_helper/api/portal/' + path, headers=headers)
+                        self.assertEqual(response.status_code, 200, response.text)
+                        return response.json()
+                    listing, stats = await asyncio.wait_for(asyncio.gather(read('catalog'), read('models?group_id=3')), 2)
+                    self.assertEqual(listing['groups'][0]['models'][0]['price']['input'], 1.25)
+                    self.assertEqual(stats['models'][0]['comparison']['reference_cny'], '8.75')
+                    self.assertEqual(listing['catalog_verified_at'], stats['comparison']['reference_at'])
+                    self.assertEqual(listing['catalog_stale'], restarted)
+                    self.assertEqual(stats['comparison'].get('reference_stale', False), restarted)
+                    if restarted:
+                        # The refresh cannot finish; both endpoints already answered from the old catalog.
+                        self.assertIsNone(listing['groups'][0]['models'][2]['price'], 'no guessing when the snapshot lacks the model')
+                        self.assertEqual(len(calls), 3, 'one digest refresh, not one fetch per page')
+                        release.set()
+                        await instances[-1]._flight
+                        self.assertEqual(stats['models'][0]['comparison']['site_cny'], '2.00')
+                        stat['actual_cost'] = 30
+                        self.assertEqual((await read('models?group_id=3'))['models'][0]['comparison']['site_cny'], '3.00')
+                        self.assertEqual(len(calls), 3, 'failure uses the old prices without retrying')
+                    else:
+                        self.assertEqual(stats['models'][0]['comparison']['site_cny'], '1.00')
+                    return listing['catalog_verified_at']
+
+            with patch('helper.app.PriceCatalog', side_effect=new_catalog):
+                first = await pages(False)
+                now[0] += 11
+                stat['actual_cost'] = 20
+                self.assertEqual(await pages(True), first, 'restarting and failed refresh do not advance the price date')
+        asyncio.run(run())
 
     def test_an_unavailable_public_catalog_still_lists_the_models(self):
         self.store.set_setting("modules", self.modules)

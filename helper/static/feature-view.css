@@ -3,6 +3,8 @@
 .fv { display: flex; flex-direction: column; gap: .75rem; min-width: 0; }
 .fv-toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem .75rem; }
 .fv-input { height: 2.25rem; padding: 0 .75rem; border: 1px solid #e2e8f0; border-radius: .75rem; background: #fff; color: #111827; font: inherit; font-size: .875rem; }
+.fv-key-group { display: inline-flex; align-items: center; gap: .5rem; max-width: 100%; font-size: .8125rem; }
+.fv-key-group select { min-width: 0; max-width: 100%; }
 .fv-input:focus-visible { outline: 2px solid #14b8a6; outline-offset: 1px; }
 .dark .fv-input { background: #0f172a; border-color: #334155; color: #f1f5f9; }
 .fv-muted { color: #6b7280; font-size: .8125rem; line-height: 1.25rem; margin: 0; overflow-wrap: anywhere; }

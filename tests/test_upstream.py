@@ -91,6 +91,23 @@ class UpstreamTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([r.url.params.get("group_id") for r in requests], ["3", "3", None])
         self.assertNotIn("x-api-key", requests[1].headers)
 
+    async def test_key_groups_are_bindings_not_key_ids_names_or_status(self):
+        rows = [{'id': 90 + i, 'user_id': 7, 'name': 'private Key label', 'key': 'fixture-only',
+                 'group_id': gid, 'status': 'inactive'} for i, gid in enumerate((8, 8, None, 15))]
+        pages = []
+        def handler(request):
+            self.assertEqual(request.url.path, '/api/v1/keys')
+            self.assertEqual(request.headers['authorization'], 'Bearer user-jwt')
+            self.assertNotIn('x-api-key', request.headers)
+            page = int(request.url.params['page']); pages.append(page)
+            return success({'items': rows[(page-1)*2:page*2], 'page': page, 'total': len(rows)})
+        adapter = await self.use_adapter(handler)
+        self.assertEqual(await adapter.user_key_group_ids('user-jwt', 7), {8, 15})
+        self.assertEqual(pages, [1, 2])
+        rows[0]['user_id'] = 8
+        with self.assertRaises(UpstreamError):
+            await adapter.user_key_group_ids('user-jwt', 7)
+
     async def test_user_models_use_user_endpoint_and_timezone(self):
         def handler(request):
             self.assertEqual(request.url.path, "/api/v1/usage/dashboard/models")
@@ -557,13 +574,14 @@ class UpstreamTests(unittest.IsolatedAsyncioTestCase):
 
         def handler(request):
             seen.append(request)
-            return success([{"id": 3, "name": "Subscription group"}])
+            return success([{"id": 3, "name": "Public", "is_exclusive": False}, {"id": 4, "is_exclusive": True}, {"id": 5}])
 
         # A client may carry its own default language: it must never leak into the helper's requests.
         client = httpx.AsyncClient(transport=httpx.MockTransport(handler), headers={"Accept-Language": "fr-CH, fr;q=0.9"})
         self.addAsyncCleanup(client.aclose)
         adapter = Upstream(SimpleNamespace(upstream_url="https://upstream.test", admin_key="admin-secret", timezone="Asia/Shanghai"), client)
-        await adapter.available_group_rows("user-jwt")
+        rows = await adapter.available_group_rows("user-jwt")
+        self.assertEqual([row.get("is_exclusive") for row in rows], [False, True, None])
         await adapter.available_group_rows("user-jwt", accept_language="zh-CN")
         self.assertEqual([request.headers.get("accept-language") for request in seen], [None, "zh-CN"])
         self.assertEqual(seen[1].headers["authorization"], "Bearer user-jwt")

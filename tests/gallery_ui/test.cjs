@@ -42,7 +42,8 @@ class FixtureUpstream(FakeUpstream):
         self.group_language = accept_language
         # Like sub2api's user API: names come back in the interface language that was asked for.
         name = 'OpenAI 主力' + (f'（{accept_language}）' if accept_language else '')
-        return [{'id': gid, 'name': name, 'platform': 'openai', 'status': 'active'} for gid in await self.available_groups(token)]
+        return [{'id': gid, 'name': name, 'platform': 'openai', 'status': 'active', 'is_exclusive': False,
+                 'subscription_type': 'standard'} for gid in await self.available_groups(token)]
 
     async def benchmark_key(self, key_id, group_id):
         return 'fixture-model-key-never-rendered'
@@ -387,17 +388,13 @@ uvicorn.Server(uvicorn.Config(app, host='127.0.0.1', log_level='error', access_l
       else if (url.pathname.endsWith('/modules')) value = { benchmark: true, ranking: true, catalog: true, pricing: true };
       else if (url.pathname === '/_helper/api/portal/catalog') value = catalogBody;
       else if (url.pathname === '/_helper/api/portal/models') {
-        // Only the second group is narrower; an empty range answers with no models at all. Without a named
-        // group the server judges nothing; the third group is a subscription group, which it also judges nothing
-        // of; pricingMode swaps in the no-basis and legacy answers for the first group.
         modelQueries.push(url.search);
-        const group = url.searchParams.get('group_id');
-        const base = { start_date: url.searchParams.get('start_date'), end_date: url.searchParams.get('end_date'), group_id: group, catalog: true,
-          groups: [{ id: 1, name: 'OpenAI 主力', platform: 'openai', subscription_type: 'standard' }, { id: 2, name: 'Claude 专线', platform: 'anthropic' },
-            { id: 3, name: 'Gemini 订阅', platform: 'gemini', subscription_type: 'subscription' }] };
+        const group = url.searchParams.get('group_id') ?? '1'; // The backend selects the first eligible group on initial load.
+        const base = { start_date: url.searchParams.get('start_date'), end_date: url.searchParams.get('end_date'), group_id: Number(group), catalog: true,
+          groups: [{ id: 1, name: 'OpenAI 主力', platform: 'openai', subscription_type: 'standard' }, { id: 2, name: 'Claude 专线', platform: 'anthropic', subscription_type: 'standard' }] };
         if (req.headers['x-portal-session'] === 'fixture-admin-session') value = { ...base, ...adminPricingContract(group) };
         else if (pricingEmpty) value = { ...base, models: [] };
-        else { const contract = pricingContract(group === '2' || group === '3' ? 3 : 25, group ? group === '3' ? 'subscription' : pricingMode || 'standard' : 'scope'); value = { ...base, ...(Array.isArray(contract) ? { models: contract } : contract) }; }
+        else { const contract = pricingContract(group === '2' ? 3 : 25, pricingMode || 'standard'); value = { ...base, ...(Array.isArray(contract) ? { models: contract } : contract) }; }
       }
       else if (url.pathname === '/_helper/api/portal/ranking') {
         if (fail) { res.writeHead(503, { 'Content-Type': 'application/json' }); res.end(JSON.stringify({ detail: '示例服务暂时不可用' })); return; }
@@ -677,7 +674,7 @@ uvicorn.Server(uvicorn.Config(app, host='127.0.0.1', log_level='error', access_l
     const pricingRows = page.locator('.fv-pricing-row');
     const compare = () => page.locator('.fv-compare');
     const basis = () => page.locator('.fv-basis');
-    const groupSelect = () => page.locator('select[aria-label="分组"]');
+    const groupSelect = () => page.locator('select[aria-label="API Key 所属分组"]');
     // The basis line as its parts read, without its hidden explanation; the summary blocks as they read; one row's cells.
     const basisText = () => basis().evaluate(node => [...node.childNodes].filter(child => !(child.nodeType === 1 && child.classList.contains('fv-help-anchor'))).map(child => child.textContent.trim()).join(' '));
     const readBlocks = () => compare().locator('.fv-cmp-grid > div').evaluateAll(nodes => nodes.map(node => [...node.children].map(p => p.textContent.replace(/\s+/g, ' ').trim())));
@@ -686,25 +683,19 @@ uvicorn.Server(uvicorn.Config(app, host='127.0.0.1', log_level='error', access_l
     const headLabels = () => page.locator('.fv-pricing-table thead tr:nth-child(2) th').evaluateAll(nodes => nodes.map(node => node.textContent.trim()));
     const noteTitle = row => row.locator('.fv-cmp-result .fv-muted').getAttribute('title');
     await page.setViewportSize({ width: 1280, height: 900 });
+    await require('./price-details.cjs')(page, origin);
     await page.goto(origin + '/_helper/features/pricing?token=x&theme=light');
     await pricingRows.first().waitFor();
     assert.equal(await groupSelect().inputValue(), '1', 'first open picks the first permitted standard group');
     await compare().getByRole('heading', { name: '预计节省 ¥1,196.00（92.28%）', exact: true }).waitFor();
-    await groupSelect().selectOption('');
-    await compare().locator('.fv-cmp-notice').waitFor();
-    // Explicit all stays mixed, even on subsequent date changes.
+    assert.equal(modelQueries.length, 1, 'initial response already covers the selected group');
+    assert.deepEqual(await groupSelect().locator('option').allTextContents(), ['OpenAI 主力', 'Claude 专线']);
     await page.getByRole('combobox', { name: '时间段' }).selectOption('7');
-    await compare().locator('.fv-cmp-notice').waitFor();
-    assert.equal(await groupSelect().inputValue(), '');
+    await compare().getByRole('heading', { name: '预计节省 ¥1,196.00（92.28%）', exact: true }).waitFor();
+    assert.equal(new URLSearchParams(modelQueries.at(-1)).get('group_id'), '1');
     assert.equal(await basisText(), '折算基准 每 ¥1 = 10 额度 · 每 US$1 = ¥7.20 · 生效 2026-12-01 08:00 折算估算，非个人实付', 'both rates and their effective date are shown');
-    assert.deepEqual((await rowCells(pricingRows.first())).slice(1, 4), ['请选择按量分组', '¥9.00', '未选定按量分组，暂不可比'], 'the default scope can estimate reference usage, not a site price');
-    assert.equal(await noteTitle(pricingRows.first()), '只有选定一个按量计费的分组，才能确认这些用量都按量扣费；请选择按量计费的分组');
-    assert.match(await text(compare().locator('.fv-cmp-scope')), /^比较范围：全部分组 · \d{4}-\d{2}-\d{2} 至 \d{4}-\d{2}-\d{2} · 仅本人用量 · 参考价取价 2026-11-28 02:00$/);
-    assert.equal(await text(compare().locator('.fv-cmp-notice')), '只有选定一个按量计费的分组，才能确认这些用量都按量扣费；请选择按量计费的分组。');
-    assert.equal(await compare().locator('.fv-cmp-label').textContent(), '未计入 25 个模型');
-    await groupSelect().selectOption('1');
     await page.waitForFunction(() => document.querySelector('.fv-pricing-row')?.textContent.includes('¥7.20'));
-    assert.deepEqual(await headRow(), [['模型', '2', null], ['价格比较（元）', null, '3'], ['用量统计', null, '3'], ['参考单价（$ / 1M）', null, '4'], ['实际单价（$ / 1M）', null, '4']]);
+    assert.deepEqual(await headRow(), [['模型', '2', null], ['价格比较（元）', null, '3'], ['用量统计', null, '3'], ['参考单价（$ / 1M）', null, '4'], ['推算单价（$ / 1M）', null, '4']]);
     assert.deepEqual(await headLabels(), ['本站折算价', '官方参考估算', '与官方比较', '请求数', '总 Token', '站内扣费', '输入', '输出', '缓存读', '缓存写', '输入', '输出', '缓存读', '缓存写']);
     assert.equal(await page.locator('.fv-pricing-stats,.grid > .card').count(), 0, 'no margin tiles for anyone');
     for (const word of ['净盈亏', '实际结余', '盈利', '亏损']) assert.equal(await page.locator('#feature-main').getByText(word, { exact: false }).count(), 0, `the old margin vocabulary (${word}) is gone`);
@@ -794,7 +785,7 @@ uvicorn.Server(uvicorn.Config(app, host='127.0.0.1', log_level='error', access_l
     await groupSelect().selectOption('1');
     await page.waitForFunction(() => document.querySelector('.fv-basis')?.textContent.includes('未设置完整折算基准') && document.querySelectorAll('.fv-pricing-row').length === 20);
     assert.equal(await basisText(), '未设置完整折算基准，暂无法比较 未设额度兑换率 · 未设美元汇率');
-    assert.deepEqual(await headRow(), [['模型', '2', null], ['价格比较', null, '3'], ['用量统计', null, '3'], ['参考单价（$ / 1M）', null, '4'], ['实际单价（$ / 1M）', null, '4']]);
+    assert.deepEqual(await headRow(), [['模型', '2', null], ['价格比较', null, '3'], ['用量统计', null, '3'], ['参考单价（$ / 1M）', null, '4'], ['推算单价（$ / 1M）', null, '4']]);
     assert.deepEqual((await headLabels()).slice(0, 3), ['本站折算价', '官方参考估算', '与官方比较']);
     assert.deepEqual((await rowCells(pricingRows.nth(0))).slice(1, 4), ['未设额度兑换率', 'US$1.2500（未设美元汇率）', '未设置折算基准，暂无法比较']);
     assert.deepEqual((await rowCells(pricingRows.nth(5))).slice(1, 4), ['未设额度兑换率', '未收录参考价', '未收录参考价']);
@@ -818,11 +809,11 @@ uvicorn.Server(uvicorn.Config(app, host='127.0.0.1', log_level='error', access_l
     let officialTotals = sampleTotals, standardAvailable = true;
     const mockModels = async route => {
       const query = new URL(route.request().url()).searchParams;
-      const groups = [{ id: 3, subscription_type: 'subscription', name: '订阅' }, { id: 2, name: '未知' }, ...(standardAvailable ? [{ id: 1, subscription_type: 'standard', name: '按量' }] : [])];
-      const scope = query.get('group_id') === '1' ? 'standard' : query.has('group_id') ? 'unknown' : 'mixed';
-      const models = scope === 'standard' ? contract.models : contract.models.map(r => ({ ...r, comparison: unjudged('scope') }));
-      return route.fulfill({ json: { groups, ...Object.fromEntries(query), models, comparison: { ...contract.comparison, scope,
-        official: scope === 'standard' ? officialTotals : null, custom: scope === 'standard' ? contract.comparison.custom : null } } });
+      const groups = standardAvailable ? [{ id: 1, name: '按量' }, { id: 2, name: '备用' }] : [];
+      const selected = groups.length ? Number(query.get('group_id') ?? 1) : null;
+      return route.fulfill({ json: { ...Object.fromEntries(query), groups, group_id: selected, models: selected === 1 ? contract.models : [],
+        comparison: { ...contract.comparison, scope: selected ? 'standard' : 'unknown',
+          official: selected === 1 ? officialTotals : null, custom: selected === 1 ? contract.comparison.custom : null } } });
     };
     await page.route(pricePath, mockModels);
     await groupSelect().selectOption('1');
@@ -843,35 +834,38 @@ uvicorn.Server(uvicorn.Config(app, host='127.0.0.1', log_level='error', access_l
     await dateFilter.selectOption('month'); await waiting;
     assert.equal(await compare().count(), 0, 'old summary is removed while loading');
     await groupSelect().selectOption('2');
-    await compare().getByText(/无法确认该分组是否按量计费/).waitFor();
+    await page.getByText('当前条件下暂无使用记录', { exact: true }).waitFor();
     const slowReply = page.waitForResponse(res => res.url().includes('/portal/models?') && new URL(res.url()).searchParams.get('group_id') === '1');
     release(); await (await slowReply).finished(); await page.evaluate(() => new Promise(requestAnimationFrame));
     assert.equal(await groupSelect().inputValue(), '2'); assert.equal(await compare().getByRole('heading').count(), 0);
     standardAvailable = false;
-    await page.goto(origin + '/_helper/features/pricing?token=x'); await compare().getByText(/请选择按量计费的分组/).waitFor();
-    assert.equal(await groupSelect().inputValue(), '', 'no permitted standard group: do not default to subscription or unknown');
+    await page.goto(origin + '/_helper/features/pricing?token=x'); await page.getByText('你的 API Key 未绑定可用于价格统计的公开按量分组', { exact: true }).waitFor();
+    assert.equal(await groupSelect().isDisabled(), true);
+    assert.equal(await groupSelect().locator('option').count(), 0);
     await page.unroute(pricePath, mockModels);
+    // No verified catalog at all is different from a verified catalog lacking this model.
+    // Preserve the site's independently computable amount but do not invent a reference price.
+    const offline = async route => route.fulfill({ json: { groups: [{ id: 1, name: '公开按量', subscription_type: 'standard' }], group_id: 1, catalog: false,
+      models: [{ model: 'fixture-without-a-catalog', actual_cost: 3218.8, official: null, comparison: { source: null, status: 'unavailable', site_cny: '321.88', missing: { reference_cny: '参考价暂不可用' } } }],
+      comparison: { ...contract.comparison, official: null, custom: null, scope: 'standard' } } });
+    await page.route(pricePath, offline);
+    await page.goto(origin + '/_helper/features/pricing?token=x');
+    await pricingRows.first().locator('.pill.gray').filter({ hasText: /^参考价暂不可用$/ }).waitFor();
+    assert.deepEqual((await rowCells(pricingRows.first())).slice(1, 4), ['¥321.88', '参考价暂不可用', '参考价暂不可用']);
+    await page.unroute(pricePath, offline);
     pricingMode = ''; pricingEmpty = true;
-    await groupSelect().selectOption('');
+    await page.goto(origin + '/_helper/features/pricing?token=x');
     await page.getByText('当前条件下暂无使用记录', { exact: true }).waitFor();
     pricingEmpty = false;
     await page.goto(origin + '/_helper/features/pricing?token=x&theme=dark');
     await pricingRows.first().waitFor();
     assert.deepEqual(await stickyColumns(pricingCard, '.fv-sticky-col', '.fv-table-scroll', ['.fv-sticky-col']), ['rgb(30, 41, 59)', 'rgb(16, 51, 41)']);
-    // A subscription group is named in the picker and judged nothing of: its quota and overage cannot be told apart.
-    assert.deepEqual(await groupSelect().locator('option').evaluateAll(nodes => nodes.map(node => node.textContent)), ['全部分组', 'OpenAI 主力', 'Claude 专线', 'Gemini 订阅（订阅，暂不可比）']);
-    await groupSelect().selectOption('3');
-    await page.waitForFunction(() => document.querySelectorAll('.fv-pricing-row').length === 3 && document.querySelector('.fv-pricing-row').textContent.includes('订阅分组'));
-    assert.deepEqual((await rowCells(pricingRows.first())).slice(1, 4), ['订阅额度不可折算', '¥9.00', '订阅分组，暂不可比']);
-    assert.equal(await noteTitle(pricingRows.first()), '订阅分组的额度与超量部分无法区分，不与官方单价比较；请选择按量计费的分组');
-    assert.equal(await text(compare().locator('.fv-cmp-notice')), '订阅分组的额度与超量部分无法区分，不与官方单价比较；请选择按量计费的分组。');
-    assert.match(await text(compare().locator('.fv-cmp-scope')), /^比较范围：Gemini 订阅 · /);
-    assert.equal(await compare().locator('.fv-cmp-verdict').count(), 0);
+    assert.deepEqual(await groupSelect().locator('option').allTextContents(), ['OpenAI 主力', 'Claude 专线']);
     // The administrator sees everyone's usage through the same comparison plus the secondary troubleshooting
     // fields; the old balance, net and profit colours are gone for them too.
     await page.goto(origin + '/_helper/features/pricing?token=fixture-admin-jwt&theme=light');
     await pricingRows.first().waitFor();
-    assert.deepEqual(await headRow(), [['模型', '2', null], ['价格比较（元）', null, '3'], ['用量统计', null, '3'], ['参考单价（$ / 1M）', null, '4'], ['实际单价（$ / 1M）', null, '4'], ['上游账号记账成本', '2', null]]);
+    assert.deepEqual(await headRow(), [['模型', '2', null], ['价格比较（元）', null, '3'], ['用量统计', null, '3'], ['参考单价（$ / 1M）', null, '4'], ['推算单价（$ / 1M）', null, '4'], ['上游账号记账成本', '2', null]]);
     assert.equal(await page.locator('.fv-pricing-stats,.grid > .card').count(), 0);
     for (const word of ['净盈亏', '实际结余', '盈利', '亏损']) assert.equal(await page.locator('#feature-main').getByText(word, { exact: false }).count(), 0, `the old margin vocabulary (${word}) is gone`);
     assert.equal(await groupSelect().inputValue(), '1');
@@ -896,7 +890,7 @@ uvicorn.Server(uvicorn.Config(app, host='127.0.0.1', log_level='error', access_l
       assert((await styles(verdicts, 'color')).every(value => value === plain), 'a verdict is plain text whichever way it goes');
       assert.equal(await pricingRows.evaluateAll(rows => rows.some(row => /fv-profit|fv-loss/.test(row.className))), false, 'legacy profit/loss colors are not used');
     }
-    await page.getByRole('combobox', { name: '分组', exact: true }).selectOption('2');
+    await page.getByRole('combobox', { name: 'API Key 所属分组', exact: true }).selectOption('2');
     await compare().getByText('未计入 1 个模型', { exact: true }).waitFor();
     assert.equal(await text(compare().locator('.fv-cmp-notice')), '所选范围内没有可完整比较的模型（无法完整比较），未按 0 计。');
     assert.match(await text(compare().locator('.fv-cmp-scope')), /^比较范围：Claude 专线 · /);
@@ -1112,7 +1106,7 @@ uvicorn.Server(uvicorn.Config(app, host='127.0.0.1', log_level='error', access_l
       await livePage.locator('#feature-menu').evaluate((el, width) => { el.style.width = `${width}px`; el.style.height = '360px'; }, width);
       await trigger.evaluate((button, dark) => document.documentElement.classList.toggle('dark', dark), dark);
       // Key events belong to the active document; focus the iframe without focusing the tooltip.
-      const groupControl = menu().getByRole('combobox', { name: '分组', exact: true });
+      const groupControl = menu().getByRole('combobox', { name: 'API Key 所属分组', exact: true });
       await groupControl.focus(); await groupControl.hover();
       // The upstream card transitions its responsive padding after the iframe resize.
       await trigger.evaluate(async () => { await new Promise(requestAnimationFrame); await Promise.all(document.getAnimations().filter(a => a.effect.getTiming().iterations !== Infinity).map(a => a.finished.catch(() => {}))); });
@@ -1126,6 +1120,16 @@ uvicorn.Server(uvicorn.Config(app, host='127.0.0.1', log_level='error', access_l
       await livePage.keyboard.press('Escape'); await tip.waitFor({ state: 'hidden' });
       await trigger.tap(); await tip.waitFor(); await trigger.tap(); await tip.waitFor({ state: 'hidden' });
       await trigger.tap(); await tip.waitFor(); await menu().locator('.fv-basis-label').tap(); await tip.waitFor({ state: 'hidden' });
+      const reference = menu().locator('.fv-pricing-row [data-price-detail="reference"]').first();
+      // The real reference cell lives in an overflowing table, not beside the standalone basis icon.
+      await reference.scrollIntoViewIfNeeded();
+      const rowLayout = () => reference.evaluate(button => { const tr = button.closest('tr').getBoundingClientRect(); return [tr.width, tr.height, document.documentElement.scrollWidth]; });
+      const rowBefore = await rowLayout(), detail = menu().locator('#helper-price-breakdown');
+      await reference.focus(); await detail.waitFor();
+      assert.deepEqual(await rowLayout(), rowBefore);
+      assert(await detail.evaluate(node => { const r=node.getBoundingClientRect(); return r.left >= 0 && r.right <= innerWidth && r.top >= 0 && r.bottom <= innerHeight; }));
+      await livePage.keyboard.press('Escape'); await detail.waitFor({state:'detached'});
+      await reference.tap(); await detail.waitFor(); await reference.tap(); await detail.waitFor({state:'detached'});
     }
 
     // Both portal roles see the published description; the management shortcut is not a private data view.

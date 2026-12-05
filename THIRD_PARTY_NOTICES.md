@@ -18,6 +18,10 @@ upstream style source, adapters, build configuration, and license notices so it
 can be regenerated or replaced. Other third-party packages retain their own
 licenses in their installed distributions.
 
+## Subscription platform icons
+
+`helper/static/subscription-platform.js` adapts the local SVG geometry of [PlatformIcon.vue, sub2api v0.2.27](https://github.com/Wei-Shaw/sub2api/blob/4f41f253f4422753ce7ba16f7ad7ab5d0bdf05e5/frontend/src/components/common/PlatformIcon.vue), under [LGPL-3.0-or-later](LICENSES/sub2api-LGPL-3.0.txt). It uses the component's 12 platform-specific marks and its generic globe for TypeSafe / Jev, as that version does. The Command Code and Cline marks are credited upstream to `commandcode.ai/favicon/2024/safari-pinned-tab.svg` and `cline.bot/assets/branding/logos/cline-icon-dark.svg`. Platform names and marks identify the recorded subscription only; trademarks belong to their respective owners. No external asset is fetched.
+
 ## Payment method logos
 
 `helper/static/payment-icons.js` embeds SVG path data only; nothing is loaded from the network at run time.

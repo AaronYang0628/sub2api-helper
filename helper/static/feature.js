@@ -184,25 +184,26 @@ function comparisonSummary(data, models, admin, state) {
     const site = finiteNumber(totals?.site_cny), reference = finiteNumber(totals?.reference_cny), difference = finiteNumber(totals?.difference_cny);
     const divider = () => node('span', { class: 'fv-cmp-sep', 'aria-hidden': 'true' }, ' ｜ ');
     const title = node('p', { class: 'fv-cmp-label' }, label, count === null ? '' : ` · ${num(count)} 个模型`);
+    const explain = element => helperPriceDetail.attach(element, 'total', { comparison: totals, price_source: custom ? 'custom' : 'catalog' }, comparison);
     if (!ready) {
       if (paid === null || usdEstimate === null) return null;
-      return node('div', {}, title, node('p', { class: 'fv-cmp-line' }, site !== null ? `本站折算 ${cny(site)}` : `本站扣费 ${usd(paid, 2)}`, divider(), `${custom ? '补录' : '官方'}参考估算 ${reference !== null ? cny(reference) : `${usd(usdEstimate, 2)}（USD）`}`));
+      return node('div', {}, title, explain(node('p', { class: 'fv-cmp-line' }, site !== null ? `本站折算 ${cny(site)}` : `本站扣费 ${usd(paid, 2)}`, divider(), `${custom ? '补录' : '官方'}参考估算 ${reference !== null ? cny(reference) : `${usd(usdEstimate, 2)}（USD）`}`)));
     }
     if (scope !== 'standard' || !(count > 0) || site === null || reference === null || difference === null) return null;
     const percent = reference > 0 ? finiteNumber(totals.percent) : null;
     if (custom) return node('div', {}, title,
-      node('p', { class: 'fv-cmp-line' }, `本站折算 ${cny(site)}`, divider(), `补录参考估算 ${cny(reference)}`),
-      node('p', { class: 'fv-cmp-line fv-cmp-verdict' }, verdictText(difference, percent, true)));
+      explain(node('p', { class: 'fv-cmp-line' }, `本站折算 ${cny(site)}`, divider(), `补录参考估算 ${cny(reference)}`)),
+      explain(node('p', { class: 'fv-cmp-line fv-cmp-verdict' }, verdictText(difference, percent, true))));
     const headline = difference === 0 ? '预计与官方持平' : `预计${difference < 0 ? '节省' : '多花'} ${cny(Math.abs(difference))}${percent === null ? '' : `（${percentText(percent)}）`}`;
-    return node('div', {}, title, node('h2', { class: 'fv-savings' }, headline),
-      node('p', { class: 'fv-cmp-line' }, `官方参考 ${cny(reference)}`, divider(), `本站折算 ${cny(site)}`));
+    return node('div', {}, title, explain(node('h2', { class: 'fv-savings', 'aria-label': headline }, headline)),
+      explain(node('p', { class: 'fv-cmp-line' }, `官方参考 ${cny(reference)}`, divider(), `本站折算 ${cny(site)}`)));
   };
   const official = block('公开参考价', comparison.official, false);
   const custom = block('管理员补录 · 未核验为官方价', comparison.custom, true);
   const excluded = countOf(comparison.excluded);
-  const name = (data.groups || []).find(group => String(group.id) === String(state.group_id))?.name || (state.group_id ? `分组 #${state.group_id}` : '全部分组');
+  const name = (data.groups || []).find(group => String(group.id) === String(state.group_id))?.name || `分组 #${data.group_id}`;
   const scopeLine = `比较范围：${name} · ${data.start_date || state.start_date} 至 ${data.end_date || state.end_date} · ${admin ? '全部用量' : '仅本人用量'}`
-    + (comparison.reference_at ? ` · 参考价取价 ${stamp(comparison.reference_at)}` : '');
+    + (comparison.reference_at ? ` · 参考价取价 ${stamp(comparison.reference_at)}${comparison.reference_stale ? ' UTC（使用上次核验的缓存）' : ''}` : '');
   if (!official && !custom) {
     if (!models.length) return null;
     // Why nothing could be judged is the server's own reason: a scope says which kind of group to pick instead.
@@ -243,20 +244,26 @@ function pricingRow(row, admin, context) {
   const referenceUsd = finiteNumber(comparison?.reference_usd);
   const referenceCell = node('td', { class: 'fv-num fv-cmp-cell' }, reference !== null ? cny(reference)
     : referenceUsd !== null ? `US${usd(referenceUsd)}（${missing('reference_cny')}）` : missing('reference_cny'));
+  const explain = (element, kind, category) => helperPriceDetail.attach(element, kind, row, context.summary, category);
+  explain(siteCell, 'site'); explain(referenceCell, 'reference');
   if (custom) referenceCell.append(node('span', { class: 'fv-cmp-source' }, '管理员补录 · 未核验为官方价'));
   const tint = comparable && !custom && comparison.source === 'catalog' && difference !== 0
     ? (difference < 0 ? ' price-cheaper' : ' price-dearer') : '';
   return node('tr', { class: 'fv-pricing-row' + tint },
     node('td', { class: 'fv-sticky-col fv-model-cell', title: row.model },
       node('div', { class: 'fv-model-name-wrap' }, node('span', { class: 'fv-model-name' }, row.model),
-        custom ? node('span', { class: 'pill amber', title: '管理员补录 · 未核验为官方价' }, '补录参考价') : !referencePrices ? node('span', { class: 'pill gray' }, '未收录参考价') : null)),
+        custom ? node('span', { class: 'pill amber', title: '管理员补录 · 未核验为官方价' }, '补录参考价')
+          : !referencePrices ? node('span', { class: 'pill gray' }, context.catalog === false ? '参考价暂不可用' : '未收录参考价') : null)),
     siteCell, referenceCell,
-    node('td', { class: 'fv-cmp-cell fv-cmp-result' }, comparable ? verdictText(difference, percent, custom) : node('span', { class: 'fv-muted', title: detail }, comparison ? note : '暂无法比较')),
+    explain(node('td', { class: 'fv-cmp-cell fv-cmp-result' }, comparable ? verdictText(difference, percent, custom) : node('span', { class: 'fv-muted', title: detail }, comparison ? note : '暂无法比较')), 'difference'),
     node('td', { class: 'fv-num', title: num(row.requests) }, compact(row.requests)),
     node('td', { class: 'fv-num', title: `总 Token ${num(row.total_tokens)} · 输入 ${num(row.input_tokens)} · 输出 ${num(row.output_tokens)} · 缓存读 ${num(row.cache_read_tokens)} · 缓存写 ${num(row.cache_write_tokens)}` }, compact(row.total_tokens)),
     deduction,
-    PRICE_KEYS.map(key => node('td', { class: 'fv-num' }, unitPrice(referencePrices?.[key]))),
-    PRICE_KEYS.map(key => node('td', { class: 'fv-num' }, unitPrice(row.actual?.[key]))),
+    PRICE_KEYS.map(key => {
+      const part = row.calculation?.parts?.find(p => p.kind === key);
+      return explain(node('td', { class: 'fv-num' }, part ? (part.unit_usd_million == null ? '—' : `$${part.unit_usd_million}`) : unitPrice(referencePrices?.[key])), 'unit', key);
+    }),
+    PRICE_KEYS.map(key => explain(node('td', { class: 'fv-num' }, unitPrice(row.actual?.[key])), 'effective', key)),
     admin && context.account ? node('td', { class: 'fv-num', title: '管理员排查字段：上游账号记账成本，不是充值金额或采购发票' }, usd(row.account_cost, 4)) : null);
 }
 async function pricing(admin) {
@@ -264,7 +271,7 @@ async function pricing(admin) {
   const controls = node('div', { class: 'fv-toolbar' }), strip = node('div', { hidden: true }), output = node('div', { class: 'fv' });
   featureMain.replaceChildren(node('section', { class: 'fv' }, controls, strip, output));
   let models = [], groups = [], response = null, comparison = null, sequence = 0;
-  const current = () => ({ basis: basisReady(comparison?.basis), scope: String(comparison?.scope || ''),
+  const current = () => ({ summary: comparison, basis: basisReady(comparison?.basis), scope: String(comparison?.scope || ''), catalog: response?.catalog,
     account: models.some(row => row.account_cost !== undefined && row.account_cost !== null) });
   const loadingColumns = 1 + 3 + 3 + PRICE_KEYS.length * 2; // model, comparison, usage, reference and paid unit prices
   // Usage, reference and paid unit prices each get a title over their own columns; the comparison comes first.
@@ -277,7 +284,7 @@ async function pricing(admin) {
         node('th', { colspan: '3', class: 'fv-group-head', scope: 'colgroup' }, context.basis ? '价格比较（元）' : '价格比较'),
         node('th', { colspan: '3', class: 'fv-group-head', scope: 'colgroup' }, '用量统计'),
         node('th', { colspan: '4', class: 'fv-group-head', scope: 'colgroup' }, '参考单价（$ / 1M）'),
-        node('th', { colspan: '4', class: 'fv-group-head', scope: 'colgroup' }, '实际单价（$ / 1M）'),
+        node('th', { colspan: '4', class: 'fv-group-head', scope: 'colgroup' }, '推算单价（$ / 1M）'),
         admin && context.account ? node('th', { rowspan: '2', class: 'fv-num', scope: 'col', title: '上游账号的记账成本；不是充值金额或采购发票' }, '上游账号记账成本') : null),
       node('tr', {}, [...comparisonHead, ...usageHead, ...PRICE_LABELS.map(label => [label, '']), ...PRICE_LABELS.map(label => [label, ''])]
         .map(([label, hint], index) => node('th', { class: `fv-num${index < 3 ? ' fv-cmp-cell' : ''}`, scope: 'col', title: hint || undefined }, label))));
@@ -291,7 +298,7 @@ async function pricing(admin) {
     const summary = comparisonSummary(response, models, admin, state);
     output.replaceChildren();
     if (summary) output.append(summary);
-    if (!models.length) { output.append(node('p', { class: 'fv-muted' }, '当前条件下暂无使用记录')); return; }
+    if (!models.length) { output.append(node('p', { class: 'fv-muted' }, groups.length ? '当前条件下暂无使用记录' : admin ? '暂无可用于价格统计的公开按量分组' : '你的 API Key 未绑定可用于价格统计的公开按量分组')); return; }
     output.append(node('section', { class: 'card fv-pricing-card' },
       table(node('tbody', {}, models.slice((state.page - 1) * state.pageSize, state.page * state.pageSize).map(row => pricingRow(row, admin, context))), context),
       pagination({ total: models.length, page: state.page, pageSize: state.pageSize,
@@ -304,11 +311,9 @@ async function pricing(admin) {
     table(node('tbody', {}, node('tr', {}, node('td', { colspan: String(loadingColumns), class: 'fv-table-state' },
       node('span', { class: 'spinner', role: 'status', 'aria-label': '加载中' })))), { basis: false, account: false }));
   function drawControls() {
-    // The server tells which groups bill by usage; a subscription group is named as what cannot be compared.
-    const groupLabel = group => (group.name || `分组 #${group.id}`) + (group.subscription_type === 'subscription' ? '（订阅，暂不可比）' : '');
-    const groupSelect = node('select', { class: 'fv-input', 'aria-label': '分组', onchange: event => { state.group_id = event.target.value; drawControls(); load(); } },
-      node('option', { value: '' }, '全部分组'),
-      groups.map(group => node('option', { value: String(group.id) }, groupLabel(group))));
+    const groupSelect = node('select', { class: 'fv-input', 'aria-label': 'API Key 所属分组', onchange: event => { state.group_id = event.target.value; drawControls(); load(); } },
+      groups.map(group => node('option', { value: String(group.id) }, group.name || `分组 #${group.id}`)));
+    groupSelect.disabled = !groups.length;
     groupSelect.value = state.group_id;
     const rangeSelect = node('select', { class: 'fv-input', 'aria-label': '时间段', onchange: event => {
       state.range = event.target.value;
@@ -317,10 +322,10 @@ async function pricing(admin) {
     } }, [['7', '近 7 天'], ['30', '近 30 天'], ['month', '本月'], ['custom', '自定义']].map(([value, label]) => node('option', { value }, label)));
     rangeSelect.value = state.range;
     const date = key => node('input', { type: 'date', class: 'fv-input', 'aria-label': key === 'start_date' ? '开始日期' : '结束日期', value: state[key], onchange: event => { if (event.target.value) { state[key] = event.target.value; load(); } } });
-    const selected = groups.find(group => String(group.id) === state.group_id);
-    controls.replaceChildren(...[groupSelect, selected ? groupBadge(selected) : null, rangeSelect, ...(state.range === 'custom' ? [date('start_date'), node('span', { class: 'fv-muted' }, '至'), date('end_date')] : [])].filter(Boolean));
+    const groupField = node('label', { class: 'fv-key-group' }, 'API Key 所属分组', groupSelect);
+    controls.replaceChildren(...[groupField, rangeSelect, ...(state.range === 'custom' ? [date('start_date'), node('span', { class: 'fv-muted' }, '至'), date('end_date')] : [])].filter(Boolean));
   }
-  async function load(initial = false) {
+  async function load() {
     const pending = ++sequence;
     // Never leave the previous scope's verdict under a newly selected filter.
     help.close();
@@ -336,12 +341,7 @@ async function pricing(admin) {
       response = source;
       comparison = source.comparison || source.summary?.comparison || null;
       groups = Array.isArray(source.groups) ? source.groups : [];
-      const first = initial && groups.find(group => group.subscription_type === 'standard');
-      if (first) {
-        state.group_id = String(first.id);
-        drawControls();
-        return load(); // Only the initial discovery request may choose a group.
-      }
+      state.group_id = String(source.group_id ?? ''); // The server already scoped this response to its selected group.
       models = Array.isArray(source.models) ? source.models : [];
       if (comparison) strip.replaceChildren(basisStrip(comparison, admin, help.anchor)); else strip.replaceChildren();
       strip.hidden = !comparison;
@@ -354,7 +354,7 @@ async function pricing(admin) {
     }
   }
   drawControls();
-  await load(true);
+  await load();
 }
 // Pagination mirrors upstream Pagination.vue (components/common/Pagination.vue): the range shown, the page
 // size and page buttons with the first, the last and the pages around the current one. Nothing for an empty list.
@@ -679,6 +679,7 @@ async function catalog() {
   const notes = ['清单为各分组网关当前公布的模型，不保证每个模型此刻都可调用。'];
   // With the switch off no price and no word about where a price would come from is shown.
   notes.push(data.catalog ? '输入/输出模态与思考强度来自公开模型库，仅供参考。' : '公开模型库暂不可用，暂无法展示模型能力与公开参考价。');
+  if (data.catalog_stale && data.catalog_verified_at) notes.push(`当前使用公开模型库缓存，上次核验于 ${stamp(data.catalog_verified_at)} UTC。`);
   if (data.prices && data.catalog) notes.push('参考价优先为公开模型库的厂商公开价（USD / 百万 Token）；标「管理员补录」的为管理员补录的参考价，未核验为官方价。均不是本站售价。');
   else if (catalogHasPrice(data)) notes.push('标「管理员补录」的参考价为管理员补录，未核验为官方价，不是本站售价。');
   groups.replaceChildren(...cards.map(card => card.element), node('p', { class: 'fv-muted fv-foot fv-cat-foot' }, notes.join(' ')));
