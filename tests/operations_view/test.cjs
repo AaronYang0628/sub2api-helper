@@ -537,7 +537,13 @@ async function checkRefundForm(page, origin) {
       const wrap = document.querySelector('.ov-list-card .table-wrap'), box = wrap.getBoundingClientRect();
       const cells = [...document.querySelectorAll('.ov-list-card .ov-table tbody tr > td:nth-child(3)')];
       const lines = cells.flatMap(cell => [...cell.querySelectorAll(':scope > .secondary')]);
-      return { screen: innerWidth, scroll: document.documentElement.scrollWidth, sideways: wrap.scrollWidth > wrap.clientWidth,
+      // Narrower fallback fonts can fit the entire table. When it does overflow,
+      // verify the last column can actually be reached by scrolling the wrapper.
+      const end = wrap.scrollWidth - wrap.clientWidth, start = wrap.scrollLeft;
+      wrap.scrollLeft = end;
+      const contained = ['auto', 'scroll'].includes(getComputedStyle(wrap).overflowX) && Math.abs(wrap.scrollLeft - end) <= 1;
+      wrap.scrollLeft = start;
+      return { screen: innerWidth, scroll: document.documentElement.scrollWidth, contained,
         single: lines.length > 0 && lines.every(line => line.getClientRects().length === 1 && line.getBoundingClientRect().height <= 17),
         unclipped: cells.every(cell => cell.scrollWidth <= cell.clientWidth + 1),
         // How far the amount column runs past what the card shows before any swipe.
@@ -548,7 +554,7 @@ async function checkRefundForm(page, origin) {
       await mount({ data: dollars }); await settle();
       assert.deepEqual(await amountCells(page), folded);
       let fit = await layout();
-      check(`${width}px: the caption folds, every line stays whole inside its cell, and only the table scrolls sideways`, fit.scroll <= fit.screen && fit.sideways && fit.single && fit.unclipped);
+      check(`${width}px: the caption folds, every line stays whole inside its cell, and only the table scrolls sideways`, fit.scroll <= fit.screen && fit.contained && fit.single && fit.unclipped);
       await mount({ data: monthly }); await settle();
       fit = await layout();
       assert.deepEqual((await amountCells(page)).map(([, lines]) => lines), [['美元原额|', '未提供|'], ['美元原额|', 'US$20.00|'], ['美元原额|', 'US$10.00|']]);
