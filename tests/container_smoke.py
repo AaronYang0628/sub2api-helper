@@ -25,6 +25,18 @@ def main():
         return subprocess.check_output(["docker", *args], text=True).strip()
 
     try:
+        # A fresh production image must answer with trusted prices even with an empty /data
+        # and zero network access. Never rely on the developer's working-tree catalog here.
+        docker('run', '--rm', '--network', 'none', image, 'python', '-c', '''
+import asyncio
+from helper.pricing_catalog import PriceCatalog
+async def test():
+    catalog = PriceCatalog(cache_dir='/data')
+    assert await catalog.ensure() and catalog.bundled and catalog.lookup('glm-5.3')['input'] > 0
+    assert catalog.lookup('fixture-not-in-the-catalog') is None
+    await catalog.close()
+asyncio.run(test())
+''')
         docker("network", "create", network)
         docker("run", "-d", "--name", mock, "--user", "0", "--network", network, "--network-alias", "upstream",
                "-v", fixture + ":/fixtures/mock_upstream.py:ro", image, "python", "/fixtures/mock_upstream.py")
@@ -116,17 +128,19 @@ def main():
         public_book = request('/_helper/api/portal/operations?period=2026-11', headers=headers)
         assert public_book['category_labels'][chosen] == 'Model hosting'
         assert public_book['summary']['expense'] == '72.00'
-        assert public_book['items'][0]['category'] == chosen
+        assert public_book['items'][0]['category'] == chosen and 'original_usd_amount' not in public_book['items'][0]
         assert not any(s in json.dumps(public_book) for s in ('private-contract-title', 'Unused category'))
         request('/_helper/api/admin/operations/entries', 'POST', {
-            'date': '2026-12-04', 'direction': 'expense', 'category': 'subscription', 'amount': '46.43',
+            'date': '2026-12-04', 'direction': 'expense', 'category': 'subscription', 'currency': 'USD', 'amount': '20.00',
             'subscription_platform': 'openai', 'note': 'private-subscription-account', 'reference': 'private-voucher',
         }, headers={'Idempotency-Key': 'smoke-subscription-platform'})
         december = request('/_helper/api/portal/operations?period=2026-12', headers=headers)
         empty_month = request('/_helper/api/portal/operations?period=2026-01', headers=headers)
         assert not empty_month['items'] and empty_month['annual_summary'] == december['annual_summary']
-        assert december['summary']['expense'] == '46.43' and december['annual_summary']['expense'] == '118.43'
+        assert december['summary']['expense'] == '144.00' and december['annual_summary']['expense'] == '216.00'
         subscription, = december['items']
+        assert (subscription['amount'], subscription['original_usd_amount']) == ('144.00', '20.00')
+        assert not ({'currency', 'original_amount', 'cny_per_usd', 'reference', 'order_id', 'note'} & subscription.keys())
         assert subscription['subscription_platform'] == 'openai' and subscription['subscription_platform_label'] == 'OpenAI'
         assert not any(s in json.dumps(december) for s in ('private-subscription-account', 'private-voucher', 'private-contract-title'))
         request('/_helper/api/admin/modules', 'PUT', saved)

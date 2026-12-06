@@ -149,6 +149,9 @@ def cents(value):
     return int(amount.scaleb(2).to_integral_value())
 
 
+MAX_CENTS = cents(MAX_AMOUNT)  # the largest amount the book accepts, in fen
+
+
 def instant(value):
     '''A timezone-aware RFC 3339 timestamp as a normalized UTC ISO string, else None.'''
     if not isinstance(value, str) or not 20 <= len(value) <= 64:
@@ -429,6 +432,18 @@ class Cashbook:
     def _original_cents(entry):
         return entry['original_amount'] if entry['original_amount'] is not None else entry['amount']
 
+    @staticmethod
+    def _public_usd(entry):
+        '''The dollars an official subscription expense recorded, as the integer cents the book
+        stored. None for any other category, direction or currency and for anything but a real
+        positive amount within the book's range. Unlike `_original_cents`, a row without one is
+        never read as its CNY amount: nothing is derived for the public projection.'''
+        value = entry['original_amount']
+        if (entry['direction'], entry['category'], entry['currency']) != ('expense', 'subscription', 'USD'):
+            return None
+        # SQLite returns a stored integer as int; text, real, blob and NULL are not stored cents.
+        return value if type(value) is int and 0 < value <= MAX_CENTS else None
+
     def _booked_money(self, value, previous=None):
         '''Book integer fen and keep the exact rate used. Never reprice an unchanged original amount.'''
         original = cents(value.amount)
@@ -636,7 +651,7 @@ class Cashbook:
                 'categories': {direction: [{'category': name, 'amount': money(totals[direction][name])}
                                            for name in (*known, *sorted(totals[direction].keys() - set(known))) if totals[direction].get(name)]
                                for direction, known in CATEGORIES.items()},
-                'items': [{**self._project(row, not public, labels), 'category': row['view_category']} for row in rows],
+                'items': [self._project(row, not public, labels, row['view_category']) for row in rows],
                 'sync': {'state': sync['state'] if sync else 'never',
                          'last_complete_at': sync['last_complete_at'] if sync else None,
                          'review_count': review_count},
@@ -1118,12 +1133,16 @@ class Cashbook:
         """Whether an entry belongs to the site being served."""
         return row['scope'] == site
 
-    def _project(self, row, admin, labels):
+    def _project(self, row, admin, labels, category=None):
+        '''The fields of one entry. `category` is the category a reader of the book is shown where
+        it differs from the stored one (see VIEW_CATEGORY); write results and stored revisions
+        read the stored one.'''
         # Every name is masked by the server before it leaves, whoever entered it. Management sees
         # what it entered itself, never the upstream username behind an automatic receipt.
         raw = row['person_raw']
         shown = labels.get(raw, FALLBACK) if raw is not None and labels else None
-        item = {'date': row['date'], 'direction': row['direction'], 'category': row['category'],
+        category = row['category'] if category is None else category
+        item = {'date': row['date'], 'direction': row['direction'], 'category': category,
                 'amount': money(row['amount']), 'person': shown or None}
         # Never disclose a raw or unrecognised value as a public label, including old/corrupt rows.
         platform = row['subscription_platform']
@@ -1132,6 +1151,11 @@ class Cashbook:
         if not admin:
             if row['source'] == 'recurring_cost':
                 item['planned'] = True
+            # Only an expense the reader is shown as an official subscription, and only the dollars
+            # the book stored for it: never derived from the CNY amount, a total or today's rate.
+            usd = self._public_usd(row) if category == 'subscription' else None
+            if usd is not None:
+                item['original_usd_amount'] = money(usd)
             return item
         item.update(person=raw if row['source'] == 'manual' else None, public_person=shown or None)
         item.update(currency=row['currency'], original_amount=money(self._original_cents(row)), cny_per_usd=row['cny_per_usd'],

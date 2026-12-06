@@ -196,6 +196,42 @@ class SnapshotTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNotNone(item.lookup('new'), 'verified data is still usable in RAM')
 
 
+class BundledCatalogTests(unittest.IsolatedAsyncioTestCase):
+    async def test_default_offline_seed_is_immediate_then_replaced_by_verified_live_cache(self):
+        from helper.pricing_catalog import DEFAULT_URL, BUNDLED_AT
+        entered, release = asyncio.Event(), asyncio.Event()
+        body, digest = body_and_digest({'new-live-model': {'input_cost_per_token': 2e-6}})
+        failing, calls, now = True, [], [1000]
+        async def handler(request):
+            calls.append(request.url.path); entered.set(); await release.wait()
+            if failing:
+                return httpx.Response(503)
+            return httpx.Response(200, content=digest.encode() if request.url.path.endswith('.sha256') else body)
+        with tempfile.TemporaryDirectory() as directory:
+            cat = PriceCatalog(DEFAULT_URL, httpx.AsyncClient(transport=httpx.MockTransport(handler)), cache_dir=directory, clock=lambda: now[0])
+            self.addAsyncCleanup(cat.close)
+            self.assertTrue(await asyncio.wait_for(cat.ensure(), 1)); await entered.wait()
+            self.assertEqual((cat.bundled, cat.reference_at), (True, BUNDLED_AT))
+            self.assertEqual(cat.lookup('glm-5.3')['input'], 1.4)
+            self.assertEqual(comparison(cat).summary()['reference_bundled'], True)
+            self.assertIsNone(cat.lookup('not-a-known-model'))
+            release.set(); await cat._flight
+            self.assertTrue(await cat.ensure()); self.assertEqual(len(calls), 1)
+            self.assertFalse(list(Path(directory).glob('*.cache')), 'bundle is not masquerading as a download')
+            now[0] += 301; failing = False
+            self.assertTrue(await cat.ensure()); await cat._flight
+            self.assertFalse(cat.bundled); self.assertEqual(cat.lookup('new-live-model')['input'], 2)
+            warm = PriceCatalog(DEFAULT_URL, cache_dir=directory); self.addAsyncCleanup(warm.close)
+            self.assertFalse(warm.bundled); self.assertEqual(warm.lookup('new-live-model'), cat.lookup('new-live-model'))
+            self.assertIsNone(warm.lookup('glm-5.3'), 'do not mix entries into a verified live directory')
+            warm._path.write_bytes(b'corrupted cache')
+            self.assertTrue(PriceCatalog(DEFAULT_URL, cache_dir=directory).bundled)
+            self.assertFalse(PriceCatalog(URL, cache_dir=directory).models, 'no cross-source fallback')
+            self.assertFalse(PriceCatalog('', cache_dir=directory).models)
+            with patch('helper.pricing_catalog.BUNDLED_SHA256', '0' * 64):
+                self.assertFalse(PriceCatalog(DEFAULT_URL, cache_dir=directory).models, 'tampered seed is refused')
+
+
 class PriceCatalogTests(unittest.TestCase):
     def test_verified_catalog_is_cached_and_prices_are_per_million(self):
         async def run():

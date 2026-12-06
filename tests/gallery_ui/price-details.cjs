@@ -46,5 +46,17 @@ module.exports = async function checkPriceDetails(page, origin) {
     assert.match(options[0], /8,000,000 × US\$0\.125 ÷ 1,000,000 ≈ US\$1/); assert.match(options[0], /管理员补录/);
     assert.match(options[1], /参考额为零，百分比无定义/); assert.doesNotMatch(options[1], /÷ ¥0\.00/);
     assert.match(options[2], /缓存写：997 Token；缺少单价/);
+    summary.reference_stale=false; summary.reference_bundled=true;
+    await page.goto(origin+'/_helper/features/pricing?token=x');
+    assert.match(await page.locator('.fv-cmp-scope').innerText(), /内置参考价 · 快照 2026-12-01 10:17 UTC（非实时）/);
+    assert.match(await hover('reference'), /内置参考价（公开目录快照，非实时）/);
+    const catalogRoute = '**/_helper/api/portal/catalog';
+    await page.route(catalogRoute, route => route.fulfill({json:{catalog:true, prices:true, catalog_bundled:true, catalog_verified_at:summary.reference_at,
+      groups:[{id:1,name:'公开按量组',status:'ok',models:[{name:'tooltip-example',price:row.official,price_source:'catalog'}]}]}}));
+    try {
+      await page.goto(origin+'/_helper/features/catalog?token=x');
+      await page.locator('.fv-cat-foot').filter({hasText:'内置参考价 · 公开目录快照 2026-12-01 10:17 UTC（非实时）'}).waitFor();
+      assert.match(await page.locator('.fv-cat-price').innerText(), /输入 \$1/);
+    } finally { await page.unroute(catalogRoute); }
   } finally { await page.unroute(path); }
 };

@@ -36,6 +36,7 @@ from .engine import Engine, eligible_user, reminder_mail
 from .gallery import Gallery, GalleryError
 from .gallery_api import install_gallery_api
 from .gallery_generation import GenerationFailure, generate_artwork
+from .key_guides import install_key_guide_api
 from .mailer import MailConfigurationError, Mailer, PROBLEM_TEXT, SEND_FAILED
 from .model_catalog import MAX_GROUPS, ModelCatalog, model_profile
 from .native_proxy import NativeProxy, is_document_request
@@ -89,30 +90,9 @@ def _is_https(request: Request) -> bool:
     proto = request.headers.get("x-forwarded-proto", "").split(",")[0].strip().lower()
     return request.url.scheme == "https" or proto == "https"
 
-# Trusted SVG geometry from the already vendored upstream Icon.vue (LGPL-3.0).
-MENU_ICONS = {'benchmark': '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" '
-              'stroke-width="1.5"><path stroke-linecap="round" stroke-linejoin="round" d="M9.813 15.904L9 '
-              '18.75l-.813-2.846a4.5 4.5 0 00-3.09-3.09L2.25 12l2.846-.813a4.5 4.5 0 003.09-3.09L9 5.25l.813 '
-              '2.846a4.5 4.5 0 003.09 3.09L15.75 12l-2.846.813a4.5 4.5 0 00-3.09 3.09zM18.259 8.715L18 '
-              '9.75l-.259-1.035a3.375 3.375 0 00-2.455-2.456L14.25 6l1.036-.259a3.375 3.375 0 '
-              '002.455-2.456L18 2.25l.259 1.035a3.375 3.375 0 002.456 2.456L21.75 6l-1.035.259a3.375 3.375 0 '
-              '00-2.456 2.456z"/></svg>',
- 'pricing': '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" '
-            'stroke-width="1.5"><path stroke-linecap="round" stroke-linejoin="round" d="M9 19v-6a2 2 0 '
-            '00-2-2H5a2 2 0 00-2 2v6a2 2 0 002 2h2a2 2 0 002-2zm0 0V9a2 2 0 012-2h2a2 2 0 012 2v10m-6 0a2 2 '
-            '0 002 2h2a2 2 0 002-2m0 0V5a2 2 0 012-2h2a2 2 0 012 2v14a2 2 0 01-2 2h-2a2 2 0 01-2-2z"/></svg>',
- 'ranking': '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" '
-            'stroke-width="1.5"><path stroke-linecap="round" stroke-linejoin="round" d="M16.5 18.75h-9m9 0a3 '
-            '3 0 013 3h-15a3 3 0 013-3m9 0v-4.5A3.375 3.375 0 0012.75 11.25h-1.5A3.375 3.375 0 008.25 '
-            '14.25v4.5m8.25-12V6.75a.75.75 0 00-.75-.75h-1.5a.75.75 0 00-.75.75v1.5m0 0V9a.75.75 0 '
-            '01-.75.75H9.75A.75.75 0 019 9V8.25m0 0V6.75a.75.75 0 00-.75-.75h-1.5a.75.75 0 00-.75.75v1.5m12 '
-            '0h.008v.008h-.008V8.25zm-12 0h.008v.008H5.25V8.25z"/></svg>',
- 'catalog': '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" '
-            'stroke-width="1.5"><path stroke-linecap="round" stroke-linejoin="round" d="M20 7l-8-4-8 '
-            '4m16 0l-8 4m8-4v10l-8 4m0-10L4 7m8 4v10M4 7v10l8 4"/></svg>',
- 'operations': '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" '
-               'stroke-width="1.5"><rect x="3" y="5" width="18" height="14" rx="2"/>'
-               '<path stroke-linecap="round" d="M3 10h18M7 15h4"/></svg>'}
+# sub2api's custom sidebar items take inline SVG, not URLs. Use only our local path/fill assets.
+MENU_ICONS = {name: (STATIC / 'feature-icons' / f'{name}.svg').read_text(encoding='ascii').strip()
+              for name in MODULE_NAMES}
 
 
 class MenuOrigin(BaseModel):
@@ -404,13 +384,17 @@ def create_app(config=None, upstream=None, store=None, mailer=None, background=T
             raise HTTPException(403, "用户已停用")
         return profile
 
-    async def verify_native(token, user_agent):
+    async def verify_native(token, user_agent, *, admin_only=True):
+        """The identity behind a browser JWT, read again on every call. The same gate
+        applies to every native action: the native UI is on, the helper is bound, and
+        upstream session binding is explicitly off. Only ``admin_only`` separates the
+        administrator row actions and management sessions from reading one's own data."""
         if not config.native_ui:
             raise HTTPException(404, "原生列表增强未启用")
         if not config.sub2api_url or not config.sub2api_admin_key:
             raise HTTPException(503, "请先在 /_helper/setup 绑定服务地址和管理员 Key")
         if not token or len(token) > 8192:
-            raise HTTPException(401, "请先登录 sub2api 管理员账号")
+            raise HTTPException(401, "请先登录 sub2api 管理员账号" if admin_only else "请先登录 sub2api 账号")
         # A profile request from another IP can revoke a bound upstream session.
         # Require an explicit false before attempting to use the browser JWT.
         settings = await upstream.settings()
@@ -420,9 +404,9 @@ def create_app(config=None, upstream=None, store=None, mailer=None, background=T
             profile = validate_profile(await native_proxy.profile(token, user_agent))
         except UpstreamError as exc:
             if exc.status in (401, 403):
-                raise HTTPException(exc.status, "sub2api 登录已失效或没有管理权限") from None
+                raise HTTPException(exc.status, "sub2api 登录已失效或没有管理权限" if admin_only else "sub2api 登录已失效") from None
             raise
-        if profile["role"] != "admin":
+        if admin_only and profile["role"] != "admin":
             raise HTTPException(403, "仅 sub2api 管理员可以使用此操作")
         return profile
 
@@ -431,6 +415,17 @@ def create_app(config=None, upstream=None, store=None, mailer=None, background=T
         if not authorization.startswith("Bearer "):
             raise HTTPException(401, "请先登录 sub2api 管理员账号")
         return await verify_native(authorization[7:], request.headers.get("user-agent", ""))
+
+    async def native_user(request: Request, authorization: str = Header(default="")):
+        """Any signed-in active member, for routes that only read what belongs to that
+        identity. The verified JWT is handed back for the caller's own user-scoped
+        upstream requests; nothing here grants access to an administrator route."""
+        limit(request, "native.auth", 300)
+        if not authorization.startswith("Bearer "):
+            raise HTTPException(401, "请先登录 sub2api 账号")
+        token = authorization[7:]
+        profile = await verify_native(token, request.headers.get("user-agent", ""), admin_only=False)
+        return {"profile": profile, "token": token}
 
     async def portal(x_portal_session: str = Header(default="")):
         entry = sessions.get(x_portal_session)
@@ -1662,6 +1657,7 @@ def create_app(config=None, upstream=None, store=None, mailer=None, background=T
                 "catalog": has_catalog, "prices": include_price,
                 "catalog_verified_at": price_catalog.reference_at if has_catalog else None,
                 "catalog_stale": has_catalog and price_catalog.stale,
+                **({"catalog_bundled": True} if has_catalog and price_catalog.bundled else {}),
                 "updated_at": max(updated) if updated else None}
 
     async def check_compatibility():
@@ -1733,6 +1729,7 @@ def create_app(config=None, upstream=None, store=None, mailer=None, background=T
         return await check_compatibility()
 
     install_native_api(app, store, upstream, mailer, engine, lambda: config, native_admin, limit)
+    install_key_guide_api(app, store, upstream, lambda: config.sub2api_url, native_admin, native_user, limit)
     install_gallery_api(admin_api, portal_api, gallery, upstream, lambda: config, admin, portal, module_access, limit, named_groups)
     book = install_operations_api(admin_api, portal_api, store, upstream, lambda: config, admin, portal, module_access, limit)
     costs = CostSettings(store, book, lambda: config.sub2api_url, price_basis)

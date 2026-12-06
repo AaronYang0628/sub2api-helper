@@ -24,6 +24,7 @@ dialog.helper-native-dialog::backdrop { background: rgba(0,0,0,.5); backdrop-fil
 .helper-native-message.success { color: #059669; }
 .dark .helper-native-message.success { color: #34d399; }
 .helper-native-message[hidden] { display: none; }
+.helper-native-guide { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; font-size: .875rem; }
 .helper-native-recipient { display: grid; gap: .25rem; overflow-wrap: anywhere; }
 .helper-native-recipient > span { font-size: .75rem; color: #64748b; }
 .dark .helper-native-recipient > span { color: #94a3b8; }

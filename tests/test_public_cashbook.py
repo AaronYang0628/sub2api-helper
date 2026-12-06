@@ -1,4 +1,5 @@
 """Site-scoped cash totals and the deliberately narrow public subscription disclosure."""
+from datetime import datetime
 import json
 from tempfile import TemporaryDirectory
 import unittest
@@ -8,9 +9,17 @@ from pydantic import ValidationError
 
 from helper.app import create_app
 from helper.config import Config
-from helper.operations import Cashbook, CashbookError, Entry, EntryChange, EntryVoid, PUBLIC_FIELDS
+from helper.cost_items import CostEdit, CostSettings
+from helper.operations import ADMIN_FIELDS, PUBLIC_FIELDS, Cashbook, CashbookError, Entry, EntryChange, EntryVoid
+from helper.schemas import PricingSettings
 from helper.store import Store
 from helper.subscription_platforms import SUBSCRIPTION_PLATFORMS
+from helper.upstream import UpstreamError
+
+USD = 'original_usd_amount'
+PLATFORM = {'subscription_platform', 'subscription_platform_label'}
+# Management keys and texts that never belong to the embedded page.
+PRIVATE = ('private', 'cny_per_usd', 'original_amount', 'payment', 'note', 'reference', 'source', 'order_id')
 
 
 class SubscriptionPlatformApiTests(unittest.TestCase):
@@ -43,6 +52,87 @@ class SubscriptionPlatformApiTests(unittest.TestCase):
                 self.assertEqual((fixed.json()['id'], fixed.json()['revision'], fixed.json()['subscription_platform_label']),
                                  (ident, 2, 'OpenCode'))
                 self.assertEqual(client.put(url, json=change, headers=auth).status_code, 409)
+
+
+class PortalUpstream:
+    '''The two calls a portal session makes. Nothing here reaches a network.'''
+
+    users = {7: {'id': 7, 'username': 'alice', 'role': 'user', 'status': 'active'},
+             99: {'id': 99, 'username': 'Administrator', 'role': 'admin', 'status': 'active'}}
+
+    async def settings(self):
+        return {'session_binding_enabled': False}
+
+    async def profile(self, token):
+        if token not in ('member-jwt', 'manager-jwt'):
+            raise UpstreamError('Invalid user token', 401)
+        return dict(self.users[7 if token == 'member-jwt' else 99])
+
+    async def close(self):
+        pass
+
+
+class PortalUsdAmountApiTests(unittest.TestCase):
+    def test_every_role_sees_the_stored_dollars_of_an_official_subscription_and_nothing_private(self):
+        with TemporaryDirectory() as directory:
+            config = Config(sub2api_url='https://example.invalid', sub2api_admin_key='', admin_token='fixture-admin',
+                            db_path=directory + '/helper.db')
+            with TestClient(create_app(config, upstream=PortalUpstream(), background=False)) as client:
+                admin, portal = '/_helper/api/admin', '/_helper/api/portal'
+                auth = {'Authorization': 'Bearer ' + config.admin_token}
+                basis = client.put(admin + '/price-comparison', headers=auth, json={'credits_per_cny': '10', 'cny_per_usd': '7.20'})
+                self.assertEqual(basis.status_code, 200, basis.text)
+                rows = [
+                    ('usd', {'date': '2026-12-04', 'direction': 'expense', 'category': 'subscription', 'amount': '20.00', 'currency': 'USD',
+                             'subscription_platform': 'openai', 'person': 'Alice', 'payment_method': 'private payment',
+                             'note': 'private account note', 'reference': 'private voucher'}),
+                    ('yuan', {'date': '2026-12-03', 'direction': 'expense', 'category': 'subscription', 'amount': '9.90',
+                              'subscription_platform': 'zhipu'}),
+                    ('server', {'date': '2026-12-02', 'direction': 'expense', 'category': 'servers', 'amount': '3.00', 'currency': 'USD'}),
+                ]
+                ids = {}
+                for key, fields in rows:
+                    created = client.post(admin + '/operations/entries', headers={**auth, 'Idempotency-Key': key}, json=fields)
+                    self.assertEqual(created.status_code, 200, created.text)
+                    ids[key] = created.json()['id']
+
+                def session(token):
+                    response = client.post(portal + '/session', json={'token': token})
+                    self.assertEqual(response.status_code, 200, response.text)
+                    return {'X-Portal-Session': response.json()['session']}
+
+                member, manager = session('member-jwt'), session('manager-jwt')
+                path = portal + '/operations?period=2026-12'
+                self.assertEqual(client.get(path, headers=member).status_code, 404)  # not published
+                client.app.state.store.set_setting('modules', {'operations': True})
+                self.assertEqual(client.get(path, headers=member).status_code, 403)  # administrator end only
+                self.assertEqual(client.get(path, headers=manager).status_code, 200)
+                client.app.state.store.set_setting('modules', {'operations': True, 'visibility': {'operations': 'user'}})
+                responses = [client.get(path, headers=headers) for headers in (member, manager)]
+                for response in responses:
+                    self.assertEqual(response.status_code, 200, response.text)
+                # An administrator opening the embedded page is an ordinary reader of it.
+                self.assertEqual(responses[0].json(), responses[1].json())
+                body = responses[0].json()
+                shown = {item['amount']: item for item in body['items']}
+                self.assertEqual({amount: item.get(USD) for amount, item in shown.items()},
+                                 {'144.00': '20.00', '9.90': None, '21.60': None})
+                self.assertEqual(shown['144.00']['subscription_platform'], 'openai')
+                totals = {'income': '0.00', 'expense': '175.50', 'net': '-175.50'}
+                self.assertEqual((body['currency'], body['summary'], body['annual_summary']),
+                                 ('CNY', totals, {'year': 2026, **totals, 'count': 3}))
+                for forbidden in (*PRIVATE, '7.20', 'Alice'):
+                    self.assertNotIn(forbidden, json.dumps(body, ensure_ascii=False))
+                # Management keeps its own original-currency fields and the rate; nothing new is added there.
+                managed = {item['id']: item for item in client.get(admin + '/operations?period=2026-12', headers=auth).json()['items']}
+                dollar = managed[ids['usd']]
+                self.assertEqual((dollar['currency'], dollar['original_amount'], dollar['cny_per_usd'], dollar['note']),
+                                 ('USD', '20.00', '7.20', 'private account note'))
+                self.assertTrue(all(USD not in item for item in managed.values()))
+                voided = client.post(f"{admin}/operations/entries/{ids['usd']}/void", headers=auth, json={'revision': 1, 'reason': 'duplicate'})
+                self.assertEqual(voided.status_code, 200, voided.text)
+                after = client.get(path + '&include_voided=true', headers=member).json()
+                self.assertEqual((after['total'], after['summary']['expense']), (2, '31.50'))
 
 
 class PublicCashbookTests(unittest.IsolatedAsyncioTestCase):
@@ -117,7 +207,8 @@ class PublicCashbookTests(unittest.IsolatedAsyncioTestCase):
         with self.store._db as db:
             db.execute('UPDATE cashbook_entries SET subscription_platform=NULL WHERE id=?', (old['id'],))
         missing, = (await self.book.view('2026', public=True))['items']
-        self.assertEqual(set(missing), set(PUBLIC_FIELDS))
+        # Dollars recorded before platforms existed are still the stored dollars.
+        self.assertEqual((set(missing), missing[USD]), (set(PUBLIC_FIELDS) | {USD}, '1.00'))
         self.store.set_setting('price_basis', {'cny_per_usd': '8.00'})
         fixed = await self.book.classify_old_cost(old['id'], 1, 'subscription', 'zhipu')
         self.assertEqual((fixed['id'], fixed['revision'], fixed['amount'], fixed['original_amount'], fixed['cny_per_usd']),
@@ -132,11 +223,189 @@ class PublicCashbookTests(unittest.IsolatedAsyncioTestCase):
                 '2026-12-02', {'original_amount': '15.00', 'cny_amount': '15.00', 'cny_per_usd': None})
         view = await self.book.view('2026-12', public=True)
         planned, manual = view['items']
-        base = set(PUBLIC_FIELDS) | {'subscription_platform', 'subscription_platform_label'}
+        base = set(PUBLIC_FIELDS) | PLATFORM
         self.assertEqual(set(planned), base | {'planned'})
-        self.assertEqual(set(manual), base)
+        self.assertEqual(set(manual), base | {USD})
         self.assertIs(planned['planned'], True)
         self.assertEqual((planned['subscription_platform_label'], manual['subscription_platform_label']), ('OpenAI', '智谱 GLM'))
         self.assertEqual(view['categories']['expense'], [{'category': 'subscription', 'amount': '22.20'}])
-        for forbidden in ('private account note', 'private voucher', 'private template', 'source', 'key_id', 'order_id'):
+        for forbidden in ('private account note', 'private voucher', 'private template', 'source', 'key_id', 'order_id',
+                          'cny_per_usd', 'original_amount'):
             self.assertNotIn(forbidden, json.dumps(view, ensure_ascii=False))
+
+    async def test_public_official_subscription_shows_only_the_dollars_the_book_stored(self):
+        self.store.set_setting('price_basis', {'cny_per_usd': '7.25'})
+        lookalike = self.book.add_category('官方订阅备用线路')
+        paid = await self.add('paid', '2026-12-04', 'expense', '12.34', 'subscription', subscription_platform='openai', currency='USD',
+                              person='Alice', payment_icon='card', payment_method='private payment', note='private account note',
+                              reference='private voucher')
+        platformless = await self.add('platformless', '2026-12-03', 'expense', '2.00', 'subscription', subscription_platform='openai',
+                                      currency='USD')
+        with self.store._db:
+            self.store._db.execute('UPDATE cashbook_entries SET subscription_platform=NULL WHERE id=?', (platformless['id'],))
+        await self.add('yuan', '2026-12-02', 'expense', '20.00', 'subscription', subscription_platform='zhipu')
+        await self.add('server', '2026-12-01', 'expense', '3.00', 'servers', currency='USD', note='官方订阅')
+        await self.add('lookalike', '2026-11-30', 'expense', '5.00', lookalike['id'], currency='USD')
+        public = await self.book.view('2026', public=True)
+        shown = {item['amount']: item for item in public['items']}
+        # A missing platform withholds nothing; another category, and a category label or note that
+        # merely sounds like an official subscription, is never one. Yuan is not reported as dollars.
+        self.assertEqual({amount: item.get(USD) for amount, item in shown.items()},
+                         {'89.47': '12.34', '14.50': '2.00', '20.00': None, '21.75': None, '36.25': None})
+        self.assertEqual({amount: set(item) for amount, item in shown.items()}, {
+            '89.47': set(PUBLIC_FIELDS) | PLATFORM | {USD}, '14.50': set(PUBLIC_FIELDS) | {USD}, '20.00': set(PUBLIC_FIELDS) | PLATFORM,
+            '21.75': set(PUBLIC_FIELDS), '36.25': set(PUBLIC_FIELDS)})
+        self.assertEqual((shown['36.25']['category'], public['category_labels']),
+                         (lookalike['id'], {lookalike['id']: '官方订阅备用线路'}))
+        self.assertEqual(public['categories']['expense'], [{'category': 'subscription', 'amount': '123.97'},
+                                                           {'category': 'servers', 'amount': '21.75'},
+                                                           {'category': lookalike['id'], 'amount': '36.25'}])
+        totals = {'income': '0.00', 'expense': '181.97', 'net': '-181.97'}
+        self.assertEqual((public['summary'], public['annual_summary']), (totals, {'year': 2026, **totals, 'count': 5}))
+        text = json.dumps(public, ensure_ascii=False)
+        for forbidden in (*PRIVATE, '7.25', 'Alice'):
+            self.assertNotIn(forbidden, text)
+        # Management keeps its own fields, the stored rate included, and the revision record is unchanged.
+        admin = await self.book.view('2026')
+        self.assertEqual((admin['summary'], admin['categories']), (public['summary'], public['categories']))
+        stored = {item['amount']: item for item in admin['items']}
+        self.assertEqual([tuple(stored[amount][key] for key in ('currency', 'original_amount', 'cny_per_usd')) for amount in ('89.47', '20.00')],
+                         [('USD', '12.34', '7.25'), ('CNY', '20.00', None)])
+        for item in [*admin['items'], (await self.book.history(paid['id']))[0]['new']]:
+            self.assertFalse(set(item) - set(ADMIN_FIELDS) - PLATFORM)
+            self.assertNotIn(USD, item)
+
+    async def test_usd_amount_follows_reclassification_but_never_a_disguise_or_a_derived_value(self):
+        self.store.set_setting('price_basis', {'cny_per_usd': '7.20'})
+        entry = await self.add('entry', '2026-12-01', 'expense', '4.00', 'servers', currency='USD')
+        self.assertNotIn(USD, (await self.book.view('2026-12', public=True))['items'][0])
+
+        async def correct(current, reason, **fields):
+            kept = {name: current[name] for name in ('date', 'direction', 'category', 'person', 'payment_icon', 'payment_method',
+                                                     'note', 'reference', 'order_id', 'currency')}
+            saved = await self.book.update(current['id'], EntryChange(**{**kept, 'amount': current['original_amount'],
+                                                                         'revision': current['revision'], 'reason': reason, **fields}))
+            return saved, (await self.book.view('2026-12', public=True))['items'][0]
+
+        # A correction that changes the category keeps the dollars the book stored for the payment.
+        entry, item = await correct(entry, 'was a subscription', category='subscription', subscription_platform='anthropic')
+        self.assertEqual((item['amount'], item[USD], item['subscription_platform']), ('28.80', '4.00', 'anthropic'))
+        entry, item = await correct(entry, 'is a server', category='servers')
+        self.assertEqual((item['amount'], item.get(USD), 'subscription_platform' in item), ('28.80', None, False))
+        entry, item = await correct(entry, 'paid in yuan', category='subscription', subscription_platform='anthropic',
+                                    currency='CNY', amount='28.80')
+        self.assertEqual((item['amount'], item.get(USD), entry['currency'], entry['original_amount']), ('28.80', None, 'CNY', '28.80'))
+        self.store.set_setting('price_basis', {'cny_per_usd': '8'})
+        entry, item = await correct(entry, 'paid in dollars', currency='USD', amount='5.00')
+        self.assertEqual((item['amount'], item[USD]), ('40.00', '5.00'))
+
+        # A historical cost receipt reads as unclassified until an administrator classifies it.
+        def receipt(cost_id, day, **fields):
+            with self.store._db:
+                self.store._db.execute('BEGIN IMMEDIATE')
+                return self.book.apply_cost_item(self.site, {
+                    'cost_id': cost_id, 'paid_at': f'2026-12-{day}', 'cny_amount': '36.00', 'original_amount': '5.00', 'currency': 'USD',
+                    'cny_per_usd': '7.20', 'name': 'private template', 'payment_icon': '', 'payment_method': '', **fields})['entry_id']
+
+        plain, legacy, other = receipt('plain', '05'), receipt('legacy', '06', category='other_expense'), receipt('other', '07')
+        before = await self.book.view('2026-12', public=True)
+        pending = [item for item in before['items'] if item['date'] >= '2026-12-05']
+        self.assertEqual([(item['category'], USD in item) for item in pending], [('unclassified', False)] * 3)
+        self.assertEqual((before['category_labels'], before['categories']['expense'][:2]),
+                         ({'unclassified': '待选分类'}, [{'category': 'subscription', 'amount': '40.00'},
+                                                         {'category': 'unclassified', 'amount': '108.00'}]))
+        await self.book.classify_old_cost(plain, 1, 'subscription', 'openai')
+        await self.book.classify_old_cost(legacy, 1, 'subscription', 'anthropic')
+        await self.book.classify_old_cost(other, 1, 'network')
+        after = await self.book.view('2026-12', public=True)
+        by_date = {item['date']: item for item in after['items']}
+        self.assertEqual([(by_date[f'2026-12-{day}']['category'], by_date[f'2026-12-{day}'].get(USD)) for day in ('05', '06', '07')],
+                         [('subscription', '5.00'), ('subscription', '5.00'), ('network', None)])
+        self.assertEqual(by_date['2026-12-05']['subscription_platform_label'], 'OpenAI')
+        self.assertEqual((after['summary'], after['categories']['expense']),
+                         (before['summary'], [{'category': 'subscription', 'amount': '112.00'}, {'category': 'network', 'amount': '36.00'}]))
+        self.assertNotIn('private template', json.dumps(after, ensure_ascii=False))
+
+        # A stored value that is missing, not an integer, out of range or on another kind of row is
+        # never read as dollars, and is never replaced by the CNY amount.
+        for day, change, stored in [
+            (1, 'original_amount=NULL', 'null'), (2, 'original_amount=100.5', 'real'), (3, "original_amount='nonsense'", 'text'),
+            (4, "original_amount=x'00'", 'blob'), (5, 'original_amount=0', 'integer'), (6, 'original_amount=-100', 'integer'),
+            (7, 'original_amount=100000000001', 'integer'), (8, "currency='CNY'", 'integer'), (9, "direction='income'", 'integer'),
+            (10, "category='servers',subscription_platform='openai',note='官方订阅',person_raw='官方订阅'", 'integer'),
+            (11, "currency='CNY',original_amount=NULL", 'null'),
+        ]:
+            entry = await self.add(f'stored-{day}', f'2026-11-{day:02d}', 'expense', '1.00', 'subscription',
+                                   subscription_platform='openai', currency='USD')
+            with self.store._db:
+                self.store._db.execute(f'UPDATE cashbook_entries SET {change} WHERE id=?', (entry['id'],))
+            self.assertEqual(self.store._db.execute('SELECT typeof(original_amount) FROM cashbook_entries WHERE id=?',
+                                                    (entry['id'],)).fetchone()[0], stored, change)
+        await self.add('control', '2026-11-28', 'expense', '1.00', 'subscription', subscription_platform='openai', currency='USD')
+        view = await self.book.view('2026-11', public=True)
+        by_date = {item['date']: item for item in view['items']}
+        self.assertEqual(by_date['2026-11-28'][USD], '1.00')
+        for day in range(1, 12):
+            with self.subTest(day=day):
+                self.assertNotIn(USD, by_date[f'2026-11-{day:02d}'])
+        self.assertFalse(PLATFORM & set(by_date['2026-11-10']))
+        self.assertNotIn('官方订阅', json.dumps(view, ensure_ascii=False))
+        # Management still reads a row without an original amount, older or not, as before.
+        older = []
+        for day, currency in (('01', 'CNY'), ('02', 'USD')):
+            entry = await self.add(f'older-{day}', f'2026-10-{day}', 'expense', '1.00', 'subscription',
+                                   subscription_platform='openai', currency=currency)
+            with self.store._db:
+                self.store._db.execute('UPDATE cashbook_entries SET original_amount=NULL WHERE id=?', (entry['id'],))
+            older.append(entry)
+        managed = {item['date']: item for item in (await self.book.view('2026-10'))['items']}
+        self.assertEqual([(managed[entry['date']]['currency'], managed[entry['date']]['original_amount'], managed[entry['date']]['amount'])
+                          for entry in older], [('CNY', '1.00', '1.00'), ('USD', '8.00', '8.00')])
+        self.assertTrue(all(USD not in item for item in (await self.book.view('2026-10', public=True))['items']))
+
+
+def instant(day):
+    return datetime.fromisoformat(day + 'T00:00:00+00:00')
+
+
+class PublicUsdPlanTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.store = Store(':memory:')
+        self.addCleanup(self.store.close)
+        self.site, self.now = 'site-a', instant('2026-12-03')
+        self.basis = {'credits_per_cny': '3', 'cny_per_usd': '7.2'}
+        self.book = Cashbook(self.store, lambda: self.site, lambda: 'Asia/Shanghai')
+        self.costs = CostSettings(self.store, self.book, lambda: self.site, lambda: self.basis, lambda: self.now)
+
+    def edit(self, ident, **patch):
+        return self.costs.save(None, edit=(ident, CostEdit(**patch)))['cost_items'][0]
+
+    def tick(self, day):
+        self.now = instant(day)
+        self.costs.tick(self.now)
+
+    async def test_one_time_payment_and_each_adjusted_period_show_their_own_stored_dollars(self):
+        paid, = self.costs.save(PricingSettings(cost_items=[{
+            'name': 'private contract', 'period': 'month', 'category': 'subscription', 'subscription_platform': 'openai',
+            'currency': 'USD', 'original_amount': '10.00', 'paid_at': '2026-12-01'}]))['cost_items']
+        december, = (await self.book.view('2026-12', public=True))['items']
+        self.assertEqual((december['amount'], december[USD]), ('72.00', '10.00'))
+        self.assertEqual(set(december), set(PUBLIC_FIELDS) | PLATFORM | {USD})  # a payment, not a plan
+        self.edit(paid['cost_id'], recurring=True, billing_day=15, original_amount='15.00', subscription_platform='zhipu')
+        self.basis['cny_per_usd'] = '9'
+        self.tick('2027-01-15')
+        self.edit(paid['cost_id'], recurring=True, billing_day=15, original_amount='20.00')
+        self.basis['cny_per_usd'] = '8'
+        self.tick('2027-02-15')
+        view = await self.book.view('2027', public=True)
+        by_date = {item['date']: item for item in view['items']}
+        self.assertEqual([(by_date[day]['amount'], by_date[day][USD], by_date[day].get('planned'), by_date[day]['subscription_platform'])
+                          for day in ('2027-01-15', '2027-02-15')],
+                         [('135.00', '15.00', True, 'zhipu'), ('160.00', '20.00', True, 'zhipu')])
+        self.assertEqual(set(by_date['2027-02-15']), set(PUBLIC_FIELDS) | PLATFORM | {'planned', USD})
+        self.assertEqual(view['summary'], {'income': '0.00', 'expense': '295.00', 'net': '-295.00'})
+        self.assertEqual(view['categories']['expense'], [{'category': 'subscription', 'amount': '295.00'}])
+        for forbidden in ('private contract', *PRIVATE):
+            self.assertNotIn(forbidden, json.dumps(view, ensure_ascii=False))
+        # Neither a later template amount nor a later rate rewrites the payment that was made.
+        self.assertEqual((await self.book.view('2026-12', public=True))['items'], [december])

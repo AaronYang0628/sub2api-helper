@@ -108,6 +108,53 @@ class UpstreamTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(UpstreamError):
             await adapter.user_key_group_ids('user-jwt', 7)
 
+    async def test_user_key_group_reads_the_key_detail_with_the_callers_jwt_only(self):
+        detail = {"id": 51, "user_id": 7, "key": "ordinary-key-secret", "name": "private Key label", "group_id": 3,
+                  "status": "active", "ip_whitelist": ["10.0.0.1"], "quota_used": 1.5,
+                  "group": {"id": 3, "name": "G", "status": "active", "rate_multiplier": 0.5}}
+        paths = []
+        def handler(request):
+            self.assertEqual(request.method, "GET")
+            paths.append(request.url.path)
+            self.assertEqual(request.headers["authorization"], "Bearer user-jwt")
+            self.assertNotIn("x-api-key", request.headers)
+            return success(detail)
+
+        adapter = await self.use_adapter(handler, headers={"x-api-key": "admin-secret"})
+        self.assertEqual(await adapter.user_key_group("user-jwt", 51, 7), 3)
+        self.assertEqual(paths, ["/api/v1/keys/51"])  # one detail read, never a list or an admin API
+        # Upstream's DTO sends group_id as an explicit null for an unbound key and omits a
+        # missing group object: both are complete answers.
+        for complete in ({"id": 51, "user_id": 7, "group_id": None}, {"id": 51, "user_id": 7, "group_id": 3}):
+            adapter = await self.use_adapter(lambda request: success(complete))
+            group_id = await adapter.user_key_group("user-jwt", 51, 7)
+            self.assertEqual(group_id, complete["group_id"])
+
+    async def test_user_key_group_is_nobody_elses_and_stops_at_an_unreadable_detail(self):
+        adapter = await self.use_adapter(lambda request: httpx.Response(404, json={"code": 404, "message": "API key not found"}))
+        with self.assertRaises(UpstreamError) as caught:
+            await adapter.user_key_group("user-jwt", 51, 7)
+        self.assertEqual(caught.exception.status, 404)
+        adapter = await self.use_adapter(lambda request: success({"id": 51, "user_id": 8, "group_id": 3}))
+        # Upstream checks ownership itself; a response that names somebody else is not found either.
+        with self.assertRaises(UpstreamError) as caught:
+            await adapter.user_key_group("user-jwt", 51, 7)
+        self.assertEqual(caught.exception.status, 404)
+        own = {"id": 51, "user_id": 7, "group_id": 3}
+        for unreadable in (None, [], {"id": 50, "user_id": 7, "group_id": 3}, {"id": True, "user_id": 7, "group_id": 3},
+                          {"id": 51, "user_id": 7}, {"id": 51, "user_id": "7", "group_id": 3}, {**own, "user_id": True},
+                          {**own, "group_id": "3"}, {**own, "group_id": True}, {**own, "group_id": 0},
+                          {**own, "group": {"id": 4}}, {**own, "group": {"id": True}}, {**own, "group": "3"},
+                          {"id": 51, "user_id": 7, "group_id": None, "group": {"id": 3}}):
+            with self.subTest(payload=unreadable):
+                adapter = await self.use_adapter(lambda request: success(unreadable))
+                with self.assertRaises(UpstreamError) as caught:
+                    await adapter.user_key_group("user-jwt", 51, 7)
+                self.assertEqual(caught.exception.status, 502)
+        for key_id, owner_id in ((0, 7), (51, 0), ("51", 7), (True, 7), (51, None)):
+            with self.subTest(key_id=key_id, owner_id=owner_id), self.assertRaises(ValueError):
+                await adapter.user_key_group("user-jwt", key_id, owner_id)
+
     async def test_user_models_use_user_endpoint_and_timezone(self):
         def handler(request):
             self.assertEqual(request.url.path, "/api/v1/usage/dashboard/models")

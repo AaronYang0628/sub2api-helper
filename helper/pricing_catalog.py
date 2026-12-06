@@ -24,6 +24,11 @@ from typing import Any
 import httpx
 
 DEFAULT_URL = "https://raw.githubusercontent.com/Wei-Shaw/model-price-repo/main/model_prices_and_context_window.json"
+# Exact published bytes at model-price-repo/e6dd800f0d023b1a8cc388d4f74d0d0fd3fc4477.
+# Digest is the upstream .sha256 at that commit; the date is the snapshot's version, not boot time.
+BUNDLED_PATH = Path(__file__).with_name('resources') / 'public-model-prices.json'
+BUNDLED_SHA256 = 'b7a523167f7a4486ec19e1d11968ce2b0096387e835c84cf3a221588de6c3f8f'
+BUNDLED_AT = '2026-12-05T00:46:20+00:00'
 MAX_BYTES = 8 * 1024 * 1024
 TTL_SECONDS = 6 * 3600
 RETRY_SECONDS = 300
@@ -102,10 +107,24 @@ class PriceCatalog:
         self.retry_at = 0.0
         self._flight: asyncio.Task | None = None
         self._closed = False
+        self.bundled = False
         self._source = hashlib.sha256(url.encode()).hexdigest()
         self._path = Path(cache_dir) / f"price-catalog-{self._source}.cache" if cache_dir is not None and url else None
         if self._path is not None:
             self._restore()  # once, at app assembly; never read a cache file on the request path
+        if not self.models and url == DEFAULT_URL:
+            # A factory fallback, not a freshly downloaded snapshot. loaded_at stays None:
+            # first access checks for newer data in the background even on the snapshot date.
+            try:
+                with BUNDLED_PATH.open('rb') as source:
+                    body = source.read(MAX_BYTES + 1)
+                if len(body) > MAX_BYTES:
+                    raise ValueError('snapshot too large')
+                self.models = self.parse(body, BUNDLED_SHA256)
+                self.bundled = True
+                self.reference_at = BUNDLED_AT
+            except (OSError, ValueError, ArithmeticError, RecursionError):
+                logging.getLogger(__name__).warning('内置公开价格目录不可用，将尝试联网校验')
 
     @property
     def stale(self):
@@ -198,10 +217,13 @@ class PriceCatalog:
             return bytes(body)
 
     async def _refresh(self):
+        phase = '校验文件下载'
         try:
             async with asyncio.timeout(30):
                 digest = await self._fetch(re.sub(r"\.json$", "", self.url) + ".sha256", 4096)
+                phase = '目录下载'
                 body = await self._fetch(self.url, MAX_BYTES)
+            phase = '摘要或目录格式校验'
             digest_text = digest.decode("ascii").strip()
             models = await asyncio.to_thread(self.parse, body, digest_text)
             verified = int(self.wall_clock())
@@ -217,11 +239,18 @@ class PriceCatalog:
                 except OSError:
                     logging.getLogger(__name__).warning("无法保存公开价格库缓存，本次使用内存缓存")
             self.models = models
+            self.bundled = False
             self.loaded_at = self.clock()
             self.reference_at = datetime.fromtimestamp(verified, timezone.utc).isoformat(timespec="seconds")
             self.retry_at = 0.0
-        except (httpx.HTTPError, TimeoutError, ValueError, ArithmeticError, RecursionError):
-            self.retry_at = self.clock() + RETRY_SECONDS  # keep both the data and its old verification time
+        except (httpx.HTTPError, TimeoutError, ValueError, ArithmeticError, RecursionError) as exc:
+            self.retry_at = self.clock() + RETRY_SECONDS  # keep the last trusted source and its date
+            # Exception messages may contain a configured URL or remote text. Log fixed categories only.
+            reason = (f'HTTP {exc.response.status_code}' if isinstance(exc, httpx.HTTPStatusError) else
+                      '超时' if isinstance(exc, (TimeoutError, httpx.TimeoutException)) else
+                      '网络异常' if isinstance(exc, httpx.HTTPError) else '格式、大小或校验不符')
+            source = '内置快照' if self.bundled else '已核验缓存' if self.models else '无可用目录'
+            logging.getLogger(__name__).warning('公开价格库刷新失败：%s / %s；%s，%s 秒后可重试', phase, reason, source, RETRY_SECONDS)
 
     async def ensure(self) -> bool:
         """Cold callers share one fetch; warm callers never wait for a network refresh."""
@@ -574,6 +603,7 @@ class PriceComparison:
         return {"basis": self.basis_document, **rate,
                 "reference_at": self.catalog.reference_at if self.available else None,
                 **({"reference_stale": True} if self.available and self.catalog.stale else {}),
+                **({"reference_bundled": True} if self.available and self.catalog.bundled else {}),
                 "official": self.totals["catalog"].text(self.basis) if self.totals["catalog"].rows else None,
                 "custom": self.totals["custom"].text(self.basis) if self.totals["custom"].rows else None,
                 "excluded": self.excluded, "scope": self.scope}

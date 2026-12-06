@@ -277,6 +277,14 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
     };
     await measureSwitches();
     assert.equal(await page.locator('img').count(), 0, 'console icons use real local inline SVG, never fake raster assets');
+    // The green custom-menu icons belong to sub2api's sidebar, not either surface in the Helper console.
+    for (const [selector, names] of [
+      ['#navigation .nav-item', ['clock', 'grid', 'chartBar', 'trophy', 'creditCard', 'shield']],
+      ['.module-icon', ['sparkles', 'chartBar', 'trophy', 'cube', 'creditCard']],
+    ]) {
+      const actual = await page.locator(`${selector} svg`).evaluateAll(nodes => nodes.map(n => n.innerHTML));
+      assert.deepEqual(actual, await page.evaluate(keys => keys.map(key => helperIcon(key).innerHTML), names));
+    }
     assert(await page.locator('.module-icon svg path').evaluateAll(nodes => nodes.every(node => node.getAttribute('d') && node.getBBox().width > 0)));
     const originInput = page.locator('[name=public_origin]');
     const rankingModule = page.locator('.module-card').filter({ has: page.getByRole('heading', { name: '用户用量排名' }) });

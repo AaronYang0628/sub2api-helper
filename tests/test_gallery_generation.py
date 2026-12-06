@@ -16,7 +16,7 @@ from helper.benchmark import extract_content
 from helper.config import Config
 from helper.gallery_generation import (
     _artwork_source,
-    ARTWORK_CSP, FAILURE_MESSAGES, GenerationFailure, GalleryGenerationError, IncompleteArtwork, MAX_HTML_BYTES,
+    ARTWORK_CSP, FAILURE_MESSAGES, GenerationFailure, GalleryGenerationError, EmptyArtwork, IncompleteArtwork, MAX_HTML_BYTES,
     MAX_RESPONSE_BYTES, MAX_TEXT_BYTES, REASONING_EFFORTS, SHAPE_TYPES, UnsupportedReasoningEffort, _response_shape,
     MAX_ERROR_BYTES, generate_artwork, public_generation_detail, public_generation_summary, sanitize_artwork,
 )
@@ -124,8 +124,8 @@ class SanitizerTests(unittest.TestCase):
     def test_inline_gif_is_validated_and_animation_bytes_preserved(self):
         content = sanitize_artwork('<div><img src="' + GIF_URI + '"></div>')
         self.assertIn(GIF_URI, content)
-        malicious = sanitize_artwork('<div><img src="data:image/gif;base64,PHNjcmlwdD4="/><img src="data:image/svg+xml;base64,PHN2Zz4="/></div>')
-        self.assertNotIn("src=", malicious)
+        with self.assertRaises(EmptyArtwork):
+            sanitize_artwork('<div><img src="data:image/gif;base64,PHNjcmlwdD4="/><img src="data:image/svg+xml;base64,PHN2Zz4="/></div>')
 
     def test_entities_are_text_and_attributes_remain_escaped(self):
         content = sanitize_artwork('<div title="&quot; onmouseover=&quot;alert(1)">&lt;script&gt;&amp;</div>')
@@ -139,6 +139,18 @@ class SanitizerTests(unittest.TestCase):
         self.assertIn("after", content)
         self.assertNotIn("BAD", content)
         self.assertTrue(content.endswith("</div>"))
+
+    def test_empty_shell_checks_do_not_require_text_or_motion(self):
+        for source in ('<main><canvas></canvas><script>draw()</script></main>', '<canvas></canvas>',
+                       '<svg><title>title only</title><defs><circle r="2"/></defs></svg>',
+                       '<style>main{width:99px}</style><main></main>'):
+            with self.subTest(source=source), self.assertRaises(EmptyArtwork):
+                sanitize_artwork(source)
+        for source in ('<style>.dot{width:4px;height:4px;background:gold}</style><div class="dot"></div>',
+                       '<style>body::after{content:"★"}</style>', '<body style="background:teal"></body>',
+                       '<svg><defs><circle id="c" r="2"/></defs><use href="#c"/></svg>', '<hr>'):
+            with self.subTest(source=source):
+                self.assertTrue(sanitize_artwork(source))
 
     def test_plain_text_is_not_changed_or_rendered_as_markup(self):
         self.assertIsNone(sanitize_artwork("A < B and nothing else."))
@@ -418,6 +430,23 @@ class GenerationTests(unittest.IsolatedAsyncioTestCase):
                 await self.run_with(lambda request: httpx.Response(status, json={"error": "upstream secret"}))
             self.assertNotIsInstance(failed.exception, UnsupportedReasoningEffort)
             self.assertNotIn("upstream secret", str(failed.exception))
+
+    async def test_empty_shell_is_not_success_or_raw_text_but_inline_image_still_wins(self):
+        self.request.api_format = 'responses'
+        shell = '<html><head><title>only title</title></head><body><main><canvas></canvas><script>draw()</script></main></body></html>'
+        msg = {'type': 'message', 'content': [{'type': 'output_text', 'text': shell}]}
+        payload = {'status': 'completed', 'output': [msg]}
+        calls = []
+        def handler(req):
+            calls.append(req)
+            return httpx.Response(200, json=payload)
+        with self.assertRaises(GenerationFailure) as failed:
+            await self.run_with(handler)
+        self.assertEqual(failed.exception.code, 'artwork_empty')
+        self.assertNotIn('only title', str(failed.exception) + failed.exception.detail)
+        self.assertEqual(len(calls), 1)
+        payload['output'].append({'type': 'image_generation_call', 'output_format': 'gif', 'result': base64.b64encode(GIF).decode()})
+        self.assertEqual((await self.run_with(handler))['content'], GIF_URI)
 
     async def test_safe_failure_codes_distinguish_http_response_and_artwork_errors(self):
         cases = [

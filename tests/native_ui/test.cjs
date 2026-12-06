@@ -16,9 +16,12 @@ const { chromium } = requireDependency(process.env.HELPER_PLAYWRIGHT_PATH || 'pl
   const css = path.join(directory, 'fixture-native.css');
   const compile = spawnSync(process.execPath, [path.join(root, 'ui/node_modules/tailwindcss/lib/cli.js'), '-i', path.join(root, 'ui/upstream.css'), '-c', path.join(root, 'ui/upstream.tailwind.config.js'), '--content', [path.join(root, 'helper/static/native.js'), path.join(__dirname, 'index.html'), path.join(__dirname, 'fixture.js')].join(','), '-o', css, '--minify'], { encoding: 'utf8' });
   assert.equal(compile.status, 0, compile.stderr);
+  // Run the exact read-only self-check an operator can use on an existing deployment.
+  const guide = await fs.readFile(path.join(root, 'docs/native-list-troubleshooting.md'), 'utf8');
+  const probe = guide.match(/```js\n([\s\S]*?)\n```/)[1];
   const calls = [], schedules = new Map();
   let emailRateLimit = false, statusFailure = false, enhancementEnabled = true;
-  let mailProblem = null;
+  let mailProblem = null, guideText = '';
   const observed = new Map([[1, false], [2, true], [33, false]]);
   const server = http.createServer(async (request, response) => {
     try {
@@ -30,6 +33,11 @@ const { chromium } = requireDependency(process.env.HELPER_PLAYWRIGHT_PATH || 'pl
         calls.push({ path: url.pathname, method: request.method, body, authorization: request.headers.authorization, ui: request.headers['x-admin-ui-request'] });
         assert.equal(request.headers['x-admin-ui-request'], '1');
         if (url.pathname === '/_helper/api/session/revoke') return send(200, { ok: true });
+        if (url.pathname === '/_helper/api/native/keys/1/key-guide' && request.headers.authorization === 'Bearer fixture-user-jwt') return send(200, { text: guideText });
+        if (url.pathname === '/_helper/api/native/groups/1/key-guide' && request.headers.authorization === 'Bearer fixture-admin-jwt') {
+          if (request.method === 'PUT') guideText = body.text;
+          return send(200, { text: guideText });
+        }
         if (!['Bearer fixture-admin-jwt', 'Bearer fixture-admin-two'].includes(request.headers.authorization)) return send(403, { detail: '需要管理员身份' });
         if (url.pathname.endsWith('/status')) { if (statusFailure) { statusFailure = false; return send(503, { detail: '模拟暂时不可用' }); } return send(200, { timezone: 'America/New_York', mail_configured: !mailProblem, mail_problem_text: mailProblem }); }
         const sharedRule ={ id: 10, name: '夜间共享规则', start: '23:00', end: '09:00', timezone: 'America/New_York', weekdays: [0, 1, 2, 3, 4, 5, 6], enabled: true, account_count: 1, in_window_now: true };
@@ -84,12 +92,12 @@ const { chromium } = requireDependency(process.env.HELPER_PLAYWRIGHT_PATH || 'pl
         }
         return send(404, { detail: 'Unknown fixture API' });
       }
-      const files ={ '/native.js': path.join(root, 'helper/static/native.js'), '/native.css': path.join(root, 'helper/static/native.css'), '/fixture.js': path.join(__dirname, 'fixture.js'), '/fixture.css': path.join(__dirname, 'fixture.css'), '/fixture-native.css': css };
+      const files ={ '/_helper/native.js': path.join(root, 'helper/static/native.js'), '/native.css': path.join(root, 'helper/static/native.css'), '/fixture.js': path.join(__dirname, 'fixture.js'), '/fixture.css': path.join(__dirname, 'fixture.css'), '/fixture-native.css': css };
       const file = files[url.pathname] || path.join(__dirname, 'index.html');
       const type = file.endsWith('.js') ? 'text/javascript' : file.endsWith('.css') ? 'text/css' : 'text/html';
       let body = await fs.readFile(file);
       if (type === 'text/html' && !enhancementEnabled) {
-        body = Buffer.from(body.toString('utf8').replace('<link rel="stylesheet" href="/native.css">', '').replace('<script src="/native.js" defer></script>', ''));
+        body = Buffer.from(body.toString('utf8').replace('<link rel="stylesheet" href="/native.css">', '').replace('<script src="/_helper/native.js" data-sub2api-helper-native="script" defer></script>', ''));
       }
       response.writeHead(200, { 'Content-Type': type, 'Content-Security-Policy': "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; frame-src 'self'; object-src 'none'" }); response.end(body);
     } catch (error) { response.writeHead(500, { 'Content-Type': 'application/json' }); response.end(JSON.stringify({ detail: error.message })); }
@@ -242,6 +250,7 @@ const { chromium } = requireDependency(process.env.HELPER_PLAYWRIGHT_PATH || 'pl
     await page.getByText('在列设置中显示 ID 后，可使用邮件或定时按钮。', { exact: true }).waitFor();
     assert.equal(await actions('users').count(), 0, 'hidden mobile ID never guessed from name/order');
     assert.equal(await page.locator('[data-helper-native-mobile-hint]').count(), 1, 'one compact mobile hint');
+    assert.deepEqual(await page.evaluate(probe), { usersPage: true, injected: true, started: true, desktopRowMarker: false, mobileFields: true, mobileIdField: false, mailButton: false, retry: false, mobileHint: true });
     await page.evaluate(() => fixture.mobileID(true)); await actions('users').first().waitFor();
     assert.equal(await page.locator('[data-helper-native-mobile-hint]').count(), 0, 'hint removed once real ID is visible');
     await page.evaluate(() => fixture.rows(['not-an-id']));
@@ -252,6 +261,7 @@ const { chromium } = requireDependency(process.env.HELPER_PLAYWRIGHT_PATH || 'pl
     await page.evaluate(() => fixture.route('users')); await actions('users').first().waitFor();
     await page.setViewportSize({ width: 1440, height: 1100 });
     statusFailure = true; await page.reload(); await page.getByRole('button', { name: '重试连接助手' }).waitFor();
+    assert.deepEqual(await page.evaluate(probe), { usersPage: true, injected: true, started: true, desktopRowMarker: true, mobileFields: false, mobileIdField: false, mailButton: false, retry: true, mobileHint: false });
     await page.getByRole('button', { name: '重试连接助手' }).click(); await actions('users').first().waitFor();
     await page.getByRole('button', { name: '深色', exact: true }).click(); await actions('users').first().click(); await dialog.getByText('fresh7@example.invalid', { exact: true }).waitFor();
     await page.screenshot({ path: path.join(directory, 'desktop-mail-dark.png'), fullPage: true });
@@ -264,6 +274,42 @@ const { chromium } = requireDependency(process.env.HELPER_PLAYWRIGHT_PATH || 'pl
     await page.locator('tr[data-row-id="1"]').getByRole('button', { name: '编辑', exact: true }).click();
     assert.equal(await page.evaluate(() => fixture.nativeClicks), 1, 'native table actions continue working after rollback');
     assert.equal(schedules.get(1).name, '自定义夜间计划', 'saved backend schedule remains active after UI rollback');
+    const apiCallsBefore = calls.length;
+    enhancementEnabled = true; // New documents can be injected; the existing SPA still cannot.
+    await page.getByRole('button', { name: '原生用户', exact: true }).click();
+    const plain = { usersPage: true, injected: false, started: false, desktopRowMarker: true, mobileFields: false, mobileIdField: false, mailButton: false, retry: false, mobileHint: false };
+    assert.deepEqual(await page.evaluate(probe), plain, 'unmodified first document stays unmodified on SPA navigation');
+    assert.equal(calls.length, apiCallsBefore, 'read-only check needs no Helper API');
+    await page.route('**/_helper/native.js', route => route.abort());
+    await page.reload(); assert.deepEqual(await page.evaluate(probe), { ...plain, injected: true }, 'script tag alone is not proof of execution');
+    await page.unroute('**/_helper/native.js');
+    await page.reload(); await actions('users').first().waitFor();
+    assert.deepEqual(await page.evaluate(probe), { ...plain, injected: true, started: true, mailButton: true }, 'new injected document renders actions on direct navigation');
+    await page.goto(origin + '/admin/groups');
+    const groupGuide = actions('groups').first(); await groupGuide.click();
+    const sample = '第一行\n<code>第二行</code>';
+    const oversized = '字'.repeat(2001); await dialog.getByLabel('指南正文').fill(oversized);
+    await dialog.getByRole('button', { name: '保存', exact: true }).click(); await dialog.getByRole('alert').filter({ hasText: /2000/ }).waitFor();
+    assert.equal(await dialog.getByLabel('指南正文').inputValue(), oversized); assert.equal(guideText, '');
+    await dialog.getByLabel('指南正文').fill(sample); await dialog.getByRole('button', { name: '保存', exact: true }).click();
+    await dialog.waitFor({ state: 'detached' }); assert.equal(guideText, sample);
+    const guideStart = calls.length;
+    await page.evaluate(() => { fixture.route('keys'); fixture.identity('fixture-user-jwt'); });
+    const keyGuide = actions('keys').first(); await keyGuide.waitFor();
+    assert.equal(await keyGuide.evaluate(b => b.previousElementSibling.textContent), '使用密钥');
+    await page.locator('tr').getByRole('button', { name: '使用密钥', exact: true }).first().click(); assert.equal(await page.evaluate(() => fixture.nativeClicks), 1);
+    assert.equal(await dialog.count(), 0, 'official button remains independent');
+    await keyGuide.click(); await dialog.locator('pre').waitFor(); assert.equal(await dialog.locator('pre').innerText(), sample); assert.equal(await dialog.locator('code,textarea').count(), 0); await close();
+    assert.equal(calls.at(-1).path, '/_helper/api/native/keys/1/key-guide'); assert.equal(calls.at(-1).body, undefined);
+    await page.evaluate(() => fixture.recycle(33)); await keyGuide.click(); await dialog.getByRole('alert').waitFor(); assert.equal(calls.at(-1).path, '/_helper/api/native/keys/33/key-guide'); await close();
+    assert(!calls.slice(guideStart).some(c => c.path.endsWith('/status')), 'keys page never requests administrator status');
+    await page.evaluate(() => fixture.rows(['bad-id'])); await actions('keys').first().waitFor({ state: 'detached' });
+    await page.evaluate(() => fixture.rows([1])); await keyGuide.waitFor();
+    await page.evaluate(() => { const b = document.querySelector('tr [data-helper-native-action="keys"]').previousElementSibling; b.textContent = '未知操作'; });
+    await keyGuide.waitFor({ state: 'detached' });
+    await page.evaluate(() => { fixture.rows([1]); const tr = document.querySelector('tr[data-row-id]'); tr.dataset.index = '1'; tr.cells[0].textContent = '#99'; });
+    await page.waitForTimeout(60); assert.equal(await actions('keys').count(), 0, 'index fallback is not a reliable key ID');
+    await page.evaluate(() => { document.querySelector('tr[data-row-id]').cells[0].textContent = '#1'; }); await keyGuide.waitFor();
     assert.deepEqual(browserDialogs, [], 'native flows use explicit modal buttons, no browser confirm');
     assert.equal(await page.evaluate(() => window.fetch === window.fixtureOriginalFetch && XMLHttpRequest.prototype.open === window.fixtureOriginalXHROpen && XMLHttpRequest.prototype.send === window.fixtureOriginalXHRSend), true, 'navigation/logout must keep native fetch/XHR unchanged');
     assert.deepEqual(errors, []);

@@ -750,13 +750,14 @@ class CatalogApiTests(unittest.TestCase):
             raw = json.dumps(CATALOG).encode()
             now = [1000]
             calls, instances = [], []
-            release = asyncio.Event()
+            first_refresh, release = asyncio.Event(), asyncio.Event()
 
             async def fetch(request):
                 calls.append(request.url.path)
                 if now[0] > 1000:
                     await release.wait()
                     return httpx.Response(503)
+                await first_refresh.wait()
                 return httpx.Response(200, content=hashlib.sha256(raw).hexdigest().encode() if request.url.path.endswith('.sha256') else raw)
 
             def new_catalog(url, *, cache_dir):  # exercise the app's production cache_dir/constructor path
@@ -774,7 +775,18 @@ class CatalogApiTests(unittest.TestCase):
                         response = await client.get('/_helper/api/portal/' + path, headers=headers)
                         self.assertEqual(response.status_code, 200, response.text)
                         return response.json()
+                    if not restarted:
+                        # First visit can use the image's seed without waiting for a fetch. Let the
+                        # mock refresh finish before checking the live fixture and later disk restore.
+                        first_listing, first_stats = await asyncio.wait_for(asyncio.gather(read('catalog'), read('models?group_id=3')), 2)
+                        self.assertTrue(first_listing['catalog_bundled'])
+                        self.assertTrue(first_stats['comparison']['reference_bundled'])
+                        self.assertEqual(first_listing['catalog_verified_at'], first_stats['comparison']['reference_at'])
+                        self.assertGreater(float(first_stats['models'][0]['comparison']['reference_usd']), 0)
+                        first_refresh.set(); await instances[-1]._flight
                     listing, stats = await asyncio.wait_for(asyncio.gather(read('catalog'), read('models?group_id=3')), 2)
+                    self.assertFalse(listing.get('catalog_bundled', False))
+                    self.assertNotIn('reference_bundled', stats['comparison'])
                     self.assertEqual(listing['groups'][0]['models'][0]['price']['input'], 1.25)
                     self.assertEqual(stats['models'][0]['comparison']['reference_cny'], '8.75')
                     self.assertEqual(listing['catalog_verified_at'], stats['comparison']['reference_at'])

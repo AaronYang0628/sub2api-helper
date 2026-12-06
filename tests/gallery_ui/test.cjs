@@ -178,13 +178,14 @@ uvicorn.Server(uvicorn.Config(app, host='127.0.0.1', log_level='error', access_l
   const corruptInlineImage = 'data:image/png;base64,' + Buffer.from('89504e470d0a1a0a0000', 'hex').toString('base64');
   const html = '<style>@keyframes fly{from{transform:translateX(0)}to{transform:translateX(40px)}}body{background:#ecfeff}.scene{height:100vh;display:grid;place-items:center}#bird{width:70px;height:40px;background:#14b8a6;border-radius:50%;animation:fly .3s linear infinite alternate}</style><main class="scene"><div id="bird"></div></main><script>parent.PWNED=1;fetch("/leak")</script><img src="/leak" onerror="parent.PWNED=2"><img src="/old-asset.png" alt="旧图"><img src="' + corruptInlineImage + '" alt="损坏内嵌图"><picture><source srcset="/old-asset.png"><img id="valid-inline-image" src="' + validInlineImage + '" srcset="/old-asset.png 2x" alt="有效内嵌动图"></picture>';
   const svg = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 240"><rect width="320" height="240" fill="#0f172a"/><circle id="moon" cx="230" cy="60" r="30" fill="#fef3c7"/><path id="boat" d="M60 155L155 120L225 155Z" fill="#14b8a6"/><text x="25" y="210" fill="white">月夜纸船</text></svg>';
+  const oldEmptyArtwork = '<title>标题不是正文</title><style>main{width:200px;height:200px}</style><main></main>';
   function work(configId, n) {
     const { config_id, group_id, name, model, reasoning_effort } = configs[configId - 1];
     const failed = configId === 3;
     return { id: `${['html', 'svg', 'failed'][configId - 1]}-${n}`, config_id, group_id, round_id: n ? `past-round-${n}` : 'latest-round',
       title: failed ? '失败作品' : `${name} ${n + 1}`, model, reasoning_effort, status: failed ? 'failed' : 'success',
       created_at: new Date(fixtureCreatedAt - n * 60000).toISOString(), latency_ms: failed ? null : 1200 + n, kind: 'html',
-      ...(failed ? { error: 'Fixture generation failed.' } : { content: configId === 1 ? n === 0 ? html : '<style>body{background:#ccfbf1}</style><h2>静态作品</h2>' : svg }) };
+      ...(failed ? { error: 'Fixture generation failed.' } : { content: configId === 1 ? n === 0 ? html : n === 4 ? oldEmptyArtwork : '<style>body{background:#ccfbf1}</style><h2>静态作品</h2>' : svg }) };
   }
   function previewWork(configId, n) {
     const item = work(configId, n);
@@ -490,6 +491,12 @@ uvicorn.Server(uvicorn.Config(app, host='127.0.0.1', log_level='error', access_l
     await page.waitForFunction(() => document.querySelector('.helper-gallery-dialog .modal-title')?.textContent?.includes('月夜纸船 2'));
     assert.equal(calls.filter(value => value.endsWith('/gallery/configs/2/works/svg-1')).length, 1, 'history switcher loads previous work on demand');
     const box = await page.locator('.helper-gallery-dialog').boundingBox(); assert(box.width <= 1152 && box.height <= 1012 && box.y >= 0); await page.screenshot({ path: path.join(directory, 'gallery-detail.png'), fullPage: true }); await page.getByRole('button', { name: '关闭', exact: true }).click();
+    const oldBlank = firstWork.locator('.helper-gallery-thumb-mini').nth(3);
+    await oldBlank.getByText('该作品没有可安全展示的内容', {exact:true}).waitFor();
+    assert.equal(await oldBlank.locator('iframe').count(), 0);
+    await oldBlank.click();
+    await page.getByRole('dialog').getByText('该作品没有可安全展示的内容', {exact:true}).waitFor();
+    await page.getByRole('button', { name: '关闭', exact: true }).click();
     const beforePoll = calls.filter(value => value === '/_helper/api/portal/gallery/feed').length;
     await page.clock.fastForward(30000); await page.waitForTimeout(100);
     assert(calls.filter(value => value === '/_helper/api/portal/gallery/feed').length > beforePoll, 'one aggregate feed refresh replaces per-group polling');

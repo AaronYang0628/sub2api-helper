@@ -203,7 +203,8 @@ function comparisonSummary(data, models, admin, state) {
   const excluded = countOf(comparison.excluded);
   const name = (data.groups || []).find(group => String(group.id) === String(state.group_id))?.name || `分组 #${data.group_id}`;
   const scopeLine = `比较范围：${name} · ${data.start_date || state.start_date} 至 ${data.end_date || state.end_date} · ${admin ? '全部用量' : '仅本人用量'}`
-    + (comparison.reference_at ? ` · 参考价取价 ${stamp(comparison.reference_at)}${comparison.reference_stale ? ' UTC（使用上次核验的缓存）' : ''}` : '');
+    + (comparison.reference_bundled ? ` · 内置参考价 · 快照 ${stamp(comparison.reference_at)} UTC（非实时）`
+      : comparison.reference_at ? ` · 参考价取价 ${stamp(comparison.reference_at)}${comparison.reference_stale ? ' UTC（使用上次核验的缓存）' : ''}` : '');
   if (!official && !custom) {
     if (!models.length) return null;
     // Why nothing could be judged is the server's own reason: a scope says which kind of group to pick instead.
@@ -679,7 +680,8 @@ async function catalog() {
   const notes = ['清单为各分组网关当前公布的模型，不保证每个模型此刻都可调用。'];
   // With the switch off no price and no word about where a price would come from is shown.
   notes.push(data.catalog ? '输入/输出模态与思考强度来自公开模型库，仅供参考。' : '公开模型库暂不可用，暂无法展示模型能力与公开参考价。');
-  if (data.catalog_stale && data.catalog_verified_at) notes.push(`当前使用公开模型库缓存，上次核验于 ${stamp(data.catalog_verified_at)} UTC。`);
+  if (data.catalog_bundled) notes.push(`使用${data.prices ? '内置参考价' : '内置模型目录'} · 公开目录快照 ${stamp(data.catalog_verified_at)} UTC（非实时）。`);
+  else if (data.catalog_stale && data.catalog_verified_at) notes.push(`当前使用公开模型库缓存，上次核验于 ${stamp(data.catalog_verified_at)} UTC。`);
   if (data.prices && data.catalog) notes.push('参考价优先为公开模型库的厂商公开价（USD / 百万 Token）；标「管理员补录」的为管理员补录的参考价，未核验为官方价。均不是本站售价。');
   else if (catalogHasPrice(data)) notes.push('标「管理员补录」的参考价为管理员补录，未核验为官方价，不是本站售价。');
   groups.replaceChildren(...cards.map(card => card.element), node('p', { class: 'fv-muted fv-foot fv-cat-foot' }, notes.join(' ')));

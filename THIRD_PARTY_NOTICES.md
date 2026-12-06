@@ -18,6 +18,14 @@ upstream style source, adapters, build configuration, and license notices so it
 can be regenerated or replaced. Other third-party packages retain their own
 licenses in their installed distributions.
 
+## Offline public model catalog
+
+`helper/resources/public-model-prices.json` contains the unmodified [model-price-repo snapshot](https://github.com/Wei-Shaw/model-price-repo/tree/e6dd800f0d023b1a8cc388d4f74d0d0fd3fc4477) under its [MIT license](LICENSES/model-price-repo-MIT.txt). The pinned SHA-256 matches the `.sha256` published at the same revision. This is a dated public reference, not a record of the operator's costs or a live vendor quote. Replace the JSON, digest, revision and snapshot date together when updating the bundled copy.
+
+## Helper feature icons
+
+Three sidebar icons are recolored from SVG Repo under the [SVG Repo License](https://www.svgrepo.com/page/licensing/#SVG%20Repo): `benchmark.svg` from [Blue Search](https://www.svgrepo.com/svg/547175/blue-search), `catalog.svg` from [Blue Collection](https://www.svgrepo.com/svg/547179/blue-collection), and `ranking.svg` from [Blue VIP Crown](https://www.svgrepo.com/svg/547187/blue-vip-crown). `pricing.svg` and `operations.svg` are original drawings.
+
 ## Subscription platform icons
 
 `helper/static/subscription-platform.js` adapts the local SVG geometry of [PlatformIcon.vue, sub2api v0.2.27](https://github.com/Wei-Shaw/sub2api/blob/4f41f253f4422753ce7ba16f7ad7ab5d0bdf05e5/frontend/src/components/common/PlatformIcon.vue), under [LGPL-3.0-or-later](LICENSES/sub2api-LGPL-3.0.txt). It uses the component's 12 platform-specific marks and its generic globe for TypeSafe / Jev, as that version does. The Command Code and Cline marks are credited upstream to `commandcode.ai/favicon/2024/safari-pinned-tab.svg` and `cline.bot/assets/branding/logos/cline-icon-dark.svg`. Platform names and marks identify the recorded subscription only; trademarks belong to their respective owners. No external asset is fetched.

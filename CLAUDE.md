@@ -67,7 +67,7 @@ python3 tests/ingress_smoke.py sub2api-helper:test
 
 ### 运营流水（人民币现金，不是用量或利润估算）
 
-`operations` 默认关闭、显示位置默认管理员端；Helper 管理台可以在未发布菜单时记账。`operations_api.py` 的门户接口始终只读，即使访客是管理员也返回同一白名单：日期、方向、分类、人民币金额、脱敏名称；官方订阅可额外显示从上游具体平台白名单选定的公开平台，未记录时不推断。定期分录只向门户加 `planned: true`，展示「按计划登记，未核实扣款」；不传管理端的来源、私有备注、凭证、订单关联或变更历史。`operations.py` 复用 Store 的 SQLite 连接与锁，用独立的 `cashbook_*` 表按绑定的上游实例保存整数分；幂等新增，带版本及原因更正/作废，原值和新值同事务留存。手工流水接受 CNY/USD 原币金额，美元按记账时的汇率折算人民币分并保留快照；兑换额度或未付款预算不进入现金流水。`cost_items.py` 在同一个事务里保存成本和已付款支出，用稳定 ID 关联；日成本必须有付款日期，旧额度成本须先确认真实原币与日期。`bill_import.py` 只提供管理台预览/确认，点单助手导出按已完成商品行的单价 × 数量合计为订单实收；重复交易、跨来源疑似重复和未完成状态不能自动累加，不将原文件或交易对手资料存入账本。
+`operations` 默认关闭、显示位置默认管理员端；Helper 管理台可以在未发布菜单时记账。`operations_api.py` 的门户接口始终只读，即使访客是管理员也返回同一白名单：日期、方向、分类、人民币金额、脱敏名称；官方订阅可额外显示白名单内的公开平台；只有「官方订阅」支出原币为 USD 且该笔保存了有效美元分时，才返回 `original_usd_amount`（两位小数字符串），不从人民币或当前汇率反推，不公开管理端的原币字段或汇率。该字段不参与人民币合计。定期分录另向门户加 `planned: true`，展示「按计划登记，未核实扣款」；不传管理端的来源、私有备注、凭证、订单关联或变更历史。`operations.py` 复用 Store 的 SQLite 连接与锁，用独立的 `cashbook_*` 表按绑定的上游实例保存整数分；幂等新增，带版本及原因更正/作废，原值和新值同事务留存。手工流水接受 CNY/USD 原币金额，美元按记账时的汇率折算人民币分并保留快照；兑换额度或未付款预算不进入现金流水。`cost_items.py` 在同一个事务里保存成本和已付款支出，用稳定 ID 关联；日成本必须有付款日期，旧额度成本须先确认真实原币与日期。`bill_import.py` 只提供管理台预览/确认，点单助手导出按已完成商品行的单价 × 数量合计为订单实收；重复交易、跨来源疑似重复和未完成状态不能自动累加，不将原文件或交易对手资料存入账本。
 
 成本项只在运营流水管理。月费、年费都可显式开启定期记账；年费选择月日、按年份认领，一年内改日、作废或重启不得重记，2 月 29 日在平年取 2 月 28 日，年费不按月分摊。按站点时区从下一个记账日开始，一次性付款与每期定期支出不能共用一个流水键。引擎重复 tick、重启或一期被作废均不能重复记账；修改未来月费不得改写以前分录。记账不代表支付平台确认扣款。分类使用预设或站点内自定义的公开类名，不能将成本名称或私有备注用作门户分类。
 
@@ -88,6 +88,8 @@ python3 tests/ingress_smoke.py sub2api-helper:test
 默认部署不代理原站：nginx（deploy/nginx/sub2api-helper.conf）只把 `/_helper/` 交给 Helper，sub2api 的页面、管理 API、模型网关、SSE、WebSocket 全部直达原服务，Helper 停机不影响原站。原生行按钮需要两个开关同时开启：Helper 端 `HELPER_NATIVE_UI=true` 与 nginx 端 `set $helper_injection_enabled 1;`。
 
 native_proxy.py 只代理“SPA 文档导航 GET”：`is_document_request` 要求 GET、Accept 含 text/html 或 xhtml、Sec-Fetch-Dest 为 document/iframe（或缺失）、且路径不属于 API/网关/静态资源根（NON_DOCUMENT_ROOTS）。非文档流量根本不会到达 Helper——nginx 直接送 sub2api；已进入文档路径的请求若返回内容不是可识别的 SPA shell（含 `id="app"` 挂载点与 `/assets/` 模块脚本），原样返回、不做注入。确认是 shell 后才复用上游 CSP nonce 注入 `/_helper/native.css` 与 `/_helper/native.js`；只有试点文档路径上的 404/502/503/504 由 nginx `error_page` 回退原站。nginx 的路由排除 map 与 native_proxy 的排除清单需同步维护（对照上游 gateway.go，见 docs/upstream-compatibility.md）。`HELPER_LEGACY_ROUTES=true` 仅用于旧独立域名迁移，临时暴露旧 `/api/*` 与 `/features/*` 别名。原生「定时」「邮件」面板只包含自身操作，不再内嵌管理台；`/_helper/console` 路由保留但没有界面入口（仅测试夹具使用）。
+
+分组接入指南是同一试点内的两个页内按钮，不改官方主站：管理员在 `/admin/groups` 分组行编辑纯文本；用户在 `/keys` 原「使用密钥」旁查看。查看时只接受密钥 ID，每次用本人 JWT 验证归属和当前分组；不能直接凭浏览器传来的组 ID 读取指南，也不能为此放宽管理员接口。正文不要写入日志，不执行其中的命令或 HTML。
 
 ### 上游契约与安全边界（`helper/upstream.py`、`helper/schemas.py`）
 

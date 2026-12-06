@@ -76,6 +76,8 @@ const MOUNT = async options => {
   const request = async query => {
     const key = String(query);
     window.requests.push({ query: key, search: query instanceof URLSearchParams });
+    // A test that needs a response to arrive late sets window.__hold to a promise it resolves itself.
+    if (window.__hold) await window.__hold;
     if (options.data === 'fail-september') { if (key.includes('period=2026-09')) throw new Error(''); return structuredClone(window.__balanced); }
     if (options.data === 'paginate') {
       const params = new URLSearchParams(query), page = Number(params.get('page')), size = Number(params.get('page_size'));
@@ -326,6 +328,11 @@ async function checkRefundForm(page, origin) {
     const legend = () => page.evaluate(() => [...document.querySelectorAll('.ov-breakdown')].map(table => ({ title: table.querySelector('caption').textContent,
       rows: [...table.querySelectorAll('tbody tr')].map(tr => ({ name: tr.querySelector('.ov-breakdown-name').textContent, detail: tr.querySelector('.ov-breakdown-detail')?.textContent || '', amount: tr.querySelector('.ov-num').textContent })) })));
     const entry = (name, amount, detail = '') => ({ name, detail, amount });
+    // Each ledger row's amount cell: its CNY figure, then every secondary line under it with its title.
+    const amountCells = page => page.locator('.ov-list-card .ov-table tbody tr > td:nth-child(3)').evaluateAll(nodes => nodes.map(node => [
+      [...node.children].filter(child => !child.classList.contains('secondary')).map(child => child.textContent).join(''),
+      [...node.querySelectorAll(':scope > .secondary')].map(child => `${child.textContent}|${child.getAttribute('title') || ''}`),
+    ]));
     const settleRequest = total => page.waitForFunction(expected => window.requests.length === expected, total).then(settle);
     // Upstream cards fade to their dark surface; a screenshot or a colour read waits for the fade.
     const setDark = async on => { await page.evaluate(on => document.documentElement.classList.toggle('dark', on), on); await page.waitForTimeout(450); };
@@ -410,6 +417,9 @@ async function checkRefundForm(page, origin) {
       assert.equal(await categoryCells.first().locator('svg[aria-hidden="true"][focusable="false"] path').count(), 1);
       assert.deepEqual((await legend())[1].rows, [entry('官方订阅', '¥500.00')]);
       assert.equal((await dom()).text.includes('private invoice'), admin);
+      // A response that names no dollars leaves it at that: each subscription row says so in its amount
+      // cell and nothing is derived from the CNY figure. Management has no such line.
+      assert.deepEqual((await amountCells(page)).map(([, lines]) => lines.join()), admin ? ['', '', '', ''] : ['美元原额未提供|', '美元原额未提供|', '', '美元原额未提供|']);
     }
     const providers = ['anthropic', 'openai', 'gemini', 'antigravity', 'grok', 'kimi', 'zhipu', 'deepseek', 'minimax', 'opencode_go', 'typesafe', 'command_code', 'cline'];
     await mount({ data: { ...subscriptions, total: providers.length, items: providers.map(id => ({ ...subscriptions.items[0], subscription_platform: id, subscription_platform_label: id })) } });
@@ -442,6 +452,145 @@ async function checkRefundForm(page, origin) {
     await page.setViewportSize({ width: 1280, height: 1000 });
     checks.push('public and private lists show recorded subscription platforms or an explicit legacy fallback, without changing totals or leaking private notes; labels fit 320/390px');
 
+    // Official subscriptions carry the dollars the book stored, in the same cell as their CNY amount.
+    // Only the stored category key and the direction make a row a subscription: a display label, a
+    // platform, a private note, a field on another row or the CNY figure itself never does.
+    const dollars = await page.evaluate(() => {
+      const row = (date, direction, category, amount, extra = {}) => ({ date, direction, category, amount, person: '用户', ...extra });
+      const subscription = extra => row('2026-11-05', 'expense', 'subscription', '144.00', { subscription_platform: 'openai', subscription_platform_label: 'OpenAI', ...extra });
+      const items = [
+        subscription({ original_usd_amount: '20.00' }),
+        subscription({ date: '2026-11-04', amount: '36.00', planned: true, original_usd_amount: '5.00', subscription_platform: 'anthropic', subscription_platform_label: 'Anthropic' }),
+        subscription({ date: '2026-11-03', amount: '500.00', subscription_platform: 'zhipu', subscription_platform_label: '智谱 GLM' }),
+        subscription({ date: '2026-11-02', amount: '300.00', subscription_platform: undefined, subscription_platform_label: undefined }),
+        row('2026-11-06', 'expense', 'servers', '72.00', { original_usd_amount: '10.00', currency: 'USD', original_amount: '10.00', cny_per_usd: '7.2' }),
+        row('2026-11-07', 'income', 'recharge', '300.00', { original_usd_amount: '41.67' }),
+      ];
+      return { period: '2026-11', timezone: 'Asia/Shanghai', currency: 'CNY', page: 1, page_size: 20, total: items.length,
+        summary: { income: '300.00', expense: '1052.00', net: '-752.00' }, annual_summary: { year: 2026, income: '1300.00', expense: '2052.00', net: '-752.00', count: 9 },
+        categories: { income: [{ category: 'recharge', amount: '300.00' }], expense: [{ category: 'subscription', amount: '980.00' }, { category: 'servers', amount: '72.00' }] },
+        items, sync: { state: 'never', last_complete_at: null, review_count: 0 } };
+    });
+    const shown = [
+      ['¥144.00', ['美元原额 US$20.00|']], ['¥36.00', ['美元原额 US$5.00|']], ['¥500.00', ['美元原额未提供|']], ['¥300.00', ['美元原额未提供|']], ['¥72.00', []], ['¥300.00', []],
+    ];
+    await mount({ data: dollars }); await settle();
+    assert.deepEqual(await amountCells(page), shown);
+    checks.push('a member sees the dollars an official subscription stored under its CNY amount, in the same cell; one without them says so and nothing is derived');
+    assert.deepEqual(await page.locator('.ov-stats .ov-stat-value').allTextContents(), ['¥300.00', '¥1,052.00', '−¥752.00']);
+    assert.deepEqual((await legend()).map(side => side.rows), [[entry('充值', '¥300.00'), entry('资金缺口', '¥752.00')], [entry('官方订阅', '¥980.00'), entry('服务器', '¥72.00')]]);
+    assert.deepEqual(await page.locator('.ov-list-card .ov-table th').allTextContents(), ['日期', '分类', '金额', '用户']);
+    state = await dom();
+    check('the dollars are a second line of the same entry: no new column, no rate, no payment claim, and no second amount in any total',
+      (state.text.match(/US\$/g) || []).length === 2 && !/实付|已付|已扣款|记账汇率|元\/美元/.test(state.text) && state.inline === 0 && state.injected === 0);
+    check('a planned subscription keeps its unverified marker beside its dollars', (await page.locator('.ov-list-card .ov-table tbody tr').nth(1).locator('.ov-category').textContent()).includes('按计划登记，未核实扣款'));
+    await page.screenshot({ path: path.join(directory, 'public-usd-desktop-light.png'), fullPage: true });
+    await mount({ data: dollars, admin: true, consoleUrl: '/_helper/setup#operations' }); await settle();
+    assert.deepEqual(await amountCells(page), shown);
+    assert.equal(await page.locator('.ov-list-card .ov-table th').count(), 4);
+    checks.push('an administrator on the embedded page sees the same public amounts and no more');
+    // Management keeps the line it already had: the original currency of any USD entry, with its rate.
+    const usdRows = { 1: ['20.00', '7.2'], 2: ['5.00', '7.2'], 5: ['10.00', '7.2'] };
+    const management = { ...structuredClone(dollars), items: dollars.items.map((item, index) => ({ ...item, id: index + 1, revision: 1, source: item.planned ? 'recurring_cost' : 'manual',
+      currency: 'CNY', original_amount: item.amount, cny_per_usd: null, ...(usdRows[index + 1] ? { currency: 'USD', original_amount: usdRows[index + 1][0], cny_per_usd: usdRows[index + 1][1] } : {}) })) };
+    await mount({ data: management, admin: true }); await settle();
+    assert.deepEqual(await amountCells(page), [
+      ['¥144.00', ['US$20.00|记账汇率：7.2 元/美元']], ['¥36.00', ['US$5.00|记账汇率：7.2 元/美元']], ['¥500.00', []], ['¥300.00', []], ['¥72.00', ['US$10.00|记账汇率：7.2 元/美元']], ['¥300.00', []],
+    ]);
+    checks.push('the management list keeps its own original-currency line with the rate for every USD entry, and gains no public note');
+    const traps = await page.evaluate(() => ({ period: '2026-11', timezone: 'Asia/Shanghai', currency: 'CNY', page: 1, page_size: 20, total: 4,
+      category_labels: { custom_lookalike: '官方订阅', unclassified: '待选分类' }, summary: { income: '20.00', expense: '358.00', net: '-338.00' },
+      categories: { income: [{ category: 'subscription', amount: '20.00' }], expense: [{ category: 'subscription', amount: '300.00' }, { category: 'custom_lookalike', amount: '50.00' }, { category: 'unclassified', amount: '8.00' }] },
+      items: [
+        { date: '2026-11-09', direction: 'income', category: 'subscription', amount: '20.00', person: '用户', original_usd_amount: '20.00' },
+        { date: '2026-11-08', direction: 'expense', category: 'custom_lookalike', amount: '50.00', person: '用户', original_usd_amount: '9.00' },
+        { date: '2026-11-07', direction: 'expense', category: 'unclassified', amount: '8.00', person: '用户', original_usd_amount: '9.00', subscription_platform: 'openai', subscription_platform_label: 'OpenAI' },
+        { date: '2026-11-06', direction: 'expense', category: 'subscription', amount: '300.00', person: '用户', note: 'private invoice: US$99', source: 'cost_item' },
+      ], sync: { state: 'never', last_complete_at: null, review_count: 0 } }));
+    await mount({ data: traps }); await settle();
+    assert.deepEqual(await amountCells(page), [['¥20.00', []], ['¥50.00', []], ['¥8.00', []], ['¥300.00', ['美元原额未提供|']]]);
+    checks.push('neither a label that reads 官方订阅, another category, another direction nor a private note earns a dollar line');
+    // The dollars are shown as the exact string the server sent, or not at all.
+    const unreadable = [20, 20.5, '20', '20.0', ' 20.00', '20.00 ', '20.00\n', '1,200.00', '$20.00', '-20.00', '+20.00', '2e1', '', null, true, {}, [], '<img src=x onerror=window.PWNED=1>'];
+    const exact = ['1000000000.00', '0.05', '1234.56'];
+    const values = [...unreadable, ...exact];
+    await mount({ data: { ...structuredClone(dollars), total: values.length, summary: { income: '0.00', expense: '19.00', net: '-19.00' }, categories: { income: [], expense: [{ category: 'subscription', amount: '19.00' }] },
+      items: await page.evaluate(list => list.map(value => ({ date: '2026-11-01', direction: 'expense', category: 'subscription', amount: '1.00', person: '用户', original_usd_amount: value })), values) } });
+    assert.deepEqual(await amountCells(page), [...unreadable.map(() => ['¥1.00', ['美元原额未提供|']]), ...exact.map(value => ['¥1.00', [`美元原额 US$${value}|`]])]);
+    state = await dom();
+    check('only an exact two-decimal string is a dollar figure; anything else is no number to show and never markup', state.pwned === undefined && state.injected === 0 && state.inline === 0);
+
+    // Phones: the table alone scrolls sideways, and the caption folds in two so the amount column stays
+    // as narrow as its CNY figures. A planned subscription is the widest ordinary row; its dollars are
+    // booked at 7.2, so no figure is wider than the CNY one above it.
+    const folded = [
+      ['¥144.00', ['美元原额|', 'US$20.00|']], ['¥36.00', ['美元原额|', 'US$5.00|']], ['¥500.00', ['美元原额|', '未提供|']], ['¥300.00', ['美元原额|', '未提供|']], ['¥72.00', []], ['¥300.00', []],
+    ];
+    const monthly = await page.evaluate(() => {
+      const subscription = (date, extra) => ({ date, direction: 'expense', category: 'subscription', amount: '144.00', person: '用户', subscription_platform: 'openai', subscription_platform_label: 'OpenAI', planned: true, ...extra });
+      const items = [subscription('2026-11-06'), subscription('2026-11-05', { original_usd_amount: '20.00' }), subscription('2026-11-04', { amount: '72.00', original_usd_amount: '10.00' })];
+      return { period: '2026-11', timezone: 'Asia/Shanghai', currency: 'CNY', page: 1, page_size: 20, total: items.length, summary: { income: '0.00', expense: '360.00', net: '-360.00' },
+        annual_summary: { year: 2026, income: '0.00', expense: '360.00', net: '-360.00', count: 3 }, categories: { income: [], expense: [{ category: 'subscription', amount: '360.00' }] },
+        items, sync: { state: 'never', last_complete_at: null, review_count: 0 } };
+    });
+    const layout = () => page.evaluate(() => {
+      const wrap = document.querySelector('.ov-list-card .table-wrap'), box = wrap.getBoundingClientRect();
+      const cells = [...document.querySelectorAll('.ov-list-card .ov-table tbody tr > td:nth-child(3)')];
+      const lines = cells.flatMap(cell => [...cell.querySelectorAll(':scope > .secondary')]);
+      return { screen: innerWidth, scroll: document.documentElement.scrollWidth, sideways: wrap.scrollWidth > wrap.clientWidth,
+        single: lines.length > 0 && lines.every(line => line.getClientRects().length === 1 && line.getBoundingClientRect().height <= 17),
+        unclipped: cells.every(cell => cell.scrollWidth <= cell.clientWidth + 1),
+        // How far the amount column runs past what the card shows before any swipe.
+        beyond: Math.round(Math.max(...cells.map(cell => cell.getBoundingClientRect().right - box.right))) };
+    });
+    for (const width of [320, 360, 375, 390]) {
+      await page.setViewportSize({ width, height: 800 });
+      await mount({ data: dollars }); await settle();
+      assert.deepEqual(await amountCells(page), folded);
+      let fit = await layout();
+      check(`${width}px: the caption folds, every line stays whole inside its cell, and only the table scrolls sideways`, fit.scroll <= fit.screen && fit.sideways && fit.single && fit.unclipped);
+      await mount({ data: monthly }); await settle();
+      fit = await layout();
+      assert.deepEqual((await amountCells(page)).map(([, lines]) => lines), [['美元原额|', '未提供|'], ['美元原额|', 'US$20.00|'], ['美元原额|', 'US$10.00|']]);
+      check(`${width}px: a planned subscription folds the same way and its amounts take the width they always took`, fit.single && fit.unclipped && (width < 375 || fit.beyond <= 0));
+      await mount({ data: dollars }); await settle();
+      for (const dark of [false, true]) {
+        await setDark(dark);
+        assert.deepEqual(await page.locator('.ov-list-card .ov-table tbody tr > td:nth-child(3) > .secondary').first().evaluate(node => { const style = getComputedStyle(node); return [style.color, style.fontWeight, style.fontSize]; }),
+          [dark ? 'rgb(148, 163, 184)' : 'rgb(107, 114, 128)', '400', '12px'], 'the caption is muted text in both themes');
+      }
+      await setDark(false);
+      if (width !== 360) await page.screenshot({ path: path.join(directory, `public-usd-${width}-light.png`), fullPage: true });
+    }
+    // Crossing the boundary folds or joins what is already loaded; nothing is requested again. The
+    // stylesheet's phone boundary is 639px: 640 is already the joined line.
+    const firstCaption = text => page.waitForFunction(expected => document.querySelector('.ov-list-card .ov-table tbody tr > td:nth-child(3) > .secondary')?.textContent === expected, text, { timeout: 5000 });
+    await page.setViewportSize({ width: 1280, height: 1000 });
+    await mount({ data: dollars }); await settle();
+    assert.deepEqual(await amountCells(page), shown);
+    const before = await count();
+    await page.setViewportSize({ width: 390, height: 800 }); await firstCaption('美元原额');
+    assert.deepEqual(await amountCells(page), folded);
+    await page.setViewportSize({ width: 640, height: 800 }); await firstCaption('美元原额 US$20.00');
+    assert.deepEqual(await amountCells(page), shown);
+    await page.setViewportSize({ width: 1280, height: 1000 });
+    check('a phone and a wider window each fold the caption their way, and crossing the boundary redraws the list without a request', await count() === before);
+    // A boundary crossed while a period is loading leaves the loaded list alone: the pending response
+    // draws with the new boundary, and the period the member chose is not put back. (The first request
+    // is the current month; the fixture then confirms November.)
+    await page.evaluate(() => { window.__hold = new Promise(resolve => { window.__release = resolve; }); });
+    await page.getByLabel('月', { exact: true }).selectOption('10');
+    await page.waitForFunction(() => document.querySelector('.ov-body').classList.contains('is-loading'));
+    await page.setViewportSize({ width: 390, height: 800 });
+    await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+    assert.deepEqual(await amountCells(page), shown);
+    assert.equal(await page.getByLabel('月', { exact: true }).inputValue(), '10');
+    await page.evaluate(() => { window.__hold = null; window.__release(); });
+    await settle();
+    assert.deepEqual(await amountCells(page), folded);
+    assert.deepEqual(await requests(), ['period=2026-12&page=1&page_size=20', 'period=2026-10&page=1&page_size=20']);
+    checks.push('the caption fits 320-390px phones without widening the amount column, as a muted line in both themes');
+    await page.setViewportSize({ width: 1280, height: 1000 });
     // Exact integer sums, long amounts, an untrusted category key, and the data-quality line.
     await mount({ data: 'rich' }); await settle();
     state = await dom();

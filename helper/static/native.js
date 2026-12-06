@@ -19,6 +19,7 @@
   const paths = {
     clock: 'M12 6v6h4.5m4.5 0a9 9 0 11-18 0 9 9 0 0118 0z',
     mail: 'M21.75 6.75v10.5a2.25 2.25 0 01-2.25 2.25h-15a2.25 2.25 0 01-2.25-2.25V6.75m19.5 0A2.25 2.25 0 0019.5 4.5h-15a2.25 2.25 0 00-2.25 2.25m19.5 0v.243a2.25 2.25 0 01-1.07 1.916l-7.5 4.615a2.25 2.25 0 01-2.36 0L3.32 8.91a2.25 2.25 0 01-1.07-1.916V6.75',
+    book: 'M12 5.5c-3-2-6-2-9-1v14c3-1 6-1 9 1 3-2 6-2 9-1v-14c-3-1-6-1-9 1Zm0 0v14',
     x: 'M6 18L18 6M6 6l12 12',
   };
   function element(tag, properties = {}, ...children) {
@@ -50,14 +51,16 @@
   }
   function input(name, value, type = 'text', properties = {}) { return element('input', { class: ['radio', 'checkbox'].includes(type) ? 'helper-native-check' : 'input', name, type, value, ...properties }); }
   function message(text, kind = '') { return element('p', { class: `helper-native-message ${kind}`, role: kind === 'error' ? 'alert' : 'note' }, text); }
-  function currentKind() { return location.pathname.match(/\/admin\/(accounts|users)\/?$/)?.[1] || null; }
+  function currentKind() {
+    return /^\/keys\/?$/.test(location.pathname) ? 'keys' : location.pathname.match(/^\/admin\/(accounts|users|groups)\/?$/)?.[1] || null;
+  }
   function token() { try { return localStorage.getItem('auth_token') || ''; } catch (_) { return ''; } }
   function validID(value) { return typeof value === 'string' && /^[1-9][0-9]*$/.test(value) && Number.isSafeInteger(Number(value)) ? value : null; }
   function visible(node) { return node.isConnected && node.getClientRects().length > 0 && !node.closest('[hidden], [aria-hidden="true"]'); }
   function errorMessage(error) { return error?.message || '助手请求未完成，请稍后重试。'; }
   async function request(path, method = 'GET', body) {
-    const credential = token();
-    if (!credential) throw new Error('请先登录 sub2api 管理员账号。');
+    const credential = token(), kind = currentKind();
+    if (!credential) throw new Error('请先登录 sub2api。');
     const controller = new AbortController(), timer = setTimeout(() => controller.abort(), 15000);
     try {
       const response = await fetch(API + path, { method, credentials: 'omit', redirect: 'error', signal: controller.signal,
@@ -67,7 +70,7 @@
       if (!response.ok) {
         let detail = typeof data?.detail === 'string' ? data.detail : data?.detail?.message || '助手拒绝了此操作。';
         if (response.status === 429) { const retry = response.headers.get('Retry-After'); detail = /^\d+$/.test(retry || '') ? `操作过于频繁，请 ${retry} 秒后重试。` : '操作过于频繁，请稍后再试。'; }
-        if (response.status === 401 || response.status === 403) { state.phase = 'error'; state.error = detail; scheduleScan(); }
+        if ((kind === 'accounts' || kind === 'users') && currentKind() === kind && token() === credential && (response.status === 401 || response.status === 403)) { state.phase = 'error'; state.error = detail; scheduleScan(); }
         throw new Error(detail);
       }
       return data;
@@ -335,6 +338,39 @@
       view.body.replaceChildren(form); view.footer.replaceChildren(button('取消', closeDialog), submit);
     } catch (error) { if (view.current()) { view.body.replaceChildren(message(errorMessage(error), 'error')); view.footer.replaceChildren(button('关闭', closeDialog)); } }
   }
+  async function guideDialog(kind, id) {
+    const editing = kind === 'groups', credential = token();
+    const view = openDialog(editing ? `编辑接入指南 · 分组 #${id}` : '接入指南');
+    const current = () => view.current() && currentKind() === kind && token() === credential;
+    const path = `/native/${kind}/${id}/key-guide`;
+    try {
+      const data = await request(path);
+      if (!current()) return;
+      if (typeof data.text !== 'string') throw new Error('指南响应不完整，请重新打开。');
+      if (editing) {
+        const editor = element('textarea', { class: 'input', rows: 10, value: data.text });
+        const feedback = message('', 'error'); feedback.hidden = true;
+        const save = button('保存', async () => {
+          if (!current() || save.disabled) return;
+          if ([...editor.value].length > 2000) {
+            feedback.textContent = '指南最多可保存 2000 个字符。请缩短后再保存。'; feedback.hidden = false; return;
+          }
+          save.disabled = true; editor.readOnly = true; feedback.hidden = true;
+          try {
+            await request(path, 'PUT', { text: editor.value });
+            if (current()) closeDialog();
+          } catch (error) {
+            if (current()) { feedback.textContent = errorMessage(error); feedback.hidden = false; }
+          } finally { save.disabled = false; editor.readOnly = false; }
+        }, 'btn btn-primary');
+        view.body.replaceChildren(field('指南正文', editor, '该分组的密钥持有人可见。请使用占位符，不要填写真实密钥。'), feedback);
+        view.footer.replaceChildren(button('取消', closeDialog), save);
+      } else {
+        view.body.replaceChildren(data.text ? element('pre', { class: 'helper-native-guide' }, data.text) : message('该分组尚未填写接入指南。'));
+        view.footer.replaceChildren(button('关闭', closeDialog));
+      }
+    } catch (error) { if (current()) view.body.replaceChildren(message(errorMessage(error), 'error')); }
+  }
   function mobileInfo(card) {
     const field = card.querySelector('[data-field="id"]');
     if (!field || !visible(field) || field.children.length !== 2) return null;
@@ -365,20 +401,51 @@
     const card = control.closest('[data-helper-native-card]');
     return card ? mobileInfo(card)?.id || null : null;
   }
+  function guideRowID(row, id) {
+    // DataTable can fall back to the row index if its ID is missing. Only in that
+    // ambiguous case, corroborate the value using the visible native ID column.
+    if (!row.matches('tr[data-index]') || row.dataset.index !== id) return id;
+    const headers = [...(row.closest('table')?.tHead?.rows[0]?.cells || [])];
+    const column = headers.findIndex(h => h.textContent.trim() === 'ID');
+    return column >= 0 && row.cells[column]?.textContent.trim() === `#${id}` ? id : null;
+  }
+  function guideAnchor(group, kind) {
+    if (kind === 'groups') {
+      const marker = group.querySelector(':scope > button[data-testid="group-rate-multipliers"]');
+      if (marker) return marker;
+      // Simple mode omits the group-only rate button. Require the native group filter as well as Edit.
+      if (!group.closest('.table-page-layout')?.querySelector('input[placeholder="搜索分组..."], input[placeholder="Search groups..."]')) return null;
+    }
+    const label = kind === 'groups' ? /^(编辑|Edit)$/ : /^(使用密钥|Use Key)$/;
+    const matches = [...group.querySelectorAll(':scope > button:not([data-helper-native-action])')]
+      .filter(b => label.test(b.textContent.trim()));
+    return matches.length === 1 ? matches[0] : null;
+  }
+  const actions = {
+    accounts: ['定时', '账号定时设置', 'clock', accountDialog],
+    users: ['邮件', '给此用户发送邮件', 'mail', userDialog],
+    groups: ['编辑接入指南', '编辑接入指南', 'book', id => guideDialog('groups', id)],
+    keys: ['接入指南', '接入指南', 'book', id => guideDialog('keys', id)],
+  };
   function inject(info, kind) {
     if (info.mobile) info.row.setAttribute('data-helper-native-card', 'true');
+    const isGuide = kind === 'keys' || kind === 'groups';
+    const anchor = isGuide && guideRowID(info.row, info.id) ? guideAnchor(info.group, kind) : null;
     let action = info.group.querySelector(`[data-helper-native-action="${kind}"]`);
-    if (action) return;
-    action = element('button', { type: 'button', class: BUTTON, 'data-helper-native-action': kind,
-      'aria-label': kind === 'accounts' ? '账号定时设置' : '给此用户发送邮件', title: kind === 'accounts' ? '账号定时设置' : '发送邮件' }, icon(kind === 'accounts' ? 'clock' : 'mail'), element('span', { class: 'text-xs' }, kind === 'accounts' ? '定时' : '邮件'));
+    if (isGuide && !anchor) { action?.remove(); return; }
+    if (action) {
+      if (kind === 'keys' && anchor.nextElementSibling !== action) anchor.after(action);
+      return;
+    }
+    const [label, title, glyph, open] = actions[kind];
+    action = element('button', { type: 'button', class: BUTTON, 'data-helper-native-action': kind, 'aria-label': title, title }, icon(glyph), element('span', { class: 'text-xs' }, label));
     action.addEventListener('click', event => {
       event.preventDefault(); event.stopPropagation();
-      if (currentKind() !== kind || state.phase !== 'ready') return;
+      if (currentKind() !== kind || state.phase !== 'ready' || !token() || token() !== state.observedToken) return;
       const id = currentRowID(action);
-      if (!id) return;
-      if (kind === 'accounts') accountDialog(id); else userDialog(id);
+      if (id && (!isGuide || (guideRowID(info.row, id) && guideAnchor(info.group, kind)))) open(id);
     });
-    info.group.append(action);
+    if (kind === 'keys') anchor.after(action); else info.group.append(action);
   }
   function updateMobileHint(kind, availableRows) {
     const previous = [...document.querySelectorAll('[data-helper-native-mobile-hint]')];
@@ -388,7 +455,7 @@
     if (!container) { for (const hint of previous) hint.remove(); return; }
     const text = fields.some(field => field.dataset.field === 'id')
       ? '当前 ID 格式不兼容，助手未添加行操作。'
-      : '在列设置中显示 ID 后，可使用邮件或定时按钮。';
+      : (kind === 'keys' || kind === 'groups' ? '在列设置中显示 ID 后，可使用接入指南。' : '在列设置中显示 ID 后，可使用邮件或定时按钮。');
     let hint = previous.find(node => node.parentElement === container);
     if (!hint) { hint = element('p', { class: 'helper-native-message px-4 py-3', 'data-helper-native-mobile-hint': 'true', role: 'status' }, text); container.prepend(hint); }
     else if (hint.textContent !== text) hint.textContent = text;
@@ -404,8 +471,10 @@
     }
     if (!kind) { state.key = ''; state.phase = 'idle'; document.querySelector('[data-helper-native-unavailable]')?.remove(); updateMobileHint(null, []); return; }
     if (state.key !== key) {
-      state.key = key; state.phase = credential ? 'loading' : 'error'; state.error = '请先登录 sub2api 管理员账号。';
-      if (credential) request('/status').then(data => { if (state.key === key) { state.status = data; state.phase = 'ready'; scheduleScan(); } }).catch(error => { if (state.key === key) { state.phase = 'error'; state.error = errorMessage(error); scheduleScan(); } });
+      state.key = key; state.phase = credential ? 'loading' : 'error'; state.error = '请先登录 sub2api。';
+      // Guide routes authorize the clicked row themselves; opening either list needs no Helper data.
+      if (kind === 'keys' || kind === 'groups') state.phase = credential ? 'ready' : 'idle';
+      else if (credential) request('/status').then(data => { if (state.key === key) { state.status = data; state.phase = 'ready'; scheduleScan(); } }).catch(error => { if (state.key === key) { state.phase = 'error'; state.error = errorMessage(error); scheduleScan(); } });
     }
     const indicator = document.querySelector('[data-helper-native-unavailable]');
     if (state.phase === 'ready') { indicator?.remove(); for (const info of availableRows) inject(info, kind); }

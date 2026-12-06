@@ -1,13 +1,14 @@
 'use strict';
 (() => {
   const target = document.getElementById('fixture-table');
-  let kind = location.pathname.includes('/users') ? 'users' : 'accounts';
+  let kind = location.pathname.split('/').pop();
   let ids = kind === 'users' ? [7, 8] : [1, 2];
   let showMobileID = true;
   const e = (name, attrs = {}, text) => { const node = document.createElement(name); for (const [k, v] of Object.entries(attrs)) node.setAttribute(k, v); if (text !== undefined) node.textContent = text; return node; };
   function nativeActions() {
     const group = e('div', { class: 'flex items-center gap-1' });
-    for (const label of ['编辑', '更多']) { const b = e('button', { type: 'button', class: 'btn btn-ghost btn-sm' }, label); b.addEventListener('click', () => { window.fixture.nativeClicks++; }); group.append(b); }
+    const labels = kind === 'keys' ? ['使用密钥', '更多'] : kind === 'groups' ? ['编辑', '专属倍率'] : ['编辑', '更多'];
+    for (const label of labels) { const b = e('button', { type: 'button', class: 'btn btn-ghost btn-sm' }, label); if (label === '专属倍率') b.dataset.testid = 'group-rate-multipliers'; b.addEventListener('click', () => { window.fixture.nativeClicks++; }); group.append(b); }
     return group;
   }
   function render() {
@@ -27,7 +28,7 @@
   }
   window.fixture = {
     nativeClicks: 0,
-    route(next) { kind = next; ids = next === 'users' ? [7, 8] : [1, 2]; history.pushState({}, '', '/admin/' + next); render(); },
+    route(next) { kind = next; ids = next === 'users' ? [7, 8] : [1, 2]; history.pushState({}, '', next === 'keys' ? '/keys' : '/admin/' + next); render(); },
     recycle(id) { const row = target.querySelector('tr[data-row-id]'); row.dataset.rowId = String(id); row.children[0].textContent = String(id); },
     render,
     mobileID(show) { showMobileID = show; render(); },

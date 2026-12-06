@@ -75,9 +75,11 @@ class MenuSettingsTests(unittest.TestCase):
             self.assertEqual(item["id"], "sub2api-helper-" + item["key"])
             svg = ElementTree.fromstring(item["icon_svg"])
             self.assertEqual(svg.tag, "{http://www.w3.org/2000/svg}svg")
-            self.assertTrue(list(svg))
-            self.assertNotIn("<script", item["icon_svg"])
-            self.assertNotIn("href=", item["icon_svg"])
+            self.assertLess(len(item['icon_svg'].encode('ascii')), 10 * 1024)
+            self.assertEqual(set(svg.attrib), {'viewBox'})
+            self.assertEqual({path.get('fill') for path in svg}, {'#115E59', '#0D9488', '#5EEAD4'})
+            for path in svg:
+                self.assertEqual((path.tag, set(path.attrib), len(path)), ('{http://www.w3.org/2000/svg}path', {'d', 'fill'}, 0))
         self.assertEqual(self.upstream.writes, [])
 
     def test_saving_origin_is_local_only_and_normalizes_root(self):
@@ -184,6 +186,22 @@ class MenuSettingsTests(unittest.TestCase):
         second = self.client.post(PREFIX + "/menu-settings/sync", headers=self.auth)
         self.assertFalse(second.json()["changed"])
         self.assertEqual(len(self.upstream.writes), writes, "verified no-op must not write upstream again")
+
+    def test_sync_replaces_original_sidebar_cashbook_icon_and_nothing_else(self):
+        self.assertEqual(self.client.put(PREFIX + '/modules', headers=self.auth, json={'operations': True}).status_code, 200)
+        foreign, cashbook = self.upstream.settings_data['custom_menu_items']
+        card = ('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" '
+                'stroke-width="1.5"><rect x="3" y="5" width="18" height="14" rx="2"/>'
+                '<path stroke-linecap="round" d="M3 10h18M7 15h4"/></svg>')
+        before = [cashbook | {'icon_svg': card, 'sort_order': 9, 'page_slug': 'cash'}, foreign | {'icon_svg': card}]
+        self.upstream.settings_data['custom_menu_items'] = deepcopy(before)
+        self.upstream.writes.clear()
+        self.assertFalse(self.settings()['in_sync'])
+        self.assertEqual(self.upstream.writes, [])  # Viewing the preview does not publish.
+        self.assertTrue(self.client.post(PREFIX + '/menu-settings/sync', headers=self.auth).json()['changed'])
+        self.assertEqual(self.upstream.settings_data['custom_menu_items'], [before[0] | {'icon_svg': MENU_ICONS['operations']}, before[1]])
+        self.assertFalse(self.client.post(PREFIX + '/menu-settings/sync', headers=self.auth).json()['changed'])
+        self.assertEqual(len(self.upstream.writes), 1)
 
     def test_operator_reordering_is_in_sync_and_placement_changes_only_visibility(self):
         flags = {"pricing": True, "ranking": True}

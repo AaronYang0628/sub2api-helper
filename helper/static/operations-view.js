@@ -275,6 +275,7 @@
     const now = new Date();
     const state = { period: validPeriod(period) || monthKey(now, timezone), page: 1, pageSize: DEFAULT_PAGE_SIZE, timezone: timezone || '', result: null };
     const root = el('section', { class: 'helper-ops', 'aria-label': publicPage ? '站点收支公开' : '运营流水' });
+    const phones = window.matchMedia('(max-width: 639px)');
     const toolbar = el('div', { class: 'ov-toolbar' });
     const description = publicPage ? el('header', { class: 'ov-intro' },
       el('h2', { class: 'ov-heading' }, '站点收支公开'),
@@ -612,11 +613,24 @@
       if (pager) listCard.append(pager);
       body.append(listCard);
     }
+    // The public projection names a subscription's dollars only when the book stored them, as an exact
+    // string of two decimals. The CNY figure is never a source, the rate behind it is never shown, and
+    // a row without one says so instead of showing a number that was not recorded. Phones (the same
+    // boundary as the stylesheet) scroll the ledger sideways inside its card, so there the caption
+    // folds in two and never widens the amount column past its CNY figures.
+    function usdCaption(value) {
+      const dollars = typeof value === 'string' && MONEY.test(value) ? `US$${value}` : null;
+      if (phones.matches) return ['美元原额', dollars || '未提供'];
+      return [dollars ? `美元原额 ${dollars}` : '美元原额未提供'];
+    }
     function listRow(item, model, detail) {
       const amount = toFen(item.amount), key = text(item.category);
       const colour = model.colourOf(text(item.direction), key);
+      // The stored category key and direction qualify an official subscription. A display label, a
+      // platform or a note never does.
+      const subscription = key === 'subscription' && item.direction === 'expense';
       // Only the server's public platform label qualifies a subscription. Never infer it from private notes.
-      const platform = key === 'subscription' && item.direction === 'expense'
+      const platform = subscription
         ? el('span', { class: 'ov-platform' }, el('span', { class: 'ov-platform-separator' }, ' · '),
           helperSubscriptionPlatform(item.subscription_platform, item.subscription_platform_label)) : null;
       // A voided record is listed by the management response for its trace; it is outside every total.
@@ -629,7 +643,10 @@
           class: !voided && amount > 0n && ['income', 'expense'].includes(item.direction) ? `ov-${item.direction}` : undefined,
           title: item.direction === 'income' ? '收入' : item.direction === 'expense' ? '支出' : undefined,
         }, money(amount)), amount === null ? el('span', { class: 'pill gray ov-pill' }, '待核对') : null,
-          detail && item.currency === 'USD' ? el('span', { class: 'secondary', title: `记账汇率：${text(item.cny_per_usd)} 元/美元` }, `US$${text(item.original_amount)}`) : null),
+          // Management keeps its own original-currency line; the public list adds the subscription's
+          // dollars under the same CNY amount. Neither line enters a total.
+          detail && item.currency === 'USD' ? el('span', { class: 'secondary', title: `记账汇率：${text(item.cny_per_usd)} 元/美元` }, `US$${text(item.original_amount)}`) : null,
+          !detail && subscription ? usdCaption(item.original_usd_amount).map(line => el('span', { class: 'secondary font-normal' }, line)) : null),
         el('td', { class: 'ov-person' }, text(item.person) || '—'),
       ];
       // Private columns appear only for a management response, whatever else the page carries.
@@ -696,8 +713,13 @@
       if (destroyed) return;
       destroyed = true; sequence++;
       chart?.observer.disconnect(); chart = null;
+      phones.removeEventListener('change', refold);
       window.removeEventListener('pagehide', destroy);
     }
+    // Crossing the phone boundary folds or joins the captions of what is already loaded; nothing is
+    // requested. While a period or page is still loading, that response draws with the new boundary.
+    function refold() { if (state.result && !body.classList.contains('is-loading') && root.isConnected) draw(state.result); }
+    phones.addEventListener('change', refold);
     window.addEventListener('pagehide', destroy);
     const ready = load();
     return { refresh, ready, destroy };

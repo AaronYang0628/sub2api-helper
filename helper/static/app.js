@@ -1314,6 +1314,8 @@ function metricsTable(data, kind, groupName) {
   const basis = comparison?.basis;
   const hasBasis = Number(basis?.credits_per_cny) > 0 && Number(basis?.cny_per_usd) > 0;
   const captions = [pricing?.coverage === 'unavailable' && '公开价格库暂不可用。',
+    comparison?.reference_bundled && `使用内置参考价 · 公开目录快照 ${fmtTime(comparison.reference_at)}（非实时）。`,
+    comparison?.reference_stale && `使用上次核验的公开价格库缓存 · ${fmtTime(comparison.reference_at)}。`,
     comparison && comparison.scope !== 'standard' && '请选择可确认按量计费的分组，以比较本站与参考价。',
     comparison && !hasBasis && '未设置折算基准，暂无法比较。',
     hasBasis && `折算基准：¥1 = ${basis.credits_per_cny} 额度，US$1 = ¥${basis.cny_per_usd}${basis.effective_at ? ` · ${fmtTime(basis.effective_at)}` : ''}`,

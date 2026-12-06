@@ -122,6 +122,7 @@ FAILURE_MESSAGES = {
     "response_format": "模型网关已返回响应，但格式不兼容；请检查接口格式（Chat / Responses）",
     "response_too_large": "模型响应超过安全大小限制，未保存作品，本次不会自动重试",
     "artwork_invalid": "模型已返回内容，但作品超出安全限制或无法安全展示，本次不会自动重试",
+    "artwork_empty": "模型返回了作品代码，但安全过滤后没有可展示的内容。若动画依赖 JavaScript 或 Canvas，请改用纯 CSS 或 SVG 动画；本次不会自动重试",
     "empty_output": "模型未返回可展示的正文或内嵌图片，可能只返回了思考内容或耗尽输出额度；本次不会自动重试",
     "output_truncated": "模型输出在到达长度上限时被截断，未得到可展示的作品；可降低思考强度、缩短提示词或更换模型，本次不会自动重试",
     "refused": "模型拒绝了本次创作请求，未返回作品；可调整提示词后再试，本次不会自动重试",
@@ -462,11 +463,23 @@ def _inline_image(source):
     return images[0] if images and images[0]["src"].startswith("data:") else None
 
 
+# Conservative structural check, not a browser/screenshot oracle. A safe CSS background or
+# pseudo-element can be the entire picture even if the document contains no text or shapes.
+_PAINT = re.compile(r'(?:^|[;{])(?:background(?:-[a-z-]+)?|border(?:-[a-z-]+)?|outline(?:-[a-z-]+)?|box-shadow|content|list-style(?:-[a-z-]+)?)\s*:', re.I)
+_GRAPHIC = {'path', 'rect', 'circle', 'ellipse', 'line', 'polyline', 'polygon', 'use', 'img', 'hr', 'li', 'details'}
+_NONDISPLAY = {'defs', 'symbol', 'title', 'desc', 'pattern', 'mask', 'clippath', 'filter'}
+
+
+class EmptyArtwork(ValueError):
+    """Valid markup but no potentially visible content survived filtering."""
+
+
 class _ArtworkParser(HTMLParser):
     def __init__(self):
         super().__init__(convert_charrefs=True)
         self.output, self.stack, self.blocked = [], [], []
         self.style, self.nodes = None, 0
+        self.may_paint = False
 
     def handle_starttag(self, tag, attributes):
         self.nodes += 1
@@ -477,6 +490,13 @@ class _ArtworkParser(HTMLParser):
                 self.blocked.append(tag)
             return
         if tag in DOCUMENT_TAGS:
+            # The preview supplies its own document wrapper. Preserve a safe inline body
+            # background on that body; otherwise a CSS-only scene can lose its entire canvas.
+            if tag == 'body':
+                style = _declarations(dict(attributes).get('style') or '')
+                if style:
+                    self.output.append('<style>body{' + style + '}</style>')
+                    self.may_paint |= bool(_PAINT.search(style))
             return
         if tag not in ALLOWED_TAGS:
             if tag not in SOURCE_VOID_TAGS:
@@ -500,6 +520,8 @@ class _ArtworkParser(HTMLParser):
                 safe = value[:1024]
             elif name == "style":
                 safe = _declarations(value)
+                if not _NONDISPLAY.intersection((*self.stack, tag)) and _PAINT.search(safe):
+                    self.may_paint = True
             elif tag == "img" and name == "src":
                 image = _inline_image(value)
                 safe = image["src"] if image else None
@@ -531,6 +553,8 @@ class _ArtworkParser(HTMLParser):
                 safe_attrs.append(rendered_name + '="' + html.escape(safe, quote=True) + '"')
         if tag == "img" and not any(value.startswith('src="') for value in safe_attrs):
             return
+        if tag in _GRAPHIC and not _NONDISPLAY.intersection(self.stack):
+            self.may_paint = True
         name = SVG_NAMES.get(tag, tag)
         self.output.append("<" + name + (" " + " ".join(safe_attrs) if safe_attrs else "") + ">")
         if tag not in VOID_TAGS:
@@ -552,6 +576,7 @@ class _ArtworkParser(HTMLParser):
             safe = _stylesheet("".join(self.style))
             if safe:
                 self.output.append("<style>" + safe + "</style>")
+                self.may_paint |= bool(_PAINT.search(safe))
             self.style = None
             return
         if tag in self.stack:
@@ -567,6 +592,8 @@ class _ArtworkParser(HTMLParser):
             self.style.append(data)
         else:
             self.output.append(html.escape(data))
+            if data.strip() and not _NONDISPLAY.intersection(self.stack):
+                self.may_paint = True
 
     def fragment(self):
         for tag in reversed(self.stack):
@@ -619,7 +646,8 @@ def _looks_like_html(source):
     # Documents may open with comments, any doctype (SVG too) or an XML prolog.
     source = re.sub(r"\A\s*(?:(?:<!--.*?-->|<!doctype[^>]*>|<\?[^>]*\?>)\s*)*", "", source, flags=re.I | re.S)
     match = re.match(r"<([A-Za-z][A-Za-z0-9]*)\b", source)
-    return bool(match and match.group(1).lower() in ALLOWED_TAGS | DOCUMENT_TAGS)
+    # Explicit drawing/script fragments are attempted markup too, even though they are dropped.
+    return bool(match and match.group(1).lower() in ALLOWED_TAGS | DOCUMENT_TAGS | {'canvas', 'script'})
 
 
 def sanitize_artwork(text):
@@ -641,8 +669,10 @@ def sanitize_artwork(text):
     if not complete and parser.stack:
         raise IncompleteArtwork("Unclosed fence with open tags")
     content = parser.fragment()
-    if not content or len(content.encode("utf-8")) > MAX_HTML_BYTES:
-        raise ValueError("Artwork is empty or exceeds the byte limit")
+    if len(content.encode("utf-8")) > MAX_HTML_BYTES:
+        raise ValueError("Artwork exceeds the byte limit")
+    if not parser.may_paint:
+        raise EmptyArtwork("No visible artwork survived filtering")
     return content
 
 
@@ -782,6 +812,7 @@ def _result(payload, api_format):
         text = _raw_text(payload, api_format)
     except (ValueError, TypeError, KeyError, IndexError, AttributeError):
         raise GenerationFailure("response_format", shape) from None
+    empty_artwork = False
     try:
         fragment = sanitize_artwork(text)
         if fragment is not None:
@@ -790,6 +821,10 @@ def _result(payload, api_format):
             if title:
                 result["title"] = title
             return result
+    except EmptyArtwork:
+        # A valid inline image in a sibling response part can still be used, but the
+        # source of an empty HTML shell must never be returned as a plaintext success.
+        empty_artwork = True
     except IncompleteArtwork:
         raise GenerationFailure("artwork_incomplete", shape) from None
     except (ValueError, TypeError, RecursionError):
@@ -801,6 +836,8 @@ def _result(payload, api_format):
     for image in media:
         if image["src"].startswith("data:"):
             return {"kind": "image", "content": image["src"], "mime": image["mime"]}
+    if empty_artwork:
+        raise GenerationFailure('artwork_empty', shape)
     if not cleaned_text.strip():
         raise GenerationFailure(_empty_reason(payload, api_format), shape)
     return {"kind": "text", "content": cleaned_text.encode("utf-8")[:MAX_TEXT_BYTES].decode("utf-8", errors="ignore"), "mime": "text/plain"}

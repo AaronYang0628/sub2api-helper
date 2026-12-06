@@ -451,6 +451,34 @@ class Upstream:
             groups.add(gid)
         return groups
 
+    async def user_key_group(self, token: str, key_id: int, owner_id: int) -> int | None:
+        """The group one of the caller's API keys is bound to right now, or None for an
+        unbound key. Read from the user-scoped key detail with the caller's own JWT; no
+        management key is involved and nothing else of the response survives, least of all
+        the key. ``owner_id`` is the identity just verified for this token: upstream answers
+        another user's key with 404, and a response naming anybody else is not found here
+        either. An unreadable or self-contradicting response stops the caller."""
+        self._id(key_id)
+        self._id(owner_id)
+        row = await self.request("GET", f"/api/v1/keys/{key_id}", token=token)
+        if not isinstance(row, dict):
+            raise UpstreamError("sub2api 密钥详情响应不兼容，未读取分组")
+        # type() is exact: a bool is not an ID, and an unbound key is a JSON null.
+        if type(row.get("id")) is not int or row["id"] != key_id or type(row.get("user_id")) is not int or row["user_id"] <= 0:
+            raise UpstreamError("sub2api 密钥详情响应不兼容，未读取分组")
+        if row["user_id"] != owner_id:
+            raise UpstreamError("sub2api 密钥不存在或不属于当前用户", 404)
+        # The upstream DTO always sends group_id, explicitly null for an unbound key.
+        if "group_id" not in row:
+            raise UpstreamError("sub2api 密钥分组响应不完整，未读取分组")
+        group_id = row["group_id"]
+        if group_id is not None and (type(group_id) is not int or group_id <= 0):
+            raise UpstreamError("sub2api 密钥分组响应不兼容，未读取分组")
+        group = row.get("group")
+        if group is not None and (not isinstance(group, dict) or type(group.get("id")) is not int or group["id"] != group_id):
+            raise UpstreamError("sub2api 密钥分组响应不一致，未读取分组")
+        return group_id
+
     async def available_group_rows(self, token: str, accept_language: str | None = None) -> list[dict[str, Any]]:
         # With an interface language sub2api answers with each group's name in that language,
         # as its own frontend asks for it.

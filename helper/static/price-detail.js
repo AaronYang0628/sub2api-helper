@@ -59,7 +59,7 @@
       }
     }
     function priceSource() {
-      if (source === 'catalog') add(`来源：公开价格库${time(summary?.reference_at) ? ' · ' + time(summary.reference_at) : ''}${summary?.reference_stale ? '（上次核验的缓存价）' : ''}。`);
+      if (source === 'catalog') add(`来源：${summary?.reference_bundled ? '内置参考价（公开目录快照，非实时）' : '公开价格库'}${time(summary?.reference_at) ? ' · ' + time(summary.reference_at) : ''}${summary?.reference_stale ? '（上次核验的缓存价）' : ''}。`);
       else if (source === 'custom') add('来源：管理员补录，未核验为官方报价；不计入官方价汇总。');
       if (typeof calc.reference_model === 'string' && calc.reference_model) add(`匹配的参考模型：${calc.reference_model}`);
     }

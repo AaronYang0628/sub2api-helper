@@ -40,11 +40,24 @@
       : bytes.slice(0, 4) === 'RIFF' && bytes.slice(8, 12) === 'WEBP';
     return valid ? source : null;
   }
-  async function prepareInlineImages(content) {
+  function mayDisplay(template) {
+    // This is an empty-shell hint for existing works, not a security filter or proof of animation.
+    // A stylesheet alone may draw on body or a pseudo-element. Never attach this tree to the page.
+    const root = template.content;
+    const paint = /(?:^|[;{])(?:background(?:-[a-z-]+)?|border(?:-[a-z-]+)?|outline(?:-[a-z-]+)?|box-shadow|content|list-style(?:-[a-z-]+)?)\s*:/i;
+    const hidden = 'defs,symbol,title,desc,pattern,mask,clipPath,filter,script,template';
+    const nodes = root.ownerDocument.createTreeWalker(root, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT);
+    for (let node; (node = nodes.nextNode());) {
+      if (node.nodeType === Node.TEXT_NODE) {
+        if (node.textContent.trim() && !node.parentElement?.closest(`${hidden},style`)) return true;
+      } else if (node.localName === 'style' && paint.test(node.textContent)) return true;
+      else if (!node.closest(hidden) && (node.matches('img,hr,li,details,path,rect,circle,ellipse,line,polyline,polygon,use') || paint.test(node.getAttribute('style') || ''))) return true;
+    }
+    return false;
+  }
+  async function prepareInlineImages(template) {
     // A detached template keeps legacy markup inert, including relative image
     // URLs. Only approved data URIs reach the browser's image decoder.
-    const template = document.createElement('template');
-    template.innerHTML = content;
     for (const candidate of template.content.querySelectorAll('picture > source')) candidate.remove();
     await Promise.all([...template.content.querySelectorAll('img')].map(async img => {
       const source = imageSource({ content: img.getAttribute('src') });
@@ -78,10 +91,12 @@
     // The server removes these tags. Reject legacy navigation/embedded
     // documents before they are put into a sandboxed preview.
     if (/<\s*(?:meta|base|iframe|frame|frameset|object|embed)\b/i.test(content)) return el('div', { class: 'helper-gallery-placeholder' }, '内容不支持');
+    const template = document.createElement('template'); template.innerHTML = content;
+    if (!mayDisplay(template)) return el('div', { class: 'helper-gallery-placeholder', role: 'note' }, '该作品没有可安全展示的内容');
     const frame = el('iframe', { class: 'helper-gallery-artwork', sandbox: '', title: str(work.title) || '模型生成作品', tabindex: '-1', referrerpolicy: 'no-referrer', inert: '', loading: large ? 'eager' : 'lazy' });
     const display = value => { frame.srcdoc = PREFIX + value + '</body></html>'; };
     if (/<\s*img\b/i.test(content)) {
-      void prepareInlineImages(content).then(display, () => display('<p>作品中的图片无法显示。</p>'));
+      void prepareInlineImages(template).then(display, () => display('<p>作品中的图片无法显示。</p>'));
     } else display(content);
     return frame;
   }
