@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // Static Pages demo: native row extensions use only in-memory example data.
-import { writeFile, mkdir, cp, rm } from 'node:fs/promises';
+import { writeFile, readFile, mkdir, cp, rm } from 'node:fs/promises';
 import { dirname, resolve, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 const source = dirname(fileURLToPath(import.meta.url));
@@ -11,7 +11,9 @@ await rm(target, { recursive: true, force: true });
 await mkdir(assets, { recursive: true });
 // The management console has no entry point in the demo any more: the native dialogs
 // no longer open it, so only the assets of the list, gallery and results pages are copied.
-for (const name of ['icons.js', 'style.css', 'native.css', 'native.js', 'benchmark-results.js', 'benchmark-results.css', 'gallery-view.js', 'gallery-view.css']) await cp(join(root, 'helper/static', name), join(assets, name));
+for (const name of ['icons.js', 'style.css', 'native.css', 'benchmark-results.js', 'benchmark-results.css', 'gallery-view.js', 'gallery-view.css']) await cp(join(root, 'helper/static', name), join(assets, name));
+const nativeScripts = await Promise.all(['key-guide-ui.js', 'native.js'].map(name => readFile(join(root, 'helper/static', name), 'utf8')));
+await writeFile(join(assets, 'native.js'), nativeScripts.join('\n;\n'));
 for (const name of ['demo-adapter.js', 'demo.css']) await cp(join(source, name), join(assets, name));
 const nativeHtml = `<!doctype html>
 <html lang="zh-CN">

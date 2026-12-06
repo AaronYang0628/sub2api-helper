@@ -3,7 +3,12 @@
 // already on screen; no extra requests, credentials or browser-side pricing engine.
 (() => {
   const names = { input: '输入', output: '输出', cache_read: '缓存读', cache_write: '缓存写' };
-  const titles = { site: '本站折算价', reference: '参考用量价', difference: '价格对比', unit: '参考单价', effective: '推算单价', total: '汇总计算' };
+  const titles = { site: '本站折算价', reference: '参考用量价', difference: '价格对比', unit: '参考单价', total: '汇总计算' };
+  function detailTitle(kind, source, category) {
+    if (kind === 'unit') return `${names[category] || ''}${source === 'catalog' ? '官方定价' : source === 'custom' ? '补录单价' : titles.unit}`;
+    if (kind === 'reference') return source === 'catalog' ? '官方标准价' : source === 'custom' ? '补录参考估算' : titles.reference;
+    return titles[kind];
+  }
   const num = value => (typeof value === 'number' && Number.isFinite(value)) ||
     (typeof value === 'string' && /^-?\d+(?:\.\d+)?(?:e[+-]?\d+)?$/i.test(value)) ? String(value) : null;
   const abs = value => value.replace(/^-/, '');
@@ -17,7 +22,7 @@
     const source = cmp.source || row?.price_source;
     const ref = source === 'custom' ? '补录参考' : source === 'catalog' ? '官方参考' : '参考';
     const lines = [], add = s => lines.push(s);
-    const heading = `${kind === 'unit' || kind === 'effective' ? names[category] || '' : ''}${kind === 'reference' ? ref + '估算' : titles[kind]}`;
+    const heading = detailTitle(kind, source, category);
     const parts = Array.isArray(calc.parts) ? calc.parts : [];
     const paid = num(kind === 'total' ? cmp.actual_cost : calc.paid);
     const credits = num(basis.credits_per_cny), exchange = num(basis.cny_per_usd);
@@ -84,12 +89,12 @@
       exchangeLine(); priceSource();
     } else if (kind === 'difference') {
       differenceLines(); priceSource(); caution();
-    } else if (kind === 'unit' || kind === 'effective') {
+    } else if (kind === 'unit') {
       const part = parts.find(p => p?.kind === category);
       const unit = num(part?.unit_usd_million), categoryName = names[category] || '';
       if (unit !== null) add(`${ref}${categoryName}单价：US$${unit} / 100 万 Token。`);
       else add(`本次响应未提供可核对的${categoryName}参考单价，不能由其他类别推断。`);
-      if (kind === 'unit' && unit !== null) {
+      if (unit !== null) {
         if (source === 'custom') add('补录单价本身以美元 / 100 万 Token 填写。');
         else if (source === 'catalog') {
           // Shift the decimal point without rounding; this is a unit conversion, not recalculating a price.
@@ -100,17 +105,6 @@
             add(`每 Token US$${decimal} × 1,000,000 = US$${unit} / 100 万 Token。`);
           } else add('公开库每 Token 的美元报价 × 1,000,000，得到本列的每百万 Token 价格。');
         }
-      }
-      if (kind === 'effective') {
-        const standard = num(calc.standard_cost), factor = num(row?.multiplier), effective = num(row?.actual?.[category]);
-        if (paid !== null && standard !== null && !zero(standard) && factor !== null) add(`观察到的倍率：${paid} 额度 ÷ ${standard} 标准额度 ≈ ${factor} 倍`);
-        const displayedUnit = num((row?.official || row?.custom)?.[category]);
-        if (displayedUnit !== null && factor !== null && effective !== null) {
-          add(`US$${displayedUnit} × ${factor} ≈ US$${effective} / 100 万 Token`);
-          add('此项推算使用最多保留六位小数的单价和倍率，结果也保留至六位；显示为零不一定是免费。');
-        }
-        else add('只有参考单价、可用扣费和大于零的标准计费同时具备，才能推算。');
-        add('把整行的扣费比例应用到参考单价，不是这一类 Token 的实测成交价，也不是上游采购价。此列不用来计算本站折算价。');
       }
       priceSource();
     } else if (kind === 'total') {
@@ -170,7 +164,7 @@
     }
     button.classList.add('price-detail-trigger'); button.dataset.priceDetail = kind;
     data.set(button, {kind, row, summary, category});
-    if (!button.hasAttribute('aria-label')) button.setAttribute('aria-label', `${titles[kind]}${names[category] || ''}：${button.textContent}，查看计算说明`);
+    if (!button.hasAttribute('aria-label')) button.setAttribute('aria-label', `${detailTitle(kind, row?.comparison?.source || row?.price_source, category)}：${button.textContent}，查看计算说明`);
     let pointerFocus = false;
     button.addEventListener('pointerenter', e => { if (e.pointerType === 'mouse') open(button); });
     button.addEventListener('pointerleave', e => { if (current === button && e.pointerType === 'mouse' && !tip.contains(e.relatedTarget) && !pinned && !button.matches(':focus-visible')) close(); });

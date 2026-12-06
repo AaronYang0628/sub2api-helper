@@ -45,7 +45,7 @@
 .feature-shell .fv-pricing-table tbody tr:hover .fv-sticky-col { background: #f9fafb; }
 .dark .feature-shell .fv-pricing-table tbody tr:hover .fv-sticky-col { background: #1e293b; }
 @media (min-width: 640px) { .fv-sticky-col { max-width: 16rem; } }
-/* The three comparison cells follow the pinned model column on a quiet band, so they read first on any width. */
+/* Give the comparison amounts and verdict a subtle background even when the row has no price tint. */
 .feature-shell .fv-pricing-table td.fv-cmp-cell { background: #f9fafb; }
 .feature-shell .fv-pricing-table tbody tr:hover td.fv-cmp-cell { background: #f3f4f6; }
 .dark .feature-shell .fv-pricing-table td.fv-cmp-cell { background: rgba(148, 163, 184, .07); }

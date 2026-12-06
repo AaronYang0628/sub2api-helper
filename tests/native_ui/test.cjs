@@ -14,14 +14,33 @@ const { chromium } = requireDependency(process.env.HELPER_PLAYWRIGHT_PATH || 'pl
 (async () => {
   const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'helper-native-ui-'));
   const css = path.join(directory, 'fixture-native.css');
-  const compile = spawnSync(process.execPath, [path.join(root, 'ui/node_modules/tailwindcss/lib/cli.js'), '-i', path.join(root, 'ui/upstream.css'), '-c', path.join(root, 'ui/upstream.tailwind.config.js'), '--content', [path.join(root, 'helper/static/native.js'), path.join(__dirname, 'index.html'), path.join(__dirname, 'fixture.js')].join(','), '-o', css, '--minify'], { encoding: 'utf8' });
+  const compile = spawnSync(process.execPath, [path.join(root, 'ui/node_modules/tailwindcss/lib/cli.js'), '-i', path.join(root, 'ui/upstream.css'), '-c', path.join(root, 'ui/upstream.tailwind.config.js'), '--content', ['key-guide-ui.js', 'native.js'].map(name => path.join(root, 'helper/static', name)).concat([path.join(__dirname, 'index.html'), path.join(__dirname, 'fixture.js')]).join(','), '-o', css, '--minify'], { encoding: 'utf8' });
   assert.equal(compile.status, 0, compile.stderr);
+  // The native entry point is one script. helper/app.py joins its parts; the fixture serves the same bytes.
+  const bundle = /def native_bundle\(\):\s+return (b"(?:[^"\\]|\\.)*")\.join\([\s\S]*?\("([^"]+)", "([^"]+)"\)\)/.exec(await fs.readFile(path.join(root, 'helper/app.py'), 'utf8'));
+  assert.ok(bundle, 'helper/app.py builds the native script from the guide UI and the bridge');
+  const [guideUI, bridge] = await Promise.all([bundle[2], bundle[3]].map(name => fs.readFile(path.join(root, 'helper/static', name))));
+  const nativeScript = Buffer.concat([guideUI, Buffer.from(JSON.parse(bundle[1].slice(1))), bridge]);
+  assert.ok(nativeScript.includes(Buffer.from('helperKeyGuideUI')) && nativeScript.includes(Buffer.from('__sub2apiHelperNative')), 'both halves of the native script are served');
   // Run the exact read-only self-check an operator can use on an existing deployment.
   const guide = await fs.readFile(path.join(root, 'docs/native-list-troubleshooting.md'), 'utf8');
   const probe = guide.match(/```js\n([\s\S]*?)\n```/)[1];
   const calls = [], schedules = new Map();
   let emailRateLimit = false, statusFailure = false, enhancementEnabled = true;
-  let mailProblem = null, guideText = '';
+  let mailProblem = null;
+  // Group key guides as the Helper serves them: notes alone are {text}, a document is answered as saved.
+  const guides = new Map(), keyGroups = new Map([[1, 3], [2, 4], [33, 3]]), parked = new Map();
+  let readFailure = 0, writeFailure = 0, nextRead = null;
+  const served = saved => saved == null ? { text: '' } : typeof saved === 'string' ? { text: saved } : saved;
+  const guideApi = {
+    guides, keyGroups,
+    hold: new Set(), // key ids whose replies wait until release(), so the test chooses the order
+    release(id) { for (const reply of parked.get(String(id))?.splice(0) || []) reply(); },
+    parkedCount: id => parked.get(String(id))?.length || 0,
+    failRead(code) { readFailure = code; },
+    answer(body) { nextRead = body; }, // the next member's read answers this instead of the saved guide
+    failWrite(code) { writeFailure = code; },
+  };
   const observed = new Map([[1, false], [2, true], [33, false]]);
   const server = http.createServer(async (request, response) => {
     try {
@@ -30,15 +49,27 @@ const { chromium } = requireDependency(process.env.HELPER_PLAYWRIGHT_PATH || 'pl
       if (url.pathname.startsWith('/_helper/api/')) {
         let raw = ''; for await (const chunk of request) raw += chunk;
         const body = raw ? JSON.parse(raw) : undefined;
-        calls.push({ path: url.pathname, method: request.method, body, authorization: request.headers.authorization, ui: request.headers['x-admin-ui-request'] });
+        calls.push({ path: url.pathname + url.search, method: request.method, body, authorization: request.headers.authorization, ui: request.headers['x-admin-ui-request'], headers: JSON.stringify(request.headers) });
         assert.equal(request.headers['x-admin-ui-request'], '1');
         if (url.pathname === '/_helper/api/session/revoke') return send(200, { ok: true });
-        if (url.pathname === '/_helper/api/native/keys/1/key-guide' && request.headers.authorization === 'Bearer fixture-user-jwt') return send(200, { text: guideText });
-        if (url.pathname === '/_helper/api/native/groups/1/key-guide' && request.headers.authorization === 'Bearer fixture-admin-jwt') {
-          if (request.method === 'PUT') guideText = body.text;
-          return send(200, { text: guideText });
+        // A member reads the guide of the key of a group, with her own session only.
+        const keyGuide = url.pathname.match(/^\/_helper\/api\/native\/keys\/(\d+)\/key-guide$/);
+        if (keyGuide) {
+          const number = keyGuide[1];
+          if (request.headers.authorization !== 'Bearer fixture-user-jwt') return send(403, { detail: '需要用户身份' });
+          const reply = () => { const status = readFailure || 200, custom = nextRead; readFailure = 0; nextRead = null; return send(status, status !== 200 ? { detail: '模拟读取失败' } : custom || served(guides.get(keyGroups.get(Number(number))))); };
+          if (guideApi.hold.has(number)) { if (!parked.has(number)) parked.set(number, []); parked.get(number).push(reply); } else reply();
+          return;
         }
         if (!['Bearer fixture-admin-jwt', 'Bearer fixture-admin-two'].includes(request.headers.authorization)) return send(403, { detail: '需要管理员身份' });
+        // Only an administrator, as for every other management route of the Helper.
+        const groupGuide = url.pathname.match(/^\/_helper\/api\/native\/groups\/(\d+)\/key-guide$/);
+        if (groupGuide) {
+          const id = Number(groupGuide[1]), status = writeFailure || 200;
+          writeFailure = 0;
+          if (request.method === 'PUT' && status === 200) guides.set(id, body);
+          return send(request.method === 'PUT' ? status : 200, status !== 200 ? { detail: '模拟保存失败' } : served(guides.get(id)));
+        }
         if (url.pathname.endsWith('/status')) { if (statusFailure) { statusFailure = false; return send(503, { detail: '模拟暂时不可用' }); } return send(200, { timezone: 'America/New_York', mail_configured: !mailProblem, mail_problem_text: mailProblem }); }
         const sharedRule ={ id: 10, name: '夜间共享规则', start: '23:00', end: '09:00', timezone: 'America/New_York', weekdays: [0, 1, 2, 3, 4, 5, 6], enabled: true, account_count: 1, in_window_now: true };
         let match = url.pathname.match(/\/accounts\/(\d+)\/schedule$/);
@@ -92,10 +123,10 @@ const { chromium } = requireDependency(process.env.HELPER_PLAYWRIGHT_PATH || 'pl
         }
         return send(404, { detail: 'Unknown fixture API' });
       }
-      const files ={ '/_helper/native.js': path.join(root, 'helper/static/native.js'), '/native.css': path.join(root, 'helper/static/native.css'), '/fixture.js': path.join(__dirname, 'fixture.js'), '/fixture.css': path.join(__dirname, 'fixture.css'), '/fixture-native.css': css };
+      const files ={ '/native.css': path.join(root, 'helper/static/native.css'), '/fixture.js': path.join(__dirname, 'fixture.js'), '/fixture.css': path.join(__dirname, 'fixture.css'), '/fixture-native.css': css };
       const file = files[url.pathname] || path.join(__dirname, 'index.html');
-      const type = file.endsWith('.js') ? 'text/javascript' : file.endsWith('.css') ? 'text/css' : 'text/html';
-      let body = await fs.readFile(file);
+      const type = url.pathname === '/_helper/native.js' ? 'text/javascript' : file.endsWith('.js') ? 'text/javascript' : file.endsWith('.css') ? 'text/css' : 'text/html';
+      let body = url.pathname === '/_helper/native.js' ? nativeScript : await fs.readFile(file);
       if (type === 'text/html' && !enhancementEnabled) {
         body = Buffer.from(body.toString('utf8').replace('<link rel="stylesheet" href="/native.css">', '').replace('<script src="/_helper/native.js" data-sub2api-helper-native="script" defer></script>', ''));
       }
@@ -106,7 +137,8 @@ const { chromium } = requireDependency(process.env.HELPER_PLAYWRIGHT_PATH || 'pl
   const origin = `http://127.0.0.1:${server.address().port}`;
   const browser = await chromium.launch({ executablePath: process.env.HELPER_CHROMIUM_PATH || '/usr/bin/chromium', headless: true, args: ['--no-sandbox', '--disable-dev-shm-usage'] });
   try {
-    const page = await browser.newPage({ viewport: { width: 1440, height: 1100 }, locale: 'zh-CN' });
+    // Clipboard permission: a guide block is copied and read back in guide.cjs.
+    const page = await browser.newPage({ viewport: { width: 1440, height: 1100 }, locale: 'zh-CN', permissions: ['clipboard-read', 'clipboard-write'] });
     await page.addInitScript(() => {
       window.fixtureOriginalFetch = window.fetch;
       window.fixtureOriginalXHROpen = XMLHttpRequest.prototype.open;
@@ -285,34 +317,11 @@ const { chromium } = requireDependency(process.env.HELPER_PLAYWRIGHT_PATH || 'pl
     await page.unroute('**/_helper/native.js');
     await page.reload(); await actions('users').first().waitFor();
     assert.deepEqual(await page.evaluate(probe), { ...plain, injected: true, started: true, mailButton: true }, 'new injected document renders actions on direct navigation');
-    await page.goto(origin + '/admin/groups');
-    const groupGuide = actions('groups').first(); await groupGuide.click();
-    const sample = '第一行\n<code>第二行</code>';
-    const oversized = '字'.repeat(2001); await dialog.getByLabel('指南正文').fill(oversized);
-    await dialog.getByRole('button', { name: '保存', exact: true }).click(); await dialog.getByRole('alert').filter({ hasText: /2000/ }).waitFor();
-    assert.equal(await dialog.getByLabel('指南正文').inputValue(), oversized); assert.equal(guideText, '');
-    await dialog.getByLabel('指南正文').fill(sample); await dialog.getByRole('button', { name: '保存', exact: true }).click();
-    await dialog.waitFor({ state: 'detached' }); assert.equal(guideText, sample);
-    const guideStart = calls.length;
-    await page.evaluate(() => { fixture.route('keys'); fixture.identity('fixture-user-jwt'); });
-    const keyGuide = actions('keys').first(); await keyGuide.waitFor();
-    assert.equal(await keyGuide.evaluate(b => b.previousElementSibling.textContent), '使用密钥');
-    await page.locator('tr').getByRole('button', { name: '使用密钥', exact: true }).first().click(); assert.equal(await page.evaluate(() => fixture.nativeClicks), 1);
-    assert.equal(await dialog.count(), 0, 'official button remains independent');
-    await keyGuide.click(); await dialog.locator('pre').waitFor(); assert.equal(await dialog.locator('pre').innerText(), sample); assert.equal(await dialog.locator('code,textarea').count(), 0); await close();
-    assert.equal(calls.at(-1).path, '/_helper/api/native/keys/1/key-guide'); assert.equal(calls.at(-1).body, undefined);
-    await page.evaluate(() => fixture.recycle(33)); await keyGuide.click(); await dialog.getByRole('alert').waitFor(); assert.equal(calls.at(-1).path, '/_helper/api/native/keys/33/key-guide'); await close();
-    assert(!calls.slice(guideStart).some(c => c.path.endsWith('/status')), 'keys page never requests administrator status');
-    await page.evaluate(() => fixture.rows(['bad-id'])); await actions('keys').first().waitFor({ state: 'detached' });
-    await page.evaluate(() => fixture.rows([1])); await keyGuide.waitFor();
-    await page.evaluate(() => { const b = document.querySelector('tr [data-helper-native-action="keys"]').previousElementSibling; b.textContent = '未知操作'; });
-    await keyGuide.waitFor({ state: 'detached' });
-    await page.evaluate(() => { fixture.rows([1]); const tr = document.querySelector('tr[data-row-id]'); tr.dataset.index = '1'; tr.cells[0].textContent = '#99'; });
-    await page.waitForTimeout(60); assert.equal(await actions('keys').count(), 0, 'index fallback is not a reliable key ID');
-    await page.evaluate(() => { document.querySelector('tr[data-row-id]').cells[0].textContent = '#1'; }); await keyGuide.waitFor();
+    // Group key guides: what the administrator edits for a group and what a member sees in the official Use Key dialog.
+    const guideChecks = await require('./guide.cjs')({ page, origin, directory, calls, api: guideApi });
     assert.deepEqual(browserDialogs, [], 'native flows use explicit modal buttons, no browser confirm');
     assert.equal(await page.evaluate(() => window.fetch === window.fixtureOriginalFetch && XMLHttpRequest.prototype.open === window.fixtureOriginalXHROpen && XMLHttpRequest.prototype.send === window.fixtureOriginalXHRSend), true, 'navigation/logout must keep native fetch/XHR unchanged');
     assert.deepEqual(errors, []);
-    console.log(JSON.stringify({ passed: true, screenshots: directory, apiCalls: calls.length, checks: ['unmanaged read makes zero writes', 'explicit all-day/window saves', 'foreign plan read-only', 'virtual row current-ID lookup', 'observer dedupe/no polling', 'SPA route changes', 'fresh selected user only', 'untrusted labels text-only', '429 no retry', 'dialogs have no console launcher or extra session', 'identity change closes dialog and revokes session', 'explicit best-effort session revoke', 'no business fetch/XHR interception', 'regular user denied', 'mobile visible ID only', 'transient failure explicit retry', 'dark/mobile modal bounds', 'no browser confirm'] }, null, 2));
+    console.log(JSON.stringify({ passed: true, screenshots: directory, apiCalls: calls.length, checks: ['unmanaged read makes zero writes', 'explicit all-day/window saves', 'foreign plan read-only', 'virtual row current-ID lookup', 'observer dedupe/no polling', 'SPA route changes', 'fresh selected user only', 'untrusted labels text-only', '429 no retry', 'dialogs have no console launcher or extra session', 'identity change closes dialog and revokes session', 'explicit best-effort session revoke', 'no business fetch/XHR interception', 'regular user denied', 'mobile visible ID only', 'transient failure explicit retry', 'dark/mobile modal bounds', 'no browser confirm', ...guideChecks] }, null, 2));
   } finally { await browser.close(); await new Promise(resolve => server.close(resolve)); }
 })().catch(error => { console.error(error); process.exitCode = 1; });

@@ -89,7 +89,7 @@ python3 tests/ingress_smoke.py sub2api-helper:test
 
 native_proxy.py 只代理“SPA 文档导航 GET”：`is_document_request` 要求 GET、Accept 含 text/html 或 xhtml、Sec-Fetch-Dest 为 document/iframe（或缺失）、且路径不属于 API/网关/静态资源根（NON_DOCUMENT_ROOTS）。非文档流量根本不会到达 Helper——nginx 直接送 sub2api；已进入文档路径的请求若返回内容不是可识别的 SPA shell（含 `id="app"` 挂载点与 `/assets/` 模块脚本），原样返回、不做注入。确认是 shell 后才复用上游 CSP nonce 注入 `/_helper/native.css` 与 `/_helper/native.js`；只有试点文档路径上的 404/502/503/504 由 nginx `error_page` 回退原站。nginx 的路由排除 map 与 native_proxy 的排除清单需同步维护（对照上游 gateway.go，见 docs/upstream-compatibility.md）。`HELPER_LEGACY_ROUTES=true` 仅用于旧独立域名迁移，临时暴露旧 `/api/*` 与 `/features/*` 别名。原生「定时」「邮件」面板只包含自身操作，不再内嵌管理台；`/_helper/console` 路由保留但没有界面入口（仅测试夹具使用）。
 
-分组接入指南是同一试点内的两个页内按钮，不改官方主站：管理员在 `/admin/groups` 分组行编辑纯文本；用户在 `/keys` 原「使用密钥」旁查看。查看时只接受密钥 ID，每次用本人 JWT 验证归属和当前分组；不能直接凭浏览器传来的组 ID 读取指南，也不能为此放宽管理员接口。正文不要写入日志，不执行其中的命令或 HTML。
+分组接入指南不改官方主站：管理员在 `/admin/groups` 分组行按客户端、系统、命令或文件块编辑，用户在 `/keys` 原「使用密钥」弹窗的教程区域查看。按分组补充或替换，未配置、鉴权失败或弹窗不匹配时保留官方内容；不读取弹窗里的密钥或代码块。查看时只接受密钥 ID，每次用本人 JWT 验证归属和当前分组；不能直接凭浏览器传来的组 ID 读取指南，也不能为此放宽管理员接口。正文不要写入日志，不执行其中的命令或 HTML。
 
 ### 上游契约与安全边界（`helper/upstream.py`、`helper/schemas.py`）
 

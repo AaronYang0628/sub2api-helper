@@ -273,7 +273,8 @@ asyncio.run(test())
         assert b"Original upstream page" in page and b"/_helper/native.js" in page
         native_document = urllib.request.Request(base, headers={"Accept": "text/html"})
         assert urllib.request.urlopen(native_document).headers["Content-Security-Policy"] == "default-src 'self'; script-src 'self'; style-src 'self'"
-        assert b"__sub2apiHelperNative" in request("/_helper/native.js")
+        script = request("/_helper/native.js")
+        assert b"__sub2apiHelperNative" in script and b"helperKeyGuideUI" in script, "Native script is missing its guide UI"
         assert request("/_helper/api/accounts/1/schedule")["managed"] is False
         payload = {"mode": "window", "start": (now + timedelta(hours=2)).strftime("%H:%M"),
                    "end": (now + timedelta(hours=3)).strftime("%H:%M"), "timezone": "UTC", "weekdays": list(range(7))}

@@ -6,6 +6,7 @@ from dataclasses import replace
 from decimal import Decimal
 from email.errors import HeaderParseError
 from email.headerregistry import Address
+from functools import cache
 import hmac
 import hashlib
 import ipaddress
@@ -639,9 +640,14 @@ def create_app(config=None, upstream=None, store=None, mailer=None, background=T
     async def native_console_css():
         return FileResponse(STATIC / "native-console.css")
 
+    # One same-origin deferred script, covered by the upstream document's existing CSP nonce.
+    @cache
+    def native_bundle():
+        return b"\n;\n".join((STATIC / name).read_bytes() for name in ("key-guide-ui.js", "native.js"))
+
     @app.get("/_helper/native.js")
-    async def native_script():
-        return FileResponse(STATIC / "native.js", media_type="application/javascript")
+    def native_script():
+        return Response(native_bundle(), media_type="application/javascript")
 
     @app.get("/_helper/native.css")
     async def native_styles():

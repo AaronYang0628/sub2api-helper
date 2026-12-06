@@ -1,8 +1,8 @@
 # Native row bridge browser regression
 
 The standalone fixture copies the native v0.2.22 table/card identity and action
-structure. It loads the production `helper/static/native.js` and `native.css`,
-then exercises mocked same-origin row APIs. No real service or credentials are
+structure. It loads the same `key-guide-ui.js` + `native.js` bundle as the native
+entry point and `native.css`, then exercises mocked same-origin row/guide APIs. No real service or credentials are
 used. Native upstream CSS is compiled to a temporary directory for this run;
 tracked CSS is untouched.
 

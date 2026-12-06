@@ -2,9 +2,11 @@
  * SVG geometry and native control classes follow its Icon.vue and admin views.
  * Upstream portions are LGPL-3.0; see THIRD_PARTY_NOTICES.md and LICENSES/.
  * This bridge never reads refresh credentials or changes native login state.
+ * A group's guide is folded into the official Use Key dialog; see useKeyModal().
  */
 'use strict';
 (() => {
+  'use strict';
   if (window.__sub2apiHelperNative) return;
   window.__sub2apiHelperNative = true;
   const API = '/_helper/api';
@@ -15,7 +17,18 @@
     { id: 'builtin:inactive', name: '长期未使用提醒', subject: '账户长期未使用提醒', body: '您好 {username}，您的账户近期未使用，请及时登录查看。如有疑问请联系管理员。', builtin: true },
     { id: 'builtin:maintenance', name: '服务维护通知', subject: '服务维护通知', body: '您好 {username}，服务将进行维护，请留意管理员后续通知。', builtin: true },
   ];
-  const state = { key: '', phase: 'idle', status: {}, error: '', scheduled: false, dialog: null, generation: 0, observedToken: undefined };
+  // UseKeyModal.vue as v0.2.23 to v0.2.27 render it through BaseDialog.vue: one panel, whose body holds
+  // one root with the description, the client tabs and the code. Only this structure is matched.
+  const OVERLAYS = 'body > .modal-overlay';
+  const USE_KEY_MODAL = 'body > div.modal-overlay[role="dialog"][aria-modal="true"]';
+  const OFF = 'data-helper-guide-off';
+  const TAB_CLASS = 'whitespace-nowrap py-2.5 px-1 border-b-2 font-medium text-sm transition-colors';
+  const TAB_ON = 'border-primary-500 text-primary-600 dark:text-primary-400';
+  const TAB_OFF = 'border-transparent text-gray-500 hover:text-gray-700 hover:border-gray-300 dark:text-gray-400 dark:hover:text-gray-300';
+  // The width below which DataTable.vue shows cards instead of the table.
+  const NARROW = window.matchMedia('(max-width: 767px)');
+  const OPEN_WINDOW = 2000;
+  const state = { key: '', phase: 'idle', status: {}, error: '', scheduled: false, dialog: null, generation: 0, observedToken: undefined, useKey: null };
   const paths = {
     clock: 'M12 6v6h4.5m4.5 0a9 9 0 11-18 0 9 9 0 0118 0z',
     mail: 'M21.75 6.75v10.5a2.25 2.25 0 01-2.25 2.25h-15a2.25 2.25 0 01-2.25-2.25V6.75m19.5 0A2.25 2.25 0 0019.5 4.5h-15a2.25 2.25 0 00-2.25 2.25m19.5 0v.243a2.25 2.25 0 01-1.07 1.916l-7.5 4.615a2.25 2.25 0 01-2.36 0L3.32 8.91a2.25 2.25 0 01-1.07-1.916V6.75',
@@ -338,38 +351,31 @@
       view.body.replaceChildren(form); view.footer.replaceChildren(button('取消', closeDialog), submit);
     } catch (error) { if (view.current()) { view.body.replaceChildren(message(errorMessage(error), 'error')); view.footer.replaceChildren(button('关闭', closeDialog)); } }
   }
-  async function guideDialog(kind, id) {
-    const editing = kind === 'groups', credential = token();
-    const view = openDialog(editing ? `编辑接入指南 · 分组 #${id}` : '接入指南');
-    const current = () => view.current() && currentKind() === kind && token() === credential;
-    const path = `/native/${kind}/${id}/key-guide`;
+  async function guideDialog(id) {
+    const credential = token();
+    const view = openDialog(`编辑接入指南 · 分组 #${id}`);
+    const current = () => view.current() && currentKind() === 'groups' && token() === credential;
+    const path = `/native/groups/${id}/key-guide`;
     try {
       const data = await request(path);
       if (!current()) return;
-      if (typeof data.text !== 'string') throw new Error('指南响应不完整，请重新打开。');
-      if (editing) {
-        const editor = element('textarea', { class: 'input', rows: 10, value: data.text });
-        const feedback = message('', 'error'); feedback.hidden = true;
-        const save = button('保存', async () => {
-          if (!current() || save.disabled) return;
-          if ([...editor.value].length > 2000) {
-            feedback.textContent = '指南最多可保存 2000 个字符。请缩短后再保存。'; feedback.hidden = false; return;
-          }
-          save.disabled = true; editor.readOnly = true; feedback.hidden = true;
-          try {
-            await request(path, 'PUT', { text: editor.value });
-            if (current()) closeDialog();
-          } catch (error) {
-            if (current()) { feedback.textContent = errorMessage(error); feedback.hidden = false; }
-          } finally { save.disabled = false; editor.readOnly = false; }
-        }, 'btn btn-primary');
-        view.body.replaceChildren(field('指南正文', editor, '该分组的密钥持有人可见。请使用占位符，不要填写真实密钥。'), feedback);
-        view.footer.replaceChildren(button('取消', closeDialog), save);
-      } else {
-        view.body.replaceChildren(data.text ? element('pre', { class: 'helper-native-guide' }, data.text) : message('该分组尚未填写接入指南。'));
-        view.footer.replaceChildren(button('关闭', closeDialog));
-      }
-    } catch (error) { if (current()) view.body.replaceChildren(message(errorMessage(error), 'error')); }
+      if (!data || typeof data.text !== 'string') throw new Error('指南响应不完整，请重新打开。');
+      const editor = window.helperKeyGuideUI?.edit;
+      if (typeof editor !== 'function') throw new Error('接入指南编辑器未能加载，请刷新页面后重试。');
+      let sending = null;
+      // One write at a time. What is resolved is what the server kept; a saved dialog closes as before.
+      const save = value => {
+        if (sending) return sending;
+        if (!current()) return Promise.reject(new Error('对话框已关闭，未保存。'));
+        sending = request(path, 'PUT', value)
+          .then(saved => { if (current()) closeDialog(); return saved; })
+          .finally(() => { sending = null; });
+        return sending;
+      };
+      await editor(view, data, save, current);
+    } catch (error) {
+      if (current()) { view.body.replaceChildren(message(errorMessage(error), 'error')); view.footer.replaceChildren(button('关闭', closeDialog)); }
+    }
   }
   function mobileInfo(card) {
     const field = card.querySelector('[data-field="id"]');
@@ -424,28 +430,26 @@
   const actions = {
     accounts: ['定时', '账号定时设置', 'clock', accountDialog],
     users: ['邮件', '给此用户发送邮件', 'mail', userDialog],
-    groups: ['编辑接入指南', '编辑接入指南', 'book', id => guideDialog('groups', id)],
-    keys: ['接入指南', '接入指南', 'book', id => guideDialog('keys', id)],
+    groups: ['编辑接入指南', '编辑接入指南', 'book', guideDialog],
   };
   function inject(info, kind) {
+    if (!actions[kind]) return;
     if (info.mobile) info.row.setAttribute('data-helper-native-card', 'true');
-    const isGuide = kind === 'keys' || kind === 'groups';
-    const anchor = isGuide && guideRowID(info.row, info.id) ? guideAnchor(info.group, kind) : null;
+    // A group's guide button sits next to the native Edit button; without that anchor nothing is added.
+    const anchored = id => guideRowID(info.row, id) && guideAnchor(info.group, kind);
     let action = info.group.querySelector(`[data-helper-native-action="${kind}"]`);
-    if (isGuide && !anchor) { action?.remove(); return; }
-    if (action) {
-      if (kind === 'keys' && anchor.nextElementSibling !== action) anchor.after(action);
-      return;
-    }
+    if (kind === 'groups' && !anchored(info.id)) { action?.remove(); return; }
+    if (action) return;
     const [label, title, glyph, open] = actions[kind];
     action = element('button', { type: 'button', class: BUTTON, 'data-helper-native-action': kind, 'aria-label': title, title }, icon(glyph), element('span', { class: 'text-xs' }, label));
     action.addEventListener('click', event => {
       event.preventDefault(); event.stopPropagation();
       if (currentKind() !== kind || state.phase !== 'ready' || !token() || token() !== state.observedToken) return;
+      // A reused row is checked and opened by the ID it shows now, never by the one it was drawn with.
       const id = currentRowID(action);
-      if (id && (!isGuide || (guideRowID(info.row, id) && guideAnchor(info.group, kind)))) open(id);
+      if (id && (kind !== 'groups' || anchored(id))) open(id);
     });
-    if (kind === 'keys') anchor.after(action); else info.group.append(action);
+    info.group.append(action);
   }
   function updateMobileHint(kind, availableRows) {
     const previous = [...document.querySelectorAll('[data-helper-native-mobile-hint]')];
@@ -461,6 +465,184 @@
     else if (hint.textContent !== text) hint.textContent = text;
     for (const old of previous) if (old !== hint) old.remove();
   }
+  // ---- A group's guide inside the official Use Key dialog ---------------------------------------
+  // state.useKey follows one click on the official Use Key button:
+  //   { id, credential, button, seen, at }                      the click, waiting for the dialog Vue opens
+  //   + { overlay, root, tabs, nav, description }               that dialog, matched by structure, guide being read
+  //   + { guide }                                               the guide folded into it
+  // The only text read in the dialog is its own title: never the key, never the code blocks.
+  const USE_KEY_TITLES = new Set(['使用 API 密钥', 'Use API Key']);
+  // <Transition name="modal"> of BaseDialog.vue while the overlay is on its way out.
+  const leaving = overlay => /(^|\s)modal-leave-(active|from|to)(\s|$)/.test(overlay.className);
+  function useKeyTarget(control, known) {
+    // The official Use Key button and the numeric ID of the key in its row, read when it is asked for.
+    if (!control.isConnected || !control.closest(TABLE)) return null;
+    const group = control.parentElement, info = (known || rows()).find(item => item.group === group);
+    const id = info ? guideRowID(info.row, info.id) : null;
+    return id && guideAnchor(group, 'keys') === control ? { id } : null;
+  }
+  function useKeyModal(overlay) {
+    // BaseDialog.vue shell and UseKeyModal.vue tutorial: the description first, then the client tabs.
+    if (!overlay.matches(USE_KEY_MODAL)) return null;
+    const panel = overlay.firstElementChild, header = panel?.firstElementChild, body = header?.nextElementSibling;
+    const footer = body?.nextElementSibling, root = body?.firstElementChild, title = header?.firstElementChild;
+    if (!panel?.matches('div.modal-content') || panel !== overlay.lastElementChild) return null;
+    // BaseDialog labels the dialog with the id of its own title, which names this dialog in either language.
+    if (!header?.matches('div.modal-header') || !title?.matches('h3.modal-title') || !title.id || overlay.getAttribute('aria-labelledby') !== title.id) return null;
+    if (!USE_KEY_TITLES.has(title.textContent.trim())) return null;
+    if (!body?.matches('div.modal-body') || body.children.length !== 1 || (footer && !footer.matches('div.modal-footer'))) return null;
+    if (!root?.matches('div') || !root.firstElementChild?.matches('p')) return null;
+    const nav = root.querySelector(':scope > div > nav[aria-label="Client"]');
+    if (!nav || nav.parentElement.children.length !== 1 || !root.querySelector('pre')) return null;
+    return { root, description: root.firstElementChild, tabs: nav.parentElement, nav };
+  }
+  function observeUseKey(event) {
+    // Capture only. The official handler still opens its own dialog; this notes which key it is for.
+    if (currentKind() !== 'keys') return;
+    const control = event.target.closest?.('button');
+    if (!control || control.disabled || control.hasAttribute('data-helper-native-action')) return;
+    const target = useKeyTarget(control), credential = token();
+    if (!target || !credential) return;
+    clearUseKey();
+    state.useKey = { id: target.id, credential, button: control, seen: new Set(document.querySelectorAll(OVERLAYS)), at: performance.now() };
+    setTimeout(scanUseKey, 0);
+  }
+  function settled(use) {
+    // An answer belongs to a dialog only while everything the request was based on is still what it was.
+    const live = state.useKey === use && currentKind() === 'keys' && token() === use.credential && use.overlay.isConnected && !leaving(use.overlay);
+    const modal = live ? useKeyModal(use.overlay) : null;
+    if (!(modal && modal.root === use.root && modal.tabs === use.tabs && modal.nav === use.nav && useKeyTarget(use.button)?.id === use.id)) {
+      if (state.useKey === use) state.useKey = null; // A newer click owns the state now; this answer is simply late.
+      return false;
+    }
+    return true;
+  }
+  function scanUseKey(known) {
+    const use = state.useKey;
+    if (!use) return;
+    if (currentKind() !== 'keys' || token() !== use.credential) { clearUseKey(); return; }
+    // A shown guide stays only while the dialog is still open and its row still is the key that was clicked:
+    // a row reused for another key takes the guide back, and asks for nothing on its own.
+    if (use.guide) { if (use.overlay.isConnected && useKeyTarget(use.button, known)?.id === use.id) applyGuide(use.guide); else clearUseKey(); return; }
+    if (use.overlay) { if (!use.overlay.isConnected) state.useKey = null; return; }
+    if (performance.now() - use.at > OPEN_WINDOW) { state.useKey = null; return; }
+    // Only a dialog that appeared after the click, one of them, still opening, and only the official tutorial.
+    const fresh = [...document.body.children].filter(node => node.nodeType === 1 && node.matches(OVERLAYS) && !use.seen.has(node));
+    const opened = fresh.filter(node => !leaving(node));
+    if (opened.length !== 1) { if (fresh.length) state.useKey = null; return; }
+    const modal = useKeyModal(opened[0]);
+    if (!modal) { state.useKey = null; return; }
+    Object.assign(use, modal, { overlay: opened[0] });
+    request(`/native/keys/${use.id}/key-guide`)
+      .then(data => { if (settled(use)) foldGuide(use, data); })
+      .catch(() => { if (state.useKey === use) state.useKey = null; });
+  }
+  function hasMatter(node) {
+    // Text of its own, or an element with text in it: a guide always names something. A comment is nothing.
+    return node.nodeType === 3 ? node.data.trim() !== '' : (node.nodeType === 1 || node.nodeType === 11) && node.textContent.trim() !== '';
+  }
+  function guideLabel() { return /^en/i.test(document.documentElement.lang) ? 'Guide' : '接入指南'; }
+  function setDisplay(node, off, prior) {
+    // `hidden` keeps Tailwind's spacing right; official nodes keep display classes, so it is not enough alone.
+    if (off) {
+      if (!prior.has(node)) prior.set(node, [node.style.getPropertyValue('display'), node.style.getPropertyPriority('display')]);
+      node.setAttribute('hidden', ''); node.style.setProperty('display', 'none', 'important');
+    } else {
+      const saved = prior.get(node) || [];
+      node.removeAttribute('hidden'); node.style.removeProperty('display');
+      if (saved[0]) node.style.setProperty('display', saved[0], saved[1]);
+      prior.delete(node);
+    }
+  }
+  function showable(doc) {
+    // A client shows only with a system of its own and a block with content, the least the server accepts.
+    const filled = block => block && typeof block.content === 'string' && block.content.trim();
+    const system = value => value && Array.isArray(value.blocks) && value.blocks.some(filled);
+    return Array.isArray(doc.clients) && doc.clients.some(client => client && typeof client.name === 'string' && Array.isArray(client.systems) && client.systems.some(system));
+  }
+  function foldGuide(use, data) {
+    // {text} alone is the first version's notes, shown inline. With clients the group also chose
+    // how they meet the official tutorial: added to its client tabs, or in place of it.
+    const doc = data && typeof data === 'object' ? data : {}, notes = typeof doc.text === 'string' ? doc.text : '';
+    const shown = showable(doc);
+    if (!shown && !notes.trim()) return; // No guide for this group: the official tutorial stays as it is.
+    // Notes alone, or beside clients that cannot show anything, stay inline: the tutorial's place is taken only by a guide that can be shown.
+    const kind = shown ? (doc.mode === 'replace' ? 'replace' : 'tab') : 'note';
+    let content = null;
+    const render = window.helperKeyGuideUI?.render;
+    if (typeof render === 'function') {
+      try { const rendered = render.call(window.helperKeyGuideUI, doc, {}); if (rendered instanceof Node) content = rendered; } catch (_) { /* The official tutorial stays as it is. */ }
+    }
+    if (kind === 'note' && !(content && hasMatter(content))) content = element('pre', { class: 'helper-native-guide' }, notes);
+    if (!content || !hasMatter(content)) return; // Replacing waits for a rendered guide.
+    const guide = { kind, active: false, idle: false, demoted: [], prior: new Map(), host: null, tab: null, note: null };
+    if (kind === 'note') guide.note = element('div', { 'data-helper-guide-note': 'true' }, content);
+    else {
+      guide.host = element('div', { 'data-helper-guide-content': kind, role: 'region', 'aria-label': guideLabel() }, content);
+      if (kind === 'tab') {
+        guide.tab = element('button', { type: 'button', class: `${TAB_CLASS} ${TAB_OFF}`, 'data-helper-guide-tab': 'true', 'aria-pressed': 'false' },
+          element('span', { class: 'flex items-center gap-2' }, icon('book'), guideLabel()));
+        guide.tab.addEventListener('click', event => {
+          event.preventDefault(); event.stopPropagation();
+          if (state.useKey === use && use.guide === guide && !guide.active) { guide.active = true; applyGuide(guide); }
+        });
+        // Leaving for an official tab hands the tutorial back before Vue switches that tab.
+        guide.leave = event => {
+          const native = event.target.closest?.('button');
+          if (state.useKey === use && guide.active && native && native !== guide.tab && native.parentElement === use.nav) { guide.active = false; applyGuide(guide); }
+        };
+        use.nav.addEventListener('click', guide.leave, true);
+      }
+    }
+    use.guide = guide;
+    use.overlay.setAttribute('data-helper-guide', kind); use.overlay.setAttribute('data-helper-guide-key', use.id);
+    applyGuide(guide);
+  }
+  function applyGuide(guide) {
+    const use = state.useKey;
+    if (!use || use.guide !== guide) return;
+    const modal = useKeyModal(use.overlay);
+    if (!modal || modal.root !== use.root || modal.tabs !== use.tabs || modal.nav !== use.nav) { clearUseKey(); return; }
+    // Vue may render parts of the tutorial again; the fold follows, and touches only what changed.
+    const off = guide.kind === 'replace' || guide.active;
+    if (guide.note && !guide.note.isConnected) use.description.after(guide.note);
+    if (guide.host) {
+      if (!guide.host.isConnected) use.tabs.after(guide.host);
+      const idle = guide.kind === 'tab' && !guide.active;
+      if (idle !== guide.idle) { guide.idle = idle; setDisplay(guide.host, idle, guide.prior); }
+    }
+    if (guide.tab) {
+      // Last of the official tabs, as on a desktop; the strip scrolls on narrow screens, so there
+      // the guide comes first and is seen without scrolling.
+      const first = NARROW.matches, placed = first ? use.nav.firstElementChild === guide.tab : guide.tab.nextElementSibling === null;
+      if (guide.tab.parentElement !== use.nav || !placed) use.nav.insertBefore(guide.tab, first ? use.nav.firstElementChild : null);
+      if ((guide.tab.getAttribute('aria-pressed') === 'true') !== guide.active) {
+        guide.tab.setAttribute('aria-pressed', String(guide.active)); guide.tab.className = `${TAB_CLASS} ${guide.active ? TAB_ON : TAB_OFF}`;
+      }
+      for (const entry of guide.demoted) if (!guide.active && entry.button.className === entry.off) entry.button.className = entry.on;
+      if (guide.active) for (const native of use.nav.children) {
+        if (native === guide.tab || guide.demoted.some(entry => entry.button === native) || !native.classList.contains('border-primary-500')) continue;
+        const on = native.className, demoted = on.replace(TAB_ON, TAB_OFF);
+        if (demoted !== on) { guide.demoted.push({ button: native, on, off: demoted }); native.className = demoted; }
+      }
+      if (!guide.active) guide.demoted = [];
+    }
+    for (const node of use.root.children) {
+      if (node === guide.host || node === guide.note || (guide.kind === 'tab' && node === use.tabs)) continue;
+      if (node.hasAttribute(OFF) !== off) { setDisplay(node, off, guide.prior); if (off) node.setAttribute(OFF, 'true'); else node.removeAttribute(OFF); }
+    }
+  }
+  function clearUseKey() {
+    // Forgets the click and puts the official tutorial back the way it was.
+    const use = state.useKey; state.useKey = null;
+    const guide = use?.guide;
+    if (!guide) return;
+    use.nav.removeEventListener('click', guide.leave, true);
+    for (const node of use.root.querySelectorAll(`:scope > [${OFF}]`)) { node.removeAttribute(OFF); setDisplay(node, false, guide.prior); }
+    for (const entry of guide.demoted) if (entry.button.className === entry.off) entry.button.className = entry.on;
+    guide.tab?.remove(); guide.host?.remove(); guide.note?.remove();
+    use.overlay.removeAttribute('data-helper-guide'); use.overlay.removeAttribute('data-helper-guide-key');
+  }
   function scan() {
     state.scheduled = false;
     const kind = currentKind(), credential = checkIdentity(), key = `${kind || ''}:${credential}`;
@@ -469,6 +651,7 @@
     for (const node of document.querySelectorAll('[data-helper-native-action]')) {
       if (!kind || !groups.has(node.parentElement) || node.dataset.helperNativeAction !== kind || state.phase !== 'ready') node.remove();
     }
+    scanUseKey(availableRows);
     if (!kind) { state.key = ''; state.phase = 'idle'; document.querySelector('[data-helper-native-unavailable]')?.remove(); updateMobileHint(null, []); return; }
     if (state.key !== key) {
       state.key = key; state.phase = credential ? 'loading' : 'error'; state.error = '请先登录 sub2api。';
@@ -488,6 +671,7 @@
   function scheduleScan() { if (!state.scheduled) { state.scheduled = true; requestAnimationFrame(scan); } }
   const observer = new MutationObserver(scheduleScan);
   observer.observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ['data-row-id', 'hidden', 'aria-hidden'] });
+  document.addEventListener('click', observeUseKey, true);
   for (const name of ['pushState', 'replaceState']) {
     const original = history[name];
     history[name] = function (...args) { const result = original.apply(this, args); closeDialog(); checkIdentity(); scheduleScan(); return result; };

@@ -6,7 +6,7 @@
 
 管理请求使用 `x-api-key`，普通用户请求使用 `Authorization: Bearer <JWT>`。模型请求使用普通用户 API Key；管理员 API Key 不能用来代替模型密钥。成功响应要求 `code: 0` 与 `data`。列表响应要求 `data.items`、`total`、`page`，助手完整读取所有页，检测重复对象、数量变化和提前结束，避免悄悄遗漏对象。
 
-原生列表增强依赖 `frontend/src/components/common/DataTable.vue` 的 `tr[data-row-id]`，以及 `views/admin/UsersView.vue`、`AccountsView.vue` 的 `row-key="id"` 和操作单元格。脚本只在 `/admin/users` 与 `/admin/accounts` 插入按钮，点击时重新读取当前行的数字 ID，兼容虚拟列表复用行节点。移动端没有可靠 ID 时不添加操作，不按姓名或顺序推断。上游目前没有可用的全局自定义脚本或行扩展接口，所以通过同源网页代理注入外部脚本与样式，保留上游 CSP，不修改官方镜像。
+原生列表增强依赖 `frontend/src/components/common/DataTable.vue` 的 `tr[data-row-id]`，以及 `views/admin/UsersView.vue`、`AccountsView.vue` 的 `row-key="id"` 和操作单元格。脚本在 `/admin/users`、`/admin/accounts` 和 `/admin/groups` 添加管理按钮；在 `/keys` 识别官方「使用密钥」按钮和 `UseKeyModal.vue` 的教程区域。点击时重新读取当前行的数字 ID，不读取或替换原站密钥。移动端没有可靠 ID 时不添加操作，不按姓名或顺序推断。上游目前没有可用的全局自定义脚本或行扩展接口，所以通过同源网页代理注入外部脚本与样式，保留上游 CSP，不修改官方镜像。
 
 默认接入只将 `/_helper/` 交给 Helper。原站 API、模型网关、SSE、WebSocket 及静态文件继续由入口直接转发到 sub2api。试点开启注入后，Helper 只接收网页导航 GET，核实返回内容是 SPA 入口后才注入脚本。网页代理独立于管理 API 客户端，使用配置的公网地址重写同源重定向，管理 Key 仅用于 Helper 自身的管理请求。原生身份验证要求 `session_binding_enabled` 明确为 `false`，并逐次核实启用中的管理员身份。入口排除清单已对照 v0.2.24 的 `backend/internal/server/routes/gateway.go` 复核（2026-11-30）：其全部 GET 路由均被排除。
 
@@ -20,6 +20,7 @@
 | 订单同步 | `GET /api/v1/admin/settings`、`GET /api/v1/admin/payment/orders` | 先读 `payment_enabled`，再按页读订单；受限 Key 读订单需 `payment.read`。设置开关不可读不代表关闭，仍可尝试读订单。不需要取消、重新履约或退款权限。见[支付订单契约](#支付订单契约)。 |
 | 更新菜单 | `PUT /api/v1/admin/settings` | 仅 `custom_menu_items` |
 | 用户身份 | `GET /api/v1/user/profile` | 使用用户 JWT，验证真实 `id` 和 `role` |
+| 本人密钥的分组接入指南 | `GET /api/v1/keys/:id` | 用户 JWT；核对返回的 `id,user_id,group_id`，不接受前端指定的分组，不把上游返回的密钥传入指南、日志或响应。管理员编辑前用 `GET /api/v1/admin/groups/:id` 核实分组。 |
 | 作品画廊分组可见性 | `GET /api/v1/groups/available` | 使用当前用户 JWT，取有效分组 `id`，详情也重新验证；可用模型页与价格页同样以它限定普通用户可见的分组。带 `Accept-Language: <界面语言>`，上游据此返回该语言的分组名称并清空 `i18n` |
 | 管理模型统计 | `GET /api/v1/admin/dashboard/models` | `data.models` |
 | 本人模型统计 | `GET /api/v1/keys`、`GET /api/v1/groups/available`、`GET /api/v1/usage/dashboard/models` | 每次用本人 JWT 分页取 Key 归属，只保留核实的 `user_id,group_id`，与可见的公开按量分组取交集，以分组名展示。同组 Key 合并；统计按用量记录的 `group_id` 过滤，不按单把 Key 或其当前归属重分历史。管理员仍按全站公开按量分组查看 |

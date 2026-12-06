@@ -77,7 +77,7 @@ class MenuSettingsTests(unittest.TestCase):
             self.assertEqual(svg.tag, "{http://www.w3.org/2000/svg}svg")
             self.assertLess(len(item['icon_svg'].encode('ascii')), 10 * 1024)
             self.assertEqual(set(svg.attrib), {'viewBox'})
-            self.assertEqual({path.get('fill') for path in svg}, {'#115E59', '#0D9488', '#5EEAD4'})
+            self.assertEqual([path.get('fill') for path in svg], ['#00aa8a', '#01cfa8', '#85ead7'])
             for path in svg:
                 self.assertEqual((path.tag, set(path.attrib), len(path)), ('{http://www.w3.org/2000/svg}path', {'d', 'fill'}, 0))
         self.assertEqual(self.upstream.writes, [])
