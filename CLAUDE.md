@@ -106,7 +106,7 @@ Upstream 集中适配 sub2api 的管理与用户 API（含分页读取与菜单�
 ### 前端资源与 Pages 演示构建（`ui/build.mjs`、`site/build.mjs`）
 
 - `helper/static/` 下除 `style.css` 外均为手写源码（直接编辑并提交）。`helper/static/style.css` 是唯一生成文件：由 `ui/build.mjs` 拼接 `ui/upstream.css`（vendored 自上游 `frontend/src/style.css`）与 `ui/adapters.css`，经 Tailwind CLI 编译产出。修改 `ui/` 或静态页面中的 Tailwind 类名后必须运行 `npm --prefix ui run build` 并提交更新后的 `helper/static/style.css`。
-- `site/build.mjs` 从生产 `helper/static/*` 构建静态演示站 `_site/`（原生列表、画廊、固定题结果三个页面），组件脚本与样式原样拷贝；注入 `site/demo-adapter.js`（拦截 `window.fetch` 返回纯内存示例数据，配合 CSP `connect-src 'none'`）。演示站不包含管理台页面。重构这些前端文件时需同步验证 `node site/build.mjs`。
+- `site/build.mjs` 从生产 `helper/static/*` 构建静态演示站 `_site/`（模拟 sub2api 外壳，注入生产 `native.js` 的分组、账号、用户、密钥页，以及价格与画廊功能页；Pages 在仓库子路径下，构建时给 `native.js` 套路径作用域），组件脚本与样式原样拷贝；注入 `site/demo-adapter.js`（拦截 `window.fetch` 返回纯内存示例数据，配合 CSP `connect-src 'none'`）。演示站不包含管理台页面。重构这些前端文件时需同步验证 `node site/build.mjs`。
 
 ### 发布与跟版（`scripts/sync_upstream_release.py`、`scripts/version.py`）
 

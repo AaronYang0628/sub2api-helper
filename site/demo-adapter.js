@@ -1,14 +1,17 @@
 /* GitHub Pages adapter: every API operation is simulated in memory.
- * No backend, SMTP, model call, credential exchange or persistent user data.
- */
+ * No backend, SMTP, model call, credential exchange or persistent user data. demo-site.js draws a
+ * stand-in for the sub2api pages; this file keeps their example rows, the group guides and the example
+ * gallery, and answers, in place of the Helper's API, the requests that its own production scripts
+ * (native.js, key-guide-ui.js, feature.js, gallery-view.js) send. The pages' CSP has connect-src
+ * 'none', so nothing can leave the browser anyway. */
 'use strict';
 (() => {
+  // Assets sit in <site>/assets: this script's own address names the site root, also under /<repository>/.
   const assetRoot = new URL('../', document.currentScript.src);
-  const base = assetRoot.href.replace(/\/$/, '');
-  const nativeDemo = document.body.classList.contains('demo-native');
-  const resultDemo = document.body.classList.contains('demo-benchmark');
-  const galleryDemo = document.body.classList.contains('demo-gallery');
-  // Small offline fixtures: a 240x96 PNG and a two-frame 64x24 GIF.
+  const base = assetRoot.pathname;
+  const bodyClass = document.body.classList;
+  const galleryDemo = bodyClass.contains('demo-gallery');
+  const resultDemo = bodyClass.contains('demo-benchmark');
   const benchmarkPng = 'data:image/png;base64,' +
     'iVBORw0KGgoAAAANSUhEUgAAAPAAAABgCAYAAAAjM//RAAAB6ElEQVR4nO3TsW0VURBAUTeASFwfJRBSAwU4oQFqoAhCSiBy' +
     'BAkBCEE6AUIY/X3Pd/cEJx2NRnPvvvz8/gtoutu9APD/BAxhAoYwAUOYgCFMwBAmYAgTMIQJGMIEDGEChjABQ5iAIUzAECZg' +
@@ -54,15 +57,15 @@
     'EARBEARBEARBEARBEARBEARBEARBEARBEARBEARBEARBEARBEARBEARBEARBEARBEARBEARBEARBEARBEARBEARBEARBEARB' +
     'EARBEARBEARBEARBEARBEARBEARBEAUAOw==';
   const benchmarkMedia = { png: benchmarkPng, gif: benchmarkGif };
-  const fixtureUrl = 'https://sub2api.example.invalid';
-  let sequence = 20;
+  const SITE = 'https://sub2api.example.invalid'; // the example site's public API address; .invalid never resolves
+  let sequence = 20; // IDs of the schedules saved from an account row
   const clone = value => JSON.parse(JSON.stringify(value));
   const created = '2026-08-01T09:00:00+08:00';
   const accounts = [
     { id: 1, name: '夜间免费额度 · OpenAI A', platform: 'openai', status: 'active', schedulable: true, group_ids: [1] },
     { id: 2, name: '夜间免费额度 · OpenAI B', platform: 'openai', status: 'active', schedulable: true, group_ids: [1] },
     { id: 3, name: 'Claude 日常账号', platform: 'anthropic', status: 'active', schedulable: true, group_ids: [2] },
-    { id: 4, name: 'Gemini 备用账号', platform: 'gemini', status: 'active', schedulable: false, group_ids: [2] },
+    { id: 4, name: 'Gemini 备用账号', platform: 'gemini', status: 'active', schedulable: false, group_ids: [2, 5] },
     { id: 5, name: '测试账号 · 可手动切换', platform: 'openai', status: 'active', schedulable: false, group_ids: [3] },
     { id: 6, name: 'Codex 团队账号', platform: 'openai', status: 'active', schedulable: true, group_ids: [3] },
   ];
@@ -73,16 +76,24 @@
     { id: 104, username: '示例用户 D', email: 'demo.d@example.invalid', role: 'user', status: 'disabled', last_used_at: '2026-09-20T11:30:00+08:00', created_at: created },
     { id: 105, username: '示例管理员', email: 'admin@example.invalid', role: 'admin', status: 'active', last_used_at: null, created_at: created },
   ];
+  // Rows of the simulated groups page. Only public groups billed by usage (standard) enter the price page.
   const groups = [
-    { id: 1, name: '夜间免费分组', status: 'active', subscription_type: 'subscription', rate_multiplier: 1, monthly_limit_usd: 100 },
-    { id: 2, name: '高级订阅分组', status: 'active', subscription_type: 'subscription', rate_multiplier: 1.5, monthly_limit_usd: 200 },
-    { id: 3, name: '团队分组', status: 'active', subscription_type: 'standard', rate_multiplier: 1 },
-    { id: 4, name: 'Kimi 示例分组', status: 'active', subscription_type: 'standard', rate_multiplier: 1 },
+    { id: 1, name: '夜间免费分组', platform: 'openai', status: 'active', subscription_type: 'subscription', rate_multiplier: 1, monthly_limit_usd: 100, is_exclusive: false, active_account_count: 2, account_count: 2 },
+    { id: 2, name: '高级订阅分组', platform: 'anthropic', status: 'active', subscription_type: 'subscription', rate_multiplier: 1.5, monthly_limit_usd: 200, is_exclusive: false, active_account_count: 1, account_count: 1 },
+    { id: 3, name: '团队分组', platform: 'openai', status: 'active', subscription_type: 'standard', rate_multiplier: 1, is_exclusive: false, active_account_count: 2, account_count: 2 },
+    { id: 4, name: 'Kimi 示例分组', platform: 'kimi', status: 'active', subscription_type: 'standard', rate_multiplier: 1, is_exclusive: true, active_account_count: 0, account_count: 0 },
+    { id: 5, name: 'Gemini 按量分组', platform: 'gemini', status: 'active', subscription_type: 'standard', rate_multiplier: 0.8, is_exclusive: false, active_account_count: 1, account_count: 1 },
+  ];
+  // Rows of the simulated keys page. No key value exists anywhere: the tutorial shows YOUR_API_KEY.
+  const keys = [
+    { id: 1, name: 'Codex 桌面', group_id: 1, status: 'active' },
+    { id: 2, name: 'Claude Code', group_id: 2, status: 'active' },
+    { id: 3, name: '团队共用', group_id: 3, status: 'active' },
+    { id: 4, name: 'Kimi 试用', group_id: 4, status: 'active' },
+    { id: 5, name: '脚本自检', group_id: null, status: 'active' },
   ];
   const galleryStart = Date.now();
-  let gallerySequence = 5000;
   let comparisonSequence = 9000;
-  const defaultGalleryPrompt = '请生成一个精美、有创意、可交互的独立 HTML 或 SVG 作品。只输出完整代码，不使用外部资源。';
   const sharedGalleryPrompt = '创作一幅白鹭与自行车经过河畔的原创场景。可用完整 HTML/CSS 或 SVG，体现白鹭、自行车、河岸与微风。只输出作品源码，不使用脚本、外部资源或字体。';
   // Original offline artwork, made only from HTML/CSS and vector primitives.
   function cyclingScene(variant = 0) {
@@ -112,7 +123,6 @@
   const galleryDirectory = ['OpenAI', 'Anthropic', 'GLM', 'Kimi', '独立创作', '未绑定 Key', '可新增模型'].map((name, i) => ({
     id: i + 1, name: `${name} · 示例组`, platform: ['openai', 'anthropic', 'zhipu', 'kimi', 'openai', 'openai'][i], status: 'active',
   }));
-  const galleryKeys = galleryDirectory.filter(group => group.id !== 6).map(group => ({ id: group.id + 10, name: `${group.name} Key`, group_id: group.id, group_name: group.name }));
   let nextConfigId = 101;
   const galleryConfigs = galleryDirectory.slice(0, 4).map((group, i) => ({
     config_id: nextConfigId++, group_id: group.id, name: group.name, model: ['openai-fixture', 'anthropic-fixture', 'glm-fixture', 'kimi-fixture'][i], key_id: group.id + 10,
@@ -126,84 +136,51 @@
     title: `${['河畔慢骑', '几何微风', '骑行线稿', '轻装上路', '独立场景 · 河岸晨风'][i]}${index ? ` · 历史 ${index}` : ''}`, model: config.model, reasoning_effort: config.reasoning_effort,
     created_at: new Date(galleryStart - (index * config.interval_minutes + (config.comparison_member ? 12 : 5)) * 60000).toISOString(), finished_at: new Date(galleryStart - (index * config.interval_minutes + (config.comparison_member ? 12 : 5)) * 60000 + 2200).toISOString(), latency_ms: 1280 + i * 173 + index * 317, status: 'success', error: null, kind: 'html', content: comparisonScene(i + 1, index), mime: 'text/html', prompt: sharedGalleryPrompt,
   }))]));
-  const galleryStats = new Map(galleryConfigs.map((config, i) => [config.config_id, { success_24h: 12 + i, failed_24h: 0, total: 40 + i * 8 }]));
   let comparisonConfig = { config_ids: galleryConfigs.filter(config => config.comparison_member).map(config => config.config_id), prompt: sharedGalleryPrompt, enabled: true, interval_minutes: 60, next_at: new Date(galleryStart + 42 * 60000).toISOString(), running: false };
   let comparisonRound = savedComparisonRound(comparisonSequence);
-  let menuOrigin = 'https://sub2api.example.test';
-  let syncedMenuOrigin = '';
+  // Group key guides, as the Helper keeps them: the notes alone (a string, all the first version had) or a
+  // whole document {text, mode, base_url, model, clients}. The reader expands [[BASE_URL]] and [[MODEL]];
+  // YOUR_API_KEY stays for the member to replace by hand.
+  const KEY = 'YOUR_API_KEY', BASE = '[[BASE_URL]]', MODEL = '[[MODEL]]';
+  const codexToml = `model = "${MODEL}"\nmodel_provider = "sub2api"\n\n[model_providers.sub2api]\nname = "Sub2API"\nbase_url = "${BASE}/v1"\nenv_key = "SUB2API_API_KEY"\nwire_api = "responses"`;
+  const claudeSettings = `{\n  "$schema": "https://json.schemastore.org/claude-code-settings.json",\n  "env": {\n    "ANTHROPIC_BASE_URL": "${BASE}",\n    "ANTHROPIC_AUTH_TOKEN": "${KEY}",\n    "ANTHROPIC_MODEL": "${MODEL}"\n  }\n}`;
+  const opencodeConfig = legacy => JSON.stringify(legacy
+    ? { $schema: 'https://opencode.ai/config.json', provider: { sub2api: { npm: '@ai-sdk/openai-compatible', name: 'Sub2API', options: { baseURL: `${BASE}/v1`, apiKey: KEY }, models: { [MODEL]: { name: MODEL } } } } }
+    : { $schema: 'https://opencode.ai/config.json', model: `sub2api/${MODEL}`, providers: { sub2api: { package: '@opencode/ai/providers/openai-compatible', settings: { baseURL: `${BASE}/v1`, apiKey: KEY }, models: { [MODEL]: { name: MODEL } } } } }, null, 2);
+  const exportsOf = (n, pairs) => pairs.map(([name, value]) => [`export ${name}="${value}"`, `set ${name}=${value}`, `$env:${name}="${value}"`][n]).join('\n');
+  const perSystem = (pairs, file) => ['macOS / Linux', 'Windows CMD', 'PowerShell'].map((name, n) => ({ name, blocks: [
+    { title: ['Terminal', 'Command Prompt', 'PowerShell'][n], content: exportsOf(n, pairs) },
+    ...(file ? [{ title: n ? file.windows : file.unix, content: file.content }] : [])] }));
+  const guides = new Map([
+    // Added: its clients join the official client tabs of the Use Key dialog.
+    [1, { text: '免费时段 23:00–09:00；遇到 429 请降低并发。', mode: 'append', base_url: SITE, model: 'gpt-5.2', clients: [
+      { name: 'Codex CLI', systems: perSystem([['SUB2API_API_KEY', KEY]], { unix: '~/.codex/config.toml', windows: '%USERPROFILE%\\.codex\\config.toml', content: codexToml }) },
+      { name: 'curl 自检', systems: [
+        { name: 'macOS / Linux', blocks: [{ title: 'Terminal', content: `curl "${BASE}/v1/models" -H "Authorization: Bearer ${KEY}"` }] },
+        { name: 'Windows PowerShell', blocks: [{ title: 'PowerShell', content: `curl.exe "${BASE}/v1/models" -H "Authorization: Bearer ${KEY}"` }] }] },
+    ] }],
+    // Replace: it takes the place of the official tutorial.
+    [2, { text: '本组只支持 Claude Code 与 OpenCode；其他客户端请改用别的分组。', mode: 'replace', base_url: SITE, model: 'claude-sonnet-4-6', clients: [
+      { name: 'Claude Code', systems: perSystem([['ANTHROPIC_BASE_URL', BASE], ['ANTHROPIC_AUTH_TOKEN', KEY], ['ANTHROPIC_MODEL', MODEL]], { unix: '~/.claude/settings.json', windows: '%USERPROFILE%\\.claude\\settings.json', content: claudeSettings }) },
+      { name: 'OpenCode', systems: [
+        { name: 'OpenCode 2.x', blocks: [{ title: '~/.config/opencode/opencode.json', content: opencodeConfig(false) }] },
+        { name: 'OpenCode 1.x', blocks: [{ title: '~/.config/opencode/opencode.json', content: opencodeConfig(true) }] }] },
+    ] }],
+    // Notes alone: one paragraph above the official client tabs.
+    [3, '团队共用额度，请勿外传：把密钥放进 .env，不要写进代码或提交到仓库。'],
+  ]);
+  const served = guide => guide == null ? { text: '' } : typeof guide === 'string' ? { text: guide } : clone(guide);
   const state = {
     schedules: [
       { id: 1, name: '每天夜间免费时段', owner: 'native-account', native_account_id: 1, account_ids: [1], start: '23:00', end: '09:00', timezone: 'Asia/Shanghai', weekdays: [0, 1, 2, 3, 4, 5, 6], enabled: true },
       { id: 2, name: '工作日团队时段', account_ids: [6], start: '09:00', end: '18:00', timezone: 'Asia/Shanghai', weekdays: [0, 1, 2, 3, 4], enabled: false },
     ],
-    rules: [{ id: 1, name: '30 天未使用提醒', days: 30, enabled: false, subject: '账户长期未使用提醒', body: '您好 {username}，您的账户已有 {days} 天未使用，请及时查看。', disable_after_email: false }],
     email_templates: [
       { id: 1, name: '账户续费提醒', subject: '账户额度与续费提醒', body: '您好 {username}，您的邮箱 {email} 关联账户最近使用时间为 {last_used_at}，如需调整套餐请及时联系管理员。' },
     ],
-    automations: [
-      { id: 1, name: '临期订阅个人倍率', type: 'subscription_multiplier', enabled: true, timezone: 'Asia/Shanghai', group_id: 1, expires_within_days: 2, remaining_fraction_gt: .5, quota_period: 'month', multiplier: .5, scope: 'user_group', restore_on_exit: true },
-      { id: 2, name: '上月用量前三名奖励', type: 'monthly_rewards', enabled: true, timezone: 'Asia/Shanghai', mode: 'approval', rewards: [{ rank: 1, amount: 30 }, { rank: 2, amount: 20 }, { rank: 3, amount: 10 }] },
-    ],
-    modules: { benchmark: true, pricing: true, ranking: false, catalog: false, catalog_prices: true, visibility: { benchmark: 'user', pricing: 'user', ranking: 'user', catalog: 'user' } },
-    audit: [
-      { at: '2026-11-17T09:00:00+08:00', action: 'account.schedule', target: '1, 2', status: 'ok', detail: '示例：夜间窗口结束，已关闭调度。' },
-      { at: '2026-11-16T23:00:00+08:00', action: 'account.schedule', target: '1, 2', status: 'ok', detail: '示例：免费时段开始，已开启调度。' },
-      { at: '2026-11-16T16:30:00+08:00', action: 'compatibility.check', target: 'upstream', status: 'ok', detail: '示例：接口契约检查通过。' },
-    ],
-    settlements: [{ month: '2026-09', start_date: '2026-09-01', end_date: '2026-09-30', timezone: 'Asia/Shanghai', rule_id: 'archived-demo', actions: [
-      { user_id: 101, rank: 1, amount: '30', actual_cost: '245.80', month: '2026-09', status: 'needs_review', attempted_at: '2026-10-01T00:01:00+08:00', reason: '示例：请求结果未知，需要人工核对；不会自动重试。' },
-      { user_id: 102, rank: 2, amount: '20', actual_cost: '180.24', month: '2026-09', status: 'done', completed_at: '2026-10-01T00:02:00+08:00' },
-    ] }],
+    // Which Helper pages are on, and for whom: both are placed in the visitor's own menu.
+    modules: { benchmark: true, pricing: true, visibility: { benchmark: 'user', pricing: 'user' } },
   };
-  const metrics = {
-    models: [
-      { model: 'gpt-4.1', requests: 12840, input_tokens: 18345000, output_tokens: 4210000, total_tokens: 22555000, cost: 70.37, actual_cost: 56.30 },
-      { model: 'claude-sonnet-4', requests: 8620, input_tokens: 11240000, output_tokens: 3180000, total_tokens: 14420000, cost: 81.42, actual_cost: 69.20 },
-      { model: 'gemini-2.5-pro', requests: 5340, input_tokens: 9450000, output_tokens: 1860000, total_tokens: 11310000, cost: 30.41, actual_cost: 24.33 },
-    ],
-    ranking: [
-      { rank: 1, user_id: 101, username: '示例用户 A', requests: 8200, tokens: 16800000, actual_cost: 245.8 },
-      { rank: 2, user_id: 102, username: '示例用户 B', requests: 6400, tokens: 12400000, actual_cost: 180.24 },
-      { rank: 3, user_id: 103, username: '示例用户 C', requests: 4100, tokens: 7900000, actual_cost: 128.6 },
-    ],
-  };
-  // Portal ranking rows in the official order (actual_cost descending, ties by total tokens).
-  const portalRankingRows = [
-    { rank: 1, label: 'de***@example.invalid', requests: 8200, input_tokens: 18345000, output_tokens: 4210000, cache_tokens: 123456, total_tokens: 22555000, actual_cost: 245.8, is_me: false },
-    { rank: 2, label: 'de***@example.invalid', requests: 6400, input_tokens: 31000000, output_tokens: 2000000, cache_tokens: 1000000, total_tokens: 34000000, actual_cost: 180.24, is_me: true },
-    { rank: 3, label: 'de***@example.invalid', requests: 4100, input_tokens: 5120000, output_tokens: 1000000, cache_tokens: 80000, total_tokens: 6200000, actual_cost: 128.6, is_me: false },
-    { rank: 4, label: 'ch***@example.invalid', requests: 2380, input_tokens: 2400000, output_tokens: 640000, cache_tokens: 0, total_tokens: 3040000, actual_cost: 77.25, is_me: false },
-    { rank: 5, label: '示例***', requests: 1120, input_tokens: 980000, output_tokens: 150000, cache_tokens: 40000, total_tokens: 1170000, actual_cost: 42.1, is_me: false },
-    { rank: 6, label: '用户 #6', requests: 120, input_tokens: 300000, output_tokens: 20000, cache_tokens: 0, total_tokens: 320000, actual_cost: 12.5, is_me: false },
-  ];
-  function portalRanking() {
-    // Like the real portal API: the current calendar month, and the cutoff one second before it closes.
-    const rule = state.automations.find(item => item.enabled && item.type === 'monthly_rewards');
-    const parts = new Intl.DateTimeFormat('en-US', { timeZone: 'Asia/Shanghai', year: 'numeric', month: '2-digit', day: '2-digit' }).formatToParts(new Date());
-    const [year, month, today] = ['year', 'month', 'day'].map(type => parts.find(part => part.type === type).value);
-    const last = new Date(Date.UTC(Number(year), Number(month), 0)).getUTCDate();
-    const amounts = new Map((rule?.rewards || []).map(item => [Number(item.rank), Number(item.amount)]));
-    // Like the real portal API: a rank without an amount is skipped at settlement, so it has no provisional reward.
-    const amount = rank => amounts.get(rank) > 0 ? amounts.get(rank).toFixed(2) : null;
-    return { start_date: `${year}-${month}-01`, end_date: `${year}-${month}-${today}`, timezone: 'Asia/Shanghai', truncated: false,
-      ranking: portalRankingRows.map(row => ({ ...row, reward: amount(row.rank) })),
-      rewards: rule ? { rewards: [1, 2, 3].map(rank => ({ rank, amount: (amounts.get(rank) || 0).toFixed(2) })), timezone: 'Asia/Shanghai', mode: rule.mode || 'automatic',
-        settlement_at: `${year}-${month}-${String(last).padStart(2, '0')}T23:59:59+08:00` } : null };
-  }
-  let compatibility = {
-    checked_at: '2026-11-17T09:20:00+08:00', upstream_commit: 'b0fa9f3e6eeab1968a53e1289b69daa4bb40ca2b', latest_commit: 'b0fa9f3e6eeab1968a53e1289b69daa4bb40ca2b', update_available: false,
-    checks: [
-      { name: '账号调度字段', ok: true, detail: '示例：id / schedulable 字段存在。' },
-      { name: '用户实际使用时间', ok: true, detail: '示例：last_used_at 字段存在。' },
-      { name: '自定义菜单设置', ok: true, detail: '示例：自定义菜单格式兼容。' },
-      { name: '上游版本', ok: true, detail: '示例：版本和基线一致。' },
-    ],
-  };
-  function log(action, target, detail = '仅修改本页示例数据，未操作真实服务。') {
-    state.audit.unshift({ at: new Date().toISOString(), action, target: String(target), status: 'ok', detail });
-  }
-  function response(value, status = 200) { return new Response(JSON.stringify(value), { status, headers: { 'Content-Type': 'application/json' } }); }
-  function bad(detail, status = 422) { return response({ detail }, status); }
   function benchmarkSample(model = 'demo-model', includeUnscored = false) {
     // These are fixed examples, not answers from an external model.
     const answers = [
@@ -222,27 +199,8 @@
     return data;
   }
   function findConfig(id) { return galleryConfigs.find(item => item.config_id === id); }
-  // Like the real API (helper/gallery.py): the retired ``none`` is refused, a stored one is used and
-  // reported as ``default``, and setups are compared after that conversion. A converted config that
-  // equals a sibling is kept but never run, alone or in a round, until its level or the participants change.
-  const EFFORTS = ['default', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'];
-  const effortOf = config => config.reasoning_effort === 'none' ? 'default' : (config.reasoning_effort ?? 'default');
-  const conflictsOf = config => config.reasoning_effort !== 'none' ? [] : galleryConfigs
-    .filter(other => other !== config && other.group_id === config.group_id && ['model', 'key_id', 'api_format'].every(key => other[key] === config[key]) && effortOf(other) === effortOf(config))
-    .map(other => other.config_id);
-  const conflictMessage = conflicts => `旧的「关闭」思考强度现按「默认」使用，与同分组配置 ${conflicts.map(id => `#${id}`).join('、')} 的模型、Key、接口格式和档位重复；请为其中一个配置选择不同思考强度后再生成`;
-  const roundConflictMessage = configId => `同题对比中的配置 #${configId} 因旧的「关闭」思考强度按「默认」使用而与同分组配置重复；请调整参测配置，或为其选择不同思考强度后再生成`;
-  function galleryDetail(config) {
-    const works = galleryWorks.get(config.config_id).map(workPreview);
-    return { group: galleryGroup(config), stats: clone(galleryStats.get(config.config_id)), works };
-  }
   function workPreview({ content, prompt, ...work }) {
     return { ...clone(work), preview: content };
-  }
-  function galleryGroup(group) {
-    const member = comparisonConfig?.config_ids.includes(group.config_id) || false, conflicts = conflictsOf(group);
-    return { ...clone(group), reasoning_effort: effortOf(group), conflicts, comparison_member: member, comparison_enabled: comparisonConfig?.enabled || false,
-      comparison_next_at: comparisonConfig?.next_at || null, next_at: member || conflicts.length ? null : group.next_at };
   }
   function savedComparisonRound(roundId) {
     const items = comparisonConfig.config_ids.map(configId => {
@@ -277,136 +235,120 @@
       .filter(value => value && Number.isFinite(Date.parse(value))).sort((left, right) => Date.parse(left) - Date.parse(right));
     return { items: latest, next_at: due[0] || null, timezone: 'Asia/Shanghai' };
   }
-  function preview(rule) {
-    if (rule.type === 'subscription_multiplier') return {
-      type: rule.type, actions: [{ action: rule.scope === 'global_group' ? 'set_group_rate' : 'set_user_group_rate', scope: rule.scope, user_id: rule.scope === 'global_group' ? null : 103, group_id: rule.group_id, previous_multiplier: 1, multiplier: rule.multiplier, status: 'ready' }],
-      skipped: [{ user_id: 101, reason: '示例：订阅未进入到期窗口。' }], errors: [],
-    };
-    const frozen = state.settlements.find(item => item.month === '2026-10');
-    return { type: rule.type, month: '2026-10', frozen: !!frozen,
-      actions: frozen ? clone(frozen.actions) : rule.rewards.map(tier => ({ action: 'credit_balance', user_id: 100 + tier.rank, rank: tier.rank, amount: String(tier.amount), actual_cost: String(metrics.ranking[tier.rank - 1]?.actual_cost || 0), month: '2026-10', status: Number(tier.amount) > 0 ? 'ready' : 'skipped' })), skipped: [], errors: [] };
+  function response(value, status = 200) { return new Response(JSON.stringify(value), { status, headers: { 'Content-Type': 'application/json' } }); }
+  function bad(detail, status = 422) { return response({ detail }, status); }
+
+  // ---- 模型价格统计 --------------------------------------------------------------------------------
+  // What the signed-in member's keys used in a public group billed by usage, next to the reference price.
+  // The arithmetic is that of helper/pricing_catalog.py, on example rows: the site side is the credits
+  // upstream deducted divided by the credits one yuan buys; the reference side is each token count times
+  // its unit price. A row without a complete price gets a note and stays out of the totals.
+  const BASIS = { credits_per_cny: '10', cny_per_usd: '7.20', effective_at: '2026-12-01T08:00:00+08:00' };
+  const REFERENCE_AT = '2026-12-05T02:00:00+00:00';
+  const CREDITS = Number(BASIS.credits_per_cny), RATE = Number(BASIS.cny_per_usd);
+  const unit = (input, output, cache_read = null, cache_write = null) => ({ input, output, cache_read, cache_write });
+  // model, requests, input, output, cache read, cache write, reference unit prices (US$ per million; none
+  // when the price library has no entry), credits upstream deducted, cost at the list price
+  const USAGE = {
+    3: [
+      ['gpt-5.2', 12840, 18345000, 4210000, 123456, 0, unit(1.25, 10, 0.125), 3278.5, 6542.1],
+      ['gpt-5-mini', 5340, 9450000, 1860000, 45000, 0, unit(0.25, 2, 0.025), 480, 240.15],
+      ['team-finetune', 620, 2400000, 310000, 0, 0, unit(3, 12), 600, 800],
+      ['private-finetune', 150, 900000, 120000, 0, 0, null, 150, 300],
+    ],
+    5: [
+      ['gemini-2.5-pro', 2150, 9450000, 1860000, 345000, 0, unit(1.25, 10, 0.125), 1750, 3500],
+      ['gemini-2.5-flash', 8800, 12400000, 3180000, 60000, 0, unit(0.3, 2.5, 0.03), 840, 1680],
+    ],
+  };
+  const SUPPLIED = new Set(['team-finetune']); // priced by the administrator: a reference, not an official price
+  const CATEGORIES = [['input_tokens', 'input'], ['output_tokens', 'output'], ['cache_read_tokens', 'cache_read'], ['cache_write_tokens', 'cache_write']];
+  // The server's three ways to write an amount: money_text, _operand and percent_text.
+  const round = (value, digits) => Math.round(value * 10 ** digits) / 10 ** digits;
+  const fixed = value => { const [whole, fraction] = value.toFixed(8).split('.'); return `${whole === '-0' && !Number(fraction) ? '0' : whole}.${fraction.replace(/0+$/, '').padEnd(2, '0')}`; };
+  const operand = value => value == null ? null : value === 0 ? '0' : String(round(value, 8));
+  const percent = (difference, reference) => { const value = (difference / reference * 100).toFixed(2); return value === '-0.00' ? '0.00' : value; };
+  function usageRow([model, requests, input, output, cacheRead, cacheWrite, prices, paid, cost]) {
+    const supplied = SUPPLIED.has(model), counts = { input_tokens: input, output_tokens: output, cache_read_tokens: cacheRead, cache_write_tokens: cacheWrite };
+    const parts = CATEGORIES.map(([field, kind]) => {
+      const tokens = counts[field], price = prices?.[kind] ?? null;
+      return { kind, tokens: String(tokens), unit_usd_million: price == null ? null : String(price),
+        subtotal_usd: operand(price == null ? tokens ? null : 0 : round(tokens * price / 1e6, 8)) };
+    });
+    const usd = parts.some(part => part.subtotal_usd === null) ? null : round(parts.reduce((sum, part) => sum + Number(part.subtotal_usd), 0), 8);
+    const multiplier = cost > 0 ? round(paid / cost, 6) : null;
+    const effective = units => units && multiplier != null ? Object.fromEntries(Object.entries(units).map(([key, value]) => [key, value == null ? null : round(value * multiplier, 6)])) : null;
+    const site = round(paid / CREDITS, 8), reference = usd === null ? null : round(usd * RATE, 8), difference = reference === null ? null : round(site - reference, 8);
+    const comparison = { source: usd === null ? null : supplied ? 'custom' : 'catalog', status: usd === null ? 'unpriced' : 'ok', site_cny: fixed(site),
+      reference_usd: usd === null ? null : fixed(usd), reference_cny: reference === null ? null : fixed(reference),
+      difference_cny: difference === null ? null : fixed(difference), percent: reference > 0 ? percent(difference, reference) : null };
+    if (usd === null) comparison.missing = { reference_cny: '未收录参考价' };
+    return { model, requests, ...counts, total_tokens: input + output + cacheRead + cacheWrite, cost, actual_cost: paid, multiplier,
+      official: usd !== null && !supplied ? prices : null, actual: effective(usd !== null && !supplied ? prices : null),
+      ...(supplied && usd !== null ? { custom: prices, actual: effective(prices) } : {}), price_source: comparison.source, comparison,
+      calculation: { paid: operand(paid), standard_cost: operand(cost), reference_model: usd === null ? null : model, parts,
+        ...(usd === null ? {} : { break_even_credits: operand(round(usd * RATE * CREDITS, 8)) }) } };
   }
-  function validate(kind, value, id) {
-    if (!value.name?.trim()) return '请填写规则名称。';
-    if (kind === 'schedules') {
-      if (!value.account_ids?.length || !value.weekdays?.length) return '请至少选择一个账号和一天。';
-      if (value.start === value.end) return '开启时间与关闭时间不能相同。';
-      if (value.enabled && state.schedules.some(s => s.id !== id && s.enabled && s.account_ids.some(n => value.account_ids.includes(n)))) return '账号已由其他已启用计划管理，请先暂停原计划。';
-    }
-    if (kind === 'rules' && value.enabled && state.rules.some(r => r.id !== id && r.enabled)) return '同一时间只启用一条闲置提醒规则。';
-    if (kind === 'automations' && value.enabled && state.automations.some(r => r.id !== id && r.enabled && r.type === value.type && (r.type === 'monthly_rewards' || r.group_id === value.group_id))) return '该类规则已有启用计划，请先暂停原计划，或保存为停用。';
-    return null;
+  function totalsOf(rows) {
+    if (!rows.length) return null;
+    const paid = rows.reduce((sum, row) => sum + row.actual_cost, 0), usd = rows.reduce((sum, row) => sum + Number(row.comparison.reference_usd), 0);
+    const site = round(paid / CREDITS, 8), reference = round(usd * RATE, 8), difference = round(site - reference, 8);
+    return { rows: rows.length, actual_cost: fixed(paid), site_cny: fixed(site), reference_usd: fixed(usd), reference_cny: fixed(reference),
+      difference_cny: fixed(difference), percent: reference > 0 ? percent(difference, reference) : null };
   }
-  function route(path, method, data) {
-    if (path.startsWith('/_helper/api/admin/')) path = '/api/' + path.slice('/_helper/api/admin/'.length);
-    if (path.startsWith('/_helper/api/portal/')) {
-      const endpoint = path.slice('/_helper/api/portal/'.length);
-      if (endpoint === 'session' && method === 'POST') return { session: 'demo-portal-session' };
-      if (endpoint === 'models' && method === 'GET') return { groups: galleryDirectory.slice(0, 4).map(({ id, name, platform }) => ({ id, name, platform })), catalog: true,
-        models: metrics.models.map(row => ({ ...row, cache_read_tokens: 0, cache_write_tokens: 0, multiplier: row.cost ? row.actual_cost / row.cost : null,
-          official: { input: 1.25, output: 10, cache_read: 0.125, cache_write: null }, actual: row.cost ? { input: 1.25 * row.actual_cost / row.cost, output: 10 * row.actual_cost / row.cost, cache_read: null, cache_write: null } : null })) };
-      if (endpoint === 'ranking' && method === 'GET') return portalRanking();
-      // Like the real portal: module switches only; a page placed on the admin side reads as offline.
-      if (endpoint === 'modules' && method === 'GET') return Object.fromEntries(['benchmark', 'pricing', 'ranking', 'catalog'].map(key => [key, Boolean(state.modules[key]) && state.modules.visibility?.[key] !== 'admin']));
-      if (endpoint.startsWith('gallery') && (method !== 'GET' || !/^gallery(?:\/feed|\/comparison|\/configs\/\d+(?:\/works\/\d+)?)?$/.test(endpoint))) return bad('示例接口不存在。', 404);
-      return route('/api/' + endpoint, method, data);
+  function pricing(query) {
+    const eligible = groups.filter(group => group.status === 'active' && group.subscription_type === 'standard' && !group.is_exclusive);
+    const group_id = Number(query.get('group_id')) || eligible[0].id;
+    const rows = (USAGE[group_id] || []).map(usageRow).sort((a, b) => (a.actual_cost === null) - (b.actual_cost === null) || b.actual_cost - a.actual_cost || a.model.localeCompare(b.model));
+    const judged = source => rows.filter(row => row.comparison.source === source), official = judged('catalog'), custom = judged('custom');
+    return { start_date: query.get('start_date'), end_date: query.get('end_date'), group_id,
+      groups: eligible.map(({ id, name, platform, subscription_type }) => ({ id, name, platform, subscription_type })), catalog: true,
+      models: rows, summary: { rows: rows.length, unpriced: rows.length - official.length - custom.length, estimated: 0,
+        actual_cost: fixed([...official, ...custom].reduce((sum, row) => sum + row.actual_cost, 0)), net: null, coverage: 'ok' },
+      comparison: { basis: BASIS, break_even_credits_per_usd: String(round(CREDITS * RATE, 8)), reference_at: REFERENCE_AT,
+        official: totalsOf(official), custom: totalsOf(custom), excluded: rows.length - official.length - custom.length, scope: 'standard' } };
+  }
+  function node(tag, attrs = {}, ...children) {
+    const element = document.createElement(tag);
+    for (const [name, value] of Object.entries(attrs)) {
+      if (value === undefined || value === null || value === false) continue;
+      if (name === 'class') element.className = value;
+      else if (name === 'text') element.textContent = value;
+      else if (name.startsWith('on')) element.addEventListener(name.slice(2), value);
+      else if (['value', 'checked', 'disabled', 'hidden', 'readOnly'].includes(name)) element[name] = value;
+      else element.setAttribute(name, value === true ? '' : String(value));
     }
-    if (path === '/_helper/api/session/revoke' && method === 'POST') return { ok: true };
-    if (path === '/api/connection/disconnect' && method === 'POST') return { ok: true };
-    if (path === '/api/gallery/feed' && method === 'GET') return galleryFeed();
-    const shared = path.match(/^\/api\/gallery\/comparison(?:\/(run|pause))?$/);
-    if (shared) {
-      if (!shared[1] && method === 'GET') return comparisonDetail();
-      if (!shared[1] && method === 'DELETE') { comparisonConfig = null; return comparisonDetail(); }
-      if (!shared[1] && method === 'PUT') {
-        if (!Array.isArray(data.config_ids) || data.config_ids.length < 2 || data.config_ids.length > 32 || new Set(data.config_ids).size !== data.config_ids.length || data.config_ids.some(id => !findConfig(id))) return bad('请选择至少两个不同的模型配置。');
-        if (!data.prompt?.trim() || data.prompt.length > 8000 || !Number.isInteger(data.interval_minutes) || data.interval_minutes < 5 || data.interval_minutes > 1440 || typeof data.enabled !== 'boolean') return bad('请填写共享提示词，并设置有效的生成间隔。');
-        const blocked = data.config_ids.filter(id => conflictsOf(findConfig(id)).length);
-        if (data.enabled && blocked.length) return bad(roundConflictMessage(blocked[0]), 409);
-        comparisonConfig = { ...clone(data), running: false, next_at: data.enabled ? new Date(Date.now() + data.interval_minutes * 60000).toISOString() : null };
-        return comparisonDetail();
+    for (const child of children.flat(Infinity)) if (child !== null && child !== undefined && child !== false) element.append(child instanceof Node ? child : document.createTextNode(String(child)));
+    return element;
+  }
+  const listeners = [];
+  const changed = () => { for (const listen of listeners) listen('data'); };
+
+  // ---- The Helper's API, answered from memory ------------------------------------------------------
+  function helperApi(endpoint, method, data, query) {
+    const path = '/_helper/api/' + endpoint;
+    if (endpoint === 'session/revoke' && method === 'POST') return { ok: true };
+    if (endpoint === 'status') return { timezone: 'Asia/Shanghai', mail_configured: true, mail_problem_text: null };
+    // key_guides.py: an administrator keeps a guide per group; a member reads the guide of the group
+    // their own key is bound to, and never names a group.
+    const groupGuide = endpoint.match(/^native\/groups\/(\d+)\/key-guide$/);
+    if (groupGuide) {
+      const id = Number(groupGuide[1]);
+      if (!groups.some(group => group.id === id)) return bad('分组不存在或管理员 Key 无权访问', 404);
+      if (method === 'PUT') {
+        const value = clone(data);
+        // KeyGuide.stored(): nothing kept without notes or clients; notes alone when nothing else is set.
+        if (!value.text && !value.clients?.length) guides.delete(id);
+        else guides.set(id, !value.clients?.length && !value.base_url && !value.model && value.mode === 'append' ? value.text : value);
       }
-      if (shared[1] === 'pause' && method === 'POST') {
-        if (!comparisonConfig) return comparisonDetail();
-        comparisonConfig.enabled = false; comparisonConfig.next_at = null;
-        return comparisonDetail();
-      }
-      if (shared[1] === 'run' && method === 'POST') {
-        if (!comparisonConfig) return bad('请先保存共享同题设置。', 409);
-        const blocked = comparisonConfig.config_ids.filter(id => conflictsOf(findConfig(id)).length);
-        if (blocked.length) return bad(roundConflictMessage(blocked[0]), 409);
-        const roundId = ++comparisonSequence, created = new Date().toISOString();
-        for (const configId of comparisonConfig.config_ids) {
-          const config = findConfig(configId), stats = galleryStats.get(configId), latency = 1200 + config.group_id * 193;
-          galleryWorks.get(configId).unshift({ id: ++gallerySequence, config_id: configId, group_id: config.group_id, round_id: roundId, title: `同题示例 · ${config.name}`, model: config.model, reasoning_effort: effortOf(config), created_at: created,
-            finished_at: new Date(Date.parse(created) + latency).toISOString(), latency_ms: latency, status: 'success', error: null, kind: 'html', content: comparisonScene(config.group_id, 0), mime: 'text/html', prompt: comparisonConfig.prompt });
-          stats.success_24h++; stats.total++;
-        }
-        comparisonRound = savedComparisonRound(roundId);
-        comparisonConfig.next_at = comparisonConfig.enabled ? new Date(Date.now() + comparisonConfig.interval_minutes * 60000).toISOString() : null;
-        return { queued: true, already_running: false, round_id: roundId, demo: true };
-      }
+      return served(guides.get(id));
     }
-    if (path === '/api/gallery/options' && method === 'GET') return { groups: galleryDirectory, keys: galleryKeys, group_error: null, key_error: null };
-    if (path === '/api/gallery' && method === 'GET') return { groups: galleryConfigs.map(galleryGroup), timezone: 'Asia/Shanghai', default_timeout_seconds: 240 };
-    const gallery = path.match(/^\/api\/gallery\/configs\/(\d+)(?:\/(run|pause)|\/works\/(\d+))?$/);
-    const create = path === '/api/gallery/configs' && method === 'POST';
-    if (create || gallery) {
-      let config = gallery && findConfig(Number(gallery[1]));
-      if (!create && !config) return bad('示例配置不存在。', 404);
-      const groupId = create ? data.group_id : config.group_id;
-      if (create || (!gallery[2] && !gallery[3] && method === 'PUT')) {
-        if ('config_id' in data || (!create && 'group_id' in data)) return bad('配置和分组编号不可修改。');
-        if (!galleryKeys.some(key => key.id === data.key_id && key.group_id === groupId)) return bad('请为该示例分组选择有效 Key。');
-        if (!data.model?.trim() || !Number.isInteger(data.interval_minutes) || data.interval_minutes < 5 || data.interval_minutes > 1440) return bad('请输入示例模型和有效分钟数。');
-        if (data.timeout_seconds != null && (!Number.isInteger(data.timeout_seconds) || data.timeout_seconds < 30 || data.timeout_seconds > 900)) return bad('生成超时应为 30～900 的整数秒。');
-        if (data.reasoning_effort !== undefined && !EFFORTS.includes(data.reasoning_effort)) return bad('思考强度配置无效。');
-        const saved = { api_format: 'chat', reasoning_effort: 'default', ...clone(data) };
-        delete saved.prompt; // Older clients may still send an unused per-config prompt.
-        if (galleryConfigs.some(row => row !== config && row.group_id === groupId && ['model', 'key_id', 'api_format'].every(key => row[key] === saved[key]) && effortOf(row) === effortOf(saved))) return bad('该分组已有相同的模型配置。', 409);
-        if (create) {
-          if (galleryConfigs.length >= 32) return bad('最多保存 32 个配置。', 409);
-          config = { config_id: nextConfigId++, group_id: groupId };
-          galleryConfigs.push(config);
-          galleryWorks.set(config.config_id, []);
-          galleryStats.set(config.config_id, { success_24h: 0, failed_24h: 0, total: 0 });
-        }
-        Object.assign(config, saved, { running: false });
-        config.next_at = config.enabled ? new Date(Date.now() + config.interval_minutes * 60000).toISOString() : null;
-        return galleryDetail(config);
-      }
-      const configId = config.config_id, works = galleryWorks.get(configId);
-      if (gallery[3] && method === 'GET') {
-        const work = works.find(item => item.id === Number(gallery[3]));
-        return work ? clone(work) : bad('示例作品不存在。', 404);
-      }
-      if (gallery[2] === 'pause' && method === 'POST') { config.enabled = false; config.next_at = null; return galleryDetail(config); }
-      if (gallery[2] === 'run' && method === 'POST') {
-        if (comparisonConfig?.config_ids.includes(configId)) return bad('此配置由共享同题计划管理，请从共享计划生成一轮。', 409);
-        if (conflictsOf(config).length) return bad(conflictMessage(conflictsOf(config)), 409);
-        const stats = galleryStats.get(configId), created = new Date().toISOString();
-        works.unshift({ id: ++gallerySequence, config_id: configId, group_id: groupId, title: '本页生成 · 原创场景示例', model: config.model, reasoning_effort: effortOf(config),
-          created_at: created, finished_at: created, latency_ms: 1350, status: 'success', kind: 'html', content: comparisonScene(groupId, 0), mime: 'text/html', prompt: comparisonConfig?.prompt ?? defaultGalleryPrompt });
-        stats.success_24h++; stats.total++;
-        config.next_at = config.enabled ? new Date(Date.now() + config.interval_minutes * 60000).toISOString() : null;
-        return { queued: true, already_running: false, id: works[0].id, config_id: configId, group_id: groupId, demo: true };
-      }
-      if (!gallery[2] && !gallery[3]) {
-        if (method === 'GET') return galleryDetail(config);
-        if (method === 'DELETE') {
-          if (config.running || comparisonConfig?.config_ids.includes(configId)) return bad('配置正在生成或参与同题对比。', 409);
-          galleryConfigs.splice(galleryConfigs.indexOf(config), 1);
-          galleryWorks.delete(configId); galleryStats.delete(configId);
-          if (comparisonRound) {
-            comparisonRound.items = comparisonRound.items.filter(item => item.config_id !== configId);
-            if (!comparisonRound.items.length) comparisonRound = null;
-          }
-          return { deleted: true };
-        }
-      }
+    const keyGuide = endpoint.match(/^native\/keys\/(\d+)\/key-guide$/);
+    if (keyGuide && method === 'GET') {
+      const key = keys.find(item => item.id === Number(keyGuide[1]));
+      if (!key) return bad('密钥不存在或无权查看', 404);
+      return served(guides.get(key.group_id)); // An unbound key has no group, and therefore no guide.
     }
-    if (path === '/_helper/api/status') return { timezone: 'Asia/Shanghai', mail_configured: true, mail_problem_text: null };
-    if (path === '/_helper/api/session' && method === 'POST') return { session: 'demo-session' };
     let native = path.match(/^\/_helper\/api\/users\/(\d+)(\/email)?$/);
     if (native) {
       const user = users.find(item => item.id === Number(native[1]));
@@ -421,7 +363,7 @@
       }
       if (native[2] && method === 'POST') {
         if (!data.subject?.trim() || !data.body?.trim()) return bad('请填写邮件标题和正文。');
-        log('email.demo', user.id, '仅模拟发送邮件，没有连接 SMTP 或外部服务。');
+        changed();
         return { ok: true, demo: true };
       }
     }
@@ -467,8 +409,7 @@
           if (plan) state.schedules.splice(state.schedules.indexOf(plan), 1);
           plan = undefined;
         } else return bad('请选择全天、已有规则或指定时段。');
-        log('schedule.demo', id);
-        updateStatusCells();
+        changed();
       }
       const available_schedules = state.schedules.filter(item => item.owner !== 'native-account').map(item => ({
         id: item.id, name: item.name, start: item.start, end: item.end, timezone: item.timezone, weekdays: item.weekdays, account_count: item.account_ids.length, enabled: !!item.enabled,
@@ -476,104 +417,53 @@
       const shared_schedule = conflict ? { id: conflict.id, name: conflict.name, start: conflict.start, end: conflict.end, timezone: conflict.timezone, weekdays: conflict.weekdays, account_count: conflict.account_ids.length, enabled: !!conflict.enabled } : null;
       return { account_id: id, account_name: account.name, schedulable: account.schedulable, mode: shared_schedule ? 'rule' : plan ? 'window' : 'all_day', managed: !!(plan || shared_schedule), read_only: !!conflict, conflict: conflict ? `此账号当前由规则「${conflict.name}」管理（共 ${conflict.account_ids.length} 个账号）。` : null, schedule_id: shared_schedule?.id ?? null, shared_schedule, available_schedules, name: plan?.name || (account.name + ' · 运行时段'), start: plan?.start || '23:00', end: plan?.end || '09:00', timezone: plan?.timezone || 'Asia/Shanghai', weekdays: plan?.weekdays || [0, 1, 2, 3, 4, 5, 6], last_error: null };
     }
-    if (path === '/api/connection') return { upstream_url: fixtureUrl, configured: true, public_url: base, timezone: 'Asia/Shanghai', session: 'demo-session' };
-    if (path === '/api/status') return { upstream_url: fixtureUrl, timezone: 'Asia/Shanghai', mail_configured: true, mail_source: 'upstream', mail_problem: null, mail_problem_text: null, public_url: base, version: '演示', engine: { running: true, last_tick_at: '2026-11-17T09:20:00+08:00', last_error: null } };
-    if (path === '/api/accounts' && method === 'GET') return accounts;
-    if (path === '/api/users' && method === 'GET') return users;
-    if (path === '/api/groups') return groups;
-    if (path === '/api/settlements') return state.settlements;
-    if (path === '/api/audit') return state.audit;
-    if (path === '/api/menu-settings' || path === '/api/menu-settings/sync') {
-      if (method === 'PUT') menuOrigin = data.public_origin;
-      const changed = syncedMenuOrigin !== menuOrigin;
-      if (method === 'POST') syncedMenuOrigin = menuOrigin;
-      return { public_origin: menuOrigin, ready: true, problems: [], in_sync: syncedMenuOrigin === menuOrigin,
-        ...(method === 'POST' ? { sync_status: 'verified', changed } : {}) };
-    }
-    if (path === '/api/modules') {
-      // Like the real API: the original switches are replaced as a set; newer settings change only when sent.
-      if (method === 'PUT') { state.modules = { benchmark: !!data.benchmark, pricing: !!data.pricing, ranking: !!data.ranking, catalog: data.catalog ?? state.modules.catalog ?? false,
-        catalog_prices: data.catalog_prices ?? state.modules.catalog_prices ?? true, visibility: { ...(state.modules.visibility || {}), ...(data.visibility || {}) } }; syncedMenuOrigin = menuOrigin; log('modules.sync', '示例菜单'); }
-      return state.modules;
-    }
-    if (path === '/api/analytics/models') return { models: metrics.models };
-    if (path === '/api/analytics/ranking') return { ranking: metrics.ranking };
-    if (path === '/api/compatibility' || path === '/api/compatibility/check') { if (method === 'POST') compatibility.checked_at = new Date().toISOString(); return compatibility; }
-    if (path === '/api/benchmark/options') return { keys: galleryKeys };
-    if (path === '/api/benchmark' && method === 'POST') {
-      log('benchmark.demo', data.model, '示例检测结果，无模型调用或费用。');
-      return benchmarkSample(data.model);
-    }
-    let match = path.match(/^\/api\/accounts\/(\d+)\/schedulable$/);
-    if (match && method === 'POST') {
-      const id = Number(match[1]), account = accounts.find(a => a.id === id);
-      if (!account) return bad('示例账号不存在。', 404);
-      if (state.schedules.some(s => s.enabled && s.account_ids.includes(id))) return bad('账号由定时计划管理，请先停用计划。', 409);
-      account.schedulable = !!data.schedulable; log('account.toggle', id); return { ok: true };
-    }
-    match = path.match(/^\/api\/users\/(\d+)\/(email|status)$/);
-    if (match && method === 'POST') {
-      const user = users.find(u => u.id === Number(match[1]));
-      if (!user) return bad('示例用户不存在。', 404);
-      if (match[2] === 'status') { if (user.role === 'admin') return bad('示例管理员不能禁用。'); user.status = data.status; }
-      log(match[2] === 'email' ? 'email.demo' : 'user.status', user.id, match[2] === 'email' ? '仅模拟邮件操作；没有发送邮件。' : '仅修改示例用户状态。'); return { ok: true, demo: true };
-    }
-    match = path.match(/^\/api\/(schedules|rules|automations|email-templates)(?:\/(\d+))?(?:\/(preview|run))?$/);
-    if (match) {
-      const [, rawKind, rawId, action] = match, id = rawId ? Number(rawId) : null;
-      const kind = rawKind === 'email-templates' ? 'email_templates' : rawKind;
-      const collection = state[kind], item = collection.find(value => value.id === id);
-      if (!rawId && method === 'GET') return collection;
-      if (rawId && !item) return bad('示例规则不存在。', 404);
-      if (action && kind === 'automations') {
-        const plan = preview(item);
-        if (action === 'preview') return plan;
-        if (!item.enabled) return bad('请先启用规则，停用规则只支持预览。', 409);
-        let count = plan.actions.filter(a => a.status === 'ready').length;
-        plan.actions = plan.actions.map(a => a.status === 'ready' ? { ...a, status: 'done', completed_at: new Date().toISOString() } : a);
-        if (item.type === 'monthly_rewards' && !state.settlements.some(s => s.month === plan.month)) state.settlements.unshift({ month: plan.month, start_date: '2026-10-01', end_date: '2026-10-31', timezone: item.timezone, rule_id: item.id, actions: clone(plan.actions) });
-        log('automation.demo', id, `仅模拟执行 ${count} 个动作，未发放真实余额或修改真实倍率。`);
-        return { ...plan, executed: count };
-      }
-      if (method === 'DELETE') { collection.splice(collection.indexOf(item), 1); log(`${kind}.delete`, id); return { ok: true }; }
-      if (method === 'POST' || method === 'PUT') {
-        const error = validate(kind, data, id);
-        if (error) return bad(error, 409);
-        const saved = { ...clone(data), id: id || ++sequence };
-        if (item) collection.splice(collection.indexOf(item), 1, saved); else collection.push(saved);
-        log(`${kind}.save`, saved.id); return saved;
-      }
+    if (endpoint.startsWith('portal/')) {
+      const rest = endpoint.slice('portal/'.length);
+      if (rest === 'session' && method === 'POST') return { session: 'demo-portal-session', role: 'admin' };
+      // The portal learns only the switches: a page placed on the admin side reads as offline.
+      if (rest === 'modules' && method === 'GET') return Object.fromEntries(['benchmark', 'pricing'].map(key => [key, state.modules[key] && state.modules.visibility[key] !== 'admin']));
+      if (rest === 'models' && method === 'GET') return pricing(query);
+      if (/^gallery(?:\/feed|\/comparison|\/configs\/\d+\/works\/\d+)$/.test(rest) && method === 'GET') return galleryApi('/api/' + rest);
+      return bad('示例接口不存在。', 404);
     }
     return bad('静态演示不提供此接口；没有向外部服务发送请求。', 404);
   }
+  // What the gallery page reads. It never writes: runs and settings belong to the management console,
+  // which this demo does not have.
+  function galleryApi(path) {
+    if (path === '/api/gallery/feed') return galleryFeed();
+    if (path === '/api/gallery/comparison') return comparisonDetail();
+    const work = path.match(/^\/api\/gallery\/configs\/(\d+)\/works\/(\d+)$/);
+    if (work) {
+      const item = (galleryWorks.get(Number(work[1])) || []).find(entry => entry.id === Number(work[2]));
+      if (item) return clone(item);
+    }
+    return bad('示例作品不存在。', 404);
+  }
+
+  // Every request goes to this page's memory. Anything else, and any other origin, is refused before it is sent.
   window.__DEMO_REQUESTS__ = [];
   window.fetch = async (input, init = {}) => {
     const url = new URL(typeof input === 'string' ? input : input.url, location.href);
-    if (url.origin !== location.origin || !(/^\/(api\/|_helper\/api\/)/).test(url.pathname)) throw new Error('静态演示禁止外发请求。');
+    if (url.origin !== location.origin || !url.pathname.startsWith('/_helper/api/')) throw new Error('静态演示禁止外发请求。');
     const method = (init.method || 'GET').toUpperCase();
-    window.__DEMO_REQUESTS__.push({ path: url.pathname, method });
-    let data = {};
-    try { if (init.body) data = JSON.parse(init.body); } catch (_) { return bad('演示请求格式无效。'); }
-    const value = route(url.pathname, method, data);
+    window.__DEMO_REQUESTS__.push({ path: url.pathname + url.search, method });
+    let data;
+    try { data = init.body ? JSON.parse(init.body) : {}; } catch (_) { return bad('演示请求格式无效。'); }
+    await new Promise(done => setTimeout(done, 150)); // a request takes a moment, as one over a network does
+    const value = helperApi(url.pathname.slice('/_helper/api/'.length), method, data, url.searchParams);
     return value instanceof Response ? value : response(clone(value));
   };
-  function pinDemoControls() {
-    const key = document.getElementById('connection-key'), connect = document.getElementById('connect'), disconnect = document.getElementById('disconnect'), url = document.getElementById('connection-url'), feedback = document.getElementById('connection-feedback');
-    const toggle = document.getElementById('toggle-connection-form'), disconnectSummary = document.getElementById('disconnect-summary');
-    if (toggle && !toggle.hidden) toggle.hidden = true;
-    if (disconnectSummary && !disconnectSummary.hidden) disconnectSummary.hidden = true;
-    if (!key || !connect) return;
-    if (!key.disabled) key.disabled = true;
-    if (key.value !== 'DEMO-NOT-A-REAL-KEY') key.value = 'DEMO-NOT-A-REAL-KEY';
-    if (key.placeholder !== '固定演示凭据，请勿填写真实 Key') key.placeholder = '固定演示凭据，请勿填写真实 Key';
-    if (!connect.disabled) connect.disabled = true;
-    if (connect.textContent !== '演示已连接') connect.textContent = '演示已连接';
-    if (!disconnect.hidden) disconnect.hidden = true;
-    if (!url.readOnly) url.readOnly = true;
-    const message = '仅使用本页示例数据；未连接任何 sub2api 服务。真实部署请查看上方部署说明。';
-    if (feedback.textContent !== message) feedback.textContent = message;
+
+  const isDark = () => document.documentElement.classList.contains('dark');
+  function setTheme(dark) {
+    document.documentElement.classList.toggle('dark', dark); document.documentElement.dataset.theme = dark ? 'dark' : 'light';
+    for (const listen of listeners) listen('theme');
   }
   if (galleryDemo) {
+    // sub2api hands an embedded page the theme in its address (feature.js reads it for the price page itself).
+    const theme = new URLSearchParams(location.search).get('theme');
+    if (theme === 'dark' || theme === 'light') setTheme(theme === 'dark');
     const controller = window.helperGallery(document.getElementById('demo-gallery-main'), {
       timezone: 'Asia/Shanghai',
       request: async path => {
@@ -585,80 +475,19 @@
     });
     window.addEventListener('pagehide', () => controller.destroy(), { once: true });
   } else if (resultDemo) {
-    const result = window.helperBenchmarkResults(benchmarkSample('demo-model', true), {
-      groupName: '离线示例分组',
-    });
+    const result = window.helperBenchmarkResults(benchmarkSample('demo-model', true), { groupName: '离线示例分组' });
     document.getElementById('demo-result-main').append(result);
-  } else if (nativeDemo) {
-    // Return a fixed fixture JWT to the real extension without reading or
-    // writing any browser credential. This adapter is never served by Helper.
+  } else if (bodyClass.contains('demo-site')) {
+    // Return a fixed session to the production bridge, without reading or writing any browser credential:
+    // it only checks that a session exists. This adapter is never served by Helper.
     const getItem = Storage.prototype.getItem;
     Storage.prototype.getItem = function (key) { return key === 'auth_token' ? 'demo-native-jwt' : getItem.call(this, key); };
-    const selected = /\/admin\/users\/?$/.test(location.pathname) ? 'users' : 'accounts';
-    document.getElementById('demo-benchmark-link').href = new URL('gallery.html', assetRoot).href;
-    history.replaceState(null, '', new URL('admin/' + selected + '/', assetRoot).pathname);
-    renderNative(selected);
-    document.getElementById('demo-accounts').addEventListener('click', () => navigate('accounts'));
-    document.getElementById('demo-users').addEventListener('click', () => navigate('users'));
-    window.addEventListener('popstate', () => renderNative(/\/admin\/users\/?$/.test(location.pathname) ? 'users' : 'accounts'));
-  } else {
-    const observer = new MutationObserver(pinDemoControls);
-    observer.observe(document.querySelector('.connection-card'), { attributes: true, childList: true, subtree: true });
-    pinDemoControls();
-    document.getElementById('connection-form').addEventListener('submit', event => { event.preventDefault(); event.stopImmediatePropagation(); }, true);
   }
+  document.getElementById('demo-theme')?.addEventListener('click', () => setTheme(!isDark()));
   document.getElementById('demo-reset')?.addEventListener('click', () => location.reload());
-  const theme = document.getElementById('demo-theme');
-  function themeLabel() { if (theme) theme.textContent = document.documentElement.classList.contains('dark') ? '浅色' : '深色'; }
-  theme?.addEventListener('click', () => { const dark = !document.documentElement.classList.contains('dark'); document.documentElement.classList.toggle('dark', dark); document.documentElement.dataset.theme = dark ? 'dark' : 'light'; themeLabel(); });
-  document.addEventListener('DOMContentLoaded', themeLabel);
+  const themeLabel = document.getElementById('demo-theme');
+  if (themeLabel) themeLabel.textContent = isDark() ? '浅色' : '深色';
 
-  function node(tag, attrs = {}, ...children) {
-    const element = document.createElement(tag);
-    for (const [name, value] of Object.entries(attrs)) {
-      if (name === 'class') element.className = value;
-      else element.setAttribute(name, String(value));
-    }
-    for (const child of children.flat()) element.append(child instanceof Node ? child : document.createTextNode(String(child)));
-    return element;
-  }
-  function action(label, icon) {
-    const svg = helperIcon(icon);
-    if (icon === 'more') svg.querySelector('path').setAttribute('d', 'M6.75 12a.75.75 0 11-1.5 0 .75.75 0 011.5 0zM12.75 12a.75.75 0 11-1.5 0 .75.75 0 011.5 0zM18.75 12a.75.75 0 11-1.5 0 .75.75 0 011.5 0z');
-    if (icon === 'ban') svg.querySelector('path').setAttribute('d', 'M18.364 18.364A9 9 0 005.636 5.636m12.728 12.728A9 9 0 015.636 5.636m12.728 12.728L5.636 5.636');
-    const button = node('button', { type: 'button', class: 'flex flex-col items-center gap-0.5 rounded-lg p-1.5 text-gray-500 transition-colors hover:bg-gray-100 hover:text-primary-600 dark:hover:bg-dark-700 dark:hover:text-primary-400', title: label }, svg, node('span', { class: 'text-xs' }, label));
-    button.addEventListener('click', () => { const message = document.getElementById('demo-native-message'); message.textContent = '这是 sub2api 原有的“' + label + '”操作。此演示展示新增的邮件与闹钟功能。'; });
-    return button;
-  }
-  function navigate(kind) {
-    history.pushState(null, '', new URL('admin/' + kind + '/', assetRoot).pathname);
-    window.dispatchEvent(new PopStateEvent('popstate'));
-  }
-  function updateStatusCells() {
-    for (const cell of document.querySelectorAll('[data-demo-account-status]')) {
-      const account = accounts.find(item => item.id === Number(cell.dataset.demoAccountStatus));
-      cell.textContent = account.schedulable ? '可调度' : '暂停调度';
-      cell.className = 'badge ' + (account.schedulable ? 'badge-success' : 'badge-gray');
-    }
-  }
-  function renderNative(kind) {
-    const isAccount = kind === 'accounts';
-    for (const value of ['accounts', 'users']) {
-      const button = document.getElementById('demo-' + value), selected = value === kind;
-      button.setAttribute('aria-selected', String(selected));
-      button.className = 'btn ' + (selected ? 'btn-secondary' : 'btn-ghost');
-    }
-    const headings = isAccount ? ['ID', '账号名称', '平台 / 类型', '分组', '调度状态', '操作'] : ['ID', '邮箱', '用户名', '角色', '状态', '操作'];
-    const rows = (isAccount ? accounts : users).map(item => {
-      const status = node('span', { class: 'badge ' + (item.status === 'active' ? 'badge-success' : 'badge-gray') }, item.status === 'active' ? '启用' : '禁用');
-      const values = isAccount ? ['#' + item.id, node('div', { class: 'flex flex-col' }, node('span', { class: 'font-medium text-gray-900 dark:text-white' }, item.name), node('span', { class: 'text-xs text-gray-500' }, 'demo-account-' + item.id + '@example.invalid')), node('span', { class: 'badge badge-gray' }, item.platform + ' / OAuth'), groups.find(group => group.id === item.group_ids[0]).name, node('span', { 'data-demo-account-status': item.id }, '')] : ['#' + item.id, node('span', { class: 'font-medium text-gray-900 dark:text-white' }, item.email), item.username, node('span', { class: 'badge ' + (item.role === 'admin' ? 'badge-purple' : 'badge-gray') }, item.role === 'admin' ? '管理员' : '用户'), status];
-      values.push(node('div', { class: 'flex items-center gap-1' }, action('编辑', 'edit'), action(isAccount ? '删除' : item.status === 'active' ? '禁用' : '启用', isAccount ? 'trash' : item.status === 'active' ? 'ban' : 'checkCircle'), action('更多', 'more')));
-      return node('tr', { 'data-row-id': item.id, class: 'hover:bg-gray-50 dark:hover:bg-dark-800' }, values.map((value, index) => node('td', { class: 'whitespace-nowrap px-5 py-4 text-sm text-gray-900 dark:text-gray-100' + (index === values.length - 1 ? ' sticky-col sticky-col-right bg-white dark:bg-dark-900' : '') }, value)));
-    });
-    const table = node('table', { class: 'w-full min-w-max divide-y divide-gray-200 dark:divide-dark-700' }, node('thead', { class: 'table-header bg-gray-50 dark:bg-dark-800' }, node('tr', {}, headings.map((text, index) => node('th', { scope: 'col', class: 'px-5 py-3 text-left text-xs font-medium uppercase tracking-wider text-gray-500 dark:text-dark-400' + (index === headings.length - 1 ? ' sticky-col sticky-col-right bg-gray-50 dark:bg-dark-800' : '') }, text)))), node('tbody', { class: 'divide-y divide-gray-200 bg-white dark:divide-dark-700 dark:bg-dark-900' }, rows));
-    const target = document.getElementById('demo-native-list');
-    target.setAttribute('aria-label', isAccount ? '账号列表' : '用户列表');
-    target.replaceChildren(node('div', { class: 'table-page-layout' }, node('div', { class: 'table-scroll-container' }, node('div', { class: 'table-wrapper demo-native-table' }, table))), node('p', { id: 'demo-native-message', class: 'demo-native-message', role: 'status' }, isAccount ? '首个账号展示 23:00–09:00 时段，其余账号默认未接管。' : '点击行末新增的邮件图标，向选中的示例用户发信。'));
-    updateStatusCells();
-  }
+  // What demo-site.js, the stand-in for the site's pages, needs.
+  window.helperDemo = { base, assetRoot, SITE, node, data: { accounts, users, groups, keys }, isDark, setTheme, listen: listen => listeners.push(listen) };
 })();
