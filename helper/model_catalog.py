@@ -8,6 +8,10 @@ settings, or sends an inference request. Model facts and reference prices come f
 public price catalog (helper.pricing_catalog.py); where it carries no price for a listed
 model, the administrator's entered reference price is shown instead and labelled as entered
 (price_source "custom"). Never this site's own rates or computed site prices.
+
+catalog_entry and effort_options give a gallery configuration the thinking levels it may choose
+for one model of one chosen key: the gateway's own statement, else the public catalog's entry for
+exactly that name.
 """
 
 from __future__ import annotations
@@ -132,6 +136,41 @@ def model_profile(entry: Any, listed: dict[str, Any] | None = None, include_pric
             price, source = display_price(custom.lookup(listed["name"])), "custom"
         profile.update(price=price, price_source=source if price is not None else None)
     return profile
+
+
+def catalog_entry(catalog: Any, model: str) -> Any:
+    """The public catalog's entry for exactly this gateway model name, or None. The name is
+    lower-cased the way the verified catalog stores its keys, and an ``alias_of`` is followed
+    because the catalog itself states that the name is that model. Nothing else is tried: no
+    provider prefix or date suffix is removed, so a model never borrows another one's facts."""
+    entry = catalog.models.get(model.lower())
+    if isinstance(entry, dict):
+        alias = entry.get("alias_of")
+        if isinstance(alias, str) and alias.lower() in catalog.models:
+            entry = catalog.models[alias.lower()]
+    return entry if isinstance(entry, dict) else None
+
+
+def effort_options(entry: Any, listed: dict[str, Any] | None) -> dict[str, Any]:
+    """The thinking levels a gallery configuration may choose for one gateway-listed model:
+    ``efforts`` (a list, or None where no level is stated), ``default`` (only when it is one of
+    them) and ``source``, the one that stated them ("gateway" or "catalog"; None without a list).
+
+    The gateway's own statement wins whole: where it lists levels they are the answer and the
+    catalog is not consulted. ``none`` is never offered, so a statement of only ``none`` is an
+    empty list, the gateway's definite answer that there is no thinking level to choose.
+    Otherwise the levels come from `entry`, the caller's exact catalog entry (see catalog_entry),
+    derived by reasoning_levels: [] for a model the catalog states does not reason, None when it
+    says the model reasons without naming levels. A fact neither carries stays None: nothing is
+    inferred from the model name."""
+    if listed and listed.get("efforts"):
+        efforts, default, source = [level for level in listed["efforts"] if level != "none"], listed.get("default"), "gateway"
+    else:
+        efforts = reasoning_levels(entry) if entry else None
+        default, source = entry.get("default_reasoning_effort") if entry else None, "catalog"
+    if efforts is None:
+        return {"efforts": None, "default": None, "source": None}
+    return {"efforts": efforts, "default": default if default in efforts else None, "source": source}
 
 
 class ModelCatalog:

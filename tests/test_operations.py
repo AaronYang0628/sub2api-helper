@@ -186,18 +186,23 @@ class CashbookTests(unittest.IsolatedAsyncioTestCase):
         await book.sync(upstream)
         public, admin = await book.view("2026-12", public=True), await book.view("2026-12")
         for item in public["items"]:
-            self.assertEqual(set(item), set(PUBLIC_FIELDS))
+            self.assertLessEqual(set(item), set(PUBLIC_FIELDS) | {"payment_icon", "payment_label"})
         for item in admin["items"]:
             self.assertEqual(set(item), set(ADMIN_FIELDS))
+        # A receipt synced from upstream carries the mark of its payment type; the manual entry named
+        # its method only in words, which are the administrator's and stay with management.
+        self.assertEqual(sorted(f"{item.get('payment_icon', '')}|{item.get('payment_label', '')}" for item in public["items"]),
+                         ["alipay|支付宝"] * 4 + ["|"])
         self.assertEqual(set(public), {"period", "timezone", "currency", "page", "page_size", "total", "summary", "annual_summary", "categories", "items", "sync"})
         self.assertEqual(set(public["sync"]), {"state", "last_complete_at", "review_count"})
         self.assertNotIn("unresolved", public)
         text = json.dumps(public, ensure_ascii=False)
-        for secret in ("V-9", "内部备注", "张伟", "alice", "bob@example.com", "abcd", "ab***", "order_id", "note", "reference", "payment_method", "TRADE-SECRET", "CODE-SECRET"):
+        for secret in ("V-9", "内部备注", "张伟", "alice", "bob@example.com", "abcd", "ab***", "person", "order_id", "note", "reference",
+                       "payment_method", "微信", "TRADE-SECRET", "CODE-SECRET"):
             self.assertNotIn(secret, text)
-        self.assertEqual(sorted(item["person"] for item in public["items"]), sorted(["张***", "al***", "用户", "用户", "用户"]))
+        self.assertTrue(all("person" not in item for item in public["items"]), "the public ledger names no one, masked or not")
         typed = next(item for item in admin["items"] if item["source"] == "manual")
-        self.assertEqual((typed["person"], typed["public_person"]), ("张伟", "张***"))  # management sees what it typed and what users see
+        self.assertEqual((typed["person"], typed["public_person"]), ("张伟", "张***"))  # management sees what it typed and the masked form it used to publish
         self.assertEqual(public["sync"]["review_count"], 1)
         self.assertEqual(set(admin["unresolved"][0]), {"order_id", "status", "review", "review_text", "amount", "currency", "paid_date", "entry_id", "payment_type", "updated_at"})
         stored = store._db.execute("SELECT * FROM cashbook_orders").fetchall()[0].keys()

@@ -37,6 +37,13 @@ def prepare_schema(db):
                       SELECT group_id,group_id,config,next_at,running_id,last_error,updated_at FROM gallery_jobs_legacy''')
         db.execute('DROP TABLE gallery_jobs_legacy')
 
+    # Existing configurations keep their schedules. New or changed setups need
+    # an explicit successful preview before they can run periodically.
+    if 'requires_test' not in _columns(db, 'gallery_jobs'):
+        db.execute('ALTER TABLE gallery_jobs ADD COLUMN requires_test INTEGER NOT NULL DEFAULT 0')
+    db.execute('''CREATE TABLE IF NOT EXISTS gallery_test_passes (
+        setup TEXT PRIMARY KEY NOT NULL, tested_at TEXT NOT NULL)''')
+
     db.execute(RUNS)
     columns = _columns(db, 'gallery_runs')
     if 'config_id' not in columns:

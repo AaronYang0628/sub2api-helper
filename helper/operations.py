@@ -52,9 +52,19 @@ UNCLASSIFIED = 'unclassified'
 # only those rows as unclassified when reading; don't rewrite receipts or their revisions.
 VIEW_CATEGORY = f"CASE WHEN source='cost_item' AND category='other_expense' THEN '{UNCLASSIFIED}' ELSE category END"
 CUSTOM_ID = re.compile(r'custom_[0-9a-f]{32}\Z')
-PUBLIC_FIELDS = ('date', 'direction', 'category', 'amount', 'person')
-ADMIN_FIELDS = PUBLIC_FIELDS + ('public_person', 'id', 'revision', 'source', 'payment_icon', 'payment_method', 'note', 'reference',
-                                'order_id', 'currency', 'original_amount', 'cny_per_usd')
+# The embedded page gets a whitelist. It names no one: who paid or was paid stays with management,
+# which reads the name it entered as `person` and the masked form it used to publish as `public_person`.
+PUBLIC_FIELDS = ('date', 'direction', 'category', 'amount')
+ADMIN_FIELDS = PUBLIC_FIELDS + ('person', 'public_person', 'id', 'revision', 'source', 'payment_icon', 'payment_method', 'note',
+                                'reference', 'order_id', 'currency', 'original_amount', 'cny_per_usd')
+# The payment marks the public book may name: the id payment-icons.js draws and the label it prints.
+# A public row carries both only when its stored icon is exactly one of these ids. The administrator's
+# own wording for a method (`payment_method`) is never published, and neither is a stored icon the
+# marks do not know (an old or corrupt row).
+PAYMENT_METHODS = {
+    'alipay': '支付宝', 'wechat': '微信支付', 'card': '银行卡/信用卡', 'stripe': 'Stripe', 'paypal': 'PayPal', 'visa': 'Visa',
+    'mastercard': 'Mastercard', 'unionpay': '银联', 'usdt': 'USDT', 'bank': '银行转账', 'cash': '现金',
+}
 # What upstream last reported about an order. Kept so its hint can be recomputed after local edits.
 FACTS = ('order_type', 'status', 'currency', 'amount', 'paid_at', 'paid_date', 'refund_at', 'payment_type', 'provider_key', 'user_name')
 # Never expose or adopt records without an upstream scope.
@@ -322,8 +332,8 @@ class Entry(_Input):
     subscription_platform: SubscriptionPlatform | None = None
     amount: Decimal = Field(gt=0, le=MAX_AMOUNT, max_digits=12, decimal_places=2)
     currency: Literal['CNY', 'USD'] = 'CNY'
-    # Who paid or was paid, as the administrator knows them. Ordinary users only ever see it
-    # masked, exactly like an upstream username. Never an e-mail address.
+    # Who paid or was paid, as the administrator knows them. Management only: the public projection
+    # carries no name. Never an e-mail address.
     person: str | None = Field(default=None, max_length=40)
     payment_icon: Literal['', 'alipay', 'wechat', 'card', 'stripe', 'paypal', 'visa', 'mastercard', 'unionpay', 'usdt', 'bank', 'cash'] = ''
     payment_method: str = Field(default='', max_length=40)
@@ -605,7 +615,7 @@ class Cashbook:
 
     async def view(self, period, page=1, page_size=DEFAULT_PAGE_SIZE, *, public=False, include_voided=False):
         '''The whole range's totals and one page of entries, read on one snapshot. `public`
-        projects each entry down to date, direction, category, amount and a masked name.'''
+        projects each entry down to date, direction, category, amount and a canonical payment mark.'''
         start, end = _period(period)
         page, page_size = _paging(page, page_size)
         include_voided = bool(include_voided) and not public
@@ -626,7 +636,7 @@ class Cashbook:
                 f'''SELECT {VIEW_CATEGORY} AS view_category, * FROM cashbook_entries WHERE {VISIBLE} AND date>=? AND date<? AND {state}
                     ORDER BY date DESC, id DESC LIMIT ? OFFSET ?''',
                 (site, start, end, page_size, (page - 1) * page_size)).fetchall()
-            labels = self._labels(site)
+            labels = None if public else self._labels(site)  # the public projection names no one
             used = set(totals['expense']) | {r['view_category'] for r in rows if r['direction'] == 'expense'}
             category_labels = {c['id']: c['name'] for c in self.categories() if c['id'] in used and c['id'] not in COST_CATEGORIES}
             if UNCLASSIFIED in used:
@@ -1137,18 +1147,15 @@ class Cashbook:
         '''The fields of one entry. `category` is the category a reader of the book is shown where
         it differs from the stored one (see VIEW_CATEGORY); write results and stored revisions
         read the stored one.'''
-        # Every name is masked by the server before it leaves, whoever entered it. Management sees
-        # what it entered itself, never the upstream username behind an automatic receipt.
-        raw = row['person_raw']
-        shown = labels.get(raw, FALLBACK) if raw is not None and labels else None
         category = row['category'] if category is None else category
         item = {'date': row['date'], 'direction': row['direction'], 'category': category,
-                'amount': money(row['amount']), 'person': shown or None}
+                'amount': money(row['amount'])}
         # Never disclose a raw or unrecognised value as a public label, including old/corrupt rows.
         platform = row['subscription_platform']
         if row['category'] == 'subscription' and platform in SUBSCRIPTION_PLATFORMS:
             item.update(subscription_platform=platform, subscription_platform_label=SUBSCRIPTION_PLATFORMS[platform])
         if not admin:
+            # This branch reads neither who paid nor what the administrator wrote about the method.
             if row['source'] == 'recurring_cost':
                 item['planned'] = True
             # Only an expense the reader is shown as an official subscription, and only the dollars
@@ -1156,7 +1163,14 @@ class Cashbook:
             usd = self._public_usd(row) if category == 'subscription' else None
             if usd is not None:
                 item['original_usd_amount'] = money(usd)
+            icon = row['payment_icon']
+            if isinstance(icon, str) and icon in PAYMENT_METHODS:
+                item.update(payment_icon=icon, payment_label=PAYMENT_METHODS[icon])
             return item
+        # Every name is masked by the server before it leaves, whoever entered it. Management sees
+        # what it entered itself, never the upstream username behind an automatic receipt.
+        raw = row['person_raw']
+        shown = labels.get(raw, FALLBACK) if raw is not None and labels else None
         item.update(person=raw if row['source'] == 'manual' else None, public_person=shown or None)
         item.update(currency=row['currency'], original_amount=money(self._original_cents(row)), cny_per_usd=row['cny_per_usd'],
                     id=row['id'], revision=row['revision'], source=row['source'], payment_icon=row['payment_icon'],

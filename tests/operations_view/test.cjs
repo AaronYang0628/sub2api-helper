@@ -1,10 +1,12 @@
 /* Offline browser regression for the operations ledger view (helper/static/operations-view.js): the
  * three-column cash-flow SVG, its legend, the period filter and the ledger list. The server sends the
  * production Content-Security-Policy with the real stylesheets, so an inline style or injected markup
- * would be refused and reported. No service, model, payment or mail is touched.
+ * would be refused and reported. The last part opens the page sub2api embeds (helper/static/feature.html)
+ * and feeds it the public projection the real server code produces for an in-memory book. No service,
+ * model, payment or mail is touched.
  *
  *   HELPER_PLAYWRIGHT_PATH=/path/to/playwright-core HELPER_CHROMIUM_PATH=/usr/bin/chromium \
- *     node tests/operations_view/test.cjs
+ *     HELPER_PYTHON_PATH=.venv/bin/python node tests/operations_view/test.cjs
  */
 'use strict';
 const assert = require('node:assert/strict');
@@ -13,9 +15,12 @@ const http = require('node:http');
 const os = require('node:os');
 const path = require('node:path');
 const { createRequire } = require('node:module');
+const { spawnSync } = require('node:child_process');
 const root = path.resolve(__dirname, '../..');
 const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.env.HELPER_PLAYWRIGHT_PATH || 'playwright-core');
 const CSP = "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'";
+// The embedded ledger names no one: who paid is a column of the management console alone.
+const PUBLIC_COLUMNS = ['日期', '分类', '金额', '支付方式'];
 const PAGE = '<!doctype html><html lang="zh-CN"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1"><link rel="icon" href="data:,"><title>operations view fixture</title>'
   + '<script src="/_helper/static/icons.js" defer></script><script src="/_helper/static/payment-icons.js" defer></script><script src="/_helper/static/subscription-platform.js" defer></script><script src="/_helper/static/operations-view.js" defer></script>'
   + '<link rel="stylesheet" href="/_helper/static/style.css"><link rel="stylesheet" href="/_helper/static/operations-view.css"></head>'
@@ -56,7 +61,7 @@ const FIXTURES = String.raw`
       expense: [{ category: 'fees', amount: '0.10' }, { category: 'other_expense', amount: '0.07' }, { category: 'custom_text', amount: '1.00' }, { category: 'servers', amount: '1200.18' }, { category: 'maintenance', amount: '50.00' }],
     },
     items: [
-      row('2026-01-02', 'income', 'recharge', '90071992547409.93', { id: 7, revision: 2, source: 'order', payment_icon: 'alipay', payment_method: '支付宝', note: window.__xss, reference: 'INV-1' }),
+      row('2026-01-02', 'income', 'recharge', '90071992547409.93', { id: 7, revision: 2, source: 'order', payment_icon: 'alipay', payment_method: '支付宝（公司账户）', note: window.__xss, reference: 'INV-1' }),
       row('2026-02-03', 'expense', 'maintenance', '50.00', { source: 'manual', payment_icon: 'unknown-mark', payment_method: '', note: '', reference: '' }),
       row('2026-02-09', 'expense', 'servers', '9.90', { id: 9, revision: 3, source: 'manual', payment_icon: '', payment_method: '', note: '重复登记', reference: '', voided: true }),
     ],
@@ -93,7 +98,7 @@ const MOUNT = async options => {
   }
   if (options.consoleUrl) actions.console = options.consoleUrl;
   window.requests = []; window.actionLog = [];
-  window.controller = helperOperationsView(document.getElementById('feature-main'), { request, admin: !!options.admin, publicPage: !options.admin || !!options.consoleUrl, actions, period: options.period, timezone: 'Asia/Shanghai' });
+  window.controller = helperOperationsView(document.getElementById('feature-main'), { request, admin: !!options.admin, publicPage: options.publicPage ?? (!options.admin || !!options.consoleUrl), actions, period: options.period, timezone: 'Asia/Shanghai' });
   await window.controller.ready;
 };
 // Drive the production setup page, not a synthetic editor. Only its HTTP responses are fixtures.
@@ -284,12 +289,178 @@ async function checkRefundForm(page, origin) {
   assert.equal(await linked.count(), 0); assert.equal(await month.inputValue(), '11');
   assert.equal(await page.locator('.ov-stats .ov-stat-value').nth(1).textContent(), '¥20.00');
 }
+
+// The page sub2api embeds: helper/static/feature.html with its own scripts in its own order, behind the
+// production CSP and bootstrapped by feature.js. Only its three portal requests are answered here. The
+// ledger body is not written by hand: the real helper/operations.py prints its public projection for an
+// in-memory book in an offline Python run, so the page is checked against what the server sends.
+const PROJECTION = `
+import asyncio, json, sys
+from decimal import Decimal
+sys.path.insert(0, sys.argv[1])
+from helper.operations import Cashbook, Entry
+from helper.store import Store
+private = json.loads(sys.argv[2])
+
+class Orders:
+    async def payment_enabled(self): return True
+    async def payment_orders(self):
+        return [{'id': 501, 'status': 'COMPLETED', 'order_type': 'balance', 'currency': 'CNY', 'pay_amount': Decimal('72.00'),
+                 'paid_at': '2026-11-07T02:00:00Z', 'refund_at': None, 'payment_type': 'wxpay_direct', 'provider_key': 'wxpay',
+                 'user_name': private['user']}]
+
+async def main():
+    store = Store(':memory:')
+    store.set_setting('price_basis', {'cny_per_usd': '7.20'})
+    book = Cashbook(store, lambda: 'https://site.invalid', lambda: 'Asia/Shanghai')
+    rows = [
+        ('mark', '2026-11-06', 'income', 'recharge', '300.00', dict(payment_icon='alipay', payment_method=private['wording'], person=private['person'], note=private['note'], reference='V-9')),
+        ('dollars', '2026-11-05', 'expense', 'subscription', '20.00', dict(currency='USD', subscription_platform='openai', payment_icon='card', payment_method=private['wording'], person=private['person'])),
+        ('cash', '2026-11-04', 'expense', 'electricity', '30.00', dict(payment_icon='cash')),
+        ('bank', '2026-11-03', 'expense', 'network', '12.00', dict(payment_icon='bank', payment_method=private['wording'])),
+        ('words', '2026-11-02', 'expense', 'servers', '3.00', dict(payment_method=private['wording'], person=private['person'])),
+        ('odd', '2026-11-01', 'expense', 'fees', '1.00', dict(payment_icon='wechat', payment_method=private['wording'])),
+    ]
+    for key, date, direction, category, amount, fields in rows:
+        await book.create(Entry(date=date, direction=direction, category=category, amount=amount, **fields), key)
+    store._db.execute("UPDATE cashbook_entries SET payment_icon='WeChat' WHERE id=(SELECT id FROM cashbook_entries WHERE request_key='odd')")
+    await book.sync(Orders())
+    print(json.dumps(await book.view('2026-11', public=True), ensure_ascii=False))
+asyncio.run(main())
+`;
+async function checkFeaturePage(browser, origin, directory, check) {
+  const private_ = { wording: '公司账户 V-9 私有文案', person: 'Alice Example', user: 'upstream-username', note: 'private note' };
+  const secrets = [...Object.values(private_), 'V-9'];
+  const cells = ['微信支付', '支付宝', '银行卡/信用卡', '现金', '银行转账', '—', '—'];
+  const run = spawnSync(process.env.HELPER_PYTHON_PATH || 'python3', ['-c', PROJECTION, root, JSON.stringify(private_)], { encoding: 'utf8', env: { ...process.env, PYTHONIOENCODING: 'utf-8' } });
+  assert.equal(run.status, 0, `the public projection did not run: ${run.stderr}`);
+  const projection = JSON.parse(run.stdout);
+  // What the server sends a reader of the embedded page, whoever they are: no name, no saved wording,
+  // no management field, and a payment only as the canonical mark and label of a stored icon.
+  assert.ok(projection.items.every(item => !['person', 'payment_method', 'note', 'reference', 'source', 'order_id', 'id'].some(key => key in item)), 'the public projection has no name, wording or management field');
+  assert.ok(secrets.every(secret => !run.stdout.includes(secret)), 'and no private text');
+  assert.deepEqual(projection.items.map(item => [item.date, item.amount, item.payment_label || '—', item.original_usd_amount || null]), [
+    ['2026-11-07', '72.00', '微信支付', null], ['2026-11-06', '300.00', '支付宝', null], ['2026-11-05', '144.00', '银行卡/信用卡', '20.00'], ['2026-11-04', '30.00', '现金', null],
+    ['2026-11-03', '12.00', '银行转账', null], ['2026-11-02', '3.00', '—', null], ['2026-11-01', '1.00', '—', null]]);
+
+  const page = await browser.newPage({ viewport: { width: 1280, height: 1000 }, locale: 'zh-CN' });
+  const errors = [], queries = [];
+  page.on('pageerror', error => errors.push(error.message));
+  page.on('console', value => { if (['error', 'warning'].includes(value.type()) && !/Failed to load resource/.test(value.text())) errors.push(value.text()); });
+  let role = 'user', body = projection;
+  await page.route('**/_helper/api/portal/**', async route => {
+    const endpoint = new URL(route.request().url()).pathname.split('/portal/')[1];
+    if (endpoint === 'session') return route.fulfill({ json: { session: 'fixture-session', role } });
+    if (endpoint === 'modules') return route.fulfill({ json: { operations: true } });
+    if (endpoint === 'operations') { queries.push(route.request().url()); return route.fulfill({ json: body }); }
+    throw new Error(`Unexpected portal request: ${endpoint}`);
+  });
+  const open = async () => {
+    await page.goto(`${origin}/_helper/features/operations?token=fixture-jwt`);
+    await page.locator('.ov-list-card .ov-table tbody tr').nth(cells.length - 1).waitFor();
+  };
+  // Nothing private in what the page built, markup included.
+  const leaked = () => page.evaluate(list => { const html = document.querySelector('.helper-ops').outerHTML; return list.filter(secret => html.includes(secret)); }, secrets);
+  // Right edges of what is read: the heading's text, each CNY figure and each dollar line under it,
+  // taken from the text itself (a DOM Range), not from the boxes that hold it.
+  const alignment = () => page.evaluate(() => {
+    const textRight = node => { const range = document.createRange(); range.selectNodeContents(node); return Math.max(...[...range.getClientRects()].map(rect => rect.right)); };
+    const table = document.querySelector('.ov-list-card .ov-table'), heading = table.querySelector('th.ov-num');
+    const edge = cell => cell.getBoundingClientRect().right - parseFloat(getComputedStyle(cell).paddingRight);
+    return { heading: { align: getComputedStyle(heading).textAlign, text: textRight(heading), edge: edge(heading) },
+      rows: [...table.querySelectorAll('tbody tr')].map(tr => {
+        const cell = tr.children[2];
+        return { edge: edge(cell), cny: textRight(cell.querySelector(':scope > span:not(.secondary):not(.pill)')), dollars: [...cell.querySelectorAll(':scope > .secondary')].map(textRight) };
+      }) };
+  });
+  const near = (a, b) => Math.abs(a - b) <= 1;
+  const setDark = async on => { await page.evaluate(on => document.documentElement.classList.toggle('dark', on), on); await page.waitForTimeout(450); };
+  try {
+    await open();
+    assert.match(queries[0], /\/_helper\/api\/portal\/operations\?period=\d{4}-\d{2}&page=1&page_size=20$/, 'the embedded page asks the portal for the first page of the current month');
+    const scripts = await page.evaluate(() => [...document.scripts].map(script => new URL(script.getAttribute('src'), location.href).pathname.split('/').pop()));
+    const order = ['icons.js', 'payment-icons.js', 'operations-view.js'].map(name => scripts.indexOf(name));
+    check('the page sub2api embeds loads icons.js, then payment-icons.js, then operations-view.js', order.every(index => index >= 0) && order[0] < order[1] && order[1] < order[2]);
+    check('so the marks are functions on that page', await page.evaluate(() => ['paymentIcon', 'paymentMethod', 'helperIcon'].every(name => typeof window[name] === 'function')));
+    assert.deepEqual(await page.locator('.ov-list-card .ov-table th').allTextContents(), PUBLIC_COLUMNS);
+    assert.deepEqual(await page.locator('.ov-list-card .ov-payment').allTextContents(), cells);
+    assert.deepEqual(await leaked(), []);
+    check('a member on the embedded page gets the public columns and none of the names or wording the book holds',
+      await page.locator('.ov-person, .ov-note, .ov-reference, .helper-ops .btn, .helper-ops a').count() === 0);
+
+    for (const width of [1280, 640, 390, 320]) {
+      await page.setViewportSize({ width, height: 900 });
+      await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+      const shape = await alignment();
+      check(`${width}px: the amount heading, every CNY figure and every dollar line under it end at the same right edge`,
+        shape.heading.align === 'right' && near(shape.heading.text, shape.heading.edge) && shape.rows.some(row => row.dollars.length)
+        && shape.rows.every(row => near(row.edge, shape.heading.edge) && near(row.cny, row.edge) && row.dollars.every(right => near(right, row.edge))));
+    }
+    await page.setViewportSize({ width: 1280, height: 900 });
+    // Marks as the embedded page computes them, with the upstream card outline icons.js holds there.
+    const { marks, card } = await page.evaluate(() => ({ card: upstreamIconPaths.creditCard,
+      marks: [...document.querySelectorAll('.ov-list-card .ov-payment-badge')].map(badge => {
+        const id = PAYMENT_METHODS.find(method => method.label === badge.textContent).id;
+        const svg = badge.querySelector('svg'), mark = svg.firstElementChild, box = svg.getBoundingClientRect();
+        return { id, own: svg.outerHTML === paymentIcon(id).outerHTML, size: [getComputedStyle(svg).width, getComputedStyle(svg).height], box: [Math.round(box.width), Math.round(box.height)],
+          hidden: svg.getAttribute('aria-hidden'), stroke: getComputedStyle(mark).stroke, fill: getComputedStyle(mark).fill, ink: getComputedStyle(badge).color,
+          area: [Math.round(mark.getBBox().width), Math.round(mark.getBBox().height)], drawn: mark.getAttribute('d') };
+      }) }));
+    assert.deepEqual(marks.map(mark => mark.id), ['wechat', 'alipay', 'card', 'cash', 'bank']);
+    check('each payment cell draws its own mark: 20px square and hidden from assistive technology', marks.every(mark => mark.own && mark.size.join() === '20px,20px' && mark.box.join() === '20,20' && mark.hidden === 'true'));
+    const byId = Object.fromEntries(marks.map(mark => [mark.id, mark]));
+    check('the cash note is the local outline: stroked in the ink of its cell and covering the face of the note', byId.cash.stroke === byId.cash.ink && byId.cash.area[0] >= 19 && byId.cash.area[1] >= 14);
+    check('the cash note is not a copy of the card: it has a seal of its own', byId.cash.area[0] >= byId.bank.area[0] && byId.cash.drawn !== card);
+    check('the bank mark is the upstream card outline, in the same ink', byId.bank.drawn === card && byId.bank.stroke === byId.bank.ink);
+    check('brand marks keep their own colours', byId.alipay.fill === 'rgb(2, 169, 241)' && byId.wechat.fill === 'rgb(9, 187, 7)');
+    await page.screenshot({ path: path.join(directory, 'feature-public-desktop-light.png'), fullPage: true });
+    const lightInk = byId.cash.ink;
+    await setDark(true);
+    const dark = await page.locator('.ov-payment-badge svg[stroke] path').first().evaluate(node => [getComputedStyle(node).stroke, getComputedStyle(node.parentElement.parentElement).color, getComputedStyle(node).fill]);
+    check('the outline follows its cell into dark mode', dark[0] === dark[1] && dark[0] !== lightInk && dark[2] === 'none');
+    await page.screenshot({ path: path.join(directory, 'feature-public-desktop-dark.png'), fullPage: true });
+    await setDark(false);
+
+    // An administrator opening the embedded page is an ordinary reader of it.
+    role = 'admin'; body = projection; await open();
+    assert.deepEqual(await page.locator('.ov-list-card .ov-table th').allTextContents(), PUBLIC_COLUMNS);
+    assert.deepEqual(await page.locator('.ov-list-card .ov-payment').allTextContents(), cells);
+    assert.deepEqual(await leaked(), []);
+    check('an administrator on the embedded page sees what a member sees, and only the link to the console',
+      await page.locator('.helper-ops a').getAttribute('href') === '/_helper/setup#operations' && await page.locator('.ov-unresolved-card').count() === 0);
+    // The embedded page never switches to the private columns, whatever a response carries: not a
+    // management-shaped item, not unresolved orders, not the sync's reason.
+    body = { ...structuredClone(projection), unresolved: [{ order_id: 501, status: 'PAID', review: 'currency', review_text: '订单币种不是人民币或缺失，未自动入账', amount: '12.50', currency: 'USD', paid_date: '2026-11-01', entry_id: null, payment_type: 'stripe', updated_at: '' }],
+      sync: { ...projection.sync, error: 'timeout', error_text: '读取订单超时，已保留上次完整快照', last_attempt_at: null },
+      items: projection.items.map((item, index) => ({ ...item, id: index + 1, revision: 1, source: 'manual', person: private_.person, payment_method: private_.wording, note: private_.note, reference: 'V-9' })) };
+    await open();
+    assert.deepEqual(await page.locator('.ov-list-card .ov-table th').allTextContents(), PUBLIC_COLUMNS);
+    assert.deepEqual(await page.locator('.ov-list-card .ov-payment').allTextContents(), cells);
+    assert.deepEqual(await leaked(), []);
+    const management = await page.locator('.helper-ops').textContent();
+    check('a management-shaped response on the embedded page still draws the public ledger only',
+      await page.locator('.ov-person, .ov-note, .ov-reference, .ov-unresolved-card, .helper-ops tbody button, .helper-ops tbody a').count() === 0 && !/未自动入账|读取订单超时/.test(management));
+    // payment-icons.js stands on its own. With icons.js not delivered, the ledger and every mark still
+    // draw, the bank card included: no page that loads this file can lose its figures to a script order.
+    role = 'user'; body = projection;
+    const blocked = route => route.abort();
+    await page.route('**/_helper/static/icons.js', blocked);
+    await open();
+    const bank = await page.evaluate(() => [...document.querySelectorAll('.ov-payment-badge')].find(badge => badge.textContent === '银行转账')?.querySelector('path')?.getAttribute('d'));
+    check('payment-icons.js needs no icons.js: without it every mark still draws, the bank card from the path it keeps itself',
+      await page.evaluate(() => typeof helperIcon === 'undefined') && await page.locator('.ov-list-card .ov-payment svg').count() === cells.filter(label => label !== '—').length && bank === card);
+    await page.unroute('**/_helper/static/icons.js', blocked);
+    assert.deepEqual(errors, [], `browser errors: ${errors.join(' | ')}`);
+    return 'the real feature page: scripts in order, public columns and canonical marks, header/CNY/USD text right-aligned at 320-1280px, no private column whatever the response carries, marks that need no other script';
+  } finally { await page.close(); }
+}
 (async () => {
   const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'helper-operations-view-'));
   const server = http.createServer(async (req, res) => {
     const url = new URL(req.url, 'http://localhost');
     if (url.pathname === '/favicon.ico') { res.writeHead(204); res.end(); return; }
-    const content = url.pathname === '/view' ? PAGE : await fs.readFile(path.join(root, 'helper/static', url.pathname === '/_helper/setup' ? 'index.html' : path.basename(url.pathname)));
+    const content = url.pathname === '/view' ? PAGE : await fs.readFile(path.join(root, 'helper/static',
+      url.pathname.startsWith('/_helper/features/') ? 'feature.html' : url.pathname === '/_helper/setup' ? 'index.html' : path.basename(url.pathname)));
     res.writeHead(200, { 'Content-Type': url.pathname.endsWith('.js') ? 'text/javascript' : url.pathname.endsWith('.css') ? 'text/css' : 'text/html', 'Content-Security-Policy': CSP });
     res.end(content);
   });
@@ -349,8 +520,8 @@ async function checkRefundForm(page, origin) {
     assert.deepEqual(await legend(), [{ title: '收入', rows: [entry('充值', '¥300.00'), entry('资金缺口', '¥200.00')] }, { title: '支出', rows: [entry('官方订阅', '¥500.00')] }]);
     checks.push('the gap balances the diagram on the left: 资金缺口 ¥200.00 and no 盈余');
     check('public statement, period and basis are stated', state.text.includes('本站以覆盖运行成本为目标') && state.text.includes('资金缺口') && state.text.includes('¥200.01') && state.text.includes('统计期间 2026 年 11 月') && state.text.includes('手工录入'));
-    assert.deepEqual(await page.locator('.ov-list-card .ov-table th').allTextContents(), ['日期', '分类', '金额', '用户']);
-    checks.push('the public list has only date, category, amount and person');
+    assert.deepEqual(await page.locator('.ov-list-card .ov-table th').allTextContents(), PUBLIC_COLUMNS);
+    checks.push('the public list has only date, category, amount and payment: no person');
     let shape = await geometry();
     check('both columns are as tall as the pool: each side conserves the same total', shape.leftSpan === shape.pool.h && shape.rightSpan === shape.pool.h);
     check('a ¥300 flow takes 60% of a ¥500 column', Math.abs(shape.left.find(node => node.cls.includes('ov-slot-1')).h / shape.pool.h - 0.6) < 0.02);
@@ -479,7 +650,7 @@ async function checkRefundForm(page, origin) {
     checks.push('a member sees the dollars an official subscription stored under its CNY amount, in the same cell; one without them says so and nothing is derived');
     assert.deepEqual(await page.locator('.ov-stats .ov-stat-value').allTextContents(), ['¥300.00', '¥1,052.00', '−¥752.00']);
     assert.deepEqual((await legend()).map(side => side.rows), [[entry('充值', '¥300.00'), entry('资金缺口', '¥752.00')], [entry('官方订阅', '¥980.00'), entry('服务器', '¥72.00')]]);
-    assert.deepEqual(await page.locator('.ov-list-card .ov-table th').allTextContents(), ['日期', '分类', '金额', '用户']);
+    assert.deepEqual(await page.locator('.ov-list-card .ov-table th').allTextContents(), PUBLIC_COLUMNS);
     state = await dom();
     check('the dollars are a second line of the same entry: no new column, no rate, no payment claim, and no second amount in any total',
       (state.text.match(/US\$/g) || []).length === 2 && !/实付|已付|已扣款|记账汇率|元\/美元/.test(state.text) && state.inline === 0 && state.injected === 0);
@@ -489,6 +660,42 @@ async function checkRefundForm(page, origin) {
     assert.deepEqual(await amountCells(page), shown);
     assert.equal(await page.locator('.ov-list-card .ov-table th').count(), 4);
     checks.push('an administrator on the embedded page sees the same public amounts and no more');
+
+    // The public ledger names a payment by the marks payment-icons.js knows: the id selects the preset
+    // and the preset's own label is printed. An id it does not know, or none, gets a dash and never the
+    // card mark. Nothing else of the response reaches the cell: the saved wording, a name and any label
+    // a response may carry are neither read nor echoed, not even as text.
+    const MARKS = ['alipay', 'wechat', 'card', 'stripe', 'paypal', 'visa', 'mastercard', 'unionpay', 'usdt', 'bank', 'cash'];
+    const UNREAD = { person: 'Alice Example', payment_method: '支付宝（公司账户 V-9）', payment_label: '自有文案 <img src=x onerror=window.PWNED=1>' };
+    const payments = await page.evaluate(({ ids, unread }) => {
+      const row = (date, extra) => ({ date, direction: 'income', category: 'recharge', amount: '1.00', ...unread, ...extra });
+      const items = [...ids.map(id => row('2026-11-20', { payment_icon: id })), row('2026-11-04', { payment_icon: 'not-a-mark' }), row('2026-11-02')];
+      return { labels: ids.map(id => PAYMENT_METHODS.find(method => method.id === id).label), data: { period: '2026-11', timezone: 'Asia/Shanghai', currency: 'CNY', page: 1, page_size: 20, total: items.length,
+        summary: { income: '13.00', expense: '0.00', net: '13.00' }, annual_summary: { year: 2026, income: '13.00', expense: '0.00', net: '13.00', count: items.length },
+        categories: { income: [{ category: 'recharge', amount: '13.00' }], expense: [] }, items, sync: { state: 'never', last_complete_at: null, review_count: 0 } } };
+    }, { ids: MARKS, unread: UNREAD });
+    await mount({ data: payments.data }); await settle();
+    const cells = page.locator('.ov-list-card .ov-payment');
+    assert.deepEqual(await cells.allTextContents(), [...payments.labels, '—', '—']);
+    assert.equal(await cells.locator('svg').count(), MARKS.length, 'an unknown id draws no mark, and a row without an id draws none');
+    const drawn = await cells.evaluateAll((nodes, ids) => nodes.slice(0, ids.length).map((node, index) => {
+      const svg = node.querySelector('svg'), mark = svg.firstElementChild, box = svg.getBoundingClientRect();
+      // The cash note is an outline like the bank card, and its path covers the face of the note.
+      return { own: svg.outerHTML === paymentIcon(ids[index]).outerHTML, size: [Math.round(box.width), Math.round(box.height)], hidden: svg.getAttribute('aria-hidden'),
+        ...(ids[index] === 'cash' || ids[index] === 'bank' ? { stroke: getComputedStyle(mark).stroke, ink: getComputedStyle(node).color, area: [Math.round(mark.getBBox().width), Math.round(mark.getBBox().height)] } : {}) };
+    }), MARKS);
+    check('every mark the page can name is its own, 20px and hidden from assistive technology', drawn.every(mark => mark.own && mark.size.join() === '20,20' && mark.hidden === 'true'));
+    for (const id of ['cash', 'bank']) {
+      const outline = drawn[MARKS.indexOf(id)];
+      check(`${id} is an outline in the ink of its cell, covering the face of the mark`, outline.stroke === outline.ink && outline.area[0] >= 19 && outline.area[1] >= 14);
+    }
+    state = await dom();
+    assert.deepEqual(await page.locator('.ov-list-card .ov-table th').allTextContents(), PUBLIC_COLUMNS);
+    check('the saved wording, a name and any label a response carries never reach the public ledger, not even as text',
+      [...Object.values(UNREAD), '自有文案'].every(value => !state.text.includes(value)) && await page.locator('.ov-person').count() === 0
+      && state.pwned === undefined && state.injected === 0 && state.inline === 0);
+    await page.screenshot({ path: path.join(directory, 'public-payment-desktop-light.png'), fullPage: true });
+    checks.push('the public ledger shows the canonical payment mark and label in place of the person column');
     // Management keeps the line it already had: the original currency of any USD entry, with its rate.
     const usdRows = { 1: ['20.00', '7.2'], 2: ['5.00', '7.2'], 5: ['10.00', '7.2'] };
     const management = { ...structuredClone(dollars), items: dollars.items.map((item, index) => ({ ...item, id: index + 1, revision: 1, source: item.planned ? 'recurring_cost' : 'manual',
@@ -613,7 +820,7 @@ async function checkRefundForm(page, origin) {
     check('the surplus takes every pixel left after the visible minimum of the five tiny flows', shape.right.length === 6 && shape.right.slice(0, 5).every(node => node.h === 3) && shape.right[5].h + 5 * (3 + 2) === shape.pool.h);
     check('year period, synced basis with cutoff, and pending review are stated', state.text.includes('统计期间 2026 年') && state.text.includes('手工录入 + 已同步订单（截至 2026-10-31 12:00）') && state.text.includes('待核对 2 笔'));
     check('a period reaching past the last complete sync says so', state.text.includes('该期间的订单可能尚未同步'));
-    check('a member has no write shortcuts and never sees private fields or unresolved orders', await page.locator('.helper-ops .btn, .helper-ops a').count() === 0 && !state.text.includes('INV-1') && !state.text.includes('支付宝') && !state.text.includes('未自动入账') && await page.locator('.ov-unresolved-card').count() === 0);
+    check('a member has no write shortcuts and never sees private fields or unresolved orders', await page.locator('.helper-ops .btn, .helper-ops a').count() === 0 && !state.text.includes('INV-1') && !state.text.includes('支付宝（公司账户）') && !state.text.includes('未自动入账') && await page.locator('.ov-unresolved-card').count() === 0);
     check('a wide card shows every amount in full; a 3px flow gets no label of its own and nothing overlaps', shape.labels.length === 6 && shape.labels.every(label => !label.text.endsWith('…')) && !overlaps(shape.labels));
     await page.screenshot({ path: path.join(directory, 'public-rich-desktop-light.png'), fullPage: true });
 
@@ -713,12 +920,12 @@ async function checkRefundForm(page, origin) {
     checks.push('a resize lays the diagram out again; a wide card stops at the 60rem cap');
 
     // Administrator: private columns, and write shortcuts that belong to the host.
-    await mount({ data: 'rich', admin: true, actions: ['create', 'sync', 'edit', 'void', 'review'], consoleUrl: '/_helper/setup#operations' }); await settle();
+    await mount({ data: 'rich', admin: true, publicPage: false, actions: ['create', 'sync', 'edit', 'void', 'review'], consoleUrl: '/_helper/setup#operations' }); await settle();
     state = await dom();
     assert.deepEqual(await page.locator('.ov-list-card .ov-table th').allTextContents(), ['日期', '分类', '金额', '用户', '来源', '支付方式', '备注', '凭证', '操作']);
     checks.push('admin columns include source, payment, note, reference and actions');
-    check('admin sees private fields as text only', ['INV-1', '支付宝', '订单同步', '手工录入'].every(value => state.text.includes(value)) && state.pwned === undefined && state.inline === 0 && state.injected === 0);
-    check('a payment mark is shown with its saved label; an icon without a label shows a dash', await page.locator('.ov-payment svg').count() === 1 && (await page.locator('.ov-payment').first().textContent()) === '支付宝' && (await page.locator('.ov-payment').nth(1).textContent()) === '—');
+    check('admin sees private fields as text only', ['INV-1', '支付宝（公司账户）', '订单同步', '手工录入'].every(value => state.text.includes(value)) && state.pwned === undefined && state.inline === 0 && state.injected === 0);
+    check('a payment mark is shown with its saved label; an icon without a label shows a dash', await page.locator('.ov-payment svg').count() === 1 && (await page.locator('.ov-payment').first().textContent()) === '支付宝（公司账户）' && (await page.locator('.ov-payment').nth(1).textContent()) === '—');
     const shortcuts = (await page.locator('.ov-actions').textContent()).replace(/\s+/g, ' ');
     check('toolbar shortcuts and the link that leads an administrator to the console', ['记一笔', '同步订单', '查看待核对 2 笔', '前往管理台记账'].every(label => shortcuts.includes(label)) && await page.locator('.ov-actions a').getAttribute('href') === '/_helper/setup#operations');
     let total = await count();
@@ -747,7 +954,7 @@ async function checkRefundForm(page, origin) {
     // The embedded module: an administrator gets the public projection and only the link to the console.
     await mount({ data: 'portal', admin: true, consoleUrl: '/_helper/setup#operations' }); await settle();
     state = await dom();
-    assert.deepEqual(await page.locator('.ov-list-card .ov-table th').allTextContents(), ['日期', '分类', '金额', '用户']);
+    assert.deepEqual(await page.locator('.ov-list-card .ov-table th').allTextContents(), PUBLIC_COLUMNS);
     checks.push('an administrator on the embedded page sees the public columns only');
     check('the embedded page still leads an administrator to the console and shows no unresolved orders', await page.locator('.ov-actions a').getAttribute('href') === '/_helper/setup#operations' && await page.locator('.ov-unresolved-card').count() === 0 && !state.text.includes('未自动入账'));
     await setDark(true);
@@ -771,6 +978,7 @@ async function checkRefundForm(page, origin) {
     await require('./import-form.cjs')(browser, origin);
     await checkRefundForm(page, origin);
     checks.push('the real private editor requires per-refund evidence on create and edit; a rejected duplicate retains all inputs and two equal partial refunds remain distinct');
+    checks.push(await checkFeaturePage(browser, origin, directory, check));
     assert.deepEqual(errors, [], `browser errors: ${errors.join(' | ')}`);
     checks.push('no console error or warning: the production CSP refused nothing');
     console.log(JSON.stringify({ passed: true, screenshots: directory, checks }, null, 2));

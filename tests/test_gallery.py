@@ -27,6 +27,17 @@ class Clock:
         self.now += timedelta(**kwargs)
 
 
+def record_fixture_pass(gallery, group_id, cfg):
+    """Seed the proof a successful test generation leaves for exactly one setup.
+
+    These cases exercise what happens after qualification; the gate has its own tests. The row
+    is keyed by the backend's own hash and read back by the real gate, which is never patched.
+    """
+    with gallery._lock, gallery._db:
+        gallery._db.execute("INSERT OR REPLACE INTO gallery_test_passes(setup,tested_at) VALUES (?,?)",
+                            (gallery._test_setup(group_id, cfg), gallery._now().isoformat()))
+
+
 class GalleryTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.store = Store(":memory:")
@@ -46,26 +57,48 @@ class GalleryTests(unittest.IsolatedAsyncioTestCase):
         await self.gallery.close()
         self.store.close()
 
+    def draft(self, **data):
+        """What an administrator saves for one group in these cases."""
+        return {"name": "示例分组", "model": "example-model", "key_id": 7, **data}
+
     def configure(self, group_id=1, **data):
-        data = {"name": "示例分组", "model": "example-model", "key_id": 7, **data}
-        if group_id in self.fixture_configs:
-            return self.gallery.configure(self.fixture_configs[group_id], data)
+        """Create, or save, a configuration that already qualified for the setup it stores."""
+        data = self.draft(**data)
+        config_id = self.fixture_configs.get(group_id)
+        if config_id is not None:
+            return self.qualified_save(config_id, **data)
+        record_fixture_pass(self.gallery, group_id, self.gallery._config(group_id, data))
         view = self.gallery.create(group_id, data)
         self.fixture_configs[group_id] = view["group"]["config_id"]
         return view
+
+    def qualified_save(self, config_id, **data):
+        """Save ``data`` on a stored configuration whose resulting setup already qualified."""
+        row = self.gallery._job(config_id)
+        record_fixture_pass(self.gallery, row["group_id"],
+                            self.gallery._config(row["group_id"], data, json.loads(row["config"])))
+        return self.gallery.configure(config_id, data)
 
     async def complete(self, group_id=1):
         pending = await self.gallery.start(group_id)
         await asyncio.gather(*list(self.gallery._tasks.values()))
         return self.gallery.work(group_id, pending["id"])
 
+    def saved_by_older_release(self, config_id, effort):
+        """Store a configuration the way a database written by an older release holds it.
+
+        That database has no ``requires_test`` column: the migration adds it as 0, so an
+        existing configuration is never asked to qualify for the schedule it already kept.
+        """
+        with self.store._lock, self.store._db:
+            row = self.store._db.execute("SELECT config FROM gallery_jobs WHERE config_id=?", (config_id,)).fetchone()
+            self.store._db.execute("UPDATE gallery_jobs SET config=?,requires_test=0 WHERE config_id=?",
+                                   (json.dumps(json.loads(row[0]) | {"reasoning_effort": effort}), config_id))
+
     def legacy_none(self, *config_ids):
         """Store a retired ``none`` effort the way a database written by an older release holds it."""
-        with self.store._lock, self.store._db:
-            for config_id in config_ids:
-                row = self.store._db.execute("SELECT config FROM gallery_jobs WHERE config_id=?", (config_id,)).fetchone()
-                self.store._db.execute("UPDATE gallery_jobs SET config=? WHERE config_id=?",
-                                       (json.dumps(json.loads(row[0]) | {"reasoning_effort": "none"}), config_id))
+        for config_id in config_ids:
+            self.saved_by_older_release(config_id, "none")
 
     def stored_effort(self, config_id):
         return json.loads(self.store._db.execute("SELECT config FROM gallery_jobs WHERE config_id=?", (config_id,)).fetchone()[0])["reasoning_effort"]
@@ -88,8 +121,9 @@ class GalleryTests(unittest.IsolatedAsyncioTestCase):
     async def test_timeout_persists_defaults_and_freezes_at_start_for_each_group(self):
         self.assertIsNone(self.configure()["group"]["timeout_seconds"])
         for invalid in (True, "600", 600.5, 29, 901, [], {}):
+            # Straight to the backend: a refused save must not stop in the fixture's own check.
             with self.subTest(invalid=invalid), self.assertRaises(GalleryError):
-                self.configure(timeout_seconds=invalid)
+                self.gallery.configure(1, self.draft(timeout_seconds=invalid))
         self.configure(timeout_seconds=600)
         self.configure(name="renamed")
         self.assertEqual(self.gallery.view(1)["group"]["timeout_seconds"], 600)
@@ -459,7 +493,7 @@ class GalleryTests(unittest.IsolatedAsyncioTestCase):
             self.configure(name="Zed")
             self.configure(2, name="Alpha")
             with self.assertRaises(GalleryError):
-                self.configure(3)
+                self.gallery.create(3, self.draft())
             self.configure(1, name="Beta")
         await self.complete()
         groups = self.gallery.groups()
@@ -517,7 +551,11 @@ class GalleryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(missing.exception.status, 404)
 
     async def test_same_group_comparison_deletion_checks_frozen_round_and_cascades(self):
-        ids = [self.gallery.create(40, {"model": "M", "key_id": key})["group"]["config_id"] for key in (5, 6, 7)]
+        ids = []
+        for key in (5, 6, 7):  # Each configuration qualified before joining the round.
+            data = {"model": "M", "key_id": key}
+            record_fixture_pass(self.gallery, 40, self.gallery._config(40, data))
+            ids.append(self.gallery.create(40, data)["group"]["config_id"])
         first, second, third = ids
 
         def blocked(cid):
@@ -686,7 +724,9 @@ class GalleryTests(unittest.IsolatedAsyncioTestCase):
             path = str(Path(directory) / "gallery.db")
             store = Store(path)
             original = Gallery(store, self.generate, clock=self.clock)
-            original.create(1, {"model": "m", "key_id": 1, "enabled": True, "interval_minutes": 5})
+            data = {"model": "m", "key_id": 1, "enabled": True, "interval_minutes": 5}
+            record_fixture_pass(original, 1, original._config(1, data))
+            original.create(1, data)
             pending = await original.start(1)
             task = original._tasks[1]
             task.cancel()  # Simulate shutdown before worker entry, without graceful close.
@@ -810,8 +850,9 @@ class GalleryTests(unittest.IsolatedAsyncioTestCase):
     async def test_effort_validation_and_work_snapshot_survive_group_edit(self):
         # ``none`` is retired: it is no longer accepted for a new or edited configuration.
         for invalid in (None, True, [], "", "HIGH", "ultra", "none"):
+            # Straight to the backend: a refused save must not stop in the fixture's own check.
             with self.assertRaises(GalleryError):
-                self.configure(reasoning_effort=invalid)
+                self.gallery.create(1, self.draft(reasoning_effort=invalid))
         self.configure(reasoning_effort="xhigh")
         work = await self.complete()
         self.configure(reasoning_effort="minimal")
@@ -858,9 +899,10 @@ class GalleryTests(unittest.IsolatedAsyncioTestCase):
 
         self.gallery.generate = generate
         try:
-            # Both protocols omit the effort field for the converted default.
+            # Both protocols omit the effort field for the converted default. Another interface
+            # is a changed setup, previewed successfully before its timer runs again.
             for api_format in ("chat", "responses"):
-                self.gallery.configure(legacy, {"api_format": api_format})
+                self.qualified_save(legacy, api_format=api_format)
                 work = await self.complete(legacy)
                 self.assertEqual((work["status"], work["reasoning_effort"]), ("success", "default"))
                 path, body = sent[-1]
@@ -871,8 +913,10 @@ class GalleryTests(unittest.IsolatedAsyncioTestCase):
             self.gallery.configure(legacy, {"enabled": True, "interval_minutes": 5})
             self.store.set_setting("modules", {"benchmark": True})
             self.clock.advance(minutes=5)
+            before = len(self.calls)
             await self.gallery.tick()
             await self.settle()
+            self.assertEqual(len(self.calls), before + 1, "the converted config keeps its schedule")
             self.assertEqual(self.calls[-1]["reasoning_effort"], "default")
             self.gallery.configure(legacy, {"enabled": False})
             self.configure(2, api_format="responses")
@@ -900,7 +944,9 @@ class GalleryTests(unittest.IsolatedAsyncioTestCase):
         legacy = self.gallery.create(80, base | {"name": "legacy", "reasoning_effort": "minimal", "interval_minutes": 7})["group"]["config_id"]
         sibling = self.gallery.create(80, base | {"name": "sibling", "reasoning_effort": "default", "interval_minutes": 5})["group"]["config_id"]
         self.assertEqual([group["conflicts"] for group in self.gallery.groups()], [[], []])
+        # A pair only an older release could have saved: ``none`` beside ``default`` on one setup.
         self.legacy_none(legacy)
+        self.saved_by_older_release(sibling, "default")
         for config_id, others in ((legacy, [sibling]), (sibling, [])):
             self.assertEqual(self.gallery.view(config_id)["group"]["conflicts"], others)
             self.assertEqual(next(group for group in self.gallery.groups() if group["config_id"] == config_id)["conflicts"], others)
@@ -975,8 +1021,8 @@ class GalleryTests(unittest.IsolatedAsyncioTestCase):
                 operation()
             self.assertEqual(duplicate.exception.status, 409)
         self.assertEqual(len(self.gallery.groups()), 2)
-        # Choosing another level restores the config and the round.
-        self.gallery.configure(legacy, {"reasoning_effort": "low"})
+        # Choosing another level, previewed successfully beforehand, restores the config and the round.
+        self.qualified_save(legacy, reasoning_effort="low")
         self.assertEqual((self.gallery.view(legacy)["group"]["conflicts"], self.stored_effort(legacy)), ([], "low"))
         await self.gallery.start_comparison()
         await self.settle()
@@ -1408,8 +1454,10 @@ class GalleryTests(unittest.IsolatedAsyncioTestCase):
                 return self.result
 
             gallery = Gallery(store, generate, clock=self.clock)
-            for group_id in (1, 2):
-                gallery.create(group_id, {"model": "m", "key_id": group_id})
+            for group_id in (1, 2):  # Each configuration qualified before joining the round.
+                data = {"model": "m", "key_id": group_id}
+                record_fixture_pass(gallery, group_id, gallery._config(group_id, data))
+                gallery.create(group_id, data)
             gallery.configure_comparison({"config_ids": [1, 2]})
             await gallery.start_comparison()
             await asyncio.gather(*list(gallery._tasks.values()))
@@ -1710,7 +1758,10 @@ class GalleryMigrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((old["config_id"], old["group_id"], old["content"], old["round_id"], old["diagnostic"], old["reasoning_effort"]),
                          (12, 12, "work", None, None, "default"))
         self.assertEqual([row["name"] for row in self.db.execute('PRAGMA table_info(gallery_stats)') if row["pk"]], ["config_id", "bucket"])
-        sibling = gallery.create(12, self.cfg | {"key_id": 9})["group"]["config_id"]
+        # A configuration added after the migration qualifies before its timer is switched on.
+        data = self.cfg | {"key_id": 9}
+        record_fixture_pass(gallery, 12, gallery._config(12, data))
+        sibling = gallery.create(12, data)["group"]["config_id"]
         self.assertGreater(sibling, 27)
         pending = await gallery.start(sibling)
         await asyncio.gather(*gallery._tasks.values())

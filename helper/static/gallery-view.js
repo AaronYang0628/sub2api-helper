@@ -4,12 +4,16 @@
 (() => {
   const PREFIX = '<!doctype html><html><head><meta charset="UTF-8"><meta http-equiv="Content-Security-Policy" content="default-src \'none\'; style-src \'unsafe-inline\'; img-src data:; script-src \'none\'; frame-src \'none\'; connect-src \'none\'; object-src \'none\'; form-action \'none\'; base-uri \'none\'"><meta name="referrer" content="no-referrer"><meta name="viewport" content="width=device-width,initial-scale=1"><style>html,body{margin:0;min-height:100%;max-width:100%;overflow-x:hidden}body{font-family:system-ui,sans-serif}img,svg{max-width:100%}body>svg:only-child{display:block;width:100%;height:100vh}</style></head><body>';
   const IMAGE_TYPES = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/gif']);
-  const EFFORT_LABELS = new Map(Object.entries({ default: '模型默认', none: '关闭', minimal: '最低', low: '低', medium: '中', high: '高', xhigh: '很高', max: '最高' }));
   const STATUS_LABELS = new Map(Object.entries({ queued: '排队中', running: '生成中', success: '已完成', partial: '部分完成', failed: '失败', interrupted: '已中断' }));
   const PLATFORMS = new Set(['anthropic', 'openai', 'gemini', 'antigravity', 'grok', 'kimi', 'zhipu', 'deepseek', 'minimax', 'composite']);
   const platformClass = value => PLATFORMS.has(str(value).toLowerCase()) ? str(value).toLowerCase() : 'default';
   const str = value => value === undefined || value === null ? '' : String(value);
-  function effortLabel(effort) { return EFFORT_LABELS.has(effort) ? `思考强度：${EFFORT_LABELS.get(effort)}` : ''; }
+  // A level is shown as it was sent to the gateway, never translated: ``default`` is not a value
+  // but the absence of the parameter, and a stored legacy ``none`` reads as ``none``.
+  function effortLabel(effort) {
+    if (effort === undefined || effort === null || effort === '') return '';
+    return effort === 'default' ? '思考强度：不传参数' : `思考强度：${str(effort).slice(0, 40)}`;
+  }
   function modelSettings(model, effort) { return [str(model), effortLabel(effort)].filter(Boolean).join(' · '); }
   function el(tag, attrs = {}, ...children) {
     const node = document.createElement(tag);
@@ -100,7 +104,10 @@
     } else display(content);
     return frame;
   }
-  window.helperGallery = function helperGallery(container, { request, timezone = 'Asia/Shanghai', settingsUrl } = {}) {
+  // The only preview path for generated markup. The administration console borrows it for a
+  // test result, so that content never reaches the application document either.
+  window.helperGalleryArtwork = artwork;
+  window.helperGallery = function helperGallery(container, { request, timezone = 'Asia/Shanghai', settingsUrl, onTest } = {}) {
     if (!(container instanceof Element) || typeof request !== 'function') throw new Error('Gallery requires a container and a request function');
     let destroyed = false, connected = container.isConnected, refreshPromise = null, modal = null, modalConfig = null, modalSequence = 0, cardSequence = 0, nextAt = null;
     const rows = new Map(); // config_id -> the rendered snapshot; group_id is not a row key.
@@ -250,7 +257,13 @@
               }, label);
             }))
         : null;
-      modal = el('dialog', { class: 'modal-content helper-gallery-dialog', 'aria-label': '作品详情' }, el('div', { class: 'modal-header' }, heading, button('关闭', closeModal)), body);
+      // Only the administration console passes ``onTest``: the public gallery has no write path.
+      // The button tests the configuration as saved now, it does not replay this particular work.
+      const test = typeof onTest === 'function' ? el('button', { type: 'button', class: 'btn btn-primary btn-sm', title: '按该配置当前保存的设置测试生成一次，不复现这件历史作品', onclick: () => onTest({ config_id: configId, work_id: id }) }, '测试生成') : null;
+      // Without that callback an administrator only gets a plain link to the console, where the
+      // test lives. The public gallery itself never starts anything.
+      const testLink = test || !settingsUrl ? null : el('a', { href: settingsUrl, class: 'btn btn-secondary btn-sm', title: '在管理台为该配置测试生成，此处不会发起请求' }, '测试生成');
+      modal = el('dialog', { class: 'modal-content helper-gallery-dialog', 'aria-label': '作品详情' }, el('div', { class: 'modal-header' }, heading, el('div', { class: 'helper-gallery-dialog-actions' }, test, testLink, button('关闭', closeModal))), body);
       modal.addEventListener('cancel', closeModal); document.body.append(modal); modal.showModal();
       try {
         const work = await request(`/gallery/configs/${configId}/works/${encodeURIComponent(id)}`);

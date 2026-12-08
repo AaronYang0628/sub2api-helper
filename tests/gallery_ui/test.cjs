@@ -450,7 +450,7 @@ uvicorn.Server(uvicorn.Config(app, host='127.0.0.1', log_level='error', access_l
     const headline = firstWork.locator('.helper-gallery-model'), effort = firstWork.locator('.helper-gallery-effort');
     assert.equal((await headline.textContent()).trim(), 'fixture-html', 'model heading carries the model name only');
     assert.equal(await headline.evaluate(node => getComputedStyle(node).fontWeight), '600', 'model heading stays the emphasised element');
-    assert.equal((await effort.textContent()).trim(), '思考强度：高');
+    assert.equal((await effort.textContent()).trim(), '思考强度：high');
     const effortStyle = await effort.evaluate(node => ({ weight: getComputedStyle(node).fontWeight, size: getComputedStyle(node).fontSize, colour: getComputedStyle(node).color }));
     assert.equal(effortStyle.weight, '400', 'effort is not bold');
     assert.equal(effortStyle.size, '12px', 'effort uses the meta line size, below the 15px model heading');
@@ -482,7 +482,9 @@ uvicorn.Server(uvicorn.Config(app, host='127.0.0.1', log_level='error', access_l
     assert.equal(await page.evaluate(() => window.PWNED), undefined); assert.equal(leaks, 0, 'model scripts/images cannot contact parent or network');
     const moonFrame = await page.locator('.helper-gallery-work[data-config-id="2"] iframe').first().elementHandle().then(handle => handle.contentFrame()); await moonFrame.locator('#moon').waitFor({ state: 'attached' }); assert.equal(await moonFrame.locator('#moon').evaluate(node => getComputedStyle(node).fill), 'rgb(254, 243, 199)');
     await page.getByRole('button', { name: '查看作品：月夜纸船 1', exact: true }).click();
-    await page.getByRole('dialog', { name: '作品详情', exact: true }).waitFor();
+    const workDialog = page.getByRole('dialog', { name: '作品详情', exact: true });
+    await workDialog.waitFor();
+    assert.equal(await workDialog.getByText('测试生成', { exact: true }).count(), 0, 'ordinary users get no test action');
     await page.getByText('生成提示词', { exact: true }).waitFor();
     assert.equal(await page.locator('.helper-gallery-switcher button').count(), 4, 'detail modal exposes latest plus history switcher');
     assert.equal(await page.locator('.helper-gallery-dialog .helper-gallery-prompt').textContent(), sharedPrompt);
@@ -1173,7 +1175,7 @@ uvicorn.Server(uvicorn.Config(app, host='127.0.0.1', log_level='error', access_l
       assert.notEqual(await loopback.getAttribute('data-config-id'), await peer.getAttribute('data-config-id'));
       assert.equal(await loopback.locator('.helper-gallery-thumb-mini').count(), 1);
       assert.equal(await peer.locator('.helper-gallery-thumb-mini').count(), 2);
-      assert.equal((await loopback.locator('.helper-gallery-effort').textContent()).trim(), '思考强度：高');
+      assert.equal((await loopback.locator('.helper-gallery-effort').textContent()).trim(), '思考强度：high');
       assert.equal(await menu().locator('#feature-main h1,.page-head').count(), 0);
       assert.equal(await menu().locator('.helper-gallery-stat').count(), 0);
       assert.equal(await menu().getByText('禁止泄露分组', { exact: true }).count(), 0);

@@ -68,6 +68,7 @@ dialog.helper-gallery-dialog { width: min(72rem,calc(100vw - 2rem)); max-height:
 dialog.helper-gallery-dialog:not([open]) { display: none; }
 dialog.helper-gallery-dialog::backdrop { background: rgba(0,0,0,.5); backdrop-filter: blur(4px); }
 .helper-gallery-dialog .modal-header { flex-shrink: 0; gap: 1rem; }
+.helper-gallery-dialog-actions { display: flex; align-items: center; gap: .5rem; flex-shrink: 0; }
 .helper-gallery-dialog .modal-title { min-width: 0; overflow-wrap: anywhere; }
 .helper-gallery-dialog-body { overflow-y: auto; min-height: 0; }
 .helper-gallery-switcher { display: flex; flex-wrap: wrap; gap: .375rem; margin-bottom: .75rem; }

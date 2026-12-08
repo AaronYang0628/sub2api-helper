@@ -5,12 +5,26 @@
   const fields = ['name', 'model', 'key_id', 'api_format', 'reasoning_effort', 'interval_minutes', 'timeout_seconds', 'enabled'];
   // ``none`` is retired: it is no longer offered or submitted. Past runs keep the level they were
   // sent with, so history still renders it.
-  const EFFORTS = { default: '默认', minimal: '最低', low: '低', medium: '中', high: '高', xhigh: '超高', max: '最高' };
-  const EFFORT_LABELS = { ...EFFORTS, none: '无' };
+  // A level is shown exactly as it goes to the gateway, untranslated. ``default`` is the absence
+  // of the parameter, not a value the gateway receives.
+  const EFFORTS = ['default', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'];
+  const DEFAULT_EFFORT = '不传参数';
   const CONFLICT_LABEL = '档位重复';
+  // A saved setup without a matching successful test: it may neither switch its timer on nor newly
+  // join a comparison. An absent flag means an older server, which is treated as tested.
+  const UNTESTED_LABEL = '需测试';
+  const UNTESTED_TITLE = '当前设置尚未通过测试生成：不能开启定时或新加入同题对比，可先「测试生成」。';
+  const CUSTOM_MODEL = '__custom__';
+  const MODEL_LIST_TTL = 5 * 60 * 1000;
+  // A test is named by an opaque server token, not a configuration ID. It only ever goes into a path.
+  const testID = value => typeof value === 'string' && /^[A-Za-z0-9_-]{1,64}$/.test(value) ? value : null;
   const conflictIDs = group => Array.isArray(group?.conflicts) ? group.conflicts.map(id).filter(value => value !== null) : [];
+  const untestedIDs = config => Array.isArray(config?.untested) ? config.untested.map(id).filter(value => value !== null) : [];
   const conflictNames = conflicts => conflicts.map(value => `#${value}`).join('、');
-  const selectableEffort = value => Object.hasOwn(EFFORTS, value) ? value : 'default';
+  const selectableEffort = value => EFFORTS.includes(value) ? value : 'default';
+  const needsTest = config => config?.test_required === true;
+  // Where a model's listed levels come from. ``source`` qualifies the levels, never the model name.
+  const effortSource = source => ({ gateway: '网关列出', catalog: '目录建议' })[source] || '建议';
   const id = value => (typeof value === 'number' || (typeof value === 'string' && /^[1-9][0-9]*$/.test(value)))
     && Number.isSafeInteger(Number(value)) && Number(value) > 0 ? Number(value) : null;
   function el(tag, attributes = {}, ...children) {
@@ -36,11 +50,15 @@
     return Object.fromEntries(fields.map(key => [key, key === 'reasoning_effort' ? selectableEffort(group[key]) : key === 'timeout_seconds' ? group[key] ?? null : group[key]]));
   }
   function errorText(error) { return error?.message || '操作未完成，请稍后重试。'; }
-  function effortLabel(value) { return EFFORT_LABELS[value || 'default'] || String(value); }
+  function effortLabel(value) { return value == null || value === '' || value === 'default' ? DEFAULT_EFFORT : String(value); }
   function effortAdvice(row) {
     const levels = row?.effort_hint?.levels || row?.logged_efforts;
-    if (!Array.isArray(levels) || !levels.length || !levels.every(v => v !== 'default' && Object.hasOwn(EFFORTS, v))) return '';
-    return `本次请求为 ${row.reasoning_effort}；该次网关列出的档位：${levels.join('、')}。可手动选择后保存，不会自动重试。`;
+    if (!Array.isArray(levels)) return '';
+    const shown = levels.filter(value => typeof value === 'string' && value).slice(0, 16);
+    if (!shown.length) return '';
+    // The levels are what that gateway listed at that moment. Nothing here claims one was applied,
+    // and the saved level is left alone: choosing is the administrator's decision.
+    return `本次请求为 ${effortLabel(row.reasoning_effort)}；该次网关列出的档位：${shown.join('、')}。可手动选择后再试，不会自动重试。`;
   }
   function logFormat(row, pretty = false) {
     const original = row.effort_hint?.api_format, format = original || row.api_format;
@@ -74,7 +92,14 @@
     if (!(container instanceof Element) || typeof request !== 'function') throw new TypeError('Gallery administration requires a container and request function');
     const state = { keys: [], optionsGroups: [], groups: [], timezone: 'Asia/Shanghai', defaultTimeout: 240, groupID: null, configID: null, saved: null, detail: null,
       catalogLoaded: false, catalogError: null, optionsLoaded: false, groupError: null, keyError: null, editorOpen: false, adding: false,
-      dirty: false, busy: false, pendingEnabled: null, epoch: 0, destroyed: false, poll: null, polls: 0, pollConfig: null, viewer: null, controls: null };
+      dirty: false, busy: false, pendingEnabled: null, epoch: 0, destroyed: false, poll: null, polls: 0, pollConfig: null, viewer: null, controls: null,
+      // ``testing``: the server's single generation slot is held by a test this page is not following.
+      // ``testPoll`` reads the result of this page's test; ``slotPoll`` only watches the catalog.
+      testing: false, test: null, testPoll: null, slotPoll: null, testPolls: 0 };
+    // Model lists are read per (group, Key) and kept briefly. ``modelRead`` sequences those reads:
+    // a reply that belongs to an earlier Key, group or form is dropped after its await, so it can
+    // never overwrite what the administrator selected since.
+    const modelCache = new Map(); let modelRead = 0;
     const comparison = { data: null, loaded: false, dirty: false, busy: false, pendingEnabled: null, revision: 0, poll: null, polls: 0, controls: null };
     // Detail reads are sequenced per configuration. A response that arrives after a newer read or
     // after a pause, save or delete for the same configuration is stale and is dropped, so it
@@ -258,11 +283,15 @@
       const status = el('div', { class: 'helper-gallery-admin-row-status' });
       if (group.running) status.append(el('span', { class: 'pill blue' }, '生成中'));
       if (conflicts.length) status.append(el('span', { class: 'pill amber', title: conflictTitle }, CONFLICT_LABEL));
+      if (needsTest(group)) status.append(el('span', { class: 'pill amber', title: UNTESTED_TITLE }, UNTESTED_LABEL));
       if (member(configID)) status.append(button(`同题${comparison.data?.config?.enabled ? '运行中' : '已暂停'}`, openComparison, 'button link'));
       else if (!group.running) status.append(el('span', { class: `pill ${group.enabled ? 'green' : ''}` }, group.enabled ? '独立定时' : '已暂停'));
       const edit = button('编辑', () => openEditor(group), 'button small', 'edit'); edit.setAttribute('aria-label', `编辑配置 #${configID} ${group.model}`);
       const view = button('作品', () => showPreview(configID), 'button small ghost', 'grid'); view.setAttribute('aria-label', `查看配置 #${configID} 的作品`);
-      const actions = el('div', { class: 'helper-gallery-admin-row-actions' }, edit, view);
+      // A test is allowed for any saved setup, including a comparison member or one that still
+      // needs a test: it is how the latter is resolved. Only the shared slot and a dead Key stop it.
+      const test = button('测试生成', () => openTest(group), 'button small ghost', 'sparkles'); test.dataset.testConfig = configID;
+      const actions = el('div', { class: 'helper-gallery-admin-row-actions' }, edit, view, test);
       if (!member(configID)) {
         const run = button('生成一轮', () => runRow(group), 'button small ghost', 'play');
         run.dataset.runConfig = configID;
@@ -281,19 +310,34 @@
         cell('思考强度', el('span', {}, effortLabel(group.reasoning_effort))), cell('状态', status), actions);
     }
     const blockedConfig = configID => conflictIDs(findConfig(configID)).length > 0;
+    // The server allows one generation at a time. Besides a standalone run or a comparison round,
+    // a test holds that slot, here or in another session.
+    const testLive = () => ['submitting', 'running'].includes(state.test?.phase);
+    const slotBusy = () => generationActive() || state.testing || testLive();
     function canRun(configID) {
       const config = findConfig(configID);
       // A legacy ``none`` setup that now equals a sibling's is never requested from here.
-      return !!config && !generationActive() && !member(configID) && !blockedConfig(configID) && !(state.configID === configID && state.dirty) && liveKey(config.key_id, id(config.group_id));
+      // An untested setup may still run by hand: the test gates the timer and new comparison
+      // members, not a deliberate single round.
+      return !!config && !slotBusy() && !member(configID) && !blockedConfig(configID) && !(state.configID === configID && state.dirty) && liveKey(config.key_id, id(config.group_id));
+    }
+    function canTest(configID) {
+      const config = findConfig(configID);
+      return !!config && !slotBusy() && liveKey(config.key_id, id(config.group_id));
     }
     function syncRowButtons() {
-      for (const control of list.querySelectorAll('button')) control.disabled = state.busy || comparison.busy || control.dataset.blocked === 'true' || (control.dataset.runConfig && !canRun(id(control.dataset.runConfig)));
+      for (const control of list.querySelectorAll('button')) {
+        control.disabled = state.busy || comparison.busy || control.dataset.blocked === 'true'
+          || (control.dataset.runConfig && !canRun(id(control.dataset.runConfig)))
+          || (control.dataset.testConfig && !canTest(id(control.dataset.testConfig)));
+      }
     }
     function closeEditor(force = false) {
       if (!force && (state.busy || comparison.busy)) return false;
       if (!force && state.dirty && !confirm('放弃此配置尚未保存的修改？')) return false;
       state.epoch++; state.groupID = null; state.configID = null; state.saved = null; state.detail = null;
       state.editorOpen = false; state.adding = false; state.dirty = false; state.controls = null;
+      modelRead++;
       editor.hidden = true; configuration.replaceChildren(); editorFeedback.textContent = ''; renderRows(); syncControls();
       return true;
     }
@@ -361,7 +405,11 @@
       finally { if (!state.destroyed) { state.busy = false; syncControls(); } }
     }
     async function ensureViewer() {
-      if (!state.viewer && typeof window.helperGallery === 'function') state.viewer = window.helperGallery(gallery, { request, timezone: state.timezone });
+      if (!state.viewer && typeof window.helperGallery === 'function') {
+        // ``onTest`` exists only here, in the administration console. The public gallery never
+        // receives it, so a visitor has no way to start a paid request.
+        state.viewer = window.helperGallery(gallery, { request, timezone: state.timezone, onTest: testFromWork });
+      }
       await state.viewer?.ready;
     }
     async function showPreview(configID) {
@@ -377,8 +425,19 @@
       if (!configID || !group.running || member(configID) || (!rearm && state.pollConfig === configID)) return;
       stopPolling(); pollGeneration(group);
     }
-    function destroy() { state.destroyed = true; state.epoch++; comparison.revision++; stopPolling(); clearTimeout(comparison.poll); clearTimeout(attachTimeout); detachObserver.disconnect(); state.viewer?.destroy?.(); }
+    function destroy() { state.destroyed = true; state.epoch++; comparison.revision++; modelRead++; stopPolling(); clearTimeout(comparison.poll); clearTimeout(state.testPoll); clearTimeout(state.slotPoll); clearTimeout(attachTimeout); detachObserver.disconnect(); closeTest(true); state.viewer?.destroy?.(); }
     function comparisonMember() { return member(state.configID); }
+    function modelValue(controls = state.controls) { return controls.customMode ? controls.custom.value : controls.model.value; }
+    // What the form would test right now: the draft on screen, saved or not. Null means it cannot
+    // be sent; the button is then disabled rather than the request being corrected silently.
+    function testDraft() {
+      const controls = state.controls;
+      if (!controls || !state.groupID) return null;
+      const timeout = controls.timeout.value.trim() === '' ? null : Number(controls.timeout.value), model = modelValue(controls).trim();
+      if (!model || !liveKey(controls.key.value) || (timeout !== null && (!Number.isInteger(timeout) || timeout < 30 || timeout > 900))) return null;
+      return { config_id: state.adding ? null : state.configID, group_id: state.groupID, model, key_id: id(controls.key.value),
+        api_format: controls.format.value === 'responses' ? 'responses' : 'chat', reasoning_effort: controls.effort.value, timeout_seconds: timeout };
+    }
     function syncControls() {
       const controls = state.controls;
       const busy = state.busy || comparison.busy;
@@ -388,28 +447,36 @@
       editorClose.disabled = busy;
       syncRowButtons();
       syncComparison();
+      // While the dialog waits for its confirmation, the reason it cannot start may have changed.
+      if (state.test?.phase === 'ready') paintTest();
       if (!controls) return;
       const member = comparisonMember();
-      const conflicts = conflictIDs(state.saved);
+      const conflicts = conflictIDs(state.saved), untested = needsTest(state.saved);
       controls.fieldset.disabled = busy;
       controls.save.disabled = busy || !liveKey(controls.key.value) || (state.adding && !canAdd(state.groupID));
       controls.run.hidden = member; controls.switch.hidden = member; controls.intervalField.hidden = member; controls.scheduleNote.hidden = member;
       controls.costNote.textContent = member ? '此处可修改模型、Key 与生成超时；同题对比沿用各配置已保存的超时，提示词和生成间隔请在上方设置。' : '生成会实际调用所选模型并消耗该分组 Key 的额度。单独生成使用「同题对比」已保存的统一提示词，未保存过时用默认提示词。';
       // The conflict is read from the saved setup: an unsaved edit may be about to resolve it.
       controls.conflictNote.textContent = conflicts.length ? `旧的「关闭」思考强度现按「默认」使用，与配置 ${conflictNames(conflicts)} 的模型、Key、接口格式和档位重复。此配置不会自动或手动生成，也不会参与同题轮次；请选择不同思考强度后保存。` : '';
-      controls.run.disabled = busy || member || !state.saved || state.dirty || generationActive() || !liveKey(state.saved.key_id) || conflicts.length > 0;
-      controls.toggle.disabled = busy || member || !state.saved || (!state.saved.enabled && (state.dirty || !liveKey(state.saved.key_id) || conflicts.length > 0));
+      controls.run.disabled = busy || member || !state.saved || state.dirty || slotBusy() || !liveKey(state.saved.key_id) || conflicts.length > 0;
+      // An untested setup cannot switch its timer on. Switching off stays available, like pausing.
+      controls.toggle.disabled = busy || member || !state.saved || (!state.saved.enabled && (state.dirty || !liveKey(state.saved.key_id) || conflicts.length > 0 || untested));
       controls.toggle.checked = typeof state.pendingEnabled === 'boolean' ? state.pendingEnabled : state.saved?.enabled === true;
       controls.toggleLabel.textContent = state.saved?.enabled ? '自动生成已开启' : '自动生成已暂停';
       controls.status.replaceChildren(
         el('span', { class: `pill ${state.saved?.running || member ? 'blue' : state.saved?.enabled ? 'green' : ''}` }, state.saved?.running ? '正在生成' : member ? '参与同题对比' : state.saved?.enabled ? '定时已开启' : '已暂停'),
         ...(conflicts.length ? [el('span', { class: 'pill amber', title: controls.conflictNote.textContent }, CONFLICT_LABEL)] : []),
-        el('span', { class: 'caption' }, conflicts.length ? '此配置不会自动或手动生成，直到保存不同的思考强度。' : member ? '使用上方的统一提示词与定时设置，不再单独生成。' : state.saved?.enabled ? `下次生成：${formatDate(state.saved.next_at)} · ${state.timezone}` : '关闭定时后仍可手动生成一轮。'));
+        ...(untested ? [el('span', { class: 'pill amber', title: UNTESTED_TITLE }, UNTESTED_LABEL)] : []),
+        el('span', { class: 'caption' }, conflicts.length ? '此配置不会自动或手动生成，直到保存不同的思考强度。' : member ? '使用上方的统一提示词与定时设置，不再单独生成。' : untested ? '当前设置尚未通过测试生成：开启定时或新加入同题对比前，请先「测试生成」。' : state.saved?.enabled ? `下次生成：${formatDate(state.saved.next_at)} · ${state.timezone}` : '关闭定时后仍可手动生成一轮。'));
+      // The test uses the draft on screen, so it is offered for an untested or unsaved setup alike.
+      // Only the shared generation slot withholds it, and the reason is stated instead of hidden.
+      controls.test.disabled = busy || testLive() || generationActive() || state.testing || !testDraft();
+      controls.testNote.textContent = testLive() ? '测试进行中，结果在对话框中显示。' : generationActive() ? '有作品正在生成，结束后可以测试。' : state.testing ? '另一处正在测试生成，结束后可以测试。' : '';
       const latestFailed = state.detail?.works?.[0]?.status === 'failed' && String(state.detail.works[0].error || '') === String(state.saved?.last_error || '') ? state.detail.works[0] : null;
       controls.lastError.textContent = state.saved?.last_error ? `最近生成失败：${String(state.saved.last_error)}${latestFailed?.diagnostic ? `（诊断：${String(latestFailed.diagnostic)}）` : ''}${latestFailed?.summary?.request_id ? ` · Request ID ${latestFailed.summary.request_id}` : ''}` : '';
       const hint = latestFailed?.effort_hint;
       const matches = hint && state.configID === id(latestFailed.config_id) && state.groupID === id(latestFailed.group_id)
-        && controls.model.value.trim() === latestFailed.model && id(controls.key.value) === hint.key_id && controls.format.value === hint.api_format;
+        && modelValue(controls).trim() === latestFailed.model && id(controls.key.value) === hint.key_id && controls.format.value === hint.api_format;
       if (matches) controls.lastError.textContent += ` · ${effortAdvice(latestFailed)}`;
       controls.keyHint.textContent = state.keyError ? 'API Key 目录暂不可用。请刷新后保存；已有定时任务仍可直接暂停。' : !liveKey(controls.key.value)
         ? '此分组尚无可用 API Key。请到 sub2api 管理员普通用户的 API 密钥页创建或启用对应分组 Key，再刷新。已有定时任务仍可暂停。'
@@ -423,6 +490,20 @@
       if (previous?.running && !group.running) invalidateLogs();
       renderRows();
     }
+    // Fields another session, the scheduler or a finished test can change. A row keeps its own
+    // values; only these follow a fresh catalog, and the form on screen is never redrawn.
+    function takeCatalog(catalog) {
+      state.testing = catalog.testing === true && !testLive();
+      for (const summary of catalog.groups) {
+        const index = state.groups.findIndex(item => id(item.config_id) === id(summary?.config_id));
+        if (index < 0) continue;
+        const paired = { conflicts: conflictIDs(summary), next_at: summary.next_at ?? null, comparison_next_at: summary.comparison_next_at ?? null,
+          test_required: summary.test_required === true, running: summary.running === true, last_error: summary.last_error ?? null };
+        if (state.groups[index].running && !paired.running) invalidateLogs();
+        state.groups[index] = { ...state.groups[index], ...paired };
+        if (id(state.saved?.config_id) === id(summary.config_id)) state.saved = { ...state.saved, ...paired };
+      }
+    }
     // A conflict is decided by a pair of setups: saving or deleting the other configuration
     // changes this row's answer too, so every saved row is re-read, not only the edited one.
     // The saved comparison is re-read as well, without redrawing its form, so an unsaved draft stays.
@@ -430,19 +511,37 @@
       try {
         const catalog = await request('/gallery');
         if (state.destroyed || !Array.isArray(catalog?.groups)) return;
-        for (const summary of catalog.groups) {
-          const index = state.groups.findIndex(item => id(item.config_id) === id(summary?.config_id));
-          // Only the pair-dependent fields are taken, so a row changed meanwhile keeps its own values.
-          if (index < 0) continue;
-          const paired = { conflicts: conflictIDs(summary), next_at: summary.next_at ?? null, comparison_next_at: summary.comparison_next_at ?? null };
-          state.groups[index] = { ...state.groups[index], ...paired };
-          if (id(state.saved?.config_id) === id(summary.config_id)) state.saved = { ...state.saved, ...paired };
-        }
+        takeCatalog(catalog);
         // A failed comparison read must not skip the rows: they already hold the server's answer.
         if (rereadComparison) await readComparison(comparison.revision).catch(() => {});
         if (state.destroyed) return;
         renderRows(); comparisonChoices(); syncControls();
       } catch (_) { /* The next refresh or save shows the server's answer, which still refuses a blocked run. */ }
+      followTest();
+    }
+    // A test this page is not following holds the single generation slot until the server says
+    // otherwise. Only the catalog is read here, the same light read a save uses; the page is not
+    // locked while waiting, and nothing is ever sent.
+    function followTest() {
+      clearTimeout(state.slotPoll);
+      if (state.destroyed || !state.testing || testLive()) return;
+      state.slotPoll = setTimeout(async () => {
+        state.slotPoll = null;
+        if (state.destroyed || !container.isConnected) return;
+        if (state.busy || comparison.busy) { followTest(); return; }
+        try {
+          const catalog = await request('/gallery');
+          if (state.destroyed || !Array.isArray(catalog?.groups)) return;
+          takeCatalog(catalog);
+          if (state.destroyed) return;
+          renderRows(); syncControls();
+          const running = state.groups.find(config => config.running);
+          if (running) followRun(running);
+        } catch (_) { /* The next read or a manual refresh answers again. */ }
+        // Bounded like the other polls: a slot that never clears is left to a manual refresh.
+        if (state.testing) { if (state.testPolls++ < 320) followTest(); }
+        else state.testPolls = 0;
+      }, 3000);
     }
     function comparisonRunning() { return comparison.data?.config?.running === true || comparison.data?.round?.status === 'running'; }
     function comparisonEligible(configID) {
@@ -460,9 +559,15 @@
       for (const configID of selected) if (!choices.has(configID)) choices.set(configID, { name: `配置 #${configID}` });
       controls.choices.replaceChildren(...[...choices].map(([configID, group]) => {
         const checkbox = input('gallery_comparison_config_ids', configID, { type: 'checkbox', checked: selected.includes(configID) }); checkbox.className = '';
-        return el('label', { class: 'check-chip' }, checkbox, el('span', {}, `${group.name || '模型配置'} · ${group.model || '尚未配置模型'} · #${configID}${comparisonEligible(configID) ? '' : '（当前不可用）'}${conflictIDs(group).length ? `（${CONFLICT_LABEL}）` : ''}`));
+        return el('label', { class: 'check-chip' }, checkbox, el('span', {}, `${group.name || '模型配置'} · ${group.model || '尚未配置模型'} · #${configID}${comparisonEligible(configID) ? '' : '（当前不可用）'}${conflictIDs(group).length ? `（${CONFLICT_LABEL}）` : ''}${needsTest(group) ? `（${UNTESTED_LABEL}）` : ''}`));
       }));
       syncComparison();
+    }
+    // Configurations chosen in the form that still need a test and are not saved members: they may
+    // not be added to a comparison. A saved member stays selectable so it can be removed.
+    function joiningUntested(selected = chosenComparisonConfigs()) {
+      const saved = comparison.data?.config?.config_ids || [];
+      return selected.filter(configID => needsTest(findConfig(configID)) && !saved.includes(configID));
     }
     function syncComparison() {
       const controls = comparison.controls; if (!controls) return;
@@ -471,38 +576,49 @@
       // The server names the saved participants whose converted legacy ``none`` setup equals a
       // sibling's: they are never requested, so the round shows no next run either.
       const blocked = conflictIDs(config);
+      // The same for saved participants whose current setup has not passed a test: the server
+      // refuses the round and the timer, so they are not requested from here either.
+      const untested = untestedIDs(config), joining = joiningUntested(groups);
       const running = comparisonRunning(), round = comparison.data?.round;
-      comparisonSummary.textContent = config ? `${(config.config_ids || []).length} 个参与配置 · ${config.enabled ? '定时已开启' : '定时已暂停'}${running ? ' · 本轮正在生成' : ''}${blocked.length ? ` · ${CONFLICT_LABEL}` : ''}` : '共用一个提示词比较不同配置的模型；保存后可开启定时。';
+      comparisonSummary.textContent = config ? `${(config.config_ids || []).length} 个参与配置 · ${config.enabled ? '定时已开启' : '定时已暂停'}${running ? ' · 本轮正在生成' : ''}${blocked.length ? ` · ${CONFLICT_LABEL}` : ''}${untested.length ? ` · ${UNTESTED_LABEL}` : ''}` : '共用一个提示词比较不同配置的模型；保存后可开启定时。';
       controls.fields.disabled = busy || !comparison.loaded;
       controls.prompt.disabled = controls.interval.disabled = running;
-      for (const checkbox of controls.choices.querySelectorAll('input')) checkbox.disabled = running || (!comparisonEligible(id(checkbox.value)) && !checkbox.checked);
+      // An untested configuration cannot be checked. One already checked, saved or not, stays
+      // enabled so it can be unchecked again.
+      for (const checkbox of controls.choices.querySelectorAll('input')) checkbox.disabled = running || (!comparisonEligible(id(checkbox.value)) && !checkbox.checked) || (needsTest(findConfig(id(checkbox.value))) && !checkbox.checked);
       controls.stop.hidden = round?.status !== 'running' || !id(round.id);
       controls.stop.disabled = busy || !comparison.loaded || controls.stop.hidden;
-      controls.save.disabled = busy || running || !comparison.loaded || !valid;
-      controls.run.disabled = busy || !config || comparison.dirty || generationActive() || blocked.length > 0 || !(config.config_ids || []).every(value => comparisonEligible(id(value)));
+      controls.save.disabled = busy || running || !comparison.loaded || !valid || joining.length > 0;
+      controls.run.disabled = busy || !config || comparison.dirty || slotBusy() || blocked.length > 0 || untested.length > 0 || !(config.config_ids || []).every(value => comparisonEligible(id(value)));
       controls.clear.hidden = !config; controls.clear.disabled = busy || comparisonRunning();
-      controls.toggle.disabled = busy || !config || (!config.enabled && (running || comparison.dirty || blocked.length > 0 || !(config.config_ids || []).every(value => comparisonEligible(id(value)))));
+      controls.toggle.disabled = busy || !config || (!config.enabled && (running || comparison.dirty || blocked.length > 0 || untested.length > 0 || joining.length > 0 || !(config.config_ids || []).every(value => comparisonEligible(id(value)))));
       controls.toggle.checked = typeof comparison.pendingEnabled === 'boolean' ? comparison.pendingEnabled : config?.enabled === true;
       controls.toggleLabel.textContent = config?.enabled ? '同题定时已开启' : '同题定时已暂停';
       controls.count.textContent = `已选 ${groups.length} 个配置 · 至少选择 2 个有可用 Key 的模型配置，可来自同一分组。`;
       controls.conflictHint.textContent = blocked.length ? `配置 ${conflictNames(blocked)} 的旧「关闭」思考强度现按「默认」使用，与同分组另一配置的模型、Key、接口格式和档位重复；本轮不会生成，也不会开启定时。请调整参测配置，或为其选择不同思考强度。` : '';
+      // Both can hold at once: saved members waiting for a test, and a chosen setup that may not join.
+      controls.untestedHint.textContent = [
+        untested.length ? `配置 ${conflictNames(untested)} 的当前设置尚未通过测试生成，本轮不会生成，也不会开启定时。请先为其「测试生成」，或将其移出参测配置。` : '',
+        joining.length ? `配置 ${conflictNames(joining)} 尚未通过测试生成，不能新加入同题对比：请先为其「测试生成」，或取消勾选。` : '',
+      ].filter(Boolean).join(' ');
       const items = Array.isArray(round?.items) ? round.items : [];
       const finished = items.filter(item => ['success', 'failed'].includes(item.status)).length;
       const interrupted = items.filter(item => item.status === 'interrupted').length;
       // The status line and the round list follow the shared data only. Standalone run polling calls
       // this on every tick; re-rendering here would close an opened round each time. Only the
       // displayed fields take part, never the preview bodies the items also carry.
-      const paint = JSON.stringify([comparisonRunning(), config?.enabled, config?.next_at, blocked, state.timezone, round?.id, round?.status, items.map(item => [item.name, item.group_id, item.model, item.status])]);
+      const paint = JSON.stringify([comparisonRunning(), config?.enabled, config?.next_at, blocked, untested, state.timezone, round?.id, round?.status, items.map(item => [item.name, item.group_id, item.model, item.reasoning_effort, item.status])]);
       if (paint === comparison.painted) return;
       comparison.painted = paint;
       controls.status.replaceChildren(el('span', { class: `pill ${comparisonRunning() ? 'blue' : config?.enabled ? 'green' : ''}` }, comparisonRunning() ? '本轮正在生成' : config?.enabled ? '同题定时已开启' : '同题定时已暂停'),
         ...(blocked.length ? [el('span', { class: 'pill amber' }, CONFLICT_LABEL)] : []),
-        el('span', { class: 'caption' }, blocked.length ? '参测配置的旧「关闭」档位与同分组另一配置重复，本轮不会按定时生成；请调整参测配置或为其选择不同档位。' : config?.enabled ? `下次同题对比：${formatDate(config.next_at)}` : running ? '定时已暂停；终止本轮后可修改同题设置。' : '定时已暂停，仍可手动生成一轮。'));
+        ...(untested.length ? [el('span', { class: 'pill amber', title: controls.untestedHint.textContent }, UNTESTED_LABEL)] : []),
+        el('span', { class: 'caption' }, blocked.length ? '参测配置的旧「关闭」档位与同分组另一配置重复，本轮不会按定时生成；请调整参测配置或为其选择不同档位。' : untested.length ? '参测配置的当前设置尚未通过测试生成，本轮不会按定时生成；请先为其测试，或将其移出参测配置。' : config?.enabled ? `下次同题对比：${formatDate(config.next_at)}` : running ? '定时已暂停；终止本轮后可修改同题设置。' : '定时已暂停，仍可手动生成一轮。'));
       const open = controls.round.querySelector('details')?.open;
       const progress = interrupted ? `已中断 ${interrupted} 项 · 成功 ${items.filter(item => item.status === 'success').length} / ${items.length}` : `已结束 ${finished} / ${items.length}`;
       controls.round.replaceChildren(...(round ? [el('details', { class: 'helper-gallery-admin-round-details', open: open ? '' : null }, el('summary', { class: 'caption' }, `最近一轮 #${round.id} · ${progress}`), el('div', { class: 'helper-gallery-comparison-items' }, items.map(item => {
         const names = { queued: '等待生成', running: '正在生成', success: '已完成', failed: '生成失败', interrupted: '已中断' };
-        return el('div', { class: 'helper-gallery-comparison-item' }, el('span', {}, `${item.name || `分组 #${item.group_id}`} · ${item.model || '未设置模型'}`), el('span', { class: `pill ${item.status === 'success' ? 'green' : ['failed', 'interrupted'].includes(item.status) ? 'red' : ''}` }, names[item.status] || '等待结果'));
+        return el('div', { class: 'helper-gallery-comparison-item' }, el('span', {}, `${item.name || `分组 #${item.group_id}`} · ${item.model || '未设置模型'} · 思考强度 ${effortLabel(item.reasoning_effort)}`), el('span', { class: `pill ${item.status === 'success' ? 'green' : ['failed', 'interrupted'].includes(item.status) ? 'red' : ''}` }, names[item.status] || '等待结果'));
       })))] : []));
     }
     function drawComparison() {
@@ -522,24 +638,26 @@
       const toggleLabel = el('span'); toggle.addEventListener('change', () => toggleComparison(toggle.checked));
       const feedback = el('p', { class: 'helper-gallery-admin-feedback', role: 'status', 'aria-live': 'polite' });
       const conflictHint = el('p', { class: 'caption helper-gallery-admin-conflict', role: 'status' });
+      const untestedHint = el('p', { class: 'caption helper-gallery-admin-untested', role: 'status' });
       const status = el('div', { class: 'helper-gallery-admin-status', role: 'status' }), round = el('div', { class: 'helper-gallery-comparison-round' });
       const fields = el('fieldset', { class: 'helper-gallery-admin-fields' }, el('div', { class: 'field' }, el('span', {}, '参与配置'), choices), count,
         field('统一提示词', prompt, '所有选中的模型配置收到完全相同的提示词，并保留各自的模型与 Key。此提示词会随作品向用户展示。'),
         field('同题生成间隔（分钟）', interval, '默认 30 分钟；首次保存保持暂停。'),
         el('div', { class: 'helper-gallery-admin-actions' }, el('div', { class: 'button-group' }, save, run, stop, clear), toggleControl(toggle, toggleLabel)),
         el('p', { class: 'caption' }, '每轮会调用所选配置的模型并消耗额度。智商检测菜单上线后才执行定时生成；参与配置的单独定时和手动生成会停用。'));
-      const form = el('form', { class: 'helper-gallery-comparison-form' }, status, conflictHint, fields, feedback, round);
+      const form = el('form', { class: 'helper-gallery-comparison-form' }, status, conflictHint, untestedHint, fields, feedback, round);
       const changed = event => { if (event.target !== toggle) { comparison.dirty = true; syncComparison(); } };
       form.addEventListener('input', changed); form.addEventListener('change', changed);
       form.addEventListener('submit', async event => {
         event.preventDefault(); if (comparison.busy || state.busy || !comparison.loaded || comparisonRunning()) return;
-        const config_ids = chosenComparisonConfigs(), text = prompt.value.trim(), minutes = Number(interval.value);
+        const config_ids = chosenComparisonConfigs(), text = prompt.value.trim(), minutes = Number(interval.value), joining = joiningUntested(config_ids);
+        if (joining.length) { comparisonSay(`配置 ${conflictNames(joining)} 尚未通过测试生成，不能新加入同题对比：请先为其「测试生成」，或取消勾选。`, 'error'); return; }
         if (config_ids.length < 2 || config_ids.length > 32 || !config_ids.every(comparisonEligible) || !text || new TextEncoder().encode(text).length > 16000 || !Number.isInteger(minutes) || minutes < 5 || minutes > 1440) {
           comparisonSay('请选择至少两个有效配置，填写提示词，并将间隔设置为 5～1440 的整数分钟。', 'error'); return;
         }
         await mutateComparison('PUT', '', { config_ids, prompt: text, interval_minutes: minutes, enabled: comparison.data?.config?.enabled === true }, '同题设置已保存。');
       });
-      comparison.controls = { choices, count, prompt, interval, save, run, stop, clear, toggle, toggleLabel, feedback, conflictHint, status, round, fields };
+      comparison.controls = { choices, count, prompt, interval, save, run, stop, clear, toggle, toggleLabel, feedback, conflictHint, untestedHint, status, round, fields };
       comparison.painted = null; comparison.dirty = false; comparisonBody.replaceChildren(form); comparisonChoices((config?.config_ids || []).map(id).filter(Boolean));
     }
     function acceptComparison(data, replaceForm) {
@@ -639,7 +757,7 @@
     }
     async function runComparison() {
       const config = comparison.data?.config;
-      if (comparison.busy || state.busy || !config || comparison.dirty || generationActive() || !(config.config_ids || []).every(value => comparisonEligible(id(value)))) return;
+      if (comparison.busy || state.busy || !config || comparison.dirty || slotBusy() || conflictIDs(config).length > 0 || untestedIDs(config).length > 0 || !(config.config_ids || []).every(value => comparisonEligible(id(value)))) return;
       const revision = ++comparison.revision; comparison.polls = 0; comparison.busy = true; comparisonSay('正在提交同题生成任务…'); syncControls();
       try {
         await request('/gallery/comparison/run', 'POST', {});
@@ -667,20 +785,30 @@
     function drawConfiguration(group, saved) {
       state.controls = null; state.saved = saved ? group : null; state.dirty = false;
       const name = input('gallery_name', group.name || '', { required: true, maxlength: 100 });
-      const model = input('gallery_model', group.model || '', { required: true, maxlength: 150, placeholder: '例如 gpt-4.1' });
+      // The model is picked from what the gateway really lists for this group and Key. The saved
+      // name is kept whatever the list says: unlisted names become an explicit custom value.
+      const model = el('select', { class: 'input', name: 'gallery_model', required: true, 'aria-label': '模型' });
+      const custom = input('gallery_model_custom', '', { required: true, maxlength: 150, placeholder: '输入模型名称', 'aria-label': '自定义模型名称', hidden: true });
+      const modelHint = el('small', { class: 'helper-gallery-admin-model-hint', role: 'status' });
       const key = el('select', { class: 'input', name: 'gallery_key_id', required: true });
       populateKeys(key, group.key_id);
       const keyHint = el('small', { class: 'helper-gallery-admin-key-hint' });
       const format = el('select', { class: 'input', name: 'gallery_api_format' }, el('option', { value: 'chat' }, 'Chat Completions'), el('option', { value: 'responses' }, 'Responses'));
       format.value = group.api_format === 'responses' ? 'responses' : 'chat';
-      const effort = el('select', { class: 'input', name: 'gallery_reasoning_effort' }, Object.entries(EFFORTS).map(([value, label]) => el('option', { value }, label)));
-      // A saved legacy ``none`` is offered and submitted as the default it now runs as.
+      // A saved legacy ``none`` is offered and submitted as the default it now runs as. The
+      // options are rebuilt by paintEfforts(), which always restores the choice made here or since.
+      const effort = el('select', { class: 'input', name: 'gallery_reasoning_effort', 'aria-label': '思考强度' }, EFFORTS.map(value => el('option', { value }, value === 'default' ? DEFAULT_EFFORT : value)));
       effort.value = selectableEffort(group.reasoning_effort);
+      const effortHint = el('small', { class: 'helper-gallery-admin-model-hint', role: 'status' });
       const interval = input('gallery_interval_minutes', group.interval_minutes ?? 30, { type: 'number', min: 5, max: 1440, step: 1, required: true });
       const timeout = input('gallery_timeout_seconds', group.timeout_seconds ?? '', { type: 'number', min: 30, max: 900, step: 1, placeholder: `默认 ${state.defaultTimeout} 秒` });
       const save = el('button', { type: 'submit', class: 'button primary' }, icon('checkCircle'), el('span', {}, '保存配置'));
       const cancel = button('取消', () => closeEditor(), 'button ghost');
       const run = button('生成一轮', () => runRow(state.saved), 'button', 'play');
+      // Tests the values on screen, so it is offered for an unsaved draft and for an untested
+      // setup alike. It never saves, never switches a timer and never publishes a work.
+      const test = button('测试生成', () => openTest(testDraft()), 'button', 'sparkles');
+      const testNote = el('p', { class: 'caption helper-gallery-admin-test-note', role: 'status' });
       const toggle = input('gallery_enabled', '', { type: 'checkbox', checked: saved && group.enabled === true });
       toggle.className = '';
       const toggleLabel = el('span');
@@ -692,19 +820,30 @@
       const scheduleNote = el('p', { class: 'caption' }, '智商检测菜单上线后才执行定时生成。');
       const switchControl = toggleControl(toggle, toggleLabel), costNote = el('p', { class: 'caption' });
       const fieldset = el('fieldset', { class: 'helper-gallery-admin-fields' },
-        el('div', { class: 'helper-gallery-admin-grid' }, field('展示名称', name), field('模型', model), field('调用 API Key', key),
-          field('接口格式', format), field('思考强度', effort, '默认不发送额外参数。其他档位按模型与网关支持情况生效，可能被映射或忽略。'),
+        el('div', { class: 'helper-gallery-admin-grid' }, field('展示名称', name),
+          el('div', { class: 'field' }, el('span', {}, '模型'), model, custom, modelHint), field('调用 API Key', key),
+          field('接口格式', format),
+          el('div', { class: 'field' }, el('span', {}, '思考强度'), effort, effortHint),
           field('生成超时（秒）', timeout, `30～900 秒（最长 15 分钟）；留空使用服务端默认 ${state.defaultTimeout} 秒。同题对比沿用此设置；仅对保存后的新任务生效，超时不自动重试。上游可能有更短时限。`), intervalField), keyHint,
-        el('div', { class: 'helper-gallery-admin-actions' }, el('div', { class: 'button-group' }, save, cancel, run), switchControl), scheduleNote, costNote);
+        el('div', { class: 'helper-gallery-admin-actions' }, el('div', { class: 'button-group' }, save, cancel, run, test), switchControl), testNote, scheduleNote, costNote);
       const form = el('form', { class: 'helper-gallery-admin-form' }, status, lastError, conflictNote, fieldset);
       form.addEventListener('input', event => { if (event.target !== toggle) { state.dirty = true; syncControls(); } });
       form.addEventListener('change', event => { if (event.target !== toggle) { state.dirty = true; syncControls(); } });
+      model.addEventListener('change', () => {
+        const controls = state.controls; if (!controls) return;
+        // Choosing the custom field is a deliberate decision: it outranks a list that happens
+        // to name the value prefilled into it, so the name can be edited from there.
+        if (model.value === CUSTOM_MODEL) { controls.customMode = controls.customPinned = true; paintModels(); custom.focus(); }
+        else if (controls.customMode || controls.customPinned) { controls.customMode = controls.customPinned = false; paintModels(); }
+        paintEfforts();
+      });
+      key.addEventListener('change', () => loadModels());
       form.addEventListener('submit', async event => {
         event.preventDefault();
         if (state.busy || comparison.busy || !liveKey(key.value)) return;
         if (state.adding && state.catalogError) { say('暂时无法确认已有配置，请刷新后再新增分组。', 'error'); return; }
         if (state.adding && !canAdd(state.groupID)) return;
-        const payload = { name: name.value.trim(), model: model.value.trim(), key_id: id(key.value), api_format: format.value,
+        const payload = { name: name.value.trim(), model: modelValue().trim(), key_id: id(key.value), api_format: format.value,
           reasoning_effort: effort.value, interval_minutes: Number(interval.value), timeout_seconds: timeout.value.trim() === '' ? null : Number(timeout.value), enabled: state.saved?.enabled === true };
         if (!payload.name || !payload.model || !Number.isInteger(payload.interval_minutes) || payload.interval_minutes < 5 || payload.interval_minutes > 1440) {
           say('请填写名称、模型，并将间隔设置为 5～1440 的整数分钟。', 'error'); return;
@@ -718,9 +857,101 @@
         }
         if (await mutate(state.adding ? 'POST' : 'PUT', '', state.adding ? { ...payload, group_id: state.groupID } : payload, '配置已保存。')) { closeEditor(true); say('配置已保存。', 'success'); }
       });
-      state.controls = { fieldset, name, model, key, format, effort, interval, timeout, save, run, toggle, toggleLabel, status, lastError, conflictNote, keyHint,
-        intervalField, scheduleNote, switch: switchControl, costNote };
-      configuration.replaceChildren(form); syncControls();
+      state.controls = { fieldset, name, model, custom, modelHint, key, format, effort, effortHint, interval, timeout, save, run, test, testNote, toggle, toggleLabel, status, lastError, conflictNote, keyHint,
+        intervalField, scheduleNote, switch: switchControl, costNote, models: null, modelLoading: false, customMode: false, customPinned: false, seed: group.model || '' };
+      paintModels(); paintEfforts();
+      configuration.replaceChildren(form); syncControls(); loadModels();
+    }
+    // Only names the gateway or the catalog can vouch for the shape of are kept; a level outside
+    // the server's vocabulary is still shown in the hint, never offered as a choice.
+    function normalizeModels(value) {
+      const seen = new Set(), models = [];
+      for (const entry of Array.isArray(value) ? value : []) {
+        const name = typeof entry?.name === 'string' ? entry.name.trim() : '';
+        if (!name || name.length > 150 || name === CUSTOM_MODEL || seen.has(name)) continue;
+        seen.add(name);
+        models.push({ name,
+          efforts: Array.isArray(entry.efforts) ? [...new Set(entry.efforts.filter(level => typeof level === 'string' && level))].slice(0, 24) : null,
+          default: typeof entry.default === 'string' && entry.default ? entry.default : null,
+          source: ['gateway', 'catalog'].includes(entry.source) ? entry.source : null });
+      }
+      return models;
+    }
+    async function loadModels() {
+      const controls = state.controls, groupID = state.groupID, keyID = id(controls?.key.value);
+      const sequence = ++modelRead;
+      if (!controls) return;
+      controls.modelLoading = false;
+      const unavailable = text => { controls.models = null; paintModels(); paintEfforts(); controls.modelHint.replaceChildren(text); };
+      if (!groupID || !liveKey(keyID, groupID)) {
+        // Without a usable Key of this group the gateway lists nothing. The saved name stays.
+        unavailable(state.keyError ? 'API Key 目录暂不可用，暂时无法读取模型清单；可直接填写模型名称。' : '此分组尚无可用的 Key，暂时无法读取模型清单。');
+        return;
+      }
+      const cacheKey = `${groupID}:${keyID}`;
+      controls.models = null; controls.modelLoading = true; paintModels(); paintEfforts();
+      controls.modelHint.replaceChildren('正在读取模型清单…');
+      try {
+        let entry = modelCache.get(cacheKey);
+        if (!entry || Date.now() - entry.at > MODEL_LIST_TTL) {
+          const data = await request(`/gallery/groups/${groupID}/models?key_id=${keyID}`);
+          if (!data || !Array.isArray(data.models)) throw new Error('模型清单响应不兼容，请刷新后重试。');
+          entry = { at: Date.now(), models: normalizeModels(data.models) };
+          modelCache.set(cacheKey, entry);
+        }
+        // Another Key, group or form may have been chosen while this read was out. Only the read
+        // that is still current may paint, and it paints the selection of this moment.
+        if (state.destroyed || sequence !== modelRead || state.controls !== controls) return;
+        controls.models = entry.models; controls.modelLoading = false; paintModels(); paintEfforts();
+        const kept = modelValue(controls).trim();
+        controls.modelHint.replaceChildren(!entry.models.length ? '未读取到模型清单，可直接填写模型名称。'
+          : kept && controls.customMode ? `模型 ${kept} 不在该 Key 的清单中，已按原样保留。` : '');
+      } catch (error) {
+        if (state.destroyed || sequence !== modelRead || state.controls !== controls) return;
+        controls.modelLoading = false;
+        // Nothing is selected on the administrator's behalf: the list stays empty, the name stays.
+        unavailable(`模型清单读取失败：${errorText(error)} `);
+        const retry = button('重试', () => loadModels(), 'button link'); retry.disabled = false;
+        controls.modelHint.append(retry);
+      }
+    }
+    function paintModels() {
+      const controls = state.controls; if (!controls) return;
+      const models = controls.models, names = (models || []).map(entry => entry.name);
+      // The value of this moment, including a name typed while the list was still loading. The
+      // seed is the saved name, used once by the first paint; afterwards the controls are the truth.
+      const current = controls.customMode ? controls.custom.value : (controls.model.value || controls.seed);
+      controls.seed = '';
+      // A loaded list that does not name the current model never swaps it for a listed one. An
+      // empty custom value is a deliberate choice too, so it is not switched back to the list.
+      if (models && current && !controls.customPinned) controls.customMode = !names.includes(current);
+      const value = controls.customMode ? controls.custom.value : current;
+      controls.model.replaceChildren(
+        el('option', { value: '' }, models ? (names.length ? '选择模型' : '未读取到模型') : '选择模型'),
+        ...names.map(name => el('option', { value: name }, name)),
+        ...(!controls.customMode && value && !names.includes(value) ? [el('option', { value: value }, value)] : []),
+        el('option', { value: CUSTOM_MODEL }, '自定义模型…'));
+      controls.model.value = controls.customMode ? CUSTOM_MODEL : value || '';
+      if (!controls.customMode) controls.custom.value = value || '';
+      // A hidden custom field must not take part in validation, or a listed model could not be saved.
+      controls.custom.hidden = controls.custom.disabled = !controls.customMode;
+    }
+    function paintEfforts() {
+      const controls = state.controls; if (!controls) return;
+      const entry = controls.models?.find(item => item.name === modelValue(controls).trim());
+      const levels = entry?.efforts ?? null, selected = selectableEffort(controls.effort.value);
+      // Every level stays where it is and stays selectable. The ones the model lists are marked
+      // in place; the saved choice is kept whatever the list says, and is never moved to a
+      // listed level or to the model's default.
+      controls.effort.replaceChildren(...EFFORTS.map(value => el('option', { value },
+        value === 'default' ? DEFAULT_EFFORT : levels?.includes(value) ? `${value}（${effortSource(entry.source)}）` : value)));
+      controls.effort.value = selected;
+      const parts = ['不传参数时不发送额外参数；其他档位按原样发送，可能被模型或网关映射或忽略。'];
+      if (entry) {
+        parts.push(levels ? `模型档位（${effortSource(entry.source)}）：${levels.join('、') || '无'}${entry.default ? ` · 模型默认档位 ${entry.default}` : ''}` : '未读取到该模型的档位信息。');
+        if (levels && selected !== 'default' && !levels.includes(selected)) parts.push(`当前选择 ${selected} 不在上述档位中，已按原样保留。`);
+      }
+      controls.effortHint.textContent = parts.join(' ');
     }
     async function readDetail(epoch, replaceForm = false) {
       const groupID = state.groupID;
@@ -809,11 +1040,170 @@
       } catch (error) { if (!state.destroyed) say(errorText(error), 'error'); }
       finally { if (!state.destroyed) { state.busy = false; syncControls(); } }
     }
+    // The management preview's work modal hands over a configuration ID. What gets tested is the
+    // configuration as saved now, never the historical work that modal is displaying.
+    function testFromWork(source) {
+      const config = findConfig(id(source?.config_id));
+      if (state.destroyed) return;
+      if (!config) { say('该配置已不在列表中，请刷新分组后再测试。', 'error'); return; }
+      openTest(config);
+    }
+    // One administration entry for a test. The form passes its draft, a row or the work modal the
+    // saved configuration. The dialog states what will be called, sends the paid request only
+    // after a confirmation and only once, and shows the reply in a sandboxed frame.
+    function openTest(source) {
+      if (state.destroyed) return;
+      if (state.test) closeTest(true);
+      const groupID = id(source?.group_id), keyID = id(source?.key_id), timeout = source?.timeout_seconds;
+      const draft = { config_id: id(source?.config_id), group_id: groupID, model: String(source?.model ?? '').trim(), key_id: keyID,
+        api_format: source?.api_format === 'responses' ? 'responses' : 'chat', reasoning_effort: selectableEffort(source?.reasoning_effort),
+        timeout_seconds: Number.isInteger(timeout) && timeout >= 30 && timeout <= 900 ? timeout : null };
+      const keyName = liveKeys(groupID).find(item => id(item.id) === keyID)?.name || `Key #${keyID}`;
+      const official = state.optionsGroups.find(group => id(group.id) === groupID);
+      const reason = !draft.model ? '尚未选择模型。' : !groupID ? '尚未选择分组。' : !liveKey(keyID, groupID) ? '该 Key 当前不可用，请更换后再测试。' : '';
+      const status = el('div', { class: 'helper-gallery-admin-status', role: 'status', 'aria-live': 'polite' });
+      const output = el('div', { class: 'helper-gallery-test-output' });
+      const start = el('button', { type: 'button', class: 'button primary' }, icon('sparkles'), el('span', {}, '开始测试'));
+      start.addEventListener('click', startTest);
+      const close = button('关闭', () => closeTest(), 'button ghost');
+      const dialog = el('dialog', { class: 'modal-content helper-gallery-dialog helper-gallery-test', 'aria-label': '测试生成' },
+        el('div', { class: 'modal-header' }, el('h3', { class: 'modal-title' }, '测试生成'), close),
+        el('div', { class: 'modal-body helper-gallery-dialog-body' },
+          el('p', { class: 'caption helper-gallery-test-note' }, '按下列设置实际调用一次模型，消耗该分组 Key 的额度。结果只在此处展示，不进入作品列表，也不会自动重试。'),
+          el('dl', { class: 'detail-grid helper-gallery-test-facts' }, [
+            ['分组', !groupID ? '未选择' : official?.name || `分组 #${groupID}`], ['模型', draft.model || '未选择'], ['API Key', keyName],
+            ['接口格式', draft.api_format === 'responses' ? 'Responses' : 'Chat Completions'], ['思考强度', effortLabel(draft.reasoning_effort)],
+            ['生成超时', draft.timeout_seconds ? `${draft.timeout_seconds} 秒` : `服务端默认 ${state.defaultTimeout} 秒`],
+          ].map(([label, value]) => el('div', { class: 'detail-item' }, el('dt', {}, label), el('dd', {}, value)))),
+          status, output),
+        el('div', { class: 'modal-footer' }, start));
+      // Escape follows the same rule as the close button: a running test asks before its result
+      // is dropped, and a request being submitted cannot be abandoned at all.
+      dialog.addEventListener('cancel', event => { event.preventDefault(); closeTest(); });
+      state.test = { dialog, draft, keyName, reason, start, close, status, output, phase: 'ready', id: null, started: 0, reads: 0, failures: 0, result: null, message: '', kind: '' };
+      document.body.append(dialog); dialog.showModal(); paintTest(); syncControls();
+    }
+    function closeTest(force = false) {
+      const test = state.test; if (!test) return true;
+      const live = testLive();
+      if (!force && live && (test.phase === 'submitting' || !confirm('测试仍在进行，关闭后本页不再显示结果。已发出的请求仍会计费，任务不会取消，也不会自动重试。确定关闭？'))) return false;
+      clearTimeout(state.testPoll); state.test = null;
+      if (test.dialog.open) test.dialog.close();
+      test.dialog.remove();
+      if (!state.destroyed) {
+        // A test still running keeps the slot taken until a catalog read says otherwise.
+        if (live) { state.testing = true; state.testPolls = 0; followTest(); }
+        syncControls();
+      }
+      return true;
+    }
+    function paintTest(message = state.test?.message ?? '', kind = state.test?.kind ?? '') {
+      const test = state.test; if (!test) return;
+      Object.assign(test, { message, kind });
+      const { phase, draft } = test;
+      test.close.disabled = phase === 'submitting';
+      test.start.disabled = phase !== 'ready' || !!test.reason || slotBusy();
+      test.output.replaceChildren();
+      const line = (text, error = false) => { test.status.className = `helper-gallery-admin-feedback ${error ? 'error' : ''}`; test.status.textContent = text; };
+      if (phase === 'ready') line([message, test.reason, generationActive() ? '有作品正在生成，结束后可以测试。' : state.testing ? '另一处正在测试生成，结束后可以测试。' : ''].filter(Boolean).join(' '), kind === 'error');
+      else if (phase === 'submitting') line('正在提交测试任务…');
+      // A failed status read is said here while the wait goes on; the paid request is not repeated.
+      else if (phase === 'running') line(`${message ? `${message} ` : ''}正在生成，已等待 ${Math.max(0, Math.round((Date.now() - test.started) / 1000))} 秒；超时上限 ${draft.timeout_seconds ?? state.defaultTimeout} 秒。关闭对话框不会取消任务。`);
+      else if (phase === 'lost') line(`未能读到测试结果：${test.error} 任务不会被重发；可关闭后点击「刷新分组」确认状态。`, true);
+      else testResult(test);
+    }
+    async function startTest() {
+      const test = state.test;
+      if (!test || test.phase !== 'ready' || test.reason || state.busy || comparison.busy) return;
+      const { draft, keyName } = test;
+      // The confirmation names what is really called, so nobody mistakes this for replaying a work.
+      if (!confirm(`测试生成将调用模型 ${draft.model}（Key：${keyName}，思考强度 ${effortLabel(draft.reasoning_effort)}），实际消耗该分组 Key 的额度。结果不会进入作品列表。继续？`)) return;
+      // A second click that queued behind the confirmation finds the phase already moved on.
+      if (state.test !== test || test.phase !== 'ready' || testLive()) return;
+      test.phase = 'submitting'; paintTest(); syncControls();
+      try {
+        const { group_id, model, key_id, api_format, reasoning_effort, timeout_seconds } = draft;
+        const reply = await request('/gallery/test', 'POST', { group_id, model, key_id, api_format, reasoning_effort, timeout_seconds });
+        if (state.destroyed || state.test !== test) return;
+        const token = testID(reply?.id);
+        if (!token) throw new Error('测试任务响应不兼容，请刷新后重试。');
+        test.id = token; test.phase = 'running'; test.started = Date.now();
+        paintTest(); pollTest();
+      } catch (error) {
+        if (state.destroyed || state.test !== test) return;
+        // Nothing was accepted, so nothing is retried behind the administrator's back.
+        test.phase = 'ready'; paintTest(errorText(error), 'error'); syncControls();
+      }
+    }
+    function pollTest() {
+      const test = state.test;
+      if (!test || test.phase !== 'running') return;
+      clearTimeout(state.testPoll);
+      state.testPoll = setTimeout(async () => {
+        state.testPoll = null;
+        if (state.destroyed || state.test !== test || test.phase !== 'running') return;
+        const giveUp = error => { test.phase = 'lost'; test.error = error; paintTest(); syncControls(); state.testing = true; state.testPolls = 0; followTest(); };
+        try {
+          const result = await request(`/gallery/test/${test.id}`);
+          if (state.destroyed || state.test !== test) return;
+          if (!result || !['running', 'success', 'failed'].includes(result.status)) throw new Error('测试结果响应不兼容。');
+          test.failures = 0;
+          if (result.status === 'running') {
+            // Bounded like the other polls: past the timeout only a catalog read answers.
+            if (test.reads++ < Math.ceil(((test.draft.timeout_seconds ?? state.defaultTimeout) + 90) / 2)) { paintTest(); pollTest(); }
+            else giveUp('等待已超过超时上限。');
+            return;
+          }
+          test.phase = 'done'; test.result = result; paintTest(); syncControls();
+          await settleTest();
+        } catch (error) {
+          if (state.destroyed || state.test !== test) return;
+          // Only the status read is repeated, never the paid request.
+          if (++test.failures < 6) { paintTest(`状态读取失败，正在重试：${errorText(error)}`); pollTest(); }
+          else giveUp(errorText(error));
+        }
+      }, 2000);
+    }
+    async function settleTest() {
+      // Only the server's answer about the setups changes here. The form on screen is not
+      // redrawn: an unsaved draft must survive its own test.
+      await refreshConflicts();
+      if (!state.destroyed && state.configID && state.saved) { try { await readDetail(state.epoch, false); } catch (_) { /* the next read shows it */ } }
+    }
+    function testResult(test) {
+      const result = test.result, draft = test.draft, success = result.status === 'success', summary = result.summary;
+      const format = draft.api_format === 'responses' ? 'Responses' : 'Chat Completions', effort = effortLabel(result.reasoning_effort ?? draft.reasoning_effort);
+      const pills = el('div', { class: 'helper-gallery-admin-status' });
+      // That the call succeeded and that the reply is a displayable work are two separate facts:
+      // plain text is a successful reply that does not qualify.
+      pills.append(el('span', { class: `pill ${success ? 'green' : 'red'}` }, success ? '生成成功' : '生成失败'));
+      if (success) pills.append(el('span', { class: `pill ${result.qualified === true ? 'green' : 'amber'}` }, result.qualified === true ? '测试通过' : '未通过作品测试'));
+      const nodes = [pills, el('p', { class: 'caption helper-gallery-test-meta' }, `模型 ${result.model || draft.model} · 思考强度 ${effort} · 本次请求接口 ${format} · 耗时 ${result.latency_ms == null ? '—' : `${result.latency_ms}ms`}`)];
+      if (success) {
+        // The pass covers exactly the settings above. It says nothing about any other prompt.
+        nodes.push(el('p', { class: 'caption' }, result.qualified === true ? '通过只表示以上设置能生成可展示的作品，不保证其他提示词的结果。' : '结果不是可展示的 HTML、SVG 或图片作品，不计为通过。'));
+        const content = typeof result.content === 'string' ? result.content : '';
+        nodes.push(el('div', { class: 'helper-gallery-large helper-gallery-test-preview' }, content && typeof window.helperGalleryArtwork === 'function'
+          ? window.helperGalleryArtwork({ kind: result.kind, content, mime: result.mime, status: 'success', title: '测试生成作品' }, true)
+          : el('div', { class: 'helper-gallery-placeholder' }, content ? '预览不可用' : '没有返回可展示的内容')));
+      } else {
+        const text = [`结果：失败${summary?.status != null ? ` · HTTP ${summary.status}` : ''}${['type', 'code', 'request_id'].map(key => summary?.[key] ? ` · ${key}=${summary[key]}` : '').join('')}`,
+          `原因：${result.error || '—'}`, `摘要：${summary?.message || '—'}`, ...(result.diagnostic ? [`诊断：${result.diagnostic}`] : []), ...(effortAdvice(result) ? [effortAdvice(result)] : [])].join('\n');
+        nodes.push(el('p', { class: 'helper-gallery-admin-error helper-gallery-test-diagnostic' }, text));
+        nodes.push(button('复制诊断', async () => {
+          const copied = await copyLogText(`测试生成 · 模型 ${result.model || draft.model} · 思考强度 ${effort}\n${text}`);
+          if (state.test === test && test.phase === 'done') { test.status.textContent = copied ? '已复制诊断。' : '复制失败，请手动选择文本复制。'; test.status.className = `helper-gallery-admin-feedback ${copied ? 'success' : 'error'}`; }
+        }, 'button small ghost', 'clipboard'));
+      }
+      if (result.prompt) nodes.push(el('h4', {}, '生成提示词'), el('pre', { class: 'helper-gallery-prompt' }, String(result.prompt)));
+      test.status.className = ''; test.status.textContent = '';
+      test.output.replaceChildren(...nodes);
+    }
     function chooseGroup() {
       if (!state.adding || state.busy || comparison.busy) return;
       const groupID = id(select.value), previous = state.groupID;
       if (state.dirty && !confirm('放弃此配置尚未保存的修改？')) { select.value = previous || ''; return; }
-      state.epoch++; state.groupID = groupID; state.saved = null; state.detail = null; state.dirty = false; state.controls = null;
+      state.epoch++; state.groupID = groupID; state.saved = null; state.detail = null; state.dirty = false; state.controls = null; modelRead++;
       editorFeedback.textContent = '';
       if (!groupID) { configuration.replaceChildren(el('p', { class: 'caption' }, '选择一个上游分组后设置模型。')); return; }
       drawConfiguration(defaultGroup(groupID), false);
@@ -834,6 +1224,9 @@
         state.timezone = typeof catalog.value.timezone === 'string' ? catalog.value.timezone : 'Asia/Shanghai';
         const defaultTimeout = catalog.value.default_timeout_seconds;
         if (Number.isInteger(defaultTimeout) && defaultTimeout >= 30 && defaultTimeout <= 900) state.defaultTimeout = defaultTimeout;
+        // A refresh also re-reads the model lists; an older server without the field answers false.
+        state.testing = catalog.value.testing === true && !testLive();
+        modelCache.clear();
         if (!state.editorOpen) feedback.textContent = '';
       } else {
         const message = catalog.status === 'rejected' ? errorText(catalog.reason) : '已保存分组列表响应不兼容。';
@@ -865,6 +1258,8 @@
           const summary = findConfig(state.configID);
           if (state.saved && summary) state.saved = summary;
           populateKeys(state.controls.key, state.controls.key.value);
+          // A Key that only became usable now gets its model list; an open draft is not redrawn.
+          if (!state.controls.models && !state.controls.modelLoading) loadModels();
         } else if (state.configID) {
           try { await readDetail(state.epoch, true); } catch (error) { say(errorText(error), 'error'); }
         } else drawConfiguration(defaultGroup(state.groupID), false);
@@ -875,6 +1270,7 @@
         const running = state.groups.find(config => config.running);
         if (running) { stopPolling(); pollGeneration(running); }
       }
+      followTest();
     }
     loadCatalog().catch(error => { if (!state.destroyed) { state.busy = false; say(errorText(error), 'error'); syncControls(); } });
     return { refresh: loadCatalog, destroy };

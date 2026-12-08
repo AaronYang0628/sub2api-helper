@@ -39,7 +39,7 @@ from .gallery_api import install_gallery_api
 from .gallery_generation import GenerationFailure, generate_artwork
 from .key_guides import install_key_guide_api
 from .mailer import MailConfigurationError, Mailer, PROBLEM_TEXT, SEND_FAILED
-from .model_catalog import MAX_GROUPS, ModelCatalog, model_profile
+from .model_catalog import MAX_GROUPS, ModelCatalog, catalog_entry, effort_options, model_profile
 from .native_proxy import NativeProxy, is_document_request
 from .native_api import install_native_api
 from .operations_api import install_operations_api
@@ -194,9 +194,19 @@ def create_app(config=None, upstream=None, store=None, mailer=None, background=T
     benchmark_slots = asyncio.Semaphore(2)
     benchmark_users = set()
 
+    binding_generation = [0]  # bumped by every rebind; a read that began under an older one is dropped
+
     async def generate_gallery_work(job):
+        # The key is read from, and the paid request is then sent to, one binding of this helper.
+        # Both are fixed before the first await: the request keeps the captured config whatever a
+        # rebind does meanwhile, and none is sent when the binding changed while the key was read.
+        # The count also sees a binding changed and changed back; the pair is the request's destination.
+        bound, generation = config, binding_generation[0]
         try:
             api_key = await upstream.benchmark_key(job["key_id"], job["group_id"])
+            if (generation != binding_generation[0]
+                    or (bound.sub2api_url, bound.sub2api_admin_key) != (config.sub2api_url, config.sub2api_admin_key)):
+                raise GenerationFailure("key_lookup", "lookup binding changed")
         except UpstreamError as exc:
             status = exc.status if type(exc.status) is int else 0
             raise GenerationFailure("key_lookup", f"lookup status={status}") from None
@@ -204,9 +214,10 @@ def create_app(config=None, upstream=None, store=None, mailer=None, background=T
                                     prompt=job["prompt"], api_key=api_key,
                                     reasoning_effort=job.get("reasoning_effort", "default"),
                                     timeout_seconds=job.get("timeout_seconds"))
-        return await generate_artwork(config, selection)
+        return await generate_artwork(bound, selection)
 
-    gallery = Gallery(store, generate_gallery_work)
+    # Configurations belong to the bound instance; the callback is read again because a rebind replaces config.
+    gallery = Gallery(store, generate_gallery_work, site=lambda: config.sub2api_url)
 
     @asynccontextmanager
     async def lifespan(app):
@@ -804,6 +815,9 @@ def create_app(config=None, upstream=None, store=None, mailer=None, background=T
                 upstream.admin_key = value.admin_key
                 # Listings belong to the previous instance and administrator; never reuse them.
                 model_catalog.clear()
+                # Counted even when the same address and key are entered again: a read held
+                # across A, B and back to A still holds a key read from B.
+                binding_generation[0] += 1
                 engine.invalidate_mail_status()
                 config = newconfig
                 now_wall = _wall_time()
@@ -1736,6 +1750,37 @@ def create_app(config=None, upstream=None, store=None, mailer=None, background=T
 
     install_native_api(app, store, upstream, mailer, engine, lambda: config, native_admin, limit)
     install_key_guide_api(app, store, upstream, lambda: config.sub2api_url, native_admin, native_user, limit)
+
+    rebinded = "上游连接已变更，请刷新后重试"
+
+    @admin_api.get("/gallery/groups/{group_id}/models", dependencies=[Depends(admin)])
+    async def gallery_group_models(request: Request, group_id: int = ApiPath(gt=0, lt=2**63),
+                                   key_id: int = Query(gt=0, lt=2**63)):
+        """Models a gallery configuration may use with one ordinary key in one group, with the
+        thinking levels it may choose. Reading the list is a gateway request made with that key
+        alone: it is not an inference request and books no usage."""
+        limit(request, "gallery.models", 30)
+        generation = binding_generation[0]
+        try:
+            # One deadline for the whole read: resolving the key is itself several management reads.
+            async with asyncio.timeout(model_catalog.timeout):
+                # Resolved again on every request: this administrator's active key, bound to exactly
+                # this group. No other key or group is tried and nothing is remembered between requests.
+                key = await upstream.benchmark_key(key_id, group_id)
+                if generation != binding_generation[0]:
+                    raise HTTPException(409, rebinded)
+                # Awaited in this task, not in one of its own: the request is built from the binding
+                # just checked, before the event loop can run a rebind in between.
+                models = await upstream.list_models(key)
+        except TimeoutError:
+            raise HTTPException(504, "读取模型清单超时，请稍后重试") from None
+        if generation != binding_generation[0]:
+            # Read under the previous binding: dropped, never mixed into what the new one offers.
+            raise HTTPException(409, rebinded)
+        # Only what the app already holds of the public catalog: a cold one never holds up the names.
+        return {"models": [{"name": model["name"], **effort_options(catalog_entry(price_catalog, model["name"]), model)}
+                           for model in models]}
+
     install_gallery_api(admin_api, portal_api, gallery, upstream, lambda: config, admin, portal, module_access, limit, named_groups)
     book = install_operations_api(admin_api, portal_api, store, upstream, lambda: config, admin, portal, module_access, limit)
     costs = CostSettings(store, book, lambda: config.sub2api_url, price_basis)

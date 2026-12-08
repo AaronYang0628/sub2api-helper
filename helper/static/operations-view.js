@@ -274,7 +274,11 @@
     let destroyed = false, chart = null, sequence = 0, pending = null, busy = false;
     const now = new Date();
     const state = { period: validPeriod(period) || monthKey(now, timezone), page: 1, pageSize: DEFAULT_PAGE_SIZE, timezone: timezone || '', result: null };
-    const root = el('section', { class: 'helper-ops', 'aria-label': publicPage ? '站点收支公开' : '运营流水' });
+    // The embedded page (`publicPage`) shows the public ledger to everyone, administrators included.
+    // The private columns belong to the management console alone, and no field of a response switches
+    // them on. A public ledger also right-aligns its amount heading (operations-view.css).
+    const detail = admin && !publicPage;
+    const root = el('section', { class: detail ? 'helper-ops' : 'helper-ops is-public', 'aria-label': publicPage ? '站点收支公开' : '运营流水' });
     const phones = window.matchMedia('(max-width: 639px)');
     const toolbar = el('div', { class: 'ov-toolbar' });
     const description = publicPage ? el('header', { class: 'ov-intro' },
@@ -357,9 +361,6 @@
       state.result = data;
       const sync = data.sync && typeof data.sync === 'object' ? data.sync : {};
       const review = Number.isSafeInteger(sync.review_count) && sync.review_count > 0 ? sync.review_count : 0;
-      // An administrator's management response carries the unresolved orders and the sync's fixed
-      // error text; the embedded module only ever receives the public projection, even for an administrator.
-      const detail = admin && (Array.isArray(data.unresolved) || typeof sync.error_text === 'string' || data.items.some(item => item && typeof item === 'object' && ('id' in item || 'source' in item)));
       toolbar.replaceChildren(...periodControls(), el('div', { class: 'ov-actions' }, shortcuts(review)));
       basis.replaceChildren(basisLine(sync, review, model, detail));
       drawFlow(model);
@@ -603,7 +604,8 @@
 
     function drawList(data, model, total, detail) {
       const items = data.items.filter(item => item && typeof item === 'object');
-      const columns = ['日期', '分类', '金额', '用户', ...(detail ? ['来源', '支付方式', '备注', '凭证', '操作'] : [])];
+      // Who paid is management's column. The public ledger has the payment instead, by its canonical mark.
+      const columns = ['日期', '分类', '金额', ...(detail ? ['用户', '来源', '支付方式', '备注', '凭证', '操作'] : ['支付方式'])];
       const head = el('thead', {}, el('tr', {}, columns.map(label => el('th', { scope: 'col', class: label === '金额' ? 'ov-num' : undefined }, label))));
       const rows = el('tbody');
       if (!items.length) rows.append(el('tr', {}, el('td', { colspan: String(columns.length), class: 'ov-table-state' }, '该期间暂无收支记录')));
@@ -622,6 +624,13 @@
       const dollars = typeof value === 'string' && MONEY.test(value) ? `US$${value}` : null;
       if (phones.matches) return ['美元原额', dollars || '未提供'];
       return [dollars ? `美元原额 ${dollars}` : '美元原额未提供'];
+    }
+    // The public payment cell. Both parts come from the marks payment-icons.js knows: the id selects
+    // a preset and the preset's own label is printed. Nothing else of the response reaches this cell,
+    // so an id that is not known gets a dash (never the card mark) and no wording is ever echoed.
+    function publicPayment(item) {
+      const method = typeof paymentMethod === 'function' ? paymentMethod(item.payment_icon) : null;
+      return el('td', { class: 'ov-payment' }, method ? el('span', { class: 'ov-payment-badge' }, paymentIcon(method.id), method.label) : '—');
     }
     function listRow(item, model, detail) {
       const amount = toFen(item.amount), key = text(item.category);
@@ -647,9 +656,11 @@
           // dollars under the same CNY amount. Neither line enters a total.
           detail && item.currency === 'USD' ? el('span', { class: 'secondary', title: `记账汇率：${text(item.cny_per_usd)} 元/美元` }, `US$${text(item.original_amount)}`) : null,
           !detail && subscription ? usdCaption(item.original_usd_amount).map(line => el('span', { class: 'secondary font-normal' }, line)) : null),
-        el('td', { class: 'ov-person' }, text(item.person) || '—'),
       ];
-      // Private columns appear only for a management response, whatever else the page carries.
+      // Who paid is a column of the management console alone. The public ledger names the payment
+      // instead, by the mark and the label the server chose from its allowlist: never the saved
+      // wording (`payment_method`), and never a name.
+      cells.push(detail ? el('td', { class: 'ov-person' }, text(item.person) || '—') : publicPayment(item));
       if (detail) {
         // The brand mark comes from payment-icons.js when the host page loads it; the label is the saved text.
         const source = text(item.source), identified = !voided && item.id !== undefined && item.id !== null && item.id !== '';

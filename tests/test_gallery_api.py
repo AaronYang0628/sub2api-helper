@@ -118,8 +118,26 @@ class GalleryApiTests(unittest.TestCase):
         return {"name": "Group three gallery", "model": "fixture-model", "key_id": 31,
                 "api_format": "chat", "interval_minutes": 30, "enabled": False} | changes
 
+    def qualify(self, group_id, data, previous=None):
+        """Seed the proof a successful test generation leaves for the setup ``data`` saves.
+
+        These cases start from configurations that already qualified; the test-generation
+        contract is exercised separately without a seeded pass. The row is keyed by the
+        backend's own hash of that exact setup and read back by the real gate, never patched.
+        """
+        gallery = self.app.state.gallery
+        setup = gallery._test_setup(group_id, gallery._config(group_id, data, previous))
+        with self.store._lock, self.store._db:
+            self.store._db.execute('INSERT OR REPLACE INTO gallery_test_passes(setup,tested_at) VALUES (?,?)',
+                                   (setup, gallery._now().isoformat()))
+
+    def stored_config(self, config_id):
+        return json.loads(self.app.state.gallery._job(config_id)["config"])
+
     def create_config(self, group_id, **changes):
         body = self.job(key_id=41 if group_id == 4 else 31) | changes | {"group_id": group_id}
+        # Exactly what the endpoint hands to the gallery.
+        self.qualify(group_id, {key: value for key, value in body.items() if key not in ("group_id", "prompt")})
         response = self.client.post("/_helper/api/admin/gallery/configs", headers=self.auth, json=body)
         self.assertEqual(response.status_code, 200, response.text)
         self.assertNotIn(MODEL_KEY, response.text)
@@ -131,6 +149,9 @@ class GalleryApiTests(unittest.TestCase):
             self.config_ids[group_id] = view["group"]["config_id"]
             return view
         value = self.job(key_id=41 if group_id == 4 else 31) | changes
+        # As the endpoint forwards it: no prompt, and a stored timeout kept when it is omitted.
+        self.qualify(group_id, {key: item for key, item in value.items() if key != "prompt"},
+                     self.stored_config(self.config_ids[group_id]))
         response = self.client.put(f"/_helper/api/admin/gallery/configs/{self.config_ids[group_id]}", headers=self.auth, json=value)
         self.assertEqual(response.status_code, 200, response.text)
         self.assertNotIn(MODEL_KEY, response.text)
@@ -749,6 +770,9 @@ class GalleryApiTests(unittest.TestCase):
     def test_comparison_rejects_key_changed_while_reading_upstream_options(self):
         before = self.configure_comparison()["config"]
         cid = self.config_ids[3]
+        # The replacement setup was previewed too, so the key is all that changes during the
+        # read and the refused save can still be compared with the earlier view as a whole.
+        self.qualify(3, {"key_id": 32}, self.stored_config(cid))
 
         async def change_key_during_lookup():
             options = deepcopy(self.upstream.keys)
@@ -932,10 +956,15 @@ class GalleryApiTests(unittest.TestCase):
         self.assertNotIn(MODEL_KEY, work.text)
 
     def stored_effort(self, config_id, effort):
-        """Write a stored level directly, the way a database saved by an older release holds it."""
+        """Write a stored level the way a database saved by an older release holds it.
+
+        That database has no ``requires_test`` column: the migration adds it as 0, so an
+        existing configuration is never asked to qualify for the schedule it already kept.
+        """
         with self.store._lock, self.store._db:
             row = self.store._db.execute("SELECT config FROM gallery_jobs WHERE config_id=?", (config_id,)).fetchone()
-            self.store._db.execute("UPDATE gallery_jobs SET config=? WHERE config_id=?", (json.dumps(json.loads(row[0]) | {"reasoning_effort": effort}), config_id))
+            self.store._db.execute("UPDATE gallery_jobs SET config=?,requires_test=0 WHERE config_id=?",
+                                   (json.dumps(json.loads(row[0]) | {"reasoning_effort": effort}), config_id))
 
     def legacy_effort(self, config_id):
         self.stored_effort(config_id, "none")
@@ -1058,8 +1087,10 @@ class GalleryApiTests(unittest.TestCase):
             text = self.client.get(path, headers=ordinary).text
             self.assertNotIn("conflicts", text)
             self.assertNotIn("关闭", text)
-        # Choosing another level for the legacy config restores it.
-        response = self.client.put(f"{configs}/{legacy}", headers=self.auth, json=self.job(model="fixture-glm", reasoning_effort="low"))
+        # Choosing another level for the legacy config restores it; that setup was previewed first.
+        level = self.job(model="fixture-glm", reasoning_effort="low")
+        self.qualify(3, level, self.stored_config(legacy))
+        response = self.client.put(f"{configs}/{legacy}", headers=self.auth, json=level)
         self.assertEqual(response.status_code, 200, response.text)
         self.assertEqual(self.client.get(f"{configs}/{legacy}", headers=self.auth).json()["group"]["conflicts"], [])
         recovered = self.client.get(comparison, headers=self.auth).json()["config"]

@@ -29,6 +29,16 @@ class GalleryJobCreate(GalleryJob):
     group_id: int = Field(gt=0, lt=2**63)
 
 
+class GalleryTest(Input):
+    group_id: int = Field(gt=0, lt=2**63, strict=True)
+    key_id: int = Field(gt=0, lt=2**63, strict=True)
+    model: str = Field(min_length=1, max_length=150)
+    api_format: Literal["chat", "responses"] = "chat"
+    reasoning_effort: Literal["default", "minimal", "low", "medium", "high", "xhigh", "max"] = "default"
+    timeout_seconds: int | None = Field(default=None, strict=True, ge=30, le=900)
+    prompt: str | None = Field(default=None, min_length=1, max_length=8000)
+
+
 class GalleryComparison(Input):
     config_ids: list[int] = Field(min_length=2, max_length=32)
     prompt: str = Field(min_length=1, max_length=8000)
@@ -155,7 +165,16 @@ def install_gallery_api(admin_api, portal_api, gallery, upstream, config_provide
     @admin_api.get("/gallery", dependencies=[Depends(admin)])
     async def list_gallery_jobs():
         return {"groups": gallery.groups(), "timezone": config_provider().timezone,
-                "default_timeout_seconds": config_provider().gallery_timeout_seconds}
+                "testing": gallery.testing, "default_timeout_seconds": config_provider().gallery_timeout_seconds}
+
+    @admin_api.post("/gallery/test", status_code=202, dependencies=[Depends(admin)])
+    async def test_generation(value: GalleryTest, request: Request):
+        limit(request, "gallery.run", 5)
+        return await gallery.start_test(value.group_id, value.model_dump(exclude={"group_id", "prompt"}), value.prompt)
+
+    @admin_api.get("/gallery/test/{test_id}", dependencies=[Depends(admin)])
+    async def test_generation_result(test_id: str = Path(pattern=r"^[a-f0-9]{32}$")):
+        return gallery.test_result(test_id)
 
     @admin_api.get("/gallery/logs", dependencies=[Depends(admin)])
     async def gallery_logs(config_id: int | None = Query(None, gt=0, lt=2**63), failures: bool = True,

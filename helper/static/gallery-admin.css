@@ -49,6 +49,19 @@
 .dark .helper-gallery-admin-feedback.success { color: #34d399; }
 .helper-gallery-admin-key-hint { display: block; margin: -.25rem 0 1rem; font-size: .75rem; line-height: 1.5; color: #64748b; overflow-wrap: anywhere; }
 .dark .helper-gallery-admin-key-hint { color: #94a3b8; }
+/* Model list and level hints sit under their control, in the muted 12px meta style. */
+.helper-gallery-admin-model-hint { display: block; font-size: .75rem; line-height: 1.5; color: #64748b; overflow-wrap: anywhere; }
+.helper-gallery-admin-model-hint:empty { display: none; }
+.helper-gallery-admin-model-hint .button { padding: 0; font-size: .75rem; }
+.dark .helper-gallery-admin-model-hint { color: #94a3b8; }
+.helper-gallery-admin-test-note:empty { display: none; }
+/* Test dialog: upstream modal shell, the gallery's own sandbox preview area for the reply. */
+.helper-gallery-test-note, .helper-gallery-test-facts { margin: 0 0 1rem; }
+.helper-gallery-test-output { display: grid; gap: .75rem; }
+.helper-gallery-test-output:empty { display: none; }
+.helper-gallery-test-output > .helper-gallery-admin-status { margin-bottom: 0; }
+.helper-gallery-test-output > .caption { margin: 0; }
+.helper-gallery-test .helper-gallery-large { height: min(50vh, 32rem); }
 .helper-gallery-admin-form > .caption { margin-top: .75rem; }
 .helper-gallery-comparison-form .field { margin-bottom: 1rem; }
 .helper-gallery-comparison-groups { display: flex; flex-wrap: wrap; gap: .5rem; }

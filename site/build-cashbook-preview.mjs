@@ -7,17 +7,19 @@ const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const out = path.resolve(process.argv[2] || path.join(root, '.tmp/cashbook-preview.html'));
 const asset = name => readFile(path.join(root, 'helper/static', name), 'utf8');
 const css = (await Promise.all(['style.css', 'operations-view.css'].map(asset))).join('\n');
-const view = (await Promise.all(['subscription-platform.js', 'operations-view.js'].map(asset))).join('\n');
-// Fictional transactions in minor currency units. Only public fields enter the page.
+// The scripts feature.html gives this view, in its order; the marks are payment-icons.js.
+const view = (await Promise.all(['icons.js', 'payment-icons.js', 'subscription-platform.js', 'operations-view.js'].map(asset))).join('\n');
+// Fictional transactions in minor currency units. Only public fields enter the page: a payment is a
+// canonical mark id, never the wording an administrator saved for it, and nobody is named.
 const entries = [
-  ['2026-12-19', 'expense', 'subscription', 10400, 'openai', 'OpenAI', true],
-  ['2026-12-18', 'income', 'recharge', 6800],
-  ['2026-12-12', 'expense', 'electricity', 1500],
-  ['2026-12-07', 'expense', 'subscription', 2800, 'zhipu', '智谱 GLM'],
-  ['2026-12-03', 'income', 'recharge', 5500],
-  ['2026-11-23', 'expense', 'fees', 120],
-  ['2026-11-15', 'expense', 'servers', 7500],
-  ['2026-11-01', 'income', 'recharge', 9200],
+  ['2026-12-19', 'expense', 'subscription', 10400, 'openai', 'OpenAI', true, 'card'],
+  ['2026-12-18', 'income', 'recharge', 6800, '', '', false, 'alipay'],
+  ['2026-12-12', 'expense', 'electricity', 1500, '', '', false, ''],
+  ['2026-12-07', 'expense', 'subscription', 2800, 'zhipu', '智谱 GLM', false, 'bank'],
+  ['2026-12-03', 'income', 'recharge', 5500, '', '', false, 'wechat'],
+  ['2026-11-23', 'expense', 'fees', 120, '', '', false, ''],
+  ['2026-11-15', 'expense', 'servers', 7500, '', '', false, 'cash'],
+  ['2026-11-01', 'income', 'recharge', 9200, '', '', false, ''],
 ];
 function preview(data) {
   const amount = n => (n / 100).toFixed(2);
@@ -37,8 +39,11 @@ function preview(data) {
     const page = Number(query.get('page')), page_size = Number(query.get('page_size'));
     return { period, timezone:'Asia/Shanghai', currency:'CNY', page, page_size, total: rows.length, categories,
       summary: totals(rows), annual_summary: {year: Number(year), count: annual.length, ...totals(annual)},
-      items: rows.slice((page-1)*page_size, page*page_size).map(([date, direction, category, n, platform, label, planned]) => ({
-        date, direction, category, amount: amount(n), person: null, ...(platform ? {subscription_platform:platform, subscription_platform_label:label} : {}), ...(planned ? {planned:true} : {})})),
+      items: rows.slice((page-1)*page_size, page*page_size).map(([date, direction, category, n, platform, label, planned, payment]) => {
+        const method = PAYMENT_METHODS.find(mark => mark.id === payment);
+        return { date, direction, category, amount: amount(n), ...(platform ? {subscription_platform:platform, subscription_platform_label:label} : {}),
+          ...(planned ? {planned:true} : {}), ...(method ? {payment_icon:method.id, payment_label:method.label} : {}) };
+      }),
       sync:{state:'never', last_complete_at:null, review_count:0} };
   };
   window.helperOperationsView(document.querySelector('main'), { publicPage: true, period:'2026-12', request, timezone:'Asia/Shanghai' });

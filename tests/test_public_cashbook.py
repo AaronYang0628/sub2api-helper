@@ -1,7 +1,10 @@
 """Site-scoped cash totals and the deliberately narrow public subscription disclosure."""
 from datetime import datetime
 import json
+from pathlib import Path
+import re
 from tempfile import TemporaryDirectory
+from typing import get_args
 import unittest
 
 from fastapi.testclient import TestClient
@@ -10,7 +13,7 @@ from pydantic import ValidationError
 from helper.app import create_app
 from helper.config import Config
 from helper.cost_items import CostEdit, CostSettings
-from helper.operations import ADMIN_FIELDS, PUBLIC_FIELDS, Cashbook, CashbookError, Entry, EntryChange, EntryVoid
+from helper.operations import ADMIN_FIELDS, PAYMENT_METHODS, PUBLIC_FIELDS, Cashbook, CashbookError, Entry, EntryChange, EntryVoid
 from helper.schemas import PricingSettings
 from helper.store import Store
 from helper.subscription_platforms import SUBSCRIPTION_PLATFORMS
@@ -18,8 +21,9 @@ from helper.upstream import UpstreamError
 
 USD = 'original_usd_amount'
 PLATFORM = {'subscription_platform', 'subscription_platform_label'}
+MARK = {'payment_icon', 'payment_label'}
 # Management keys and texts that never belong to the embedded page.
-PRIVATE = ('private', 'cny_per_usd', 'original_amount', 'payment', 'note', 'reference', 'source', 'order_id')
+PRIVATE = ('private', 'cny_per_usd', 'original_amount', 'payment_method', 'note', 'reference', 'source', 'order_id', 'person')
 
 
 class SubscriptionPlatformApiTests(unittest.TestCase):
@@ -84,7 +88,7 @@ class PortalUsdAmountApiTests(unittest.TestCase):
                 self.assertEqual(basis.status_code, 200, basis.text)
                 rows = [
                     ('usd', {'date': '2026-12-04', 'direction': 'expense', 'category': 'subscription', 'amount': '20.00', 'currency': 'USD',
-                             'subscription_platform': 'openai', 'person': 'Alice', 'payment_method': 'private payment',
+                             'subscription_platform': 'openai', 'person': 'Alice', 'payment_icon': 'card', 'payment_method': 'private payment',
                              'note': 'private account note', 'reference': 'private voucher'}),
                     ('yuan', {'date': '2026-12-03', 'direction': 'expense', 'category': 'subscription', 'amount': '9.90',
                               'subscription_platform': 'zhipu'}),
@@ -118,17 +122,23 @@ class PortalUsdAmountApiTests(unittest.TestCase):
                 self.assertEqual({amount: item.get(USD) for amount, item in shown.items()},
                                  {'144.00': '20.00', '9.90': None, '21.60': None})
                 self.assertEqual(shown['144.00']['subscription_platform'], 'openai')
+                # The payment is named by its mark, never by the wording the administrator saved for it.
+                self.assertEqual((shown['144.00'].get('payment_icon'), shown['144.00'].get('payment_label')), ('card', '银行卡/信用卡'))
+                self.assertTrue(all(not MARK & set(item) for item in (shown['9.90'], shown['21.60'])))
                 totals = {'income': '0.00', 'expense': '175.50', 'net': '-175.50'}
                 self.assertEqual((body['currency'], body['summary'], body['annual_summary']),
                                  ('CNY', totals, {'year': 2026, **totals, 'count': 3}))
                 for forbidden in (*PRIVATE, '7.20', 'Alice'):
                     self.assertNotIn(forbidden, json.dumps(body, ensure_ascii=False))
-                # Management keeps its own original-currency fields and the rate; nothing new is added there.
+                # Management keeps its own original-currency fields, the rate, the name and its wording; nothing new is added there.
                 managed = {item['id']: item for item in client.get(admin + '/operations?period=2026-12', headers=auth).json()['items']}
                 dollar = managed[ids['usd']]
                 self.assertEqual((dollar['currency'], dollar['original_amount'], dollar['cny_per_usd'], dollar['note']),
                                  ('USD', '20.00', '7.20', 'private account note'))
-                self.assertTrue(all(USD not in item for item in managed.values()))
+                self.assertEqual((dollar['person'], dollar['public_person'], dollar['payment_icon'], dollar['payment_method']),
+                                 ('Alice', 'Al***', 'card', 'private payment'))
+                self.assertTrue(all(USD not in item and 'payment_label' not in item for item in managed.values()))
+                self.assertTrue(all(set(item) - PLATFORM == set(ADMIN_FIELDS) for item in managed.values()))
                 voided = client.post(f"{admin}/operations/entries/{ids['usd']}/void", headers=auth, json={'revision': 1, 'reason': 'duplicate'})
                 self.assertEqual(voided.status_code, 200, voided.text)
                 after = client.get(path + '&include_voided=true', headers=member).json()
@@ -253,8 +263,9 @@ class PublicCashbookTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual({amount: item.get(USD) for amount, item in shown.items()},
                          {'89.47': '12.34', '14.50': '2.00', '20.00': None, '21.75': None, '36.25': None})
         self.assertEqual({amount: set(item) for amount, item in shown.items()}, {
-            '89.47': set(PUBLIC_FIELDS) | PLATFORM | {USD}, '14.50': set(PUBLIC_FIELDS) | {USD}, '20.00': set(PUBLIC_FIELDS) | PLATFORM,
+            '89.47': set(PUBLIC_FIELDS) | PLATFORM | MARK | {USD}, '14.50': set(PUBLIC_FIELDS) | {USD}, '20.00': set(PUBLIC_FIELDS) | PLATFORM,
             '21.75': set(PUBLIC_FIELDS), '36.25': set(PUBLIC_FIELDS)})
+        self.assertEqual((shown['89.47']['payment_icon'], shown['89.47']['payment_label']), ('card', '银行卡/信用卡'))
         self.assertEqual((shown['36.25']['category'], public['category_labels']),
                          (lookalike['id'], {lookalike['id']: '官方订阅备用线路'}))
         self.assertEqual(public['categories']['expense'], [{'category': 'subscription', 'amount': '123.97'},
@@ -362,6 +373,59 @@ class PublicCashbookTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([(managed[entry['date']]['currency'], managed[entry['date']]['original_amount'], managed[entry['date']]['amount'])
                           for entry in older], [('CNY', '1.00', '1.00'), ('USD', '8.00', '8.00')])
         self.assertTrue(all(USD not in item for item in (await self.book.view('2026-10', public=True))['items']))
+
+    async def test_public_payment_is_the_canonical_mark_and_never_the_name_or_the_saved_wording(self):
+        wording, name = 'Company WeChat acct-7', 'Alice Example'
+        marked = await self.add('marked', '2026-12-06', 'expense', '5.00', 'servers', person=name, payment_icon='wechat',
+                                payment_method=wording, note='private note', reference='private voucher')
+        # Words alone are not a mark, whoever wrote them.
+        worded = await self.add('worded', '2026-12-05', 'income', '3.00', 'recharge', person='李四', payment_method=wording)
+        # A mark stands on its own when nothing was written beside it.
+        cash = await self.add('notes', '2026-12-04', 'expense', '1.00', 'fees', payment_icon='cash')
+        # A stored icon the marks do not know (an old or corrupt row) is not published either.
+        odd = await self.add('odd', '2026-12-03', 'expense', '2.00', 'network', payment_icon='bank')
+        with self.store._db:
+            self.store._db.execute("UPDATE cashbook_entries SET payment_icon='WeChat' WHERE id=?", (odd['id'],))
+        plain = await self.add('plain', '2026-12-02', 'expense', '4.00', 'electricity', person=name)
+        # Every mark publishes exactly the label of its id.
+        for ident in PAYMENT_METHODS:
+            await self.add(ident, '2026-12-01', 'expense', '1.00', 'maintenance', payment_icon=ident, payment_method=wording, person=name)
+        public = await self.book.view('2026-12', public=True)
+        days = ['2026-12-06', '2026-12-05', '2026-12-04', '2026-12-03', '2026-12-02']
+        rows = {item['date']: item for item in public['items']}
+        self.assertEqual([(rows[day].get('payment_icon'), rows[day].get('payment_label')) for day in days],
+                         [('wechat', '微信支付'), (None, None), ('cash', '现金'), (None, None), (None, None)])
+        self.assertEqual({(item['payment_icon'], item['payment_label']) for item in public['items'] if item['date'] == '2026-12-01'},
+                         set(PAYMENT_METHODS.items()))
+        for item in public['items']:
+            self.assertLessEqual(set(item), set(PUBLIC_FIELDS) | MARK)
+        text = json.dumps(public, ensure_ascii=False)
+        for secret in (wording, name, '李四', 'WeChat', 'private note', 'private voucher', *PRIVATE):
+            self.assertNotIn(secret, text)
+        # Management reads everything it saved, the masked form included, and so does the revision record.
+        managed = {item['date']: item for item in (await self.book.view('2026-12'))['items']}
+        for item in managed.values():
+            self.assertEqual(set(item), set(ADMIN_FIELDS))
+        self.assertEqual([managed[day]['payment_icon'] for day in days], ['wechat', '', 'cash', 'WeChat', ''])
+        self.assertEqual([managed[day]['payment_method'] for day in days], [wording, wording, '', '', ''])
+        self.assertEqual([managed[day]['person'] for day in days], [name, '李四', None, None, name])
+        self.assertEqual([managed[day]['public_person'] for day in days], ['Al***', '李***', None, None, 'Al***'])
+        history = (await self.book.history(marked['id']))[0]['new']
+        self.assertEqual((history['payment_icon'], history['payment_method'], history['person'], history['public_person']),
+                         ('wechat', wording, name, None))
+
+
+class PaymentMarkTests(unittest.TestCase):
+    def test_the_public_marks_are_the_ones_the_page_draws(self):
+        # The server publishes an id and its label; the page must draw that id and print that same label.
+        source = (Path(__file__).resolve().parents[1] / 'helper' / 'static' / 'payment-icons.js').read_text(encoding='utf-8')
+        marks = re.findall(r"""\{ id: '([a-z]+)', label: (['"])([^'"]+)\2""", source)
+        self.assertEqual([(ident, label) for ident, _, label in marks], list(PAYMENT_METHODS.items()))
+        # And a new entry can only save one of them.
+        for model in (Entry, EntryChange):
+            self.assertEqual(set(get_args(model.model_fields['payment_icon'].annotation)), {''} | set(PAYMENT_METHODS))
+        self.assertEqual(set(get_args(PricingSettings.model_fields['cost_items'].annotation.__args__[0].model_fields['payment_icon'].annotation)),
+                         {''} | set(PAYMENT_METHODS))
 
 
 def instant(day):

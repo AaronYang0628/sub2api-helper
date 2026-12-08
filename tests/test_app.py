@@ -217,11 +217,11 @@ class AppTests(unittest.TestCase):
         body = self.client.get(portal, headers=user).json()
         self.assertEqual(masked, body)
         self.assertEqual(body['summary'], {'income': '300.00', 'expense': '500.00', 'net': '-200.00'})
-        base_fields = {'date', 'direction', 'category', 'amount', 'person'}
+        base_fields = {'date', 'direction', 'category', 'amount'}  # the public ledger names no one
         for row in body['items']:
             self.assertEqual(set(row), base_fields | ({'subscription_platform', 'subscription_platform_label'} if row['category'] == 'subscription' else set()))
         self.assertEqual(body['annual_summary'], {'year': 2026, **body['summary'], 'count': 2})
-        for private in ('Alice', 'private-note', 'private-slip', 'unresolved'):
+        for private in ('Alice', 'A***', 'person', 'private-note', 'private-slip', 'unresolved'):
             self.assertNotIn(private, str(body))
         self.assertEqual({row['reference'] for row in self.client.get(root + '?period=2026-11', headers=self.auth).json()['items']}, {'private-slip'})
         self.enable_modules()
