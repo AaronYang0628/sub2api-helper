@@ -195,7 +195,33 @@ asyncio.run(test())
         second_job = {**gallery_job, "name": "第二分组作品", "model": "fixture-other-model", "key_id": 9, "group_id": 4}
         second_id = request("/_helper/api/admin/gallery/configs", "POST", second_job)["group"]["config_id"]
         shared_prompt = "画廊验证：同一份提示词，用 SVG 画湖畔。"
-        comparison = request("/_helper/api/admin/gallery/comparison", "PUT", {"config_ids": [first_id, second_id], "prompt": shared_prompt})
+        comparison_path = "/_helper/api/admin/gallery/comparison"
+        comparison_job = {"config_ids": [first_id, second_id], "prompt": shared_prompt}
+        try:
+            request(comparison_path, "PUT", comparison_job)
+            raise AssertionError("An untested configuration joined a comparison")
+        except urllib.error.HTTPError as exc:
+            with exc:
+                assert exc.code == 409 and "测试生成" in json.load(exc)["detail"]
+
+        # Qualify the exact settings via the same private preview API as the console;
+        # both calls go to the local mock upstream, not a real model.
+        test_path = "/_helper/api/admin/gallery/test"
+        for gid, config_id, job, previous_total in ((3, first_id, gallery_job, 1), (4, second_id, second_job, 0)):
+            selection = {field: job[field] for field in ("model", "key_id", "api_format")}
+            trial = request(test_path, "POST", {**selection, "group_id": gid, "prompt": shared_prompt})
+            assert trial["status"] == "running"
+            for _ in range(50):
+                preview = request(f"{test_path}/{trial['id']}")
+                if preview["status"] != "running":
+                    break
+                time.sleep(.1)
+            assert preview["status"] == "success" and preview["qualified"] is True, preview["status"]
+            assert preview["kind"] == "html" and "<svg" in preview["content"] and "<script" not in preview["content"]
+            assert preview["prompt"] == shared_prompt and "fixture-model-key" not in json.dumps(preview)
+            assert request(f"/_helper/api/portal/gallery/configs/{config_id}", headers=headers)["stats"]["total"] == previous_total
+
+        comparison = request(comparison_path, "PUT", comparison_job)
         assert comparison["config"]["enabled"] is False
         round_id = request("/_helper/api/admin/gallery/comparison/run", "POST", {})["round"]["id"]
         for _ in range(50):
@@ -293,7 +319,9 @@ asyncio.run(test())
         print("Container smoke passed: auth, restart schedule, menu sync, private stats, model keys, chat/responses, subscription multiplier restoration, monthly top3 awards and duplicate prevention across rule recreation.")
     except Exception:
         for name in (app, mock, native):
-            print(name, docker("logs", name))
+            logs = subprocess.run(["docker", "logs", name], capture_output=True, text=True)
+            if logs.returncode == 0:
+                print(name, logs.stdout, logs.stderr)
         raise
     finally:
         for container in (app, mock, native):
