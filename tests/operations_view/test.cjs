@@ -106,7 +106,7 @@ async function checkRefundForm(page, origin) {
   const order = { order_id: 502, entry_id: 1, status: 'PARTIALLY_REFUNDED', review: 'refund_partial', review_text: '已登记部分退款', paid_date: '2026-12-01' };
   const rows = [
     { id: 1, source: 'order', direction: 'income', category: 'recharge', amount: '100.00', reference: '' },
-    { id: 2, source: 'manual', direction: 'expense', category: 'refund', amount: '10.00', reference: 'R-502-A' },
+    { id: 2, source: 'manual', direction: 'expense', category: 'refund', amount: '10.00', reference: 'R-502-A', actual_amount: '10.00', discounted_original_amount: null },
   ].map(row => ({ ...row, order_id: order.order_id, date: order.paid_date, revision: 1 }));
   const writes = [], costWrites = [], edits = [];
   const legacy = { name: '旧机房', period: 'month', amount: '840.00', paid_at: null, payment_method: '公司微信', payment_icon: 'wechat' };
@@ -132,7 +132,7 @@ async function checkRefundForm(page, origin) {
         const body = route.request().postDataJSON(); costWrites.push(body);
         const row = body.cost_items.find(item => item.cost_id === 'legacy-server-handle');
         settings.cost_items = body.cost_items.map(item => item === row ? { ...row, entry_id: 11, entry_state: 'valid', amount: '490.00', cny_amount: '49.00' } : item);
-        const entry = { id: 11, source: 'cost_item', direction: 'expense', category: row.category, amount: '49.00', date: row.paid_at, note: row.name };
+        const entry = { id: 11, source: 'cost_item', direction: 'expense', category: row.category, amount: '49.00', actual_amount: '49.00', discounted_original_amount: null, date: row.paid_at, note: row.name };
         if (rows.some(r => r.id === entry.id)) Object.assign(rows.find(r => r.id === entry.id), entry); else rows.push(entry);
         if (failAfterCostCommit) { failAfterCostCommit = false; return route.fulfill({ status: 503, json: { detail: '响应中断' } }); }
       }
@@ -140,11 +140,16 @@ async function checkRefundForm(page, origin) {
     }
     if (path === 'operations') {
       lastPeriod = new URL(route.request().url()).searchParams.get('period');
+      // The server contract: an expense without a stored discount counts at its own nominal amount.
+      const actualOf = row => row.actual_amount ?? row.amount;
       const total = side => rows.filter(row => row.direction === side).reduce((sum, row) => sum + Number(row.amount), 0);
+      const actualExpense = rows.filter(row => row.direction === 'expense').reduce((sum, row) => sum + Number(actualOf(row)), 0);
       const income = total('income'), expense = total('expense');
-      const categories = Object.fromEntries(['income', 'expense'].map(side => [side, rows.filter(r => r.direction === side).map(({category,amount}) => ({category,amount}))]));
+      const categories = Object.fromEntries(['income', 'expense'].map(side => [side, rows.filter(r => r.direction === side).map(row => side === 'expense'
+        ? { category: row.category, amount: row.amount, actual_amount: actualOf(row) }
+        : { category: row.category, amount: row.amount })]));
       return route.fulfill({ json: { period: lastPeriod, timezone: 'Asia/Shanghai', total: rows.length, items: rows, unresolved: [order],
-        summary: { income: income.toFixed(2), expense: expense.toFixed(2), net: (income - expense).toFixed(2) }, categories, sync: { state: 'ok', review_count: 1 } } });
+        summary: { income: income.toFixed(2), expense: expense.toFixed(2), net: (income - expense).toFixed(2), actual_expense: actualExpense.toFixed(2) }, categories, sync: { state: 'ok', review_count: 1 } } });
     }
     if (path === 'operations/entries/11/void' && route.request().method() === 'POST') {
       assert.equal(route.request().postDataJSON().reason, '核对后撤销');
@@ -157,11 +162,19 @@ async function checkRefundForm(page, origin) {
     if (path === 'operations/entries' && route.request().method() === 'POST') {
       const body = route.request().postDataJSON();
       writes.push({ body, key: route.request().headers()['idempotency-key'] });
-      if (rows.some(row => row.order_id === body.order_id && row.reference === body.reference)) {
+      if (body.order_id != null && rows.some(row => row.order_id === body.order_id && row.reference === body.reference)) {
         return route.fulfill({ status: 409, json: { detail: '该订单下的退款凭证已登记' } });
       }
-      rows.push({ ...body, amount: body.currency === 'USD' ? (Number(body.amount) * 7).toFixed(2) : body.amount,
-        original_amount: body.amount, id: rows.length + 1, source: 'manual', revision: 1 });
+      const rate = 7;
+      const stored = body.currency === 'USD' ? (Number(body.amount) * rate).toFixed(2) : body.amount;
+      const discountedOriginal = body.direction === 'expense' && typeof body.discounted_amount === 'string' && body.discounted_amount ? body.discounted_amount : null;
+      const storedActual = discountedOriginal === null ? stored
+        : (body.currency === 'USD' ? (Number(discountedOriginal) * rate).toFixed(2) : Number(discountedOriginal).toFixed(2));
+      const { discounted_amount, ...publicFields } = body;
+      rows.push({ ...publicFields, amount: stored, actual_amount: body.direction === 'expense' ? storedActual : undefined,
+        discounted_original_amount: body.direction === 'expense' ? discountedOriginal : undefined,
+        original_amount: body.amount, cny_per_usd: body.currency === 'USD' ? String(rate) : undefined,
+        id: rows.length + 1, source: 'manual', revision: 1 });
       return route.fulfill({ json: rows.at(-1) });
     }
     throw new Error(`Unexpected admin request: ${path}`);
@@ -191,7 +204,7 @@ async function checkRefundForm(page, origin) {
   assert.equal(writes[1].body.order_id, order.order_id); assert.equal(writes[1].body.category, 'refund');
   const refunds = page.locator('.ov-list-card tr').filter({ hasText: '退款' });
   assert.deepEqual(await refunds.locator('.ov-reference').allTextContents(), ['R-502-A', 'R-502-B']);
-  assert.deepEqual(await refunds.locator('.ov-num').allTextContents(), ['¥10.00', '¥10.00']);
+  assert.deepEqual(await refunds.locator('.ov-num').allTextContents(), ['¥10.00（¥10.00）', '¥10.00（¥10.00）'], 'un-discounted expenses annotate their own amount');
   assert.equal(await refunds.getByText('订单 #502', { exact: true }).count(), 2);
   await refunds.nth(1).getByRole('button', { name: '编辑' }).click();
   assert.equal(await evidence.inputValue(), 'R-502-B');
@@ -287,7 +300,41 @@ async function checkRefundForm(page, origin) {
   await linked.getByRole('button', { name: '作废' }).click(); await field('reason').fill('核对后撤销');
   await editor.getByRole('button', { name: '确认作废' }).click(); await costs.getByText('付款已作废').waitFor();
   assert.equal(await linked.count(), 0); assert.equal(await month.inputValue(), '11');
-  assert.equal(await page.locator('.ov-stats .ov-stat-value').nth(1).textContent(), '¥20.00');
+  assert.equal((await page.locator('.ov-stats .ov-stat-value').nth(1).textContent()).replace(/\s+/g, ''), '¥20.00（¥20.00）', 'un-discounted expense totals annotate the same amount');
+
+  // Discounted expenses: the editor keeps nominal and discounted original amounts apart, and the
+  // ledger shows the actual CNY next to the nominal one. blank means null; income omits the key.
+  const writesBeforeDiscount = writes.length;
+  await page.getByRole('button', { name: '记一笔' }).click();
+  assert.equal(await field('discounted_amount').evaluate(node => node.closest('.field').hidden && node.disabled), true, 'income hides the discounted amount');
+  await field('direction').selectOption('expense');
+  assert.equal(await field('discounted_amount').evaluate(node => !node.closest('.field').hidden && !node.disabled), true, 'expense shows it');
+  await field('category').selectOption('servers');
+  await field('currency').selectOption('USD'); await field('amount').fill('20.00'); await field('discounted_amount').fill('15.00');
+  await field('note').fill('折扣订阅');
+  await save.click(); await editor.waitFor({ state: 'hidden' });
+  assert.equal(writes.at(-1).body.discounted_amount, '15.00');
+  const advisorRow = ledger.locator('tr').filter({ hasText: '折扣订阅' });
+  assert.equal((await advisorRow.locator('.ov-num.ov-strong').textContent()).replace(/\s+/g, ''), '¥140.00（¥105.00）US$20.00（US$15.00）', 'the ledger pairs nominal and discounted amounts in both currencies');
+  await advisorRow.getByRole('button', { name: '编辑' }).click();
+  assert.equal(await field('discounted_amount').inputValue(), '15.00', 'editing prefills the stored discounted original amount');
+  await field('discounted_amount').fill('0.00');
+  await field('reason').fill('改为全额减免');
+  await save.click(); await editor.waitFor({ state: 'hidden' });
+  assert.equal(edits.at(-1).discounted_amount, '0.00', 'a zero discount is sent as written, not as blank');
+  await advisorRow.getByRole('button', { name: '编辑' }).click();
+  await field('discounted_amount').fill('');
+  await field('reason').fill('清除折扣');
+  await save.click(); await editor.waitFor({ state: 'hidden' });
+  assert.equal(edits.at(-1).discounted_amount, null, 'clearing the field sends null');
+  assert.equal(Object.hasOwn(edits.at(-1), 'discounted_amount'), true);
+  await advisorRow.getByRole('button', { name: '编辑' }).click();
+  await field('direction').selectOption('income');
+  assert.equal(await field('discounted_amount').evaluate(node => node.closest('.field').hidden && node.disabled && node.value === ''), true, 'switching an edit to income hides, disables and clears the field');
+  await field('reason').fill('更正方向');
+  await save.click(); await editor.waitFor({ state: 'hidden' });
+  assert.equal(Object.hasOwn(edits.at(-1), 'discounted_amount'), false, 'income edits omit the key entirely');
+  assert.equal(writes.length, writesBeforeDiscount + 1, 'edits never post a new entry');
 }
 
 // The page sub2api embeds: helper/static/feature.html with its own scripts in its own order, behind the
@@ -315,8 +362,10 @@ async def main():
     book = Cashbook(store, lambda: 'https://site.invalid', lambda: 'Asia/Shanghai')
     rows = [
         ('mark', '2026-11-06', 'income', 'recharge', '300.00', dict(payment_icon='alipay', payment_method=private['wording'], person=private['person'], note=private['note'], reference='V-9')),
-        ('dollars', '2026-11-05', 'expense', 'subscription', '20.00', dict(currency='USD', subscription_platform='openai', payment_icon='card', payment_method=private['wording'], person=private['person'])),
-        ('cash', '2026-11-04', 'expense', 'electricity', '30.00', dict(payment_icon='cash')),
+        # The advisor case: US$20 discounted to US$15, and a CNY expense discounted to zero. Both
+        # discounted figures are management-only; the public projection must not carry them.
+        ('dollars', '2026-11-05', 'expense', 'subscription', '20.00', dict(currency='USD', subscription_platform='openai', payment_icon='card', payment_method=private['wording'], person=private['person'], discounted_amount='15.00')),
+        ('cash', '2026-11-04', 'expense', 'electricity', '30.00', dict(payment_icon='cash', discounted_amount='0.00')),
         ('bank', '2026-11-03', 'expense', 'network', '12.00', dict(payment_icon='bank', payment_method=private['wording'])),
         ('words', '2026-11-02', 'expense', 'servers', '3.00', dict(payment_method=private['wording'], person=private['person'])),
         ('odd', '2026-11-01', 'expense', 'fees', '1.00', dict(payment_icon='wechat', payment_method=private['wording'])),
@@ -326,6 +375,39 @@ async def main():
     store._db.execute("UPDATE cashbook_entries SET payment_icon='WeChat' WHERE id=(SELECT id FROM cashbook_entries WHERE request_key='odd')")
     await book.sync(Orders())
     print(json.dumps(await book.view('2026-11', public=True), ensure_ascii=False))
+asyncio.run(main())
+`;
+// The advisor case as the real cashbook projects it: US$20 discounted to US$15 at 7.20 books ¥144.00
+// with an actual of ¥108.00. One book answers both views, so the management figures and their absence
+// from the public projection are checked against the same rows: an un-discounted expense, a fully
+// discounted one (¥0.00 is real data), and a voided un-discounted USD expense that must leave every
+// total and never reach the public items.
+const MANAGEMENT_PROJECTION = `
+import asyncio, json, sys
+sys.path.insert(0, sys.argv[1])
+from helper.operations import Cashbook, Entry, EntryVoid
+from helper.store import Store
+
+async def main():
+    store = Store(':memory:')
+    store.set_setting('price_basis', {'cny_per_usd': '7.20'})
+    book = Cashbook(store, lambda: 'https://site.invalid', lambda: 'Asia/Shanghai')
+    entries = [
+        ('income', Entry(date='2026-11-06', direction='income', category='recharge', amount='500.00', person='管理员', payment_icon='alipay', payment_method='支付宝')),
+        ('advisor', Entry(date='2026-11-05', direction='expense', category='subscription', amount='20.00', currency='USD', subscription_platform='openai', discounted_amount='15.00', payment_icon='card', payment_method='企业卡')),
+        ('plain', Entry(date='2026-11-03', direction='expense', category='network', amount='100.00', payment_icon='bank')),
+        ('zero', Entry(date='2026-11-04', direction='expense', category='electricity', amount='30.00', discounted_amount='0.00', payment_icon='cash')),
+        ('servers', Entry(date='2026-11-02', direction='expense', category='servers', amount='45.00', discounted_amount='40.00')),
+        ('voided-usd', Entry(date='2026-11-01', direction='expense', category='maintenance', amount='25.00', currency='USD', payment_icon='stripe')),
+        ('voided-discount', Entry(date='2026-11-01', direction='expense', category='maintenance', amount='10.00', currency='USD', discounted_amount='5.00', payment_icon='card')),
+    ]
+    ids = {}
+    for key, entry in entries:
+        created = await book.create(entry, key)
+        ids[key] = created['id']
+    await book.void(ids['voided-usd'], EntryVoid(revision=1, reason='重复登记'))
+    await book.void(ids['voided-discount'], EntryVoid(revision=1, reason='重复登记'))
+    print(json.dumps({'admin': await book.view('2026-11', include_voided=True), 'public': await book.view('2026-11', public=True)}, ensure_ascii=False))
 asyncio.run(main())
 `;
 async function checkFeaturePage(browser, origin, directory, check) {
@@ -338,6 +420,8 @@ async function checkFeaturePage(browser, origin, directory, check) {
   // What the server sends a reader of the embedded page, whoever they are: no name, no saved wording,
   // no management field, and a payment only as the canonical mark and label of a stored icon.
   assert.ok(projection.items.every(item => !['person', 'payment_method', 'note', 'reference', 'source', 'order_id', 'id'].some(key => key in item)), 'the public projection has no name, wording or management field');
+  assert.ok(projection.items.every(item => !['discounted_original_amount', 'actual_amount', 'discounted_amount'].some(key => key in item)), 'the public projection never carries a discounted or actual figure');
+  assert.ok(!run.stdout.includes('actual_expense') && !run.stdout.includes('discounted'), 'and neither do its totals');
   assert.ok(secrets.every(secret => !run.stdout.includes(secret)), 'and no private text');
   assert.deepEqual(projection.items.map(item => [item.date, item.amount, item.payment_label || '—', item.original_usd_amount || null]), [
     ['2026-11-07', '72.00', '微信支付', null], ['2026-11-06', '300.00', '支付宝', null], ['2026-11-05', '144.00', '银行卡/信用卡', '20.00'], ['2026-11-04', '30.00', '现金', null],
@@ -431,8 +515,12 @@ async function checkFeaturePage(browser, origin, directory, check) {
     // The embedded page never switches to the private columns, whatever a response carries: not a
     // management-shaped item, not unresolved orders, not the sync's reason.
     body = { ...structuredClone(projection), unresolved: [{ order_id: 501, status: 'PAID', review: 'currency', review_text: '订单币种不是人民币或缺失，未自动入账', amount: '12.50', currency: 'USD', paid_date: '2026-11-01', entry_id: null, payment_type: 'stripe', updated_at: '' }],
+      summary: { ...projection.summary, actual_expense: '1.00' },
+      annual_summary: projection.annual_summary ? { ...projection.annual_summary, actual_expense: '1.00' } : projection.annual_summary,
+      categories: { income: projection.categories.income, expense: projection.categories.expense.map(row => ({ ...row, actual_amount: '0.01' })) },
       sync: { ...projection.sync, error: 'timeout', error_text: '读取订单超时，已保留上次完整快照', last_attempt_at: null },
-      items: projection.items.map((item, index) => ({ ...item, id: index + 1, revision: 1, source: 'manual', person: private_.person, payment_method: private_.wording, note: private_.note, reference: 'V-9' })) };
+      items: projection.items.map((item, index) => ({ ...item, id: index + 1, revision: 1, source: 'manual', person: private_.person, payment_method: private_.wording, note: private_.note, reference: 'V-9',
+        currency: 'USD', original_amount: '20.00', cny_per_usd: '7.2', discounted_original_amount: '15.00', actual_amount: '0.01' })) };
     await open();
     assert.deepEqual(await page.locator('.ov-list-card .ov-table th').allTextContents(), PUBLIC_COLUMNS);
     assert.deepEqual(await page.locator('.ov-list-card .ov-payment').allTextContents(), cells);
@@ -440,6 +528,8 @@ async function checkFeaturePage(browser, origin, directory, check) {
     const management = await page.locator('.helper-ops').textContent();
     check('a management-shaped response on the embedded page still draws the public ledger only',
       await page.locator('.ov-person, .ov-note, .ov-reference, .ov-unresolved-card, .helper-ops tbody button, .helper-ops tbody a').count() === 0 && !/未自动入账|读取订单超时/.test(management));
+    check('injected discounted and actual figures are invisible on the embedded page, text and diagram included',
+      await page.locator('.ov-actual, .ov-svg-actual').count() === 0 && !management.includes('（¥') && !(await page.locator('.ov-hit').evaluateAll(nodes => nodes.map(node => node.getAttribute('aria-label')).join(' '))).includes('（¥') && !/US\$20\.00（/.test(management));
     // payment-icons.js stands on its own. With icons.js not delivered, the ledger and every mark still
     // draw, the bank card included: no page that loads this file can lose its figures to a script order.
     role = 'user'; body = projection;
@@ -951,6 +1041,159 @@ async function checkFeaturePage(browser, origin, directory, check) {
     check('no unresolved orders, no card', await page.locator('.ov-unresolved-card').count() === 0);
     await mount({ data: 'many', admin: true, actions: [] }); await settle();
     check('an administrator sees the server\'s fixed reason for a failed sync', (await page.locator('.ov-basis').textContent()).includes('读取订单超时，已保留上次完整快照'));
+
+    // Discounted expenses, management only, from the real cashbook projection of one in-memory book:
+    // US$20 discounted to US$15 at ¥7.20 books ¥144.00 with an actual of ¥108.00, one expense is fully
+    // discounted (¥0.00 is real data), and a voided un-discounted USD expense leaves every total.
+    const noSpace = text => text.replace(/\s+/g, '');
+    const managementRun = spawnSync(process.env.HELPER_PYTHON_PATH || 'python3', ['-c', MANAGEMENT_PROJECTION, root], { encoding: 'utf8', env: { ...process.env, PYTHONIOENCODING: 'utf-8' } });
+    assert.equal(managementRun.status, 0, `the management projection did not run: ${managementRun.stderr}`);
+    const book = JSON.parse(managementRun.stdout);
+    assert.equal(book.admin.summary.expense, '319.00', 'the voided USD expenses are outside the nominal expense');
+    assert.equal(book.admin.summary.actual_expense, '248.00', 'and outside the actual expense');
+    assert.equal(book.admin.total, 7, 'management still lists the voided records themselves');
+    assert.equal(book.public.total, 5, 'the public projection drops the voided records entirely');
+    assert.ok(book.public.items.every(item => !['discounted_original_amount', 'actual_amount'].some(key => key in item)), 'public items never carry an actual figure');
+    assert.ok(!('actual_expense' in book.public.summary) && !book.public.categories.expense.some(row => 'actual_amount' in row), 'and neither do the public totals');
+    await mount({ data: book.admin, admin: true, publicPage: false, actions: ['create'] }); await settle();
+    assert.deepEqual((await page.locator('.ov-annual .ov-stat-value').allTextContents()).map(noSpace), ['¥500.00', '¥319.00（¥248.00）', '¥181.00'], 'annual tiles: nominal figures with the actual expense annotated, balance unchanged');
+    assert.deepEqual((await page.locator('.ov-stats .ov-stat-value').allTextContents()).map(noSpace), ['¥500.00', '¥319.00（¥248.00）', '+¥181.00'], 'period tiles: actual expense annotated, net cash flow unchanged');
+    assert.equal(await page.locator('.ov-annual .ov-actual').count(), 1, 'income and balance tiles carry no actual annotation');
+    const expenseLegend = page.locator('.ov-breakdown').nth(1);
+    for (const [name, row] of [['官方订阅', '¥144.00（¥108.00）'], ['服务器', '¥45.00（¥40.00）'], ['网络', '¥100.00（¥100.00）'], ['电费', '¥30.00（¥0.00）'], ['盈余', '¥181.00']]) {
+      assert.equal(noSpace(await expenseLegend.locator('tbody tr').filter({ hasText: name }).locator('.ov-num').first().textContent()), row, `legend ${name}`);
+    }
+    const surplusRow = expenseLegend.locator('tbody tr').filter({ hasText: '盈余' });
+    assert.equal(await surplusRow.locator('.ov-actual').count(), 0, 'the balancing flow has no actual annotation');
+    const svgText = await page.locator('.ov-svg').textContent();
+    assert(svgText.includes('¥144.00（¥108.00）'), 'diagram labels pair the advisor expense with its actual');
+    assert((await page.locator('.ov-svg-actual').count()) >= 3, 'small-ink suffixes are drawn for expense labels');
+    const poolTip = await page.locator('.ov-hit[aria-label*="期间现金池"]').first().getAttribute('aria-label');
+    assert(poolTip.includes('收入 ¥500.00 · 支出 ¥319.00（¥248.00）'), `pool tooltip pairs the actual expense: ${poolTip}`);
+    const subscriptionTip = await page.locator('.ov-hit[aria-label*="官方订阅"]').first().getAttribute('aria-label');
+    assert(subscriptionTip.startsWith('¥144.00（¥108.00）'), `expense tooltip pairs the actual: ${subscriptionTip}`);
+    const hitText = await page.locator('.ov-hit').evaluateAll(nodes => nodes.map(node => node.getAttribute('aria-label')).join(' '));
+    assert(!hitText.includes('（¥181.00）'), 'the balancing ribbon carries no actual annotation');
+    assert(!svgText.includes('null'), 'no diagram label renders a null suffix');
+    const rowAmount = text => page.locator('.ov-list-card tbody tr').filter({ hasText: text }).first().locator('.ov-num.ov-strong');
+    assert.equal(noSpace(await rowAmount('US$20.00').textContent()), '¥144.00（¥108.00）US$20.00（US$15.00）', 'the advisor row pairs both currencies');
+    assert.equal(noSpace(await rowAmount('US$25.00').textContent()), '¥180.00（¥180.00）US$25.00（US$25.00）', 'an un-discounted USD expense falls back to the original dollars');
+    assert.equal(noSpace(await rowAmount('US$10.00').textContent()), '¥72.00（¥36.00）US$10.00（US$5.00）', 'a voided discounted expense keeps its pair as a trace without touching any total');
+    assert.deepEqual((await page.locator('.ov-list-card tbody tr.is-voided').allTextContents()).map(text => noSpace(text).includes('已作废')), [true, true], 'both voided records are struck-through management traces');
+    assert.equal(noSpace(await rowAmount('网络').textContent()), '¥100.00（¥100.00）', 'an un-discounted expense annotates its own amount');
+    assert.equal(noSpace(await rowAmount('电费').textContent()), '¥30.00（¥0.00）', 'a fully discounted expense annotates ¥0.00 instead of dropping it');
+    assert.equal(await page.locator('.ov-list-card tbody tr').first().locator('.ov-actual').count(), 0, 'an income row never carries the annotation');
+    await page.screenshot({ path: path.join(directory, 'admin-discounted-desktop-light.png'), fullPage: true });
+    // A narrow card squeezes the labels: the nominal amount wins, the suffix drops out when it would
+    // not fit, and no label escapes the diagram. The full pair stays in the legend and the tooltips.
+    await page.setViewportSize({ width: 320, height: 800 });
+    await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+    shape = await geometry();
+    assert(!overlaps(shape.labels) && shape.labels.every(label => label.box.left >= -0.5 && label.box.right <= 320.5), '320px: diagram labels neither overlap nor leave the screen');
+    assert(shape.labels.some(label => label.text === '¥500.00'), `320px: right-side suffixes never squeeze the left nominal amount into an ellipsis: ${JSON.stringify(shape.labels.map(l => l.text))}`);
+    assert(!svgText.includes('null'), '320px: still no null suffix');
+    const narrowPair = await page.locator('.ov-hit[aria-label*="官方订阅"]').first().getAttribute('aria-label');
+    assert(narrowPair.startsWith('¥144.00（¥108.00）'), '320px: the tooltip keeps the full pair');
+    assert.equal(noSpace(await expenseLegend.locator('tbody tr').filter({ hasText: '官方订阅' }).locator('.ov-num').first().textContent()), '¥144.00（¥108.00）', '320px: the legend keeps the full pair');
+    await page.screenshot({ path: path.join(directory, 'admin-discounted-320-light.png'), fullPage: true });
+    // Compressed one-line mode (chart width ~560-600px with a max-length 40-char custom category):
+    // every label's rendered ink stays strictly inside the SVG canvas without clipping.
+    const longCustomName = '超长自定义基础设施与线路采购支出分类名称用于测试单行压缩截断边界条件四十个字';
+    const compressed = {
+      period: '2026-11', timezone: 'Asia/Shanghai', currency: 'CNY', page: 1, page_size: 20, total: 2,
+      category_labels: { custom_0123456789abcdef0123456789abcdef: longCustomName },
+      summary: { income: '12345678.90', expense: '9876543.21', net: '2469135.69', actual_expense: '8765432.10' },
+      categories: {
+        income: [{ category: 'recharge', amount: '12345678.90' }],
+        expense: [{ category: 'custom_0123456789abcdef0123456789abcdef', amount: '9876543.21', actual_amount: '8765432.10' }],
+      },
+      items: [
+        { date: '2026-11-05', direction: 'income', category: 'recharge', amount: '12345678.90', id: 1, revision: 1, source: 'manual' },
+        { date: '2026-11-04', direction: 'expense', category: 'custom_0123456789abcdef0123456789abcdef', amount: '9876543.21', actual_amount: '8765432.10', id: 2, revision: 1, source: 'manual' },
+      ],
+      sync: { state: 'never', last_complete_at: null, review_count: 0 },
+    };
+    await mount({ data: compressed, admin: true }); await settle();
+    for (const vw of [660, 680, 720]) {
+      await page.setViewportSize({ width: vw, height: 800 });
+      await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+      const oneLine = await page.evaluate(() => {
+        const canvas = document.querySelector('.ov-svg').getBoundingClientRect();
+        const labels = [...document.querySelectorAll('.ov-paint text')].map(node => {
+          const box = node.getBoundingClientRect();
+          return { text: node.textContent, left: box.left - canvas.left, right: box.right - canvas.right };
+        });
+        return { width: canvas.width, labels };
+      });
+      assert(oneLine.width >= 560 && oneLine.labels.every(item => item.left >= -0.5 && item.right <= 0.5),
+        `one-line compressed (${vw}px, chart=${oneLine.width}px) labels must not clip outside canvas: ${JSON.stringify(oneLine.labels)}`);
+    }
+    await page.setViewportSize({ width: 1280, height: 1000 });
+    checks.push('discounted expenses: every management surface pairs the nominal figure with the actual one; voided rows are traces outside the totals, and net cash flow is unchanged');
+
+    // The same book's public projection: none of the actual figures anywhere, however the page is opened.
+    await mount({ data: book.public }); await settle();
+    state = await dom();
+    assert.equal(await page.locator('.ov-actual, .ov-svg-actual').count(), 0, 'the public projection draws no actual annotation');
+    assert(!state.text.includes('（¥'), 'the public page text has no parenthesized actual figure');
+    assert(!(await page.locator('.ov-hit').evaluateAll(nodes => nodes.map(node => node.getAttribute('aria-label')).join(' '))).includes('（¥'), 'nor do the diagram names');
+    assert.deepEqual((await page.locator('.ov-stats .ov-stat-value').allTextContents()).map(noSpace), ['¥500.00', '¥319.00', '+¥181.00'], 'the public tiles keep the plain nominal figures');
+    assert.equal(await page.locator('.ov-list-card tbody tr').count(), 5, 'the public ledger never lists the voided record');
+    assert((await legend()).at(-1).rows.at(-1).amount === '¥181.00', 'the public surplus is the plain nominal difference');
+    checks.push('the same book on the public page: plain nominal figures, no actual annotation, no voided record');
+
+    // A zero discount is real data at the totals level as well: ¥0.00 must be annotated, not dropped as falsy.
+    const zeroData = {
+      period: '2026-11', timezone: 'Asia/Shanghai', currency: 'CNY', page: 1, page_size: 20, total: 1,
+      summary: { income: '0.00', expense: '100.00', net: '-100.00', actual_expense: '0.00' },
+      categories: { income: [], expense: [{ category: 'network', amount: '100.00', actual_amount: '0.00' }] },
+      items: [{ date: '2026-11-03', direction: 'expense', category: 'network', amount: '100.00', id: 103, revision: 1, source: 'manual', actual_amount: '0.00', discounted_original_amount: '0.00' }],
+      sync: { state: 'never', last_complete_at: null, review_count: 0 },
+    };
+    await mount({ data: zeroData, admin: true, publicPage: false }); await settle();
+    assert(noSpace(await page.locator('.ov-stats .ov-stat-value').nth(1).textContent()).includes('（¥0.00）'), 'a fully discounted period annotates ¥0.00');
+    assert(noSpace((await legend())[1].rows[0].amount).includes('（¥0.00）'), 'the legend annotates ¥0.00');
+    checks.push('a zero actual expense renders （¥0.00） instead of vanishing');
+
+    // Grouped 更多分类: the group states one actual sum only when every member carries its own.
+    const custom = key => ({ category: key, amount: '10.00', actual_amount: '8.00' });
+    const groupedData = {
+      period: '2026-11', timezone: 'Asia/Shanghai', currency: 'CNY', page: 1, page_size: 20, total: 0,
+      summary: { income: '0.00', expense: '601.00', net: '-601.00', actual_expense: '485.00' },
+      category_labels: { custom_aa: '异地托管', custom_bb: '归档存储', custom_cc: '专线带宽', custom_dd: '备用机房', custom_ee: '证书代管' },
+      categories: {
+        income: [],
+        expense: [{ category: 'subscription', amount: '300.00', actual_amount: '210.00' }, { category: 'servers', amount: '200.00', actual_amount: '170.00' },
+          { category: 'fees', amount: '11.00', actual_amount: '10.00' }, custom('custom_aa'), custom('custom_bb'), custom('custom_cc'), custom('custom_dd'), custom('custom_ee'),
+          { category: 'other_expense', amount: '20.00', actual_amount: '15.00' }],
+      },
+      items: [], sync: { state: 'never', last_complete_at: null, review_count: 0 },
+    };
+    await mount({ data: groupedData, admin: true, publicPage: false }); await settle();
+    const groupedMore = page.locator('.ov-more');
+    assert.equal(noSpace(await groupedMore.locator('summary .ov-num').textContent()), '¥40.00（¥31.00）', 'the grouped row sums its members: 10+10+20 discounted 8+8+15');
+    await groupedMore.locator('summary').click();
+    assert.deepEqual((await groupedMore.locator('dl dd').allTextContents()).map(noSpace), ['¥10.00（¥8.00）', '¥10.00（¥8.00）', '¥20.00（¥15.00）'], 'each member keeps its own pair inside the group');
+    checks.push('grouped categories annotate the member sum and each member, never changing the nominal totals');
+
+    // The public page never renders an actual figure, even when a response injects the fields.
+    const injected = structuredClone(await page.evaluate(() => window.__rich));
+    injected.summary.actual_expense = '1.00';
+    if (injected.annual_summary) injected.annual_summary.actual_expense = '1.00';
+    for (const row of injected.categories.expense) row.actual_amount = '0.01';
+    injected.items = injected.items.map((item, index) => ({ ...item, actual_amount: '0.01', discounted_original_amount: '0.02',
+      ...(index === 0 ? { currency: 'USD', original_amount: '50.00', cny_per_usd: '7.2' } : {}) }));
+    for (const config of [{ data: injected }, { data: injected, admin: true, consoleUrl: '/_helper/setup#operations' }]) {
+      await mount(config); await settle();
+      state = await dom();
+      assert.equal(await page.locator('.ov-actual, .ov-svg-actual').count(), 0, 'no actual annotation is drawn');
+      assert(!state.text.includes('（¥') && !state.text.includes('US$50.00（'), 'the public text has no parenthesized actual figure');
+      const hitLabels = await page.locator('.ov-hit').evaluateAll(nodes => nodes.map(node => node.getAttribute('aria-label')).join(' '));
+      assert(!hitLabels.includes('（¥'), 'the diagram tooltips and names have no actual figure either');
+      assert(!state.text.includes('（¥0.01）'), 'injected penny amounts never surface');
+    }
+    checks.push('the embedded page ignores injected actual_expense, actual_amount and discounted_original_amount for members and administrators alike');
+
     // The embedded module: an administrator gets the public projection and only the link to the console.
     await mount({ data: 'portal', admin: true, consoleUrl: '/_helper/setup#operations' }); await settle();
     state = await dom();

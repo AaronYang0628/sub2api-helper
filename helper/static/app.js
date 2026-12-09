@@ -975,6 +975,21 @@ function editOperation(refresh, item = null, linked = null, labels = {}) {
   });
   refreshPlatforms();
   const orderId = linked?.order_id ?? item?.order_id;
+  // The discounted amount is an expense-only figure in the same original currency; income never carries it.
+  const discountedInput = input('discounted_amount', item?.direction === 'expense' && item?.discounted_original_amount != null ? item.discounted_original_amount : '', 'text', { inputmode: 'decimal', pattern: '[0-9]+([.][0-9]{1,2})?', placeholder: '留空默认同原币金额' });
+  const discountedField = field('折扣后金额（仅管理端）', discountedInput);
+  const amountCaption = el('p', { class: 'caption' });
+  const syncDiscounted = () => {
+    const expense = direction.value === 'expense';
+    discountedField.hidden = !expense;
+    discountedInput.disabled = !expense;
+    if (!expense) discountedInput.value = '';
+    amountCaption.textContent = expense
+      ? '原币金额按凭证填写折扣前原价（用于对外统计口径）；实付有折扣时，在折扣后金额填写同币种实际支付金额，留空默认与原币金额一致。美元按折算基准换算成人民币入账。'
+      : '按凭证填写实际收到的原币金额。美元按折算基准换算成人民币入账。';
+  };
+  direction.addEventListener('change', syncDiscounted);
+  syncDiscounted();
   const reference = input('reference', item?.reference ?? '', 'text', { maxlength: 200 });
   const referenceField = field('凭证编号（仅管理端）', reference);
   if (orderId != null) {
@@ -998,8 +1013,9 @@ function editOperation(refresh, item = null, linked = null, labels = {}) {
     el('div', { class: 'field-row' }, field('收支方向', direction), field('分类', category)), platform.root, platformStatus,
     el('div', { class: 'field-row' }, currencyField(item?.currency || 'CNY'),
       field('原币金额', input('amount', item?.original_amount ?? (item?.currency === 'USD' ? '' : item?.amount) ?? '', 'text', { required: true, inputmode: 'decimal', pattern: '[0-9]+([.][0-9]{1,2})?' }))),
+    discountedField,
     el('div', { class: 'field-row' }, field('支付日期', input('date', item?.date ?? linked?.date ?? siteDate, 'date', { required: true })), paymentMethodField(item)),
-    el('p', { class: 'caption' }, '按凭证填写实际收付的原币金额。美元按折算基准换算成人民币入账。'),
+    amountCaption,
     referenceField,
     field('备注（仅管理端）', textArea('note', item?.note ?? '', { maxlength: 500 })),
     item ? field('更正原因', input('reason', '', 'text', { required: true, maxlength: 160 })) : null
@@ -1007,6 +1023,11 @@ function editOperation(refresh, item = null, linked = null, labels = {}) {
     const data = new FormData(form);
     const value = Object.fromEntries(['currency', 'amount', 'date', 'payment_icon', 'payment_method', 'reference', 'note'].map(name => [name, String(data.get(name) ?? '').trim()]));
     Object.assign(value, { direction: direction.value, category: category.value }, platformValue(data));
+    if (direction.value === 'expense') {
+      // An empty field on an expense means no discount: null explicitly clears a previously saved one.
+      const rawDiscount = String(data.get('discounted_amount') ?? '').trim();
+      value.discounted_amount = rawDiscount === '' ? null : rawDiscount;
+    }
     if (orderId != null) value.order_id = orderId;
     if (item) await api(`/operations/entries/${encodeURIComponent(item.id)}`, 'PUT', { ...value, revision: item.revision, reason: data.get('reason') });
     else {
@@ -1543,8 +1564,135 @@ function smtpForm(settings, runtimeMail) {
   update(settings);
   return [summary, form, feedback];
 }
+// The audit log pages in place: turning a page re-reads only the audit endpoint and repaints only
+// this card, so an unsaved SMTP draft in the neighbouring panel is never lost. A server that answers
+// without pagination (a bare array) is sliced in memory instead.
+function auditCard(initialData, initialErr) {
+  const view = { page: 1, size: 20, total: 0, maxId: null, rows: [], clientRows: null, error: initialErr || '', seq: 0, failedPage: 1, failedSize: 20 };
+  const subtitleText = el('span');
+  const bodyWrap = el('div', { class: 'audit-body' });
+  const pagerWrap = el('div', { class: 'audit-pager' });
+  const node = card('执行记录', subtitleText, [bodyWrap, pagerWrap]);
+  const subtitleLine = node.querySelector('.card-header p');
+  function acceptShape(data) {
+    if (Array.isArray(data)) { view.clientRows = data; view.total = data.length; view.maxId = null; return; }
+    if (data && Array.isArray(data.items)) {
+      if (Number.isSafeInteger(data.total) && data.total >= 0) {
+        view.clientRows = null;
+        view.rows = data.items.filter(item => item && typeof item === 'object');
+        view.total = data.total;
+        view.maxId = Number.isSafeInteger(data.max_id) && data.max_id > 0 ? data.max_id : null;
+      } else {
+        view.clientRows = data.items;
+        view.total = data.items.length;
+        view.maxId = null;
+      }
+      return;
+    }
+    view.clientRows = [];
+    view.total = 0;
+    view.maxId = null;
+  }
+  function auditTable(rows) {
+    return table(['时间', '动作', '对象', '结果', '详情'], rows.map(a => row([
+      fmtTime(a.created_at || a.time || a.timestamp || a.at),
+      a.action || a.kind || a.event || '—',
+      a.target || a.target_id || a.entity_id || '—',
+      pill(a.ok === false || a.success === false || a.status === 'error' || a.status === 'failed' ? '失败' : a.status === 'ok' || a.status === 'success' ? '成功' : a.status || '成功', a.ok === false || a.success === false || a.status === 'error' || a.status === 'failed' ? 'red' : 'green'),
+      el('div', { class: 'code' }, typeof (a.detail || a.message || a.data) === 'object' ? JSON.stringify(a.detail || a.message || a.data) : a.detail || a.message || a.data || '—')
+    ])));
+  }
+  function paint() {
+    const refocus = pagerWrap.contains(document.activeElement);
+    let rows;
+    if (view.clientRows !== null) {
+      const last = Math.max(1, Math.ceil(view.total / view.size));
+      if (view.page > last) view.page = last;
+      rows = view.clientRows.slice((view.page - 1) * view.size, view.page * view.size);
+    } else rows = view.rows;
+    subtitleText.textContent = view.error || !view.total ? '' : `共 ${view.total} 条记录`;
+    subtitleLine.hidden = !subtitleText.textContent;
+    bodyWrap.replaceChildren(view.error
+      ? el('div', { class: 'card-body' }, notice(`执行记录读取失败：${view.error}`, 'error'), button('重试', () => loadPage(view.failedPage, view.failedSize), 'small'))
+      : rows.length ? auditTable(rows) : empty('暂无执行记录'));
+    paintPager();
+    if (refocus) pagerWrap.querySelector('[aria-current="page"]')?.focus({ preventScroll: true });
+  }
+  function paintPager() {
+    pagerWrap.replaceChildren();
+    if (view.error || !view.total) return;
+    const last = Math.max(1, Math.ceil(view.total / view.size));
+    const current = Math.min(Math.max(1, view.page), last);
+    const end = Math.min(current * view.size, view.total);
+    const summary = el('p', { class: 'table-pagination-summary' }, '显示第 ', el('span', {}, (current - 1) * view.size + 1), ' 到 ', el('span', {}, end), ' 条，共 ', el('span', {}, view.total), ' 条');
+    const sizeSelect = el('select', { 'aria-label': '每页条数' }, [10, 20, 50, 100].map(n => el('option', { value: n }, `${n} 条/页`)));
+    sizeSelect.value = String(view.size);
+    sizeSelect.addEventListener('change', () => turn(1, Number(sizeSelect.value)));
+    const previous = el('button', { type: 'button', 'aria-label': '上一页', disabled: current === 1, onclick: () => turn(current - 1) }, helperIcon('chevronRight', 'table-page-chevron table-page-chevron-previous'));
+    const next = el('button', { type: 'button', 'aria-label': '下一页', disabled: current === last, onclick: () => turn(current + 1) }, helperIcon('chevronRight', 'table-page-chevron'));
+    // Same window as upstream Pagination.vue: first, …, current ± 2, …, last.
+    const visible = [];
+    if (last <= 7) for (let n = 1; n <= last; n++) visible.push(n);
+    else {
+      const start = Math.max(2, current - 2), stop = Math.min(last - 1, current + 2);
+      visible.push(1, ...(start > 2 ? ['…'] : []), ...Array.from({ length: stop - start + 1 }, (_, i) => start + i), ...(stop < last - 1 ? ['…'] : []), last);
+    }
+    const numbers = el('span', { class: 'table-page-numbers' }, visible.map(n => typeof n === 'number'
+      ? el('button', { type: 'button', 'data-page': n, ...(n === current ? { 'aria-current': 'page' } : {}), onclick: () => turn(n) }, n)
+      : el('span', { class: 'table-page-ellipsis' }, n)));
+    pagerWrap.replaceChildren(el('div', { class: 'table-pagination' },
+      el('div', { class: 'table-pagination-info' }, summary, el('label', { class: 'table-page-size' }, '每页条数', sizeSelect)),
+      el('nav', { class: 'table-page-nav', 'aria-label': '分页' }, previous, numbers, next)));
+  }
+  function turn(page, size = view.size) {
+    view.size = size;
+    if (view.clientRows !== null) { view.page = page; paint(); return; }
+    loadPage(page, size);
+  }
+  async function loadPage(page, size, clamped = false) {
+    const request = ++view.seq;
+    view.size = size;
+    view.failedPage = page;
+    view.failedSize = size;
+    bodyWrap.classList.add('is-loading');
+    bodyWrap.setAttribute('aria-busy', 'true');
+    pagerWrap.classList.add('is-loading');
+    try {
+      // Pages beyond page 1 anchor to the snapshot head id so concurrent inserts never duplicate rows;
+      // page 1 (or a page-size reset) reads fresh from the latest head.
+      const anchor = page > 1 && view.maxId ? `&max_id=${view.maxId}` : '';
+      const data = await api(`/audit?page=${page}&page_size=${size}${anchor}`);
+      if (request !== view.seq || !node.isConnected) return;
+      view.error = '';
+      acceptShape(data);
+      if (view.clientRows === null) {
+        const last = Math.max(1, Math.ceil(view.total / view.size));
+        if (!clamped && view.total > 0 && page > last) { await loadPage(last, size, true); return; }
+        view.page = Math.min(Math.max(1, page), last);
+      } else view.page = page;
+      paint();
+    } catch (error) {
+      if (request !== view.seq || !node.isConnected) return;
+      // A failed turn is stated inside this card with an in-place retry: the pager hides (so a
+      // changed page size never lingers beside stale rows) and nothing else re-renders.
+      view.error = errorText(error);
+      view.clientRows = null;
+      view.rows = [];
+      paint();
+    } finally {
+      if (request === view.seq && node.isConnected) {
+        bodyWrap.classList.remove('is-loading');
+        bodyWrap.removeAttribute('aria-busy');
+        pagerWrap.classList.remove('is-loading');
+      }
+    }
+  }
+  if (!initialErr) acceptShape(initialData ?? []);
+  paint();
+  return node;
+}
 async function systemPage() {
-  const results = await Promise.allSettled(['/accounts', '/schedules', '/rules', '/modules', '/automations', '/audit', '/compatibility', '/smtp-settings'].map(path => api(path)));
+  const results = await Promise.allSettled(['/accounts', '/schedules', '/rules', '/modules', '/automations', '/audit?page=1&page_size=20', '/compatibility', '/smtp-settings'].map(path => api(path)));
   if (results[0].status === 'fulfilled') state.accounts = results[0].value;
   if (results[1].status === 'fulfilled') state.schedules = results[1].value;
   if (results[2].status === 'fulfilled') state.rules = results[2].value;
@@ -1570,32 +1718,26 @@ async function systemPage() {
     ['版本', state.status.version || '—'],
     ['调度引擎', state.status.engine?.running ? pill('运行中', 'green') : pill('等待启动', 'amber')]
   ];
-  const auditRows = Array.isArray(auditData) ? auditData : auditData?.items || [];
   const checks = compatData?.checks || [];
+  const mailSection = el('section', { id: 'system-mail', class: 'rules-section' }, card('邮件服务', '', el('div', { class: 'card-body' }, smtp.status === 'fulfilled' ? smtpForm(smtp.value, runtimeMail) : notice(errorText(smtp.reason), 'error'))));
+  const compatSection = el('section', { id: 'system-compatibility', class: 'rules-section' },
+    card('兼容性检查', compatData?.checked_at ? `最近检查：${fmtTime(compatData.checked_at)}` : '尚未运行检查', compatErr ? el('div', { class: 'card-body' }, notice(`兼容性信息读取失败：${compatErr}`, 'error')) : [
+      el('div', { class: 'card-body' }, [
+        ['开发基准提交', compatData?.upstream_commit || '未记录'],
+        ['上游最新提交', compatData?.latest_commit || '未获取'],
+        ['版本状态', compatData?.update_available ? pill('上游有更新，建议核查', 'amber') : compatData?.latest_commit ? pill('与开发基准一致', 'green') : pill('等待检查')]
+      ].map(([k, v]) => el('div', { class: 'detail-row' }, el('span', { class: 'muted' }, k), el('span', { class: 'value code' }, v)))),
+      checks.length ? table(['检查项', '状态', '说明'], checks.map(c => row([c.name, pill(c.ok ? '通过' : '未通过', c.ok ? 'green' : 'red'), el('div', { class: 'code' }, c.detail || '—')]))) : empty('尚未执行接口检查')
+    ], button('↻  立即检查', () => run(() => api('/compatibility/check', 'POST', {}), '兼容性检查完成'), 'primary')));
   return [
     el('section', { class: 'stats-grid' }, stats.map(([label, value, icon]) => el('div', { class: 'stat-card' }, el('div', { class: 'stat-icon' }, helperIcon(icon)), el('div', {}, el('div', { class: 'stat-label' }, label), el('div', { class: 'stat-value' }, String(value)))))),
     card('运行状态', '', el('div', { class: 'card-body' }, el('dl', { class: 'detail-grid' }, details.map(([k, v]) => el('div', { class: 'detail-item' }, el('dt', {}, k), el('dd', {}, v)))))),
-    el('section', { id: 'system-mail', class: 'rules-section' }, card('邮件服务', '', el('div', { class: 'card-body' }, smtp.status === 'fulfilled' ? smtpForm(smtp.value, runtimeMail) : notice(errorText(smtp.reason), 'error')))),
-    el('section', { id: 'system-audit', class: 'rules-section' },
-      card('执行记录', `展示最近 ${auditRows.length} 条记录`, auditErr ? el('div', { class: 'card-body' }, notice(`执行记录读取失败：${auditErr}`, 'error')) : auditRows.length ? table(['时间', '动作', '对象', '结果', '详情'], auditRows.map(a => row([
-        fmtTime(a.created_at || a.time || a.timestamp || a.at),
-        a.action || a.kind || a.event || '—',
-        a.target || a.target_id || a.entity_id || '—',
-        pill(a.ok === false || a.success === false || a.status === 'error' || a.status === 'failed' ? '失败' : a.status === 'ok' || a.status === 'success' ? '成功' : a.status || '成功', a.ok === false || a.success === false || a.status === 'error' || a.status === 'failed' ? 'red' : 'green'),
-        el('div', { class: 'code' }, typeof (a.detail || a.message || a.data) === 'object' ? JSON.stringify(a.detail || a.message || a.data) : a.detail || a.message || a.data || '—')
-      ]))) : empty('暂无执行记录'))),
-    el('section', { id: 'system-compatibility', class: 'rules-section' },
-      card('兼容性检查', compatData?.checked_at ? `最近检查：${fmtTime(compatData.checked_at)}` : '尚未运行检查', compatErr ? el('div', { class: 'card-body' }, notice(`兼容性信息读取失败：${compatErr}`, 'error')) : [
-        el('div', { class: 'card-body' }, [
-          ['开发基准提交', compatData?.upstream_commit || '未记录'],
-          ['上游最新提交', compatData?.latest_commit || '未获取'],
-          ['版本状态', compatData?.update_available ? pill('上游有更新，建议核查', 'amber') : compatData?.latest_commit ? pill('与开发基准一致', 'green') : pill('等待检查')]
-        ].map(([k, v]) => el('div', { class: 'detail-row' }, el('span', { class: 'muted' }, k), el('span', { class: 'value code' }, v)))),
-        checks.length ? table(['检查项', '状态', '说明'], checks.map(c => row([c.name, pill(c.ok ? '通过' : '未通过', c.ok ? 'green' : 'red'), el('div', { class: 'code' }, c.detail || '—')]))) : empty('尚未执行接口检查')
-      ], button('↻  立即检查', () => run(() => api('/compatibility/check', 'POST', {}), '兼容性检查完成'), 'primary'))),
-    card('关闭页内增强时的备用入口', '正常情况下请直接在 sub2api 原站「账号管理 / 用户管理」行内操作；未开启页内增强时可由此进入备用管理页。', el('div', { class: 'card-body fallback-links' },
-      el('a', { href: '#accounts', class: 'button' }, helperIcon('database'), '账号管理（备用）'),
-      el('a', { href: '#users', class: 'button' }, helperIcon('users'), '用户维护（备用）')))
+    el('div', { class: 'overview-grid system-panels' }, mailSection, compatSection),
+    el('section', { id: 'system-fallback', class: 'rules-section' },
+      card('关闭页内增强时的备用入口', '正常情况下请直接在 sub2api 原站「账号管理 / 用户管理」行内操作；未开启页内增强时可由此进入备用管理页。', el('div', { class: 'card-body fallback-links' },
+        el('a', { href: '#accounts', class: 'button' }, helperIcon('database'), '账号管理（备用）'),
+        el('a', { href: '#users', class: 'button' }, helperIcon('users'), '用户维护（备用）')))),
+    el('section', { id: 'system-audit', class: 'rules-section' }, auditCard(auditData, auditErr))
   ];
 }
 function resolveRoute(hashRoute) {

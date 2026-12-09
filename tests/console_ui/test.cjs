@@ -20,6 +20,13 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
   const mailReady = () => legacyMail || smtpSaved || noLogin;
   const smtpSettings = () => ({ configured: mailReady(), source: legacyMail ? 'legacy' : 'upstream', problem: mailReady() ? null : 'password_missing', problem_text: mailReady() ? null : missingSecret, password_saved: smtpSaved });
   let schedules = [];
+  // Realistic audit history, newest first like store.audits(): 25 rows paginate 20 + 5.
+  const auditEntries = Array.from({ length: 25 }, (_, index) => ({
+    id: 25 - index, at: `2026-11-02T07:${String(59 - index).padStart(2, '0')}:00Z`,
+    action: ['schedule.update', 'user.email', 'rule.test_email', 'modules.sync', 'automation.run'][index % 5],
+    target: String(100 + index), status: index % 7 === 6 ? 'error' : 'ok',
+    detail: index % 7 === 6 ? 'SMTP 发送失败，请检查配置' : `规则 #${1 + (index % 3)} 已按配置执行`,
+  }));
   let rules = [{ id: '1', name: '旧闲置提醒规则', days: 30, subject: '账户长期未使用提醒', body: '您好 {username}', disable_after_email: false, enabled: false }];
   rules.push({ ...rules[0], id: '2', name: '启用中的提醒', enabled: true, subject: '提醒 · {username}' });
   const reminderUsers = ['first', 'second', 'no-email'].map((username, i) => ({ id: i + 1, email: i === 2 ? '' : `${username}@example.test`, username, status: 'active', role: 'user' }));
@@ -32,7 +39,7 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
     { id: '1', name: '旧订阅倍率规则', type: 'subscription_multiplier', timezone: 'Europe/London', enabled: false, group_id: 88, expires_within_days: 2, remaining_fraction_gt: 0.5, quota_period: 'month', multiplier: 0.5, scope: 'user_group', restore_on_exit: false },
     { id: '2', name: '旧月度奖励规则', type: 'monthly_rewards', timezone: 'Europe/London', enabled: false, mode: 'approval', rewards: [{ rank: 1, amount: 50 }, { rank: 2, amount: 30 }, { rank: 3, amount: 10 }] }
   ];
-  let delayPreviewMs = 0, holdMetrics = false, failSettlements = false, holdCompatibility = false;
+  let delayPreviewMs = 0, holdMetrics = false, failSettlements = false, holdCompatibility = false, failAudit = false, auditGate = null;
   let metricRows = 12, metricCoverage = 'ok';
   let pricingSettings = { cost_items: [], model_prices: {} }, pricingConflict = false;
   const costCategories = [{ id: 'subscription', name: '官方订阅', active: true }, { id: 'servers', name: '服务器', active: true }, { id: 'network', name: '网络', active: true }, { id: 'custom_inactive', name: '旧分类', active: false }];
@@ -90,7 +97,7 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
       const body = raw ? JSON.parse(raw) : undefined;
       if (req.method !== 'GET') writes.push({ path: url.pathname, method: req.method, body, ifMatch: req.headers['if-match'] });
       const route = url.pathname.slice('/_helper/api/admin'.length);
-      requests.push({ method: req.method, path: route });
+      requests.push({ method: req.method, path: route, search: url.search });
       let result = {}, code = 200, extraHeaders = {};
       if (route.startsWith('/analytics/')) {
         if (holdMetrics) { pendingMetrics.push(res); return; }
@@ -221,7 +228,21 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
           }
         }
       }
-      else if (route === '/audit') result = [];
+      else if (route === '/audit') {
+        // Twenty-five realistic rows, newest first like store.audits(). Pagination is opt-in: without
+        // the query the endpoint answers the bare list the pre-pagination server always sent.
+        if (auditGate) { const wait = auditGate; auditGate = null; await wait; }
+        if (failAudit) { code = 503; result = { detail: '执行记录暂不可用' }; }
+        else if (!url.searchParams.has('page') && !url.searchParams.has('page_size') && !url.searchParams.has('max_id')) result = auditEntries;
+        else {
+          const page = Math.max(1, Number(url.searchParams.get('page')) || 1);
+          const size = Math.min(100, Math.max(1, Number(url.searchParams.get('page_size')) || 20));
+          const maxParam = url.searchParams.has('max_id') ? Number(url.searchParams.get('max_id')) : null;
+          const scoped = maxParam ? auditEntries.filter(entry => entry.id <= maxParam) : auditEntries;
+          const snapshot = maxParam ?? (scoped.length ? Math.max(...scoped.map(entry => entry.id)) : null);
+          result = { items: scoped.slice((page - 1) * size, page * size), page, page_size: size, total: scoped.length, max_id: snapshot };
+        }
+      }
       res.writeHead(code, { 'Content-Type': 'application/json', ...extraHeaders }); res.end(JSON.stringify(result)); return;
     }
     if (url.pathname === '/favicon.ico') { res.writeHead(204); res.end(); return; }
@@ -387,6 +408,91 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
     assert(narrow.columns === 2 && narrow.height < 260, `runtime facts reflow to two columns on a phone: ${JSON.stringify(narrow)}`);
     assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), 'compact facts never widen the page');
     await page.setViewportSize(viewport);
+    // System tab layout: stats, runtime, the mail and compatibility panels side by side, the fallback
+    // entry above the audit log. On a phone everything stacks without page-wide overflow.
+    const systemViewport = page.viewportSize();
+    const systemPanels = page.locator('.system-panels');
+    assert.deepEqual(await systemPanels.evaluate(node => [...node.children].map(child => child.id)), ['system-mail', 'system-compatibility'], 'the two panels sit in one grid');
+    const layoutOrder = () => page.evaluate(() => {
+      const main = document.querySelector('#main');
+      const ids = [...main.children].map(child => child.id || child.className);
+      return { ids, mail: document.getElementById('system-mail').getBoundingClientRect(), compat: document.getElementById('system-compatibility').getBoundingClientRect(), scroll: document.documentElement.scrollWidth, width: innerWidth };
+    });
+    await page.setViewportSize({ width: 1280, height: 1000 });
+    let layout = await layoutOrder();
+    assert.deepEqual(layout.ids.slice(0, 4), ['stats-grid', 'card', 'overview-grid system-panels', 'system-fallback'], 'panels then fallback then audit');
+    assert.equal(layout.ids[4], 'system-audit', 'the audit log closes the page');
+    assert(Math.abs(layout.mail.top - layout.compat.top) < 2 && layout.compat.left - layout.mail.right > 8, `1280px: mail and compatibility share one row, got ${JSON.stringify({ mail: layout.mail, compat: layout.compat })}`);
+    assert(layout.scroll <= layout.width, '1280px: the system panels never widen the page');
+    await page.setViewportSize({ width: 390, height: 844 });
+    layout = await layoutOrder();
+    assert(layout.compat.top >= layout.mail.bottom - 1 && Math.abs(layout.mail.left - layout.compat.left) < 2, '390px: the panels stack, mail above compatibility');
+    assert(layout.scroll <= layout.width, '390px: the system panels never overflow the phone');
+    await page.setViewportSize({ width: 1280, height: 1000 });
+    // The audit log pages inside its own card: no other endpoint is re-read and the unsaved SMTP draft survives.
+    const auditSection = page.locator('#system-audit');
+    const auditRows = auditSection.locator('tbody tr');
+    assert.equal(await auditRows.count(), 20, 'the first audit page shows twenty rows');
+    await auditSection.getByText('显示第 1 到 20 条，共 25 条', { exact: true }).waitFor();
+    assert.equal(await auditSection.getByRole('button', { name: '上一页', exact: true }).isDisabled(), true);
+    assert.equal(await auditSection.locator('.table-page-nav [aria-current="page"]').textContent(), '1');
+    assert.equal(await auditSection.locator('.card-header p').textContent(), '共 25 条记录');
+    const smtpDraft = page.locator('#system-mail').getByLabel('SMTP 密码', { exact: true });
+    await smtpDraft.fill('fixture unsaved draft');
+    // A new audit entry arrives while the admin is on page 1: page 2 anchors on max_id=25 and never duplicates row 6.
+    const page1Targets = await auditRows.locator('td:nth-child(3)').allTextContents();
+    auditEntries.unshift({ id: 26, at: '2026-11-02T08:00:00Z', action: 'engine.tick', target: 'live-26', status: 'ok', detail: '并发新增记录' });
+    requests.length = 0;
+    await auditSection.getByRole('button', { name: '下一页', exact: true }).click();
+    await auditSection.getByText('显示第 21 到 25 条，共 25 条', { exact: true }).waitFor();
+    assert.deepEqual(requests.map(item => item.method + ' ' + item.path + item.search), ['GET /audit?page=2&page_size=20&max_id=25'], 'paging the audit log reads only its own anchored endpoint');
+    assert.equal(await auditRows.count(), 5, 'the last audit page shows the remaining rows');
+    const page2Targets = await auditRows.locator('td:nth-child(3)').allTextContents();
+    assert.equal(page2Targets.some(target => page1Targets.includes(target)), false, 'concurrent head inserts never duplicate rows onto page 2');
+    assert.equal(await smtpDraft.inputValue(), 'fixture unsaved draft', 'the unsaved SMTP draft survives an audit page turn');
+    // Remove the transient entry so the remaining assertions see the original 25-row fixture cleanly.
+    auditEntries.shift();
+    // Changing page size resets to page 1; even if another page turn fires before that request finishes,
+    // the newly chosen page size is preserved rather than silently reverted to 20.
+    let releaseAudit;
+    auditGate = new Promise(resolve => { releaseAudit = resolve; });
+    await auditSection.getByRole('combobox', { name: '每页条数' }).selectOption('10');
+    await auditSection.locator('.audit-pager.is-loading').waitFor();
+    await auditSection.locator('.table-page-nav button[data-page="2"]').dispatchEvent('click');
+    releaseAudit();
+    await auditSection.getByText('显示第 11 到 20 条，共 25 条', { exact: true }).waitFor();
+    assert.equal(await auditSection.getByRole('combobox', { name: '每页条数' }).inputValue(), '10', 'mid-flight turn preserves the newly selected page size');
+    assert.equal(requests.at(-1).search, '?page=2&page_size=10&max_id=25', 'the mid-flight turn uses size 10, not stale 20');
+    await auditSection.locator('.table-page-nav button[data-page="1"]').click();
+    await auditSection.getByText('显示第 1 到 10 条，共 25 条', { exact: true }).waitFor();
+    assert.equal(await auditRows.count(), 10);
+    assert.equal(await auditSection.locator('.table-page-nav button[data-page]').count(), 3, 'ten rows a page shows three page numbers');
+    assert.equal(await smtpDraft.inputValue(), 'fixture unsaved draft');
+    // A failed turn is stated inside the audit card alone with an in-place retry: the pager hides rather
+    // than disagreeing with stale rows, and clicking 重试 recovers the page without losing the SMTP draft.
+    failAudit = true;
+    requests.length = 0;
+    await auditSection.getByRole('button', { name: '下一页', exact: true }).click();
+    await auditSection.getByText('执行记录读取失败：执行记录暂不可用', { exact: true }).waitFor();
+    assert.equal(await auditSection.locator('.table-pagination').count(), 0, 'a failed turn hides the pager');
+    assert.equal(await smtpDraft.inputValue(), 'fixture unsaved draft', 'a failed turn never touches the unsaved SMTP draft');
+    failAudit = false;
+    requests.length = 0;
+    await auditSection.getByRole('button', { name: '重试', exact: true }).click();
+    await auditSection.getByText('显示第 11 到 20 条，共 25 条', { exact: true }).waitFor();
+    assert.deepEqual(requests.map(item => item.method + ' ' + item.path + item.search), ['GET /audit?page=2&page_size=10&max_id=25'], 'in-place retry replays only the failed audit page');
+    assert.equal(await smtpDraft.inputValue(), 'fixture unsaved draft', 'in-place recovery preserves the unsaved SMTP draft');
+    await smtpDraft.fill('');
+    // Legacy hash anchors still resolve to their sections on the system page.
+    for (const [hash, anchor] of [['audit', 'system-audit'], ['compatibility', 'system-compatibility']]) {
+      await page.goto(`${origin}/_helper/setup#${hash}`);
+      await page.locator(`#${anchor} .card`).waitFor();
+      assert.equal(await page.locator('#navigation .nav-item[aria-current="page"]').textContent(), '运行与系统', `#${hash} resolves to the system tab`);
+      assert.equal(await page.locator(`#${anchor}`).count(), 1);
+    }
+    await page.setViewportSize(systemViewport);
+    await page.goto(origin + '/_helper/setup#system');
+    await page.locator('#system-mail .pill').first().waitFor();
     const mail = page.locator('#system-mail');
     const secret = mail.getByLabel('SMTP 密码', { exact: true });
     const saveMail = mail.getByRole('button', { name: '保存并测试连接' });
@@ -1052,9 +1158,35 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
     await page.locator('.ov-table').waitFor();
     assert((await page.locator('.helper-ops').textContent()).includes('200.00'));
     await page.getByRole('button', { name: '记一笔', exact: true }).click();
+    const discountedInput = page.locator('#editor [name=discounted_amount]');
+    assert.equal(await discountedInput.evaluate(node => node.closest('.field').hidden && node.disabled), true, 'income hides and disables the discounted amount');
+    await dialog.getByText('按凭证填写实际收到的原币金额。美元按折算基准换算成人民币入账。', { exact: true }).waitFor();
     await page.locator('#editor [name=amount]').fill('0.01');
     await page.locator('#editor').getByRole('button', { name: '保存', exact: true }).click();
     await page.locator('.ov-table').getByText('¥0.01', { exact: true }).waitFor();
+    assert.equal('discounted_amount' in writes.filter(w => w.path === '/_helper/api/admin/operations/entries' && w.method === 'POST').at(-1).body, false, 'income never carries a discounted amount');
+    // An expense may carry a discounted amount in the same original currency; blank means no discount.
+    await page.getByRole('button', { name: '记一笔', exact: true }).click();
+    await dialog.locator('[name=direction]').selectOption('expense'); await dialog.locator('[name=category]').selectOption('servers');
+    assert.equal(await discountedInput.evaluate(node => !node.closest('.field').hidden && !node.disabled), true, 'expense shows the discounted amount');
+    await dialog.getByText(/原币金额按凭证填写折扣前原价.*在折扣后金额填写同币种实际支付金额/).waitFor();
+    await dialog.locator('[name=amount]').fill('20'); await discountedInput.fill('15');
+    await dialog.getByRole('button', { name: '保存', exact: true }).click(); await dialog.waitFor({ state: 'hidden' });
+    assert.equal(writes.filter(w => w.path === '/_helper/api/admin/operations/entries' && w.method === 'POST').at(-1).body.discounted_amount, '15', 'a filled discounted amount is sent as written');
+    await page.getByRole('button', { name: '记一笔', exact: true }).click();
+    await dialog.locator('[name=direction]').selectOption('expense'); await dialog.locator('[name=category]').selectOption('servers');
+    await dialog.locator('[name=amount]').fill('20');
+    await dialog.getByRole('button', { name: '保存', exact: true }).click(); await dialog.waitFor({ state: 'hidden' });
+    const blankExpense = writes.filter(w => w.path === '/_helper/api/admin/operations/entries' && w.method === 'POST').at(-1).body;
+    assert.equal(blankExpense.discounted_amount, null, 'a blank discounted amount on an expense is sent as null');
+    assert.equal(Object.hasOwn(blankExpense, 'discounted_amount'), true);
+    await page.getByRole('button', { name: '记一笔', exact: true }).click();
+    await dialog.locator('[name=direction]').selectOption('expense'); await discountedInput.fill('15');
+    await dialog.locator('[name=direction]').selectOption('income');
+    assert.equal(await discountedInput.evaluate(node => node.closest('.field').hidden && node.disabled && node.value === ''), true, 'switching back to income hides, disables and clears the field');
+    await dialog.locator('[name=amount]').fill('5');
+    await dialog.getByRole('button', { name: '保存', exact: true }).click(); await dialog.waitFor({ state: 'hidden' });
+    assert.equal('discounted_amount' in writes.filter(w => w.path === '/_helper/api/admin/operations/entries' && w.method === 'POST').at(-1).body, false, 'income never sends the key even after an expense draft');
     await page.getByRole('button', { name: '记一笔', exact: true }).click();
     await dialog.locator('[name=direction]').selectOption('expense'); await dialog.locator('[name=category]').selectOption('subscription');
     const publicPlatform = dialog.getByLabel('订阅平台（公开）');

@@ -23,7 +23,8 @@ USD = 'original_usd_amount'
 PLATFORM = {'subscription_platform', 'subscription_platform_label'}
 MARK = {'payment_icon', 'payment_label'}
 # Management keys and texts that never belong to the embedded page.
-PRIVATE = ('private', 'cny_per_usd', 'original_amount', 'payment_method', 'note', 'reference', 'source', 'order_id', 'person')
+PRIVATE = ('private', 'cny_per_usd', 'original_amount', 'payment_method', 'note', 'reference', 'source', 'order_id', 'person',
+           'discounted_original_amount', 'actual_amount', 'actual_expense')
 
 
 class SubscriptionPlatformApiTests(unittest.TestCase):
@@ -145,6 +146,63 @@ class PortalUsdAmountApiTests(unittest.TestCase):
                 self.assertEqual((after['total'], after['summary']['expense']), (2, '31.50'))
 
 
+class PortalDiscountIsolationApiTests(unittest.TestCase):
+    def test_a_discounted_expense_is_byte_identical_for_member_and_manager_and_carries_no_discount(self):
+        with TemporaryDirectory() as directory:
+            config = Config(sub2api_url='https://example.invalid', sub2api_admin_key='', admin_token='fixture-admin',
+                            db_path=directory + '/helper.db')
+            with TestClient(create_app(config, upstream=PortalUpstream(), background=False)) as client:
+                admin, portal = '/_helper/api/admin', '/_helper/api/portal'
+                auth = {'Authorization': 'Bearer ' + config.admin_token}
+                basis = client.put(admin + '/price-comparison', headers=auth, json={'credits_per_cny': '10', 'cny_per_usd': '7.20'})
+                self.assertEqual(basis.status_code, 200, basis.text)
+                rows = [
+                    ('usd', {'date': '2026-12-04', 'direction': 'expense', 'category': 'subscription', 'amount': '23.00', 'currency': 'USD',
+                             'discounted_amount': '15.00', 'subscription_platform': 'openai', 'note': 'private discount note'}),
+                    ('free', {'date': '2026-12-03', 'direction': 'expense', 'category': 'servers', 'amount': '9.00', 'discounted_amount': '0.00'}),
+                    ('plain', {'date': '2026-12-02', 'direction': 'expense', 'category': 'servers', 'amount': '2.00'}),
+                ]
+                ids = {}
+                for key, fields in rows:
+                    created = client.post(admin + '/operations/entries', headers={**auth, 'Idempotency-Key': key}, json=fields)
+                    self.assertEqual(created.status_code, 200, created.text)
+                    ids[key] = created.json()['id']
+
+                def session(token):
+                    response = client.post(portal + '/session', json={'token': token})
+                    self.assertEqual(response.status_code, 200, response.text)
+                    return {'X-Portal-Session': response.json()['session']}
+
+                client.app.state.store.set_setting('modules', {'operations': True, 'visibility': {'operations': 'user'}})
+                member, manager = session('member-jwt'), session('manager-jwt')
+                path = portal + '/operations?period=2026-12'
+                responses = [client.get(path, headers=headers) for headers in (member, manager)]
+                for response in responses:
+                    self.assertEqual(response.status_code, 200, response.text)
+                # Whoever opens the embedded page reads the very same bytes, discounted expenses included.
+                self.assertEqual(responses[0].content, responses[1].content)
+                body = responses[0].json()
+                self.assertEqual(body['summary'], {'income': '0.00', 'expense': '176.60', 'net': '-176.60'})
+                self.assertEqual(body['annual_summary'], {'year': 2026, **body['summary'], 'count': 3})
+                text = responses[0].text
+                # Neither the discount fields nor any figure derived from them appears anywhere in it.
+                for forbidden in (*PRIVATE, '15.00', '108.00', 'private discount note', '7.20', 'actual'):
+                    self.assertNotIn(forbidden, text)
+                shown = {item['category'] + item['date']: item for item in body['items']}
+                self.assertEqual(shown['subscription2026-12-04'][USD], '23.00')  # the stored full dollars are still shown
+                for item in body['items']:
+                    self.assertLessEqual(set(item), set(PUBLIC_FIELDS) | PLATFORM | MARK | {USD, 'planned'})
+                # Management alone reads the discount and the actual figures, frozen at the booking's rate.
+                admin_body = client.get(admin + '/operations?period=2026-12', headers=auth).json()
+                managed = {item['id']: item for item in admin_body['items']}
+                self.assertEqual((managed[ids['usd']]['discounted_original_amount'], managed[ids['usd']]['actual_amount']), ('15.00', '108.00'))
+                self.assertEqual((managed[ids['free']]['discounted_original_amount'], managed[ids['free']]['actual_amount']), ('0.00', '0.00'))
+                self.assertEqual((managed[ids['plain']]['discounted_original_amount'], managed[ids['plain']]['actual_amount']), (None, '2.00'))
+                self.assertEqual((admin_body['summary']['actual_expense'], admin_body['annual_summary']['actual_expense']), ('110.00', '110.00'))
+                self.assertEqual({row['category']: row['actual_amount'] for row in admin_body['categories']['expense']},
+                                 {'subscription': '108.00', 'servers': '2.00'})
+
+
 class PublicCashbookTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.store = Store(':memory:')
@@ -178,11 +236,11 @@ class PublicCashbookTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(public['annual_summary'], balanced)
                 self.assertEqual((public['total'], public['summary']['net']), (total, net))
                 private = await self.book.view(period, page=page, page_size=2, include_voided=True)
-                self.assertEqual(private['annual_summary'], balanced)
+                self.assertEqual(private['annual_summary'], {**balanced, 'actual_expense': '134.65'})
         self.assertEqual((await self.book.view('2025-01'))['annual_summary'],
-                         {'year': 2025, 'income': '0.00', 'expense': '2.00', 'net': '-2.00', 'count': 1})
+                         {'year': 2025, 'income': '0.00', 'expense': '2.00', 'net': '-2.00', 'count': 1, 'actual_expense': '2.00'})
         self.assertEqual((await self.book.view('2027-01'))['annual_summary'],
-                         {'year': 2027, 'income': '0.00', 'expense': '0.00', 'net': '0.00', 'count': 0})
+                         {'year': 2027, 'income': '0.00', 'expense': '0.00', 'net': '0.00', 'count': 0, 'actual_expense': '0.00'})
 
     async def test_platform_is_required_on_new_subscriptions_and_conditional_on_edits(self):
         fields = dict(date='2026-12-05', direction='expense', amount='7.20', category='subscription')
@@ -277,8 +335,13 @@ class PublicCashbookTests(unittest.IsolatedAsyncioTestCase):
         for forbidden in (*PRIVATE, '7.25', 'Alice'):
             self.assertNotIn(forbidden, text)
         # Management keeps its own fields, the stored rate included, and the revision record is unchanged.
+        # Its view adds the management-only actual figures; every figure the public book carries is unchanged.
         admin = await self.book.view('2026')
-        self.assertEqual((admin['summary'], admin['categories']), (public['summary'], public['categories']))
+        self.assertEqual({key: admin['summary'][key] for key in ('income', 'expense', 'net')}, public['summary'])
+        self.assertEqual(admin['summary']['actual_expense'], '181.97')  # no discounts recorded: the full expense was actually paid
+        self.assertEqual(admin['categories']['income'], public['categories']['income'])
+        self.assertEqual([{key: row[key] for key in ('category', 'amount')} for row in admin['categories']['expense']], public['categories']['expense'])
+        self.assertEqual([row['actual_amount'] for row in admin['categories']['expense']], [row['amount'] for row in public['categories']['expense']])
         stored = {item['amount']: item for item in admin['items']}
         self.assertEqual([tuple(stored[amount][key] for key in ('currency', 'original_amount', 'cny_per_usd')) for amount in ('89.47', '20.00')],
                          [('USD', '12.34', '7.25'), ('CNY', '20.00', None)])

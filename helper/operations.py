@@ -56,7 +56,7 @@ CUSTOM_ID = re.compile(r'custom_[0-9a-f]{32}\Z')
 # which reads the name it entered as `person` and the masked form it used to publish as `public_person`.
 PUBLIC_FIELDS = ('date', 'direction', 'category', 'amount')
 ADMIN_FIELDS = PUBLIC_FIELDS + ('person', 'public_person', 'id', 'revision', 'source', 'payment_icon', 'payment_method', 'note',
-                                'reference', 'order_id', 'currency', 'original_amount', 'cny_per_usd')
+                                'reference', 'order_id', 'currency', 'original_amount', 'cny_per_usd', 'discounted_original_amount', 'actual_amount')
 # The payment marks the public book may name: the id payment-icons.js draws and the label it prints.
 # A public row carries both only when its stored icon is exactly one of these ids. The administrator's
 # own wording for a method (`payment_method`) is never published, and neither is a stored icon the
@@ -145,16 +145,19 @@ def money(cents):
     return f'{sign}{whole}.{fraction:02d}'
 
 
-def cents(value):
+def cents(value, *, allow_zero=False):
     '''Integer fen of an exact decimal amount with at most two decimal places, else None.
-    A float never arrives here: order amounts are parsed as Decimal from the JSON text.'''
+    A float never arrives here: order amounts are parsed as Decimal from the JSON text.
+    `allow_zero` admits exactly 0.00 for a discounted expense; zero is still no booked amount.'''
     if isinstance(value, bool) or not isinstance(value, (int, Decimal)):
         return None
     try:
         amount = Decimal(value)
     except (InvalidOperation, ValueError, OverflowError):
         return None
-    if not amount.is_finite() or amount <= 0 or amount > MAX_AMOUNT or -amount.as_tuple().exponent > 2:
+    if not amount.is_finite() or amount < 0 or amount > MAX_AMOUNT or -amount.as_tuple().exponent > 2:
+        return None
+    if amount == 0 and not allow_zero:
         return None
     return int(amount.scaleb(2).to_integral_value())
 
@@ -298,6 +301,11 @@ def _fingerprint(value):
         parts.append(value.currency)
     if value.category == 'subscription' and value.subscription_platform is not None:
         parts.append(value.subscription_platform)
+    # A pre-discount request key stays unchanged; a recorded discount is tagged so neither a currency
+    # nor a platform string can collide with it, and an explicit 0.00 differs from an omitted one.
+    if value.discounted_amount is not None:
+        normalized = value.discounted_amount.quantize(CENT)
+        parts.append(('discounted_amount', '0.00' if normalized == 0 else str(normalized)))
     return hashlib.sha256(json.dumps(parts, ensure_ascii=False, separators=(',', ':')).encode()).hexdigest()
 
 
@@ -341,6 +349,9 @@ class Entry(_Input):
     # Private voucher number for reconciliation. Never shown to ordinary users.
     reference: str | None = Field(default=None, max_length=200)
     order_id: int | None = Field(default=None, ge=1, le=2**63 - 1, strict=True)
+    # What was actually paid for an expense after a discount, in the original currency. Never
+    # derived from the CNY booking: None means none was recorded, and 0.00 means exactly zero.
+    discounted_amount: Decimal | None = Field(default=None, ge=0, le=MAX_AMOUNT, max_digits=12, decimal_places=2)
 
     @field_validator('amount')
     @classmethod
@@ -348,6 +359,20 @@ class Entry(_Input):
         # Pydantic's decimal_places ignores trailing zeros; the cashbook rejects extra precision.
         if cents(value) is None:
             raise ValueError('原币金额最多两位小数')
+        return value
+
+    @field_validator('discounted_amount', mode='before')
+    @classmethod
+    def empty_discount_is_none(cls, value):
+        if isinstance(value, str) and not value.strip():
+            return None
+        return value
+
+    @field_validator('discounted_amount')
+    @classmethod
+    def exact_discounted_fen(cls, value):
+        if value is not None and cents(value, allow_zero=True) is None:
+            raise ValueError('折扣后金额最多两位小数')
         return value
 
     @field_validator('date')
@@ -393,6 +418,8 @@ class Entry(_Input):
     def direction_matches_category(self):
         if self.category not in CATEGORIES[self.direction] and not (self.direction == 'expense' and CUSTOM_ID.fullmatch(self.category)):
             raise ValueError('收支方向与分类不匹配')
+        if self.direction != 'expense' and self.discounted_amount is not None:
+            raise ValueError('仅支出记录支持填写折扣后金额')
         return self
 
 
@@ -434,7 +461,8 @@ class Cashbook:
             # and never alter the revision JSON or request fingerprints that predate this migration.
             columns = {row['name'] for row in self._db.execute('PRAGMA table_info(cashbook_entries)')}
             for name, definition in [('currency', "TEXT NOT NULL DEFAULT 'CNY'"), ('original_amount', 'INTEGER'),
-                                     ('cny_per_usd', 'TEXT'), ('subscription_platform', 'TEXT')]:
+                                     ('cny_per_usd', 'TEXT'), ('subscription_platform', 'TEXT'),
+                                     ('discounted_original_amount', 'INTEGER'), ('discounted_amount', 'INTEGER')]:
                 if name not in columns:
                     self._db.execute(f'ALTER TABLE cashbook_entries ADD COLUMN {name} {definition}')
 
@@ -455,16 +483,27 @@ class Cashbook:
         return value if type(value) is int and 0 < value <= MAX_CENTS else None
 
     def _booked_money(self, value, previous=None):
-        '''Book integer fen and keep the exact rate used. Never reprice an unchanged original amount.'''
+        '''Book integer fen and keep the exact rate used. Never reprice an unchanged original amount.
+        A recorded discount is booked the same way at the same frozen rate; it never feeds the
+        original booking, and an unchanged original amount never re-reads today's rate for it.'''
         original = cents(value.amount)
+        base = None
         if previous is not None:
             same_original = value.currency == previous['currency'] and original == self._original_cents(previous)
             # An older console echoes the projected CNY amount and has no currency field.
             if same_original or ('currency' not in value.model_fields_set and original == previous['amount']):
-                return {field: previous[field] for field in ('amount', 'currency', 'original_amount', 'cny_per_usd')}
-        snapshot = {'amount': original, 'currency': value.currency, 'original_amount': original, 'cny_per_usd': None}
-        if value.currency == CURRENCY:
-            return snapshot
+                base = {field: previous[field] for field in ('amount', 'currency', 'original_amount', 'cny_per_usd')}
+        if base is None:
+            base = {'amount': original, 'currency': value.currency, 'original_amount': original, 'cny_per_usd': None}
+            if value.currency != CURRENCY:
+                rate = format(self._usd_rate(), 'f')
+                base['cny_per_usd'] = rate
+                base['amount'] = self._convert(value.amount, rate, '折算后的人民币金额需在 0.01 至 1000000000.00 元之间')
+        discount = self._booked_discount(value, base, previous)
+        return {**base, **discount}
+
+    def _usd_rate(self):
+        '''The rate today's conversion must use, or a refusal to book dollar money without one.'''
         try:
             basis = self._store.get_setting('price_basis', {})
             rate = PriceBasis(cny_per_usd=basis.get('cny_per_usd')).cny_per_usd if isinstance(basis, dict) else None
@@ -472,11 +511,63 @@ class Cashbook:
             rate = None
         if rate is None:
             raise CashbookError('请先在价格比较基准中设置有效的美元兑人民币汇率，再登记美元流水')
-        converted = (value.amount * rate).quantize(CENT, rounding=ROUND_HALF_UP)
-        amount = cents(converted)
+        return rate
+
+    @staticmethod
+    def _convert(dollars, rate, error, *, allow_zero=False):
+        '''Integer fen of a dollar amount at the exact stored or current rate, or a refusal.
+        A discounted expense may convert to exactly zero; a booked amount never may. A stored rate
+        that no longer reads as a valid rate refuses the conversion outright: never re-read as zero
+        dollars and never silently replaced by today's rate.'''
+        if not isinstance(rate, str) or not rate:
+            raise CashbookError('请先在价格比较基准中设置有效的美元兑人民币汇率，再登记美元流水')
+        try:
+            valid = PriceBasis(cny_per_usd=rate).cny_per_usd
+        except ValueError:
+            valid = None
+        if valid is None:
+            raise CashbookError('该记录保存的汇率无效，无法重新折算')
+        converted = (Decimal(dollars) * valid).quantize(CENT, rounding=ROUND_HALF_UP)
+        amount = cents(converted, allow_zero=allow_zero)
         if amount is None:
-            raise CashbookError('折算后的人民币金额需在 0.01 至 1000000000.00 元之间')
-        return {**snapshot, 'amount': amount, 'cny_per_usd': format(rate, 'f')}
+            raise CashbookError(error)
+        return amount
+
+    def _booked_discount(self, value, base, previous):
+        '''Integer fen of what was actually paid for an expense, frozen with its booking. Only an
+        expense can have one; anything else and anything not recorded is NULL, never zero.'''
+        empty = {'discounted_original_amount': None, 'discounted_amount': None}
+        if value.direction != 'expense':
+            return empty
+        # An older client that never heard of discounts keeps a stored one as long as the money
+        # it echoes still reads the same, and drops it when the currency itself changes.
+        if previous is not None and 'discounted_amount' not in value.model_fields_set:
+            if previous['direction'] != 'expense' or previous['discounted_original_amount'] is None:
+                return empty
+            same_money = base['currency'] == previous['currency'] and base['cny_per_usd'] == previous['cny_per_usd']
+            if same_money and previous['discounted_amount'] is not None:
+                return {'discounted_original_amount': previous['discounted_original_amount'],
+                        'discounted_amount': previous['discounted_amount']}
+            if base['currency'] != previous['currency']:
+                return empty  # a changed currency must never read old dollars as yuan or vice versa
+            if base['currency'] == CURRENCY:
+                return {'discounted_original_amount': previous['discounted_original_amount'],
+                        'discounted_amount': previous['discounted_original_amount']}
+            converted = self._convert(Decimal(previous['discounted_original_amount']) / 100, base['cny_per_usd'],
+                                      '折算后的实际支出人民币金额需在 0.00 至 1000000000.00 元之间', allow_zero=True)
+            return {'discounted_original_amount': previous['discounted_original_amount'], 'discounted_amount': converted}
+        # Omitted at creation or explicitly cleared by a correction: no discount is recorded.
+        if value.discounted_amount is None:
+            return empty
+        disc_orig = cents(value.discounted_amount, allow_zero=True)
+        if (previous is not None and base['currency'] == previous['currency'] and base['cny_per_usd'] == previous['cny_per_usd']
+                and disc_orig == previous['discounted_original_amount'] and previous['discounted_amount'] is not None):
+            return {'discounted_original_amount': previous['discounted_original_amount'],
+                    'discounted_amount': previous['discounted_amount']}
+        if base['currency'] == CURRENCY:
+            return {'discounted_original_amount': disc_orig, 'discounted_amount': disc_orig}
+        converted = self._convert(value.discounted_amount, base['cny_per_usd'], '折算后的实际支出人民币金额需在 0.00 至 1000000000.00 元之间', allow_zero=True)
+        return {'discounted_original_amount': disc_orig, 'discounted_amount': converted}
 
     def _site(self):
         try:
@@ -623,12 +714,16 @@ class Cashbook:
         state = '1=1' if include_voided else "state='valid'"
         with self._lock:
             totals = {'income': {}, 'expense': {}}
+            actual_totals = {}  # expense categories only: what was actually paid after any discount
             valid_count = 0
             for row in self._db.execute(
-                    f'''SELECT direction, {VIEW_CATEGORY} AS category, SUM(amount) AS total, COUNT(*) AS entries FROM cashbook_entries
+                    f'''SELECT direction, {VIEW_CATEGORY} AS category, SUM(amount) AS total,
+                               SUM(COALESCE(discounted_amount, amount)) AS actual_total, COUNT(*) AS entries FROM cashbook_entries
                         WHERE {VISIBLE} AND date>=? AND date<? AND state='valid' GROUP BY direction, {VIEW_CATEGORY}''',
                     (site, start, end)):
                 totals[row['direction']][row['category']] = row['total']
+                if row['direction'] == 'expense':
+                    actual_totals[row['category']] = row['actual_total']
                 valid_count += row['entries']
             total = self._db.execute(f'SELECT COUNT(*) FROM cashbook_entries WHERE {VISIBLE} AND date>=? AND date<? AND {state}',
                                      (site, start, end)).fetchone()[0]
@@ -642,13 +737,15 @@ class Cashbook:
             if UNCLASSIFIED in used:
                 category_labels[UNCLASSIFIED] = '待选分类'
             income, expense = sum(totals['income'].values()), sum(totals['expense'].values())
+            actual_expense = sum(actual_totals.values())
             year = period[:4]
             if period == year:
-                annual_income, annual_expense, annual_count = income, expense, valid_count
+                annual_income, annual_expense, annual_actual, annual_count = income, expense, actual_expense, valid_count
             else:
-                annual_income, annual_expense, annual_count = self._db.execute(
+                annual_income, annual_expense, annual_actual, annual_count = self._db.execute(
                     f'''SELECT COALESCE(SUM(CASE WHEN direction='income' THEN amount END),0),
-                               COALESCE(SUM(CASE WHEN direction='expense' THEN amount END),0), COUNT(*)
+                               COALESCE(SUM(CASE WHEN direction='expense' THEN amount END),0),
+                               COALESCE(SUM(CASE WHEN direction='expense' THEN COALESCE(discounted_amount, amount) END),0), COUNT(*)
                         FROM cashbook_entries WHERE {VISIBLE} AND date>=? AND date<? AND state='valid' ''',
                     (site, *_period(year))).fetchone()
             sync = self._db.execute('SELECT * FROM cashbook_sync WHERE scope=?', (site,)).fetchone()
@@ -669,6 +766,12 @@ class Cashbook:
             if category_labels:
                 result['category_labels'] = category_labels
             if not public:
+                # Actual expense is management arithmetic alone: the embedded page's totals, categories
+                # and items stay byte-for-byte the book it always read.
+                result['summary']['actual_expense'] = money(actual_expense)
+                result['annual_summary']['actual_expense'] = money(annual_actual)
+                for entry in result['categories']['expense']:
+                    entry['actual_amount'] = money(actual_totals[entry['category']])
                 error = sync['error'] if sync else ''
                 result['sync'].update(error=error, error_text=SYNC_ERRORS.get(error, ''),
                                       last_attempt_at=sync['last_attempt_at'] if sync else None)
@@ -774,10 +877,11 @@ class Cashbook:
                 raise CashbookError('已登记的退款超过修改后的实收金额', 409)
             self._db.execute(
                 '''UPDATE cashbook_entries SET date=?,direction=?,category=?,amount=?,person_raw=?,payment_icon=?,payment_method=?,
-                   note=?,reference=?,order_id=?,currency=?,original_amount=?,cny_per_usd=?,subscription_platform=?,revision=revision+1,updated_at=? WHERE id=?''',
+                   note=?,reference=?,order_id=?,currency=?,original_amount=?,cny_per_usd=?,subscription_platform=?,
+                   discounted_original_amount=?,discounted_amount=?,revision=revision+1,updated_at=? WHERE id=?''',
                 (new['date'], new['direction'], new['category'], new['amount'], new['person_raw'], new['payment_icon'],
                  new['payment_method'], new['note'], new['reference'], new['order_id'], new['currency'], new['original_amount'],
-                 new['cny_per_usd'], new['subscription_platform'], now, entry_id))
+                 new['cny_per_usd'], new['subscription_platform'], new['discounted_original_amount'], new['discounted_amount'], now, entry_id))
             updated = self._entry(entry_id)
             self._revise(updated, 'update', entry, now, value.reason)
             # A link an entry no longer has is released, and so is a refund or receipt that stopped being one.
@@ -1089,12 +1193,13 @@ class Cashbook:
         cur = self._db.execute(
             '''INSERT INTO cashbook_entries(
                  scope,date,direction,category,amount,person_raw,payment_icon,payment_method,note,reference,
-                 source,order_id,state,revision,request_key,fingerprint,created_at,updated_at,currency,original_amount,cny_per_usd,subscription_platform)
-               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,'valid',1,?,?,?,?,?,?,?,?)''',
+                 source,order_id,state,revision,request_key,fingerprint,created_at,updated_at,currency,original_amount,cny_per_usd,subscription_platform,
+                 discounted_original_amount,discounted_amount)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,'valid',1,?,?,?,?,?,?,?,?,?,?)''',
             (site, entry['date'], entry['direction'], entry['category'], entry['amount'], entry['person_raw'],
              entry['payment_icon'], entry['payment_method'], entry['note'], entry['reference'], entry['source'], entry['order_id'],
              key, fingerprint, now, now, entry.get('currency', CURRENCY), entry.get('original_amount', entry['amount']), entry.get('cny_per_usd'),
-             entry.get('subscription_platform')))
+             entry.get('subscription_platform'), entry.get('discounted_original_amount'), entry.get('discounted_amount')))
         return cur.lastrowid
 
     def _entry(self, entry_id):
@@ -1172,7 +1277,16 @@ class Cashbook:
         raw = row['person_raw']
         shown = labels.get(raw, FALLBACK) if raw is not None and labels else None
         item.update(person=raw if row['source'] == 'manual' else None, public_person=shown or None)
+        # What was actually paid, in the original currency and in booked fen. A missing discount reads
+        # as the full amount for management alone; the embedded page never learns any of this.
+        if row['direction'] == 'expense':
+            disc_orig = row['discounted_original_amount']
+            actual_cny = row['discounted_amount'] if row['discounted_amount'] is not None else row['amount']
+            discounted_original, actual = (money(disc_orig) if disc_orig is not None else None), money(actual_cny)
+        else:
+            discounted_original, actual = None, None
         item.update(currency=row['currency'], original_amount=money(self._original_cents(row)), cny_per_usd=row['cny_per_usd'],
+                    discounted_original_amount=discounted_original, actual_amount=actual,
                     id=row['id'], revision=row['revision'], source=row['source'], payment_icon=row['payment_icon'],
                     payment_method=row['payment_method'], note=row['note'], reference=row['reference'], order_id=row['order_id'])
         if row['state'] != 'valid':

@@ -227,6 +227,74 @@ class AppTests(unittest.TestCase):
         self.enable_modules()
         self.assertEqual(self.client.get(portal, headers=user).status_code, 404)
 
+    def test_audit_without_query_params_is_still_a_bare_list_of_the_newest_200(self):
+        self.store._db.execute("DELETE FROM audit")
+        self.store._db.commit()
+        for index in range(203):
+            self.store.audit("fixture.action", f"target-{index}")
+        response = self.client.get("/_helper/api/admin/audit", headers=self.auth)
+        self.assertEqual(response.status_code, 200, response.text)
+        body = response.json()
+        self.assertIsInstance(body, list)
+        self.assertEqual(len(body), 200)
+        ids = [row["id"] for row in body]
+        self.assertEqual(ids, sorted(ids, reverse=True))
+        self.assertEqual(ids[0], max(ids))  # the newest entries; the oldest three are not in the list
+        self.assertEqual(body[0]["target"], "target-202")
+        self.assertNotIn("target-0", str([row["target"] for row in body]))
+
+    def test_audit_pagination_covers_every_row_once_in_order(self):
+        self.store._db.execute("DELETE FROM audit")
+        self.store._db.commit()
+        for index in range(203):
+            self.store.audit("fixture.action", f"target-{index}")
+        first = self.client.get("/_helper/api/admin/audit?page=1&page_size=10", headers=self.auth)
+        self.assertEqual(first.status_code, 200, first.text)
+        body = first.json()
+        self.assertEqual((body["page"], body["page_size"], body["total"], len(body["items"])), (1, 10, 203, 10))
+        self.assertEqual([row["id"] for row in body["items"]], sorted((row["id"] for row in body["items"]), reverse=True))
+        seen, sizes = [], []
+        for page in range(1, 22):
+            chunk = self.client.get(f"/_helper/api/admin/audit?page={page}&page_size=10", headers=self.auth).json()
+            self.assertEqual((chunk["page"], chunk["page_size"], chunk["total"]), (page, 10, 203))
+            seen.extend(row["id"] for row in chunk["items"])
+            sizes.append(len(chunk["items"]))
+        self.assertEqual((len(seen), len(set(seen)), sizes), (203, 203, [10] * 20 + [3]))
+        self.assertEqual(seen, sorted(seen, reverse=True))  # no overlap and no gap across the whole range
+        beyond = self.client.get("/_helper/api/admin/audit?page=99&page_size=10", headers=self.auth).json()
+        self.assertEqual((beyond["items"], beyond["total"]), ([], 203))
+        # one parameter alone takes the default for the other
+        sized = self.client.get("/_helper/api/admin/audit?page_size=10", headers=self.auth).json()
+        self.assertEqual((sized["page"], sized["page_size"]), (1, 10))
+        paged = self.client.get("/_helper/api/admin/audit?page=2", headers=self.auth).json()
+        self.assertEqual((paged["page"], paged["page_size"], len(paged["items"])), (2, 20, 20))
+        # anchoring subsequent pages with max_id avoids duplicating rows when new entries arrive mid-traversal
+        head_id = body["max_id"]
+        self.assertEqual(head_id, body["items"][0]["id"])
+        self.store.audit("fixture.concurrent", "new-1")
+        self.store.audit("fixture.concurrent", "new-2")
+        page2 = self.client.get(f"/_helper/api/admin/audit?page=2&page_size=10&max_id={head_id}", headers=self.auth).json()
+        self.assertEqual((page2["total"], page2["max_id"]), (203, head_id))
+        page1_ids = [row["id"] for row in body["items"]]
+        page2_ids = [row["id"] for row in page2["items"]]
+        self.assertFalse(set(page1_ids) & set(page2_ids))
+        self.assertEqual(page2_ids[0], page1_ids[-1] - 1)
+        # empty audit table reports total=0 and max_id=None
+        self.store._db.execute("DELETE FROM audit")
+        self.store._db.commit()
+        empty_page = self.client.get("/_helper/api/admin/audit?page=1&page_size=10", headers=self.auth).json()
+        self.assertEqual(empty_page, {"items": [], "page": 1, "page_size": 10, "total": 0, "max_id": None})
+
+    def test_audit_pagination_rejects_invalid_params_without_echoing_input(self):
+        self.store.audit("fixture.action", "target-0")
+        # Pydantic errors carry an `input` member echoing the raw value; the sanitized response must not.
+        for query, raw in (("page=0", "0"), ("page=-98765", "-98765"), ("page_size=0", "0"), ("page_size=101", "101"), ("max_id=0", "0"), ("max_id=-42", "-42")):
+            with self.subTest(query=query):
+                response = self.client.get(f"/_helper/api/admin/audit?{query}", headers=self.auth)
+                self.assertEqual(response.status_code, 422, response.text)
+                self.assertNotIn('"input"', response.text)
+                self.assertNotIn(raw, response.text)
+
     def test_health_is_public_and_has_no_configuration(self):
         response = self.client.get("/_helper/healthz")
         self.assertEqual(response.status_code, 200)

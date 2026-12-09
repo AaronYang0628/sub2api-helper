@@ -123,7 +123,7 @@ class CostApiTests(unittest.TestCase):
         entry, = view['items']
         self.assertEqual((entry['id'], entry['revision'], entry['original_amount'], entry['amount'], entry['cny_per_usd']),
                          (changed['entry_id'], 2, '1.01', '7.32', '7.25'))
-        self.assertEqual(view['categories']['expense'], [{'category': 'electricity', 'amount': '7.32'}])
+        self.assertEqual(view['categories']['expense'], [{'category': 'electricity', 'amount': '7.32', 'actual_amount': '7.32'}])
         self.assertEqual(view['summary']['expense'], entry['amount'])
         history = self.get(f"{OPERATIONS}/entries/{entry['id']}/history")
         self.assertEqual(history[-1]['old']['category'], 'other_expense')
@@ -143,7 +143,7 @@ class CostApiTests(unittest.TestCase):
         del old_client['category'], old_client['subscription_platform']
         self.save([old_client])  # older currency editor, no ID or category
         self.assertEqual(self.view()['items'][0]['revision'], 2)
-        self.assertEqual(self.view()['categories']['expense'], [{'category': 'network', 'amount': '7.32'}])
+        self.assertEqual(self.view()['categories']['expense'], [{'category': 'network', 'amount': '7.32', 'actual_amount': '7.32'}])
 
     def test_budget_then_payment_retries_and_authoritative_correction(self):
         self.rates()

@@ -115,6 +115,22 @@ class Store:
         with self._lock:
             return [dict(r) for r in self._db.execute("SELECT * FROM audit ORDER BY id DESC LIMIT ?", (min(max(int(limit), 1), 1000),))]
 
+    def audits_page(self, page=1, page_size=20, max_id=None):
+        page, page_size = max(int(page), 1), min(max(int(page_size), 1), 100)
+        with self._lock:
+            if max_id is None:
+                total, snapshot = self._db.execute("SELECT COUNT(*), MAX(id) FROM audit").fetchone()
+                if snapshot is None:
+                    return {"items": [], "page": page, "page_size": page_size, "total": 0, "max_id": None}
+            else:
+                snapshot = int(max_id)
+                total = self._db.execute("SELECT COUNT(*) FROM audit WHERE id <= ?", (snapshot,)).fetchone()[0]
+            rows = self._db.execute(
+                "SELECT * FROM audit WHERE id <= ? ORDER BY id DESC LIMIT ? OFFSET ?",
+                (snapshot, page_size, (page - 1) * page_size),
+            )
+            return {"items": [dict(r) for r in rows], "page": page, "page_size": page_size, "total": total, "max_id": snapshot}
+
     def ledger_get(self, key):
         with self._lock:
             row = self._db.execute("SELECT value FROM ledger WHERE key=?", (key,)).fetchone()

@@ -1246,8 +1246,12 @@ def create_app(config=None, upstream=None, store=None, mailer=None, background=T
             return merged.model_dump()
 
     @admin_api.get("/audit", dependencies=[Depends(admin)])
-    async def audit():
-        return store.audits(200)
+    async def audit(page: int | None = Query(default=None, ge=1, le=100000),
+                    page_size: int | None = Query(default=None, ge=1, le=100),
+                    max_id: int | None = Query(default=None, ge=1, le=2**63 - 1)):
+        if page is None and page_size is None and max_id is None:
+            return store.audits(200)
+        return store.audits_page(page=page or 1, page_size=page_size or 20, max_id=max_id)
 
     @admin_api.get("/groups", dependencies=[Depends(admin)])
     async def groups():
