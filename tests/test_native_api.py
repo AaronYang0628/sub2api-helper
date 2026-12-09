@@ -2,6 +2,7 @@
 
 from copy import deepcopy
 from datetime import datetime, timezone
+from functools import partial
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
@@ -9,7 +10,7 @@ from unittest.mock import patch
 from fastapi import FastAPI, Header, HTTPException
 from fastapi.testclient import TestClient
 
-from helper.engine import Engine
+from helper.engine import Engine, in_window
 from helper.mailer import MailDeliveryError, PROBLEM_TEXT
 from helper.native_api import install_native_api
 from helper.store import Store
@@ -25,8 +26,10 @@ class Upstream:
         self.applies = True
         self.error = None
         self.user_reads = 0
+        self.account_reads = 0
 
     async def list_accounts(self):
+        self.account_reads += 1
         return deepcopy(self.accounts)
 
     async def set_schedulable(self, account_id, desired):
@@ -68,6 +71,7 @@ class NativeApiTests(unittest.TestCase):
         self.config = SimpleNamespace(timezone="Asia/Shanghai")
         self.limits = []
         app = FastAPI()
+        self.app = app
 
         async def native_admin(authorization: str = Header(default="")):
             if authorization != "Bearer verified-admin":
@@ -82,16 +86,32 @@ class NativeApiTests(unittest.TestCase):
         self.client = TestClient(app)
         self.client.headers.update({"Authorization": "Bearer verified-admin"})
         self.path = "/_helper/api/accounts/1/schedule"
+        self.summaries_path = "/_helper/api/accounts/schedule-summaries"
 
     def tearDown(self):
         self.client.close()
         self.store.close()
+
+    def summaries(self, *ids):
+        return self.client.get(self.summaries_path, params=[("account_id", str(i)) for i in ids])
 
     def plan(self, **changes):
         value = {"name": "Native", "account_ids": [1], "start": "23:00", "end": "09:00",
                  "weekdays": list(range(7)), "timezone": "Asia/Shanghai", "enabled": True,
                  "owner": "native-account", "native_account_id": 1}
         return self.store.create("schedules", value | changes)
+
+    def record(self, *missing, **changes):
+        """A stored plan without the ``missing`` keys, as only a hand-edited database could hold it."""
+        data = {"name": "Native", "account_ids": [1], "start": "23:00", "end": "09:00",
+                "weekdays": list(range(7)), "timezone": "Asia/Shanghai", "enabled": True,
+                "owner": "native-account", "native_account_id": 1}
+        return partial(self.store.create, "schedules",
+                       {k: v for k, v in (data | changes).items() if k not in missing})
+
+    def clear_schedules(self):
+        for item in self.store.list("schedules"):
+            self.store.delete("schedules", item["id"])
 
     def window(self, **changes):
         value = {"mode": "window", "start": "23:00", "end": "09:00", "timezone": "Asia/Shanghai",
@@ -114,7 +134,8 @@ class NativeApiTests(unittest.TestCase):
         calls = [("get", self.path, None), ("put", self.path, {"mode": "all_day"}),
                  ("get", "/_helper/api/users/7", None),
                  ("post", "/_helper/api/users/7/email", {"subject": "Hi", "body": "Hi"}),
-                 ("get", "/_helper/api/status", None)]
+                 ("get", "/_helper/api/status", None),
+                 ("get", "/_helper/api/accounts/schedule-summaries?account_id=1", None)]
         for method, path, body in calls:
             with self.subTest(method=method, path=path):
                 self.assertEqual(self.client.request(method, path, json=body).status_code, 401)
@@ -359,6 +380,194 @@ class NativeApiTests(unittest.TestCase):
         updated = self.store.get("schedules", solo["id"])
         self.assertEqual(updated["account_ids"], [])
         self.assertFalse(updated["enabled"])
+
+    def test_schedule_summaries_read_one_listing_and_one_plan_snapshot_per_batch(self):
+        self.plan(name="夜间主力账号", weekdays=[4])
+        rule = self.plan(owner="setup", native_account_id=None, account_ids=[2, 3], name="共享夜间",
+                         start="22:00", end="08:00", weekdays=[0, 4], timezone="Asia/Tokyo")
+        before = self.store.list("schedules")
+        saturday_noon = datetime(2026, 11, 21, 3, 0, tzinfo=timezone.utc)
+        self.assertFalse(in_window(self.store.get("schedules", rule["id"]), saturday_noon))
+        with patch("helper.native_api.datetime") as clock:
+            # Both overnight windows are closed right now and account 1 is not schedulable; the marker
+            # only says that a switched-on plan exists, so neither the clock nor ``schedulable`` filters it.
+            clock.now.return_value = saturday_noon
+            with patch.object(self.store, "list", wraps=self.store.list) as listing:
+                response = self.summaries(1, 2, 2, 3)
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertFalse(self.upstream.accounts[0]["schedulable"])
+        # Requested order is kept, the repeated ID is merged and account 3 is not visible upstream.
+        self.assertEqual(response.json(), {"items": [
+            {"account_id": 1, "mode": "window", "name": "夜间主力账号", "start": "23:00", "end": "09:00",
+             "timezone": "Asia/Shanghai", "weekdays": [4]},
+            {"account_id": 2, "mode": "rule", "name": "共享夜间", "start": "22:00", "end": "08:00",
+             "timezone": "Asia/Tokyo", "weekdays": [0, 4]},
+        ]})
+        self.assertEqual(self.upstream.account_reads, 1)
+        self.assertEqual(listing.call_count, 1)
+        self.assertEqual(self.store.list("schedules"), before)
+        self.assertEqual(self.upstream.writes, [])
+        self.assertEqual(self.store.audits(), [])
+        # Visibility is whatever the bound management credential lists right now, never cached here.
+        self.upstream.accounts = [row for row in self.upstream.accounts if row["id"] != 1]
+        self.assertEqual([item["account_id"] for item in self.summaries(1, 2).json()["items"]], [2])
+        self.assertEqual(self.upstream.account_reads, 2)
+
+    def test_schedule_summaries_name_plans_with_the_same_fallbacks_as_the_panel(self):
+        self.plan(name="")
+        shared = self.plan(owner="setup", native_account_id=None, account_ids=[2], name="")
+        items = self.summaries(1, 2).json()["items"]
+        self.assertEqual([item["name"] for item in items],
+                         [self.client.get(self.path).json()["name"], f"规则 #{shared['id']}"])
+        self.assertEqual(self.client.get("/_helper/api/accounts/2/schedule").json()["shared_schedule"]["name"], f"规则 #{shared['id']}")
+
+    def test_schedule_summaries_give_text_for_a_plan_without_a_usable_name(self):
+        self.plan(name=123)
+        shared = self.plan(owner="setup", native_account_id=None, account_ids=[2], name="   ")
+        items = self.summaries(1, 2).json()["items"]
+        self.assertEqual([(item["mode"], item["name"]) for item in items],
+                         [("window", "账号 #1 定时调度"), ("rule", f"规则 #{shared['id']}")])
+
+    def test_schedule_summaries_omit_accounts_without_one_valid_switched_on_plan(self):
+        def rule(**changes):
+            return partial(self.plan, owner="setup", native_account_id=None, **changes)
+
+        # Each listed case is one of these two, broken in a single way.
+        for mode, setups in (("window", [partial(self.plan)]), ("rule", [rule()])):
+            self.clear_schedules()
+            for setup in setups:
+                setup()
+            self.assertEqual([item["mode"] for item in self.summaries(1).json()["items"]], [mode])
+        cases = [
+            ("unmanaged all-day", []),
+            ("switched-off own plan", [partial(self.plan, enabled=False)]),
+            ("paused rule only", [rule(enabled=False)]),
+            ("own plan with an unknown timezone", [partial(self.plan, timezone="Not/AZone")]),
+            ("own plan whose start equals its end", [partial(self.plan, start="09:00", end="09:00")]),
+            ("rule with a malformed time", [rule(start="25:00")]),
+            ("rule without weekdays", [rule(weekdays=[])]),
+            ("rule with a weekday out of range", [rule(weekdays=[7])]),
+            ("rule with a repeated weekday", [rule(weekdays=[4, 4])]),
+            ("rule with a string weekday", [rule(weekdays=["4"])]),
+            # ownership() matches IDs by equality, where True and 1.0 equal 1.
+            ("rule with a boolean account ID", [rule(account_ids=[True])]),
+            ("rule with a float account ID", [rule(account_ids=[1.0])]),
+            ("rule with a repeated account ID", [rule(account_ids=[1, 1])]),
+            ("own plan plus a rule", [partial(self.plan), rule()]),
+            ("switched-off own plan plus a rule", [partial(self.plan, enabled=False), rule()]),
+            ("two rules", [rule(name="A"), rule(name="B")]),
+            ("two own plans", [partial(self.plan), partial(self.plan)]),
+            ("own plan that claims another account", [partial(self.plan, native_account_id=2)]),
+            ("own plan that lists another account", [partial(self.plan, account_ids=[2])]),
+            # The scheduler cannot run these, so no window is invented for them either.
+            ("own plan without a start", [self.record("start")]),
+            ("own plan without an end", [self.record("end")]),
+            ("rule without a timezone", [self.record("timezone", owner="setup", native_account_id=None)]),
+            ("rule with no weekdays saved", [self.record("weekdays", owner="setup", native_account_id=None)]),
+        ]
+        for label, setups in cases:
+            with self.subTest(label):
+                self.clear_schedules()
+                for setup in setups:
+                    setup()
+                self.assertEqual(self.summaries(1).json(), {"items": []})
+        self.assertEqual(self.upstream.writes, [])
+        self.assertEqual(self.store.audits(), [])
+        # A corrupt record only removes its own account; the rest of the batch is still answered.
+        self.clear_schedules()
+        self.record("start", name="Broken")()
+        rule(name="共享夜间", account_ids=[2])()
+        self.assertEqual(self.summaries(1, 2).json()["items"], [
+            {"account_id": 2, "mode": "rule", "name": "共享夜间", "start": "23:00", "end": "09:00",
+             "timezone": "Asia/Shanghai", "weekdays": list(range(7))}])
+
+    def test_schedule_summaries_need_the_saved_boolean_switch(self):
+        # The scheduler acts on any truthy ``enabled``, but only the saved boolean is a plan switched
+        # on. A stored string or number is corrupt data, and it hides nothing else in the batch.
+        rule = partial(self.plan, owner="setup", native_account_id=None)
+        for mode, plan in (("window", partial(self.plan)), ("rule", rule)):
+            for enabled in ("false", "true", 1):
+                with self.subTest(mode=mode, enabled=enabled):
+                    self.clear_schedules()
+                    plan(enabled=enabled)
+                    self.plan(native_account_id=2, account_ids=[2], name="夜间主力账号")
+                    self.assertEqual(self.summaries(1, 2).json()["items"], [
+                        {"account_id": 2, "mode": "window", "name": "夜间主力账号", "start": "23:00",
+                         "end": "09:00", "timezone": "Asia/Shanghai", "weekdays": list(range(7))}])
+
+    def test_schedule_summaries_batch_is_bounded_before_duplicates_are_merged(self):
+        self.plan()
+        path = self.summaries_path + "?"
+        hundred = path + "&".join(f"account_id={n}" for n in range(1, 101))
+        self.assertEqual(self.client.get(hundred).status_code, 200)
+        # The cap counts the raw values, so a 101st is refused even though it repeats one.
+        self.assertEqual(self.client.get(hundred + "&account_id=1").status_code, 422)
+        repeated = path + "&".join(["account_id=1"] * 100)
+        items = self.client.get(repeated).json()["items"]
+        self.assertEqual([item["account_id"] for item in items], [1])
+        for query in ("", "account_id=", "account_id=abc", "account_id=1e3", "account_id=0", "account_id=-1",
+                      "account_id=9007199254740992", "account_id=1&account_id=x", "account_id%5B%5D=1"):
+            with self.subTest(query=query):
+                self.assertEqual(self.client.get(path + query).status_code, 422)
+        self.assertEqual(self.upstream.account_reads, 2)
+        # The largest ID JavaScript represents exactly is in range; unknown IDs are simply omitted.
+        edge = path + "account_id=9007199254740991&account_id=2&other=ignored"
+        self.assertEqual(self.client.get(edge).json(), {"items": []})
+        self.assertEqual(self.upstream.account_reads, 3)
+
+    def test_schedule_summaries_require_a_verified_administrator(self):
+        self.plan()
+        self.client.headers.clear()
+        self.assertEqual(self.summaries(1).status_code, 401)
+        self.assertEqual(self.upstream.account_reads, 0)
+
+    def test_schedule_summaries_never_wait_for_the_engine_tick_lock(self):
+        class LockSpy:
+            entered = 0
+
+            async def __aenter__(self):
+                self.entered += 1
+
+            async def __aexit__(self, *exc):
+                return False
+
+        spy = LockSpy()
+        self.engine._tick_lock = spy
+        self.assertEqual(self.summaries(1).status_code, 200)
+        self.assertEqual(spy.entered, 0)
+        # The per-account panel read keeps serialising with the engine, as before.
+        self.assertEqual(self.client.get(self.path).status_code, 200)
+        self.assertEqual(spy.entered, 1)
+
+    def test_schedule_summaries_failed_listing_is_not_reported_as_no_plan(self):
+        self.plan()
+
+        async def failing():
+            raise RuntimeError("secret administrative credential")
+
+        self.upstream.list_accounts = failing
+        with TestClient(self.app, raise_server_exceptions=False) as client:
+            client.headers.update({"Authorization": "Bearer verified-admin"})
+            response = client.get(self.summaries_path + "?account_id=1")
+        self.assertEqual(response.status_code, 500)
+        self.assertNotIn("items", response.text)
+        self.assertNotIn("secret", response.text)
+
+    def test_schedule_summaries_follow_the_saved_schedule_without_a_stale_marker(self):
+        rule = self.plan(owner="setup", native_account_id=None, account_ids=[2], name="夜间规则")
+        self.assertEqual(self.summaries(1).json(), {"items": []})
+        saved = self.client.put(self.path, json=self.window(name="夜间主力账号"))
+        self.assertEqual(saved.status_code, 200, saved.text)
+        items = self.summaries(1).json()["items"]
+        self.assertEqual([(item["mode"], item["name"]) for item in items], [("window", "夜间主力账号")])
+        applied = self.client.put(self.path, json={"mode": "rule", "schedule_id": rule["id"]})
+        self.assertEqual(applied.status_code, 200, applied.text)
+        self.assertEqual(self.summaries(1).json()["items"], [
+            {"account_id": 1, "mode": "rule", "name": "夜间规则", "start": "23:00", "end": "09:00",
+             "timezone": "Asia/Shanghai", "weekdays": list(range(7))}])
+        left = self.client.put(self.path, json={"mode": "all_day", "remove_from_schedule_id": rule["id"]})
+        self.assertEqual(left.status_code, 200, left.text)
+        self.assertEqual(self.summaries(1).json(), {"items": []})
 
     def test_user_get_exposes_saved_email_templates(self):
         tpl = self.store.create("email_templates", {"name": "维护预告", "subject": "你好 {username}", "body": "邮箱 {email}"})

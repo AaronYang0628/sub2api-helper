@@ -61,13 +61,14 @@
   let sequence = 20; // IDs of the schedules saved from an account row
   const clone = value => JSON.parse(JSON.stringify(value));
   const created = '2026-08-01T09:00:00+08:00';
+  // type: the site offers its own "sync" button after the name of an API-key account only.
   const accounts = [
-    { id: 1, name: '夜间免费额度 · OpenAI A', platform: 'openai', status: 'active', schedulable: true, group_ids: [1] },
-    { id: 2, name: '夜间免费额度 · OpenAI B', platform: 'openai', status: 'active', schedulable: true, group_ids: [1] },
-    { id: 3, name: 'Claude 日常账号', platform: 'anthropic', status: 'active', schedulable: true, group_ids: [2] },
-    { id: 4, name: 'Gemini 备用账号', platform: 'gemini', status: 'active', schedulable: false, group_ids: [2, 5] },
-    { id: 5, name: '测试账号 · 可手动切换', platform: 'openai', status: 'active', schedulable: false, group_ids: [3] },
-    { id: 6, name: 'Codex 团队账号', platform: 'openai', status: 'active', schedulable: true, group_ids: [3] },
+    { id: 1, name: '夜间免费额度 · OpenAI A', platform: 'openai', type: 'apikey', status: 'active', schedulable: true, group_ids: [1] },
+    { id: 2, name: '夜间免费额度 · OpenAI B', platform: 'openai', type: 'apikey', status: 'active', schedulable: true, group_ids: [1] },
+    { id: 3, name: 'Claude 日常账号', platform: 'anthropic', type: 'oauth', status: 'active', schedulable: true, group_ids: [2] },
+    { id: 4, name: 'Gemini 备用账号', platform: 'gemini', type: 'oauth', status: 'active', schedulable: false, group_ids: [2, 5] },
+    { id: 5, name: '测试账号 · 可手动切换', platform: 'openai', type: 'apikey', status: 'active', schedulable: false, group_ids: [3] },
+    { id: 6, name: 'Codex 团队账号', platform: 'openai', type: 'apikey', status: 'active', schedulable: true, group_ids: [3] },
   ];
   const users = [
     { id: 101, username: '示例用户 A', email: 'demo.a@example.invalid', role: 'user', status: 'active', last_used_at: '2026-11-16T21:05:00+08:00', created_at: created },
@@ -174,6 +175,8 @@
     schedules: [
       { id: 1, name: '每天夜间免费时段', owner: 'native-account', native_account_id: 1, account_ids: [1], start: '23:00', end: '09:00', timezone: 'Asia/Shanghai', weekdays: [0, 1, 2, 3, 4, 5, 6], enabled: true },
       { id: 2, name: '工作日团队时段', account_ids: [6], start: '09:00', end: '18:00', timezone: 'Asia/Shanghai', weekdays: [0, 1, 2, 3, 4], enabled: false },
+      // A rule two accounts are in: the account rows show it as a shared rule.
+      { id: 3, name: '夜间运行', account_ids: [2, 4], start: '23:00', end: '09:00', timezone: 'Asia/Shanghai', weekdays: [4], enabled: true },
     ],
     email_templates: [
       { id: 1, name: '账户续费提醒', subject: '账户额度与续费提醒', body: '您好 {username}，您的邮箱 {email} 关联账户最近使用时间为 {last_used_at}，如需调整套餐请及时联系管理员。' },
@@ -234,6 +237,18 @@
       ...galleryConfigs.filter(group => group.enabled && !comparisonConfig?.config_ids.includes(group.config_id)).map(group => group.next_at)]
       .filter(value => value && Number.isFinite(Date.parse(value))).sort((left, right) => Date.parse(left) - Date.parse(right));
     return { items: latest, next_at: due[0] || null, timezone: 'Asia/Shanghai' };
+  }
+  // ownership() of native_api.py on the example plans: the account's own plan, or the one rule it is
+  // in; nothing where plans overlap, disagree or are switched off.
+  function planOf(id) {
+    const own = [], shared = [], other = [];
+    for (const item of state.schedules) {
+      const inIt = item.account_ids.includes(id), mine = item.owner === 'native-account' && item.native_account_id === id;
+      if (mine && inIt && item.account_ids.length === 1 && item.enabled !== false) own.push(item);
+      else if (item.owner !== 'native-account' && inIt && item.enabled) shared.push(item);
+      else if (mine || (inIt && item.owner === 'native-account')) other.push(item);
+    }
+    return other.length || own.length + shared.length !== 1 ? null : own[0] || shared[0];
   }
   function response(value, status = 200) { return new Response(JSON.stringify(value), { status, headers: { 'Content-Type': 'application/json' } }); }
   function bad(detail, status = 422) { return response({ detail }, status); }
@@ -366,6 +381,19 @@
         changed();
         return { ok: true, demo: true };
       }
+    }
+    // native_api.py: what the account rows show about each account, its one valid, switched-on plan.
+    native = path.match(/^\/_helper\/api\/accounts\/schedule-summaries$/);
+    if (native && method === 'GET') {
+      const ids = query.getAll('account_id').map(Number);
+      if (!ids.length || ids.length > 100 || ids.some(id => !Number.isInteger(id) || id < 1)) return bad('一次最多查询 100 个账号。', 422);
+      const items = [];
+      for (const id of new Set(ids)) {
+        if (!accounts.some(account => account.id === id)) continue; // only what the administrator's Key can see
+        const plan = planOf(id);
+        if (plan) items.push({ account_id: id, mode: plan.owner === 'native-account' ? 'window' : 'rule', name: plan.name, start: plan.start, end: plan.end, timezone: plan.timezone, weekdays: plan.weekdays });
+      }
+      return { items };
     }
     native = path.match(/^\/_helper\/api\/accounts\/(\d+)\/schedule$/);
     if (native) {

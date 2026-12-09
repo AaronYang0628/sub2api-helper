@@ -812,8 +812,8 @@ class GalleryTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(member.exception.status, 409)
 
     async def test_same_round_uses_shared_prompt_and_frozen_model_key_per_group(self):
-        self.configure(key_id=11, model="anthropic", reasoning_effort="low")
-        self.configure(2, key_id=22, model="kimi", api_format="responses", reasoning_effort="high")
+        self.configure(key_id=11, model="anthropic", reasoning_effort="low", max_output_tokens=16384)
+        self.configure(2, key_id=22, model="kimi", api_format="responses", reasoning_effort="high", max_output_tokens=None)
         self.gallery.configure_comparison({"config_ids": [1, 2], "prompt": "生成相同的海洋世界"})
         entered, release = asyncio.Event(), asyncio.Event()
 
@@ -829,7 +829,7 @@ class GalleryTests(unittest.IsolatedAsyncioTestCase):
         round_id = initial["round"]["id"]
         self.assertEqual([item["status"] for item in initial["round"]["items"]], ["queued", "queued"])
         await entered.wait()
-        self.configure(2, key_id=99, model="changed", api_format="chat", reasoning_effort="minimal")
+        self.configure(2, key_id=99, model="changed", api_format="chat", reasoning_effort="minimal", max_output_tokens=32768)
         self.gallery.configure_comparison({"prompt": "下一轮的题目"})
         release.set()
         await asyncio.gather(*list(self.gallery._tasks.values()))
@@ -838,6 +838,7 @@ class GalleryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(current["round"]["prompt"], "生成相同的海洋世界")
         self.assertEqual([(job["model"], job["key_id"], job["api_format"]) for job in self.calls], [("anthropic", 11, "chat"), ("kimi", 22, "responses")])
         self.assertEqual([job["reasoning_effort"] for job in self.calls], ["low", "high"])
+        self.assertEqual([job["max_output_tokens"] for job in self.calls], [16384, None])
         self.assertEqual({job["prompt"] for job in self.calls}, {"生成相同的海洋世界"})
         for item in current["round"]["items"]:
             work = self.gallery.work(item["config_id"], item["work"]["id"])
@@ -1107,7 +1108,7 @@ class GalleryTests(unittest.IsolatedAsyncioTestCase):
                     # The request is unchanged: the configured level, the same output limit, no retry.
                     body = sent[-1]
                     self.assertEqual(body["reasoning_effort"], "high")
-                    self.assertEqual(body["max_tokens"], 8192)
+                    self.assertNotIn("max_tokens", body, "new configurations defer to the gateway unless a budget is set")
                     self.assertEqual((body["model"], body["stream"]), ("glm-5.4", False))
                     self.assertEqual(len(self.calls), before + 1)
             # No automatic retry: the scheduler does not start it again before its own interval.

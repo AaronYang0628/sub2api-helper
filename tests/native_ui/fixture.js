@@ -40,7 +40,27 @@
     apple: 'M18.71 19.5c-.83 1.24-1.71 2.45-3.05 2.47-1.34.03-1.77-.79-3.29-.79-1.53 0-2 .77-3.27.82-1.31.05-2.3-1.32-3.14-2.53C4.25 17 2.94 12.45 4.7 9.39c.87-1.52 2.43-2.48 4.12-2.51 1.28-.02 2.5.87 3.29.87.78 0 2.26-1.07 3.81-.91.65.03 2.47.26 3.64 1.98-.09.06-2.17 1.28-2.15 3.81.03 3.02 2.65 4.03 2.68 4.04-.03.07-.42 1.44-1.38 2.83M13 3.5c.73-.83 1.94-1.46 2.94-1.5.13 1.17-.34 2.35-1.04 3.19-.69.85-1.83 1.51-2.95 1.42-.15-1.15.41-2.35 1.05-3.11z',
     windows: 'M3 12V6.75l6-1.32v6.48L3 12zm17-9v8.75l-10 .15V5.21L20 3zM3 13l6 .09v6.81l-6-1.15V13zm7 .25l10 .15V21l-10-1.91v-5.84z',
     sparkle: 'M9.813 15.904 9 18.75l-.813-2.846a4.5 4.5 0 0 0-3.09-3.09L2.25 12l2.846-.813a4.5 4.5 0 0 0 3.09-3.09L9 5.25l.813 2.846a4.5 4.5 0 0 0 3.09 3.09L15.75 12l-2.846.813a4.5 4.5 0 0 0-3.09 3.09ZM18.259 8.715 18 9.75l-.259-1.035a3.375 3.375 0 0 0-2.455-2.456L14.25 6l1.036-.259a3.375 3.375 0 0 0 2.455-2.456L18 2.25l.259 1.035a3.375 3.375 0 0 0 2.456 2.456L21.75 6l-1.035.259a3.375 3.375 0 0 0-2.456 2.456ZM16.894 20.567 16.5 21.75l-.394-1.183a2.25 2.25 0 0 0-1.423-1.423L13.5 18.75l1.183-.394a2.25 2.25 0 0 0 1.423-1.423l.394-1.183.394 1.183a2.25 2.25 0 0 0 1.423 1.423l1.183.394-1.183.394a2.25 2.25 0 0 0-1.423 1.423Z',
+    refresh: 'M16.023 9.348h4.992v-.001M2.985 19.644v-4.992m0 0h4.992m-4.993 0l3.181 3.183a8.25 8.25 0 0013.803-3.7M4.031 9.865a8.25 8.25 0 0113.803-3.7l3.181 3.182m0-4.991v4.99',
   };
+
+  /* #cell-name of AccountsView.vue (v0.2.27): the account name and, for an API-key account, the
+   * site's own "sync" button on one line; the sign-in address under them. The Helper puts its clock
+   * right after that button. synced says how many of those buttons an account's row has, in which
+   * language; an account not named there has none, as an OAuth account has none on the site. */
+  const SYNC = ['同步并保存上游分组名称与备注', 'Sync and save upstream group name and notes'];
+  const synced = new Map([[1, {}], [33, {}]]);
+  function accountName(id) {
+    const setting = synced.get(Number(id)), buttons = [];
+    for (let n = 0; n < (setting ? setting.count || 1 : 0); n++) {
+      const label = SYNC[setting.lang === 'en' ? 1 : 0];
+      const b = node('button', { type: 'button', class: 'inline-flex h-6 w-6 shrink-0 items-center justify-center rounded text-blue-600 hover:bg-blue-50 disabled:opacity-50 dark:text-blue-400 dark:hover:bg-blue-900/30', title: label, 'aria-label': label }, icon(GLYPH.refresh, 'h-3 w-3'));
+      b.addEventListener('click', event => { event.stopPropagation(); window.fixture.syncClicks++; });
+      buttons.push(b);
+    }
+    return node('div', { class: 'flex flex-col' },
+      node('div', { class: 'flex items-center gap-1' }, node('span', { class: 'font-medium text-gray-900 dark:text-white' }, '重复显示名称'), ...buttons),
+      node('span', { class: 'text-xs text-gray-500 dark:text-gray-400 truncate max-w-[200px]' }, `demo-account-${id}@example.invalid`));
+  }
 
   /* Rows. A key carries a synthetic key and the group it is bound to right now. */
   const SITE = 'https://gateway.fixture.invalid'; // publicSettings.api_base_url
@@ -95,7 +115,10 @@
     for (const name of COLUMN[kind]) {
       const td = node('td', { class: TD });
       if (name === 'ID') td.append(node('span', { class: 'font-mono text-xs text-gray-500 dark:text-gray-400' }, kind === 'users' || kind === 'accounts' ? String(id) : `#${id}`));
-      else if (name === '名称') td.append(node('span', { class: 'font-medium text-gray-900 dark:text-white' }, kind === 'keys' ? key.name : kind === 'groups' ? GROUPS[id]?.name || `分组 ${id}` : '重复显示名称'));
+      else if (name === '名称') {
+        if (kind === 'accounts') td.append(accountName(id));
+        else td.append(node('span', { class: 'font-medium text-gray-900 dark:text-white' }, kind === 'keys' ? key.name : kind === 'groups' ? GROUPS[id]?.name || `分组 ${id}` : '重复显示名称'));
+      }
       else if (name === 'API 密钥') td.append(node('div', { class: 'flex items-center gap-2' }, node('code', { class: 'code text-xs' }, 'sk-fix…0000'), node('button', { class: 'rounded-lg p-1 transition-colors text-gray-400 hover:bg-gray-100 hover:text-gray-600 dark:hover:bg-dark-700 dark:hover:text-gray-300', title: '复制到剪贴板' }, icon(GLYPH.clipboard))));
       else if (name === '分组') td.append(node('div', { class: 'group/dropdown relative' }, node('button', { class: '-mx-2 -my-1 flex cursor-pointer items-center gap-2 rounded-lg px-2 py-1 transition-all duration-200 hover:bg-gray-100 dark:hover:bg-dark-700', title: '点击更换分组' },
         key.group ? node('span', { class: 'text-sm font-medium text-gray-900 dark:text-white' }, key.group.name) : node('span', { class: 'text-sm text-gray-400 dark:text-dark-500' }, '无分组'),
@@ -110,7 +133,8 @@
   function mobileValue(id, name) {
     const group = keyOf(id).group;
     if (name === 'id') return `#${id}`;
-    if (name === 'email' || name === 'name') return '重复显示名称';
+    if (name === 'email') return '重复显示名称';
+    if (name === 'name') return kind === 'accounts' ? accountName(id) : '重复显示名称';
     if (name === 'key') return 'sk-fix…0000';
     if (name === 'group') return group?.name || '无分组';
     return name === 'status' ? '活跃' : GROUPS[id]?.platform || 'anthropic';
@@ -349,6 +373,8 @@
 
   window.fixture = {
     nativeClicks: 0,
+    syncClicks: 0,
+    sync(id, count = 1, lang = 'zh') { if (count > 0) synced.set(Number(id), { count, lang }); else synced.delete(Number(id)); render(); },
     decoy: false, // opens an unrelated dialog together with the next Use Key dialog
     route(next) { closeUseKeyModal(); kind = next; ids = firstRows(next); history.pushState({}, '', next === 'keys' ? '/keys' : '/admin/' + next); render(); },
     recycle(id) {

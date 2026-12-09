@@ -13,6 +13,7 @@ from .gallery_migration import prepare_schema
 from .gallery_generation import (
     REASONING_EFFORTS, _bounded_detail, _valid_summary, public_generation_detail, public_generation_error,
     public_generation_summary, listed_efforts, UnsupportedReasoningEffort,
+    LEGACY_OUTPUT_TOKENS, MAX_OUTPUT_TOKENS, valid_output_budget,
 )
 
 
@@ -25,7 +26,7 @@ MAX_PREVIEW_BYTES = 1024 * 1024
 FAILED = "生成失败，请检查模型、Key 权限或服务连接"
 INTERRUPTED = "生成已中断，结果未确认，本次请求不会自动重试"
 DEFAULT_PROMPT = "请生成一个精美、有创意、可交互的独立 HTML 或 SVG 作品。只输出完整代码，不使用外部资源。"
-FIELDS = {"name", "model", "key_id", "api_format", "reasoning_effort", "prompt", "enabled", "interval_minutes", "timeout_seconds"}
+FIELDS = {"name", "model", "key_id", "api_format", "reasoning_effort", "prompt", "enabled", "interval_minutes", "timeout_seconds", "max_output_tokens"}
 # The fields two configs in one group must not share. They are compared after legacy conversion.
 SETUP_FIELDS = ("model", "key_id", "api_format", "reasoning_effort")
 # A legacy ``none`` effort is retired: it is used and reported as ``default`` (both protocols omit
@@ -125,9 +126,10 @@ class Gallery:
             # Expired offline periods are skipped, never replayed as paid calls.
             for row in self._db.execute("SELECT * FROM gallery_jobs").fetchall():
                 cfg = json.loads(row["config"])
-                if "reasoning_effort" not in cfg or "timeout_seconds" not in cfg:
+                if any(key not in cfg for key in ("reasoning_effort", "timeout_seconds", "max_output_tokens")):
                     cfg.setdefault("reasoning_effort", "default")
                     cfg.setdefault("timeout_seconds", None)
+                    cfg.setdefault("max_output_tokens", LEGACY_OUTPUT_TOKENS)
                     self._db.execute("UPDATE gallery_jobs SET config=? WHERE config_id=?", (json.dumps(cfg), row["config_id"]))
                 if row["next_at"] <= now.timestamp() or row["running_id"] is not None:
                     self._db.execute("UPDATE gallery_jobs SET running_id=NULL,next_at=? WHERE config_id=?",
@@ -156,7 +158,7 @@ class Gallery:
             raise GalleryError("生成配置包含不支持的字段")
         cfg = {"name": f"分组 #{group_id}", "model": "", "key_id": None, "api_format": "chat",
                "reasoning_effort": "default", "prompt": DEFAULT_PROMPT, "enabled": False, "interval_minutes": 30,
-               "timeout_seconds": None} | (previous or {}) | {k: v for k, v in data.items() if k != "prompt"}
+               "timeout_seconds": None, "max_output_tokens": None} | (previous or {}) | {k: v for k, v in data.items() if k != "prompt"}
         for field, limit in (("name", 100), ("model", 150)):
             if not isinstance(cfg[field], str) or len(cfg[field]) > limit:
                 raise GalleryError("生成配置文本无效或过长")
@@ -167,6 +169,8 @@ class Gallery:
             raise GalleryError("自动生成间隔应为 5 至 1440 分钟")
         if cfg["timeout_seconds"] is not None and (type(cfg["timeout_seconds"]) is not int or not 30 <= cfg["timeout_seconds"] <= 900):
             raise GalleryError("生成超时应为 30～900 的整数秒，或留空使用服务端默认值")
+        if not valid_output_budget(cfg["max_output_tokens"]):
+            raise GalleryError(f"最大输出 Token 应为 1～{MAX_OUTPUT_TOKENS} 的整数，或留空由网关决定")
         if not isinstance(cfg["api_format"], str) or cfg["api_format"] not in {"chat", "responses"}:
             raise GalleryError("模型接口格式无效")
         # A submitted ``none`` is no longer accepted. One inherited from a legacy config stays
@@ -188,6 +192,11 @@ class Gallery:
     def _test_setup(self, group_id, cfg):
         effective = effective_config(cfg)
         fields = [self._site(), group_id, *(effective.get(key) for key in SETUP_FIELDS), effective.get("timeout_seconds")]
+        budget = effective.get("max_output_tokens", LEGACY_OUTPUT_TOKENS)
+        # Before this field existed, every preview used 8192. Keep those proofs
+        # valid only for the same budget; None (gateway default) is distinct.
+        if budget != LEGACY_OUTPUT_TOKENS:
+            fields.append(budget)
         return hashlib.sha256(json.dumps(fields, ensure_ascii=True, separators=(",", ":")).encode()).hexdigest()
 
     def _passed_test(self, group_id, cfg):

@@ -42,6 +42,22 @@ const { chromium } = requireDependency(process.env.HELPER_PLAYWRIGHT_PATH || 'pl
     failWrite(code) { writeFailure = code; },
   };
   const observed = new Map([[1, false], [2, true], [33, false]]);
+  // What native_api.py derives a row's summary from: the same plans as the detail endpoint below.
+  const planSummary = id => {
+    const value = schedules.get(id);
+    if (value?.mode === 'rule' && value?.schedule_id === 10) return { account_id: id, mode: 'rule', name: '夜间共享规则', start: '23:00', end: '09:00', timezone: 'America/New_York', weekdays: [0, 1, 2, 3, 4, 5, 6] };
+    if (value?.mode === 'window') return { account_id: id, mode: 'window', name: value.name || `账号 #${id} 定时调度`, start: value.start, end: value.end, timezone: value.timezone, weekdays: value.weekdays };
+    return null;
+  };
+  const summaryApi = {
+    hold: false, parked: [], // held reads answer when release() says so: the test chooses the order
+    release() { for (const reply of summaryApi.parked.splice(0)) reply(); },
+    fail: 0,                 // the next read answers this status, once
+    shape: null,             // the next read answers this in place of account 1's summary
+    extra: null,             // the next read also answers this item, whatever was asked
+    persistThenFail: false,  // the next save is kept, and still answers 502
+    refuseSave: false,        // the next save is refused and not kept
+  };
   const server = http.createServer(async (request, response) => {
     try {
       const url = new URL(request.url, 'http://localhost');
@@ -71,13 +87,28 @@ const { chromium } = requireDependency(process.env.HELPER_PLAYWRIGHT_PATH || 'pl
           return send(request.method === 'PUT' ? status : 200, status !== 200 ? { detail: '模拟保存失败' } : served(guides.get(id)));
         }
         if (url.pathname.endsWith('/status')) { if (statusFailure) { statusFailure = false; return send(503, { detail: '模拟暂时不可用' }); } return send(200, { timezone: 'America/New_York', mail_configured: !mailProblem, mail_problem_text: mailProblem }); }
+        if (url.pathname === '/_helper/api/accounts/schedule-summaries') {
+          const ids = url.searchParams.getAll('account_id');
+          const answer = () => {
+            const status = summaryApi.fail, shape = summaryApi.shape, extra = summaryApi.extra; summaryApi.fail = 0; summaryApi.shape = null; summaryApi.extra = null;
+            if (status) return send(status, { detail: '模拟摘要读取失败' });
+            return send(200, { items: [...ids.map(id => planSummary(Number(id))).filter(Boolean).map(item => item.account_id === 1 && shape ? shape : item), ...(extra ? [extra] : [])] });
+          };
+          if (summaryApi.hold) { summaryApi.parked.push(answer); return; }
+          return answer();
+        }
         const sharedRule ={ id: 10, name: '夜间共享规则', start: '23:00', end: '09:00', timezone: 'America/New_York', weekdays: [0, 1, 2, 3, 4, 5, 6], enabled: true, account_count: 1, in_window_now: true };
         let match = url.pathname.match(/\/accounts\/(\d+)\/schedule$/);
         if (match) {
           const id = Number(match[1]);
           const existing = schedules.get(id);
           if (request.method === 'PUT') {
+            if (summaryApi.persistThenFail) {
+              summaryApi.persistThenFail = false; schedules.set(id, body); observed.set(id, true);
+              return send(502, { detail: '定时计划已保存，但即时调度状态未确认；请刷新检查执行结果' });
+            }
             if (id === 2) return send(409, { detail: '其他计划正在管理' });
+            if (summaryApi.refuseSave) { summaryApi.refuseSave = false; return send(409, { detail: '其他计划正在管理' }); }
             if (body?.mode === 'all_day' && body?.remove_from_schedule_id === 10) {
               schedules.delete(id); observed.set(id, true);
             } else {
@@ -211,7 +242,8 @@ const { chromium } = requireDependency(process.env.HELPER_PLAYWRIGHT_PATH || 'pl
     await page.evaluate(() => fixture.recycle(33));
     await page.locator('tr[data-row-id="33"] [data-helper-native-action]').click();
     await dialog.getByRole('heading', { name: '账号定时 · 循环复用后的账号' }).waitFor();
-    assert.equal(calls[countBefore].path, '/_helper/api/accounts/33/schedule', 'reused row reads current ID at click');
+    // The reused row also asks for the summary of the ID it shows now; only the click reads the detail.
+    assert.equal(calls.slice(countBefore).find(c => c.method === 'GET' && /\/accounts\/\d+\/schedule$/.test(c.path))?.path, '/_helper/api/accounts/33/schedule', 'reused row reads current ID at click');
     await dialog.locator('[name="mode"][value="rule"]').check();
     await dialog.locator('[data-helper-rule-preview]').waitFor();
     assert((await dialog.locator('[data-helper-rule-preview]').textContent()).includes('夜间共享规则'));
@@ -319,9 +351,11 @@ const { chromium } = requireDependency(process.env.HELPER_PLAYWRIGHT_PATH || 'pl
     assert.deepEqual(await page.evaluate(probe), { ...plain, injected: true, started: true, mailButton: true }, 'new injected document renders actions on direct navigation');
     // Group key guides: what the administrator edits for a group and what a member sees in the official Use Key dialog.
     const guideChecks = await require('./guide.cjs')({ page, origin, directory, calls, api: guideApi });
+    // Account plan marks: the clock by the account name, the enabled 定时 action, and their reads.
+    const planChecks = await require('./plans.cjs')({ page, directory, calls, api: summaryApi, schedules, dialog });
     assert.deepEqual(browserDialogs, [], 'native flows use explicit modal buttons, no browser confirm');
     assert.equal(await page.evaluate(() => window.fetch === window.fixtureOriginalFetch && XMLHttpRequest.prototype.open === window.fixtureOriginalXHROpen && XMLHttpRequest.prototype.send === window.fixtureOriginalXHRSend), true, 'navigation/logout must keep native fetch/XHR unchanged');
     assert.deepEqual(errors, []);
-    console.log(JSON.stringify({ passed: true, screenshots: directory, apiCalls: calls.length, checks: ['unmanaged read makes zero writes', 'explicit all-day/window saves', 'foreign plan read-only', 'virtual row current-ID lookup', 'observer dedupe/no polling', 'SPA route changes', 'fresh selected user only', 'untrusted labels text-only', '429 no retry', 'dialogs have no console launcher or extra session', 'identity change closes dialog and revokes session', 'explicit best-effort session revoke', 'no business fetch/XHR interception', 'regular user denied', 'mobile visible ID only', 'transient failure explicit retry', 'dark/mobile modal bounds', 'no browser confirm', ...guideChecks] }, null, 2));
+    console.log(JSON.stringify({ passed: true, screenshots: directory, apiCalls: calls.length, checks: ['unmanaged read makes zero writes', 'explicit all-day/window saves', 'foreign plan read-only', 'virtual row current-ID lookup', 'observer dedupe/no polling', 'SPA route changes', 'fresh selected user only', 'untrusted labels text-only', '429 no retry', 'dialogs have no console launcher or extra session', 'identity change closes dialog and revokes session', 'explicit best-effort session revoke', 'no business fetch/XHR interception', 'regular user denied', 'mobile visible ID only', 'transient failure explicit retry', 'dark/mobile modal bounds', 'no browser confirm', ...guideChecks, ...planChecks] }, null, 2));
   } finally { await browser.close(); await new Promise(resolve => server.close(resolve)); }
 })().catch(error => { console.error(error); process.exitCode = 1; });

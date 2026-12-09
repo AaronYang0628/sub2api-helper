@@ -134,3 +134,21 @@ textarea.helper-guide-code-input { white-space: pre; overflow-x: auto; }
   .helper-guide-preview { position: sticky; top: 0; }
   .helper-guide-preview-body { max-height: calc(90vh - 16rem); overflow: auto; }
 }
+
+/* Account plan marks. Only the enabled state is colored: one valid, switched-on plan runs the
+ * account (its own window or a shared rule), whether or not that window is open right now. The clock
+ * follows the site's own sync button by the account name and takes that button's own box. */
+.helper-native-plan-alarm { display: inline-flex; flex-shrink: 0; align-items: center; justify-content: center; width: 1.5rem; height: 1.5rem; margin: 0; padding: 0; border: 0; border-radius: .25rem; background: #ccfbf1; color: #0f766e; cursor: pointer; }
+.helper-native-plan-alarm > svg { width: .75rem; height: .75rem; }
+.helper-native-plan-alarm:hover { background: #99f6e4; color: #115e59; }
+.helper-native-plan-alarm:focus-visible { outline: 2px solid currentColor; outline-offset: 1px; }
+.helper-native-action.helper-native-plan { color: #0f766e; background: #ccfbf1; }
+.helper-native-action.helper-native-plan:hover { color: #115e59; background: #99f6e4; }
+.dark .helper-native-plan-alarm, .dark .helper-native-action.helper-native-plan { color: #5eead4; background: rgba(20,184,166,.18); }
+.dark .helper-native-plan-alarm:hover, .dark .helper-native-action.helper-native-plan:hover { color: #99f6e4; background: rgba(20,184,166,.3); }
+/* The note of a mark, as the site's own HelpTooltip: above everything, placed by native.js. */
+.helper-native-plan-tip { position: fixed; top: 0; left: 0; z-index: 99999; display: none; grid-template-columns: minmax(0,1fr); gap: .125rem; width: max-content; max-width: min(20rem, calc(100vw - 2rem)); margin: 0; padding: .75rem; border-radius: .5rem; background: #111827; color: #fff; box-shadow: 0 20px 25px -5px rgba(0,0,0,.1), 0 8px 10px -6px rgba(0,0,0,.1), 0 0 0 1px rgba(255,255,255,.1); font-size: .75rem; line-height: 1.625; text-align: left; white-space: normal; overflow-wrap: anywhere; }
+.helper-native-plan-tip.is-shown { display: grid; }
+.dark .helper-native-plan-tip { background: #1f2937; }
+.helper-native-plan-tip-title { font-weight: 600; }
+.helper-native-plan-tip-note { color: #9ca3af; }

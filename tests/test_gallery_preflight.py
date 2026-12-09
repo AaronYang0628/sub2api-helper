@@ -2,6 +2,8 @@
 
 import asyncio
 from datetime import datetime, timedelta, timezone
+import hashlib
+import json
 from pathlib import Path
 import tempfile
 import time
@@ -90,6 +92,49 @@ class GalleryPreflightTests(unittest.IsolatedAsyncioTestCase):
                 await gallery.close()
                 store.close()
 
+    async def test_upgrade_retains_the_old_budget_and_proof_but_a_budget_change_needs_a_test(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'gallery.db'
+            now = datetime(2026, 12, 1, tzinfo=timezone.utc)
+            generate = AsyncMock(return_value=ARTWORK)
+            store = Store(path)
+            gallery = Gallery(store, generate, clock=lambda: now)
+            cid = gallery.create(2, SETUP)['group']['config_id']
+            row = gallery._job(cid)
+            deadline = row['next_at']
+            saved = json.loads(row['config'])
+            del saved['max_output_tokens']
+            saved['enabled'] = True
+            # Compute the previous version's fingerprint independently.
+            fields = ['', 2, SETUP['model'], SETUP['key_id'], SETUP['api_format'], SETUP['reasoning_effort'], SETUP['timeout_seconds']]
+            proof = hashlib.sha256(json.dumps(fields, separators=(',', ':')).encode()).hexdigest()
+            with store._db:
+                store._db.execute('UPDATE gallery_jobs SET config=? WHERE config_id=?', (json.dumps(saved), cid))
+                store._db.execute('INSERT INTO gallery_test_passes VALUES (?,?)', (proof, now.isoformat()))
+            await gallery.close()
+            store.close()
+
+            store = Store(path)
+            gallery = Gallery(store, generate, clock=lambda: now)
+            try:
+                self.assertEqual(gallery._job(cid)['next_at'], deadline)
+                self.assertEqual(generate.await_count, 0)
+                group = gallery.view(cid)['group']
+                self.assertEqual((group['max_output_tokens'], group['enabled'], group['test_required']), (8192, True, False))
+                for budget in (None, 16384):
+                    group = gallery.configure(cid, {'max_output_tokens': budget})['group']
+                    self.assertTrue(group['test_required'])
+                    self.assertIsNone(group['next_at'])
+                    with self.assertRaisesRegex(GalleryError, '测试生成'):
+                        await gallery.start(cid, scheduled=True)
+                    await gallery.start_test(2, SETUP | {'max_output_tokens': budget})
+                    await asyncio.gather(*gallery._tasks.values())
+                    self.assertFalse(gallery.view(cid)['group']['test_required'])
+                    self.assertEqual(generate.call_args.args[0]['max_output_tokens'], budget)
+            finally:
+                await gallery.close()
+                store.close()
+
     async def test_content_failures_and_single_slot(self):
         store = Store(':memory:')
         entered, release = asyncio.Event(), asyncio.Event()
@@ -132,7 +177,8 @@ class GalleryPreflightApiTests(unittest.TestCase):
                 body = {'group_id': 2, **SETUP}
                 self.assertEqual(client.post(path, json=body).status_code, 401)
                 self.assertEqual(client.post(path, headers=auth, json=body | {'api_key': 'invalid'}).status_code, 422)
-                single = client.post(path, headers=auth, json=body)
+                self.assertEqual(client.post(path, headers=auth, json=body | {'max_output_tokens': True}).status_code, 422)
+                single = client.post(path, headers=auth, json=body | {'max_output_tokens': 32768})
                 self.assertEqual(single.status_code, 202, single.text)
                 url = path + '/' + single.json()['id']
                 self.assertEqual(client.get(url).status_code, 401)
@@ -147,6 +193,7 @@ class GalleryPreflightApiTests(unittest.TestCase):
                 model_key.assert_awaited_once_with(23, 2)
                 self.assertEqual(generate.await_count, 1)
                 self.assertEqual(generate.call_args.args[1].api_key, fixture)
+                self.assertEqual(generate.call_args.args[1].max_output_tokens, 32768)
                 self.assertEqual(client.get('/_helper/api/admin/gallery/logs', headers=auth).json()['items'], [])
                 self.assertEqual(client.post('/_helper/api/portal/gallery/test', json=body).status_code, 404)
                 generate.side_effect = GenerationFailure('timeout')

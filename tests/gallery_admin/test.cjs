@@ -22,6 +22,8 @@ const configs = new Map([
   [65, { config_id: 65, group_id: 1, name: '待删除对照的旧档位', model: 'third-legacy-model', key_id: 10, api_format: 'chat', reasoning_effort: 'none', interval_minutes: 30, enabled: false, running: false }],
   [66, { config_id: 66, group_id: 1, name: '待删除的对照配置', model: 'third-legacy-model', key_id: 10, api_format: 'chat', reasoning_effort: 'default', interval_minutes: 30, enabled: false, running: false }],
 ]);
+// Like the real API: a setup saved before the output budget existed reports the one it was created with.
+for (const config of configs.values()) config.max_output_tokens = 8192;
 const upstreamGroups = [1, 2, 3, 4].map(id => ({ id, name: `官方分组 ${id}`, platform: 'openai', status: 'active' }));
 let keys = [{ id: 10, name: 'Primary team key', group_id: 1, group_name: '第一组' }, { id: 30, name: 'New group key', group_id: 3, group_name: '第三组' }];
 const writes = [], errors = [], logRequests = [];
@@ -65,7 +67,18 @@ const modelLists = new Map([
 let failModels = null; const modelRequests = [];
 // A test in flight holds the single generation slot; its result is read back by an opaque token.
 let testRun = null, remoteTesting = false, testHolds = 1, testOutcome = 'pass', failTestReads = 0, rejectTest = null;
-const setupOf = value => ['group_id', 'model', 'key_id', 'api_format', 'reasoning_effort'].map(key => String(value[key])).join('|') + `|${value.timeout_seconds ?? ''}`;
+// Like the real API: the budget is null or an integer 1..393216. Anything else is refused before
+// anything is stored or started.
+const budgetRejected = body => 'max_output_tokens' in body && body.max_output_tokens !== null
+  && (typeof body.max_output_tokens !== 'number' || !Number.isInteger(body.max_output_tokens) || body.max_output_tokens < 1 || body.max_output_tokens > 393216);
+const BUDGET_ERROR = { detail: [{ loc: ['body', 'max_output_tokens'], msg: 'Input should be a valid integer', type: 'int_type' }] };
+let rejectedBudgets = 0;
+// Like the real API: a pass is recorded for the setup exactly as tested, and a saved setup whose
+// call differs from the tested one is asked for a test again. The older checks below set that flag
+// by hand, so this rule is switched on only where it is what is being checked.
+const passed = new Set(); let requireTestOnChange = false;
+// The budget belongs to the setup a pass covers, as the timeout does.
+const setupOf = value => ['group_id', 'model', 'key_id', 'api_format', 'reasoning_effort'].map(key => String(value[key])).join('|') + `|${value.timeout_seconds ?? ''}|${value.max_output_tokens ?? ''}`;
 const member = configID => comparisonConfig?.config_ids.includes(configID) || false;
 const TEST_PROMPT = '请生成一个精美、有创意、可交互的独立 HTML 或 SVG 作品。只输出完整代码，不使用外部资源。';
 const feedWork = () => { const config = configs.get(1); return config && { id: 'html-0', config_id: 1, group_id: config.group_id, round_id: null, title: '最近作品', model: config.model, reasoning_effort: effortOf(config),
@@ -144,12 +157,14 @@ window.controller=helperGalleryAdmin(document.getElementById('admin'),{request})
         output ??= { config: servedComparison(), round: comparisonRound, timezone: 'Asia/Shanghai' };
       } else if (url.pathname === '/_helper/api/admin/gallery/configs' && req.method === 'POST') {
         writes.push({ path: url.pathname, method: req.method, body });
-        if (noneSubmitted(body)) { status = 422; output = { detail: [{ loc: ['body', 'reasoning_effort'], msg: 'Input should be one of the documented levels', type: 'literal_error' }] }; }
+        // A new setup leaves the budget to the gateway unless one is sent.
+        if (budgetRejected(body)) { rejectedBudgets++; status = 422; output = BUDGET_ERROR; }
+        else if (noneSubmitted(body)) { status = 422; output = { detail: [{ loc: ['body', 'reasoning_effort'], msg: 'Input should be one of the documented levels', type: 'literal_error' }] }; }
         else if (rejectSave) { status = 409; output = { detail: '所选 Key 已失效，请刷新后重试。' }; }
         else if (duplicateSubmitted(body, null)) { status = 409; output = { detail: DUPLICATE }; }
         else {
           const configID = nextConfigID++;
-          configs.set(configID, { ...body, config_id: configID, running: false }); output = detail(configID);
+          configs.set(configID, { max_output_tokens: null, ...body, config_id: configID, running: false }); output = detail(configID);
         }
       } else if (match) {
         const configID = Number(match[1]);
@@ -162,11 +177,17 @@ window.controller=helperGalleryAdmin(document.getElementById('admin'),{request})
             if (comparisonRound) comparisonRound.items = comparisonRound.items.filter(item => item.config_id !== configID);
             output = { deleted: true };
           }
-        } else if (req.method === 'PUT' && noneSubmitted(body)) { status = 422; output = { detail: [{ loc: ['body', 'reasoning_effort'], msg: 'Input should be one of the documented levels', type: 'literal_error' }] }; }
+        } else if (req.method === 'PUT' && budgetRejected(body)) { rejectedBudgets++; status = 422; output = BUDGET_ERROR; }
+        else if (req.method === 'PUT' && noneSubmitted(body)) { status = 422; output = { detail: [{ loc: ['body', 'reasoning_effort'], msg: 'Input should be one of the documented levels', type: 'literal_error' }] }; }
         else if (req.method === 'PUT') {
           if (rejectSave) { status = 422; output = { detail: '所选 Key 已失效，请刷新后重试。' }; }
           else if (duplicateSubmitted(body, configs.get(configID))) { status = 409; output = { detail: DUPLICATE }; }
-          else { configs.set(configID, { ...configs.get(configID), ...body, config_id: configID }); output = detail(configID); }
+          else {
+            // Like the real API: an omitted budget keeps the stored one; an explicit null clears it.
+            const previous = configs.get(configID), next = { ...previous, ...body, config_id: configID };
+            if (requireTestOnChange) next.test_required = (previous.test_required === true || setupOf(next) !== setupOf(previous)) && !passed.has(setupOf(next));
+            configs.set(configID, next); output = detail(configID);
+          }
         } else if (match[2] === '/pause') { if (rejectPause) { status = 503; output = { detail: '暂停失败，请稍后重试。' }; } else { configs.get(configID).enabled = false; output = detail(configID); } }
         else if (match[2] === '/run' && conflictsOf(configs.get(configID)).length) { status = 409; output = { detail: CONFLICT(conflictsOf(configs.get(configID))) }; }
         else if (match[2] === '/run') { if (holdRun) await holdRun; configs.get(configID).running = true; runReads = 0; output = { status: 'queued' }; }
@@ -181,7 +202,8 @@ window.controller=helperGalleryAdmin(document.getElementById('admin'),{request})
         else output = { models: modelLists.get(listKey) || [] };
       } else if (url.pathname === '/_helper/api/admin/gallery/test' && req.method === 'POST') {
         writes.push({ path: url.pathname, method: req.method, body });
-        if (rejectTest) { status = 409; output = { detail: rejectTest }; }
+        if (budgetRejected(body)) { rejectedBudgets++; status = 422; output = BUDGET_ERROR; }
+        else if (rejectTest) { status = 409; output = { detail: rejectTest }; }
         else { testRun = { id: randomBytes(16).toString('hex'), reads: 0, body }; output = { id: testRun.id, status: 'running' }; }
       } else if (url.pathname === '/_helper/api/admin/gallery/feed') {
         const work = feedWork(), config = configs.get(1);
@@ -198,7 +220,7 @@ window.controller=helperGalleryAdmin(document.getElementById('admin'),{request})
           if (testOutcome === 'fail') output = { ...base, status: 'failed', kind: null, content: null, latency_ms: 900, error: '模型服务暂不可用', diagnostic: 'http=503',
             summary: { status: 503, type: 'server_error', code: 'busy', message: '服务繁忙，请稍后再试。', request_id: 'req-test-1' }, effort_hint: { levels: ['low', 'high', 'max'], key_id: body.key_id, api_format: body.api_format } };
           else {
-            if (testOutcome === 'pass') for (const config of configs.values()) if (setupOf(config) === setupOf(body)) delete config.test_required;
+            if (testOutcome === 'pass') { passed.add(setupOf(body)); for (const config of configs.values()) if (setupOf(config) === setupOf(body)) delete config.test_required; }
             output = { ...base, status: 'success', kind: testOutcome === 'text' ? 'text' : 'html', qualified: testOutcome !== 'text', latency_ms: 1500,
               content: testOutcome === 'text' ? 'plain text' : '<main><h1>测试作品</h1><script>parent.PWNED=1</script></main>' };
           }
@@ -225,6 +247,7 @@ window.controller=helperGalleryAdmin(document.getElementById('admin'),{request})
     const row = configID => page.locator(`[data-gallery-config-id="${configID}"]`);
     const edit = async configID => { await row(configID).getByRole('button', { name: /^编辑配置 / }).click(); await page.locator('[name=gallery_model]').waitFor(); };
     const close = async () => page.getByRole('button', { name: '关闭编辑', exact: true }).click();
+    const budgetControl = page.locator('[name=gallery_max_output_tokens]');
     await page.goto(`http://127.0.0.1:${server.address().port}/_helper/setup`);
     await row(1).waitFor(); assert.equal(await page.locator('[data-gallery-group-id]').count(), 2);
     assert.equal(await page.locator('[name=gallery_model]').count(), 0, 'persisted records do not auto-open a form');
@@ -252,7 +275,7 @@ window.controller=helperGalleryAdmin(document.getElementById('admin'),{request})
     await page.getByRole('button', { name: '保存配置', exact: true }).click();
     await page.getByText('该分组已有相同模型、Key、接口格式和思考力度的配置', { exact: true }).waitFor();
     assert.equal(configs.get(61).reasoning_effort, 'none', 'a refused save leaves the stored setup untouched');
-    assert.deepEqual(writes.at(-1).body, { name: '旧关闭档位', model: 'legacy-model', key_id: 10, api_format: 'chat', reasoning_effort: 'default', interval_minutes: 30, timeout_seconds: null, enabled: true });
+    assert.deepEqual(writes.at(-1).body, { name: '旧关闭档位', model: 'legacy-model', key_id: 10, api_format: 'chat', reasoning_effort: 'default', interval_minutes: 30, timeout_seconds: null, max_output_tokens: 8192, enabled: true });
     // Choosing another level restores the configuration.
     await page.locator('[name=gallery_reasoning_effort]').selectOption('low'); await page.getByRole('button', { name: '保存配置', exact: true }).click(); await page.getByText('配置已保存。', { exact: true }).waitFor();
     assert.equal(configs.get(61).reasoning_effort, 'low'); assert.doesNotMatch(await row(61).innerText(), /档位重复/); assert.match(await row(61).innerText(), /low/);
@@ -332,11 +355,12 @@ window.controller=helperGalleryAdmin(document.getElementById('admin'),{request})
     await capture(page, 'group-timeout-600.png');
     await page.locator('[name=gallery_interval_minutes]').fill('45'); await page.getByRole('button', { name: '保存配置', exact: true }).click();
     await page.getByText('配置已保存。', { exact: true }).waitFor(); assert.equal(await page.locator('[name=gallery_model]').count(), 0);
-    assert.deepEqual(writes.find(value => value.path === '/_helper/api/admin/gallery/configs/1' && value.method === 'PUT').body, { name: malicious, model: 'new-model', key_id: 10, api_format: 'responses', reasoning_effort: 'xhigh', interval_minutes: 45, timeout_seconds: 600, enabled: false });
+    assert.deepEqual(writes.find(value => value.path === '/_helper/api/admin/gallery/configs/1' && value.method === 'PUT').body, { name: malicious, model: 'new-model', key_id: 10, api_format: 'responses', reasoning_effort: 'xhigh', interval_minutes: 45, timeout_seconds: 600, max_output_tokens: 8192, enabled: false });
     assert.match(await row(1).innerText(), /new-model/); assert.match(await row(1).innerText(), /xhigh/); assert.equal(configs.get(2).model, 'kept-model', 'editing one row preserves other persisted jobs');
     await edit(1); assert.equal(await timeoutControl.inputValue(), '600');
     await page.locator('[name=gallery_enabled]').check(); await page.getByText('自动生成已开启。', { exact: true }).waitFor();
     assert.equal(writes.at(-1).body.timeout_seconds, 600, 'enabling preserves group timeout');
+    assert.equal(writes.at(-1).body.max_output_tokens, 8192, 'enabling preserves the output budget a setup was saved with');
     assert.equal('prompt' in writes.at(-1).body, false, 'enabling does not send legacy config prompts');
     const geometry = await page.locator('.helper-gallery-admin-form .helper-switch').evaluate(label => { const track=label.querySelector('.switch').getBoundingClientRect(),caption=label.lastElementChild.getBoundingClientRect();return {width:track.width,left:caption.left,right:track.right}; });
     assert(geometry.width >= 40 && geometry.left >= geometry.right, 'switch track and label must not overlap');
@@ -375,16 +399,18 @@ window.controller=helperGalleryAdmin(document.getElementById('admin'),{request})
     await page.locator('[name=gallery_model]').waitFor(); assert.equal(await page.locator('[name=gallery_name]').inputValue(), '官方分组 4'); assert.equal(await page.getByRole('button', { name: '保存配置', exact: true }).isDisabled(), true);
     await page.getByText('此分组尚无可用 API Key。', { exact: false }).waitFor(); await close(); assert.equal(configs.has(4), false);
     await page.getByRole('button', { name: '新增分组', exact: true }).click(); await picker.selectOption('3'); await modelSelect().locator('option[value="new-group-model"]').waitFor({ state: 'attached' }); await modelSelect().selectOption('new-group-model');
+    assert.equal(await budgetControl.inputValue(), '', 'a new setup leaves the output budget to the gateway'); assert.equal(await budgetControl.getAttribute('placeholder'), '由网关决定（不传参数）');
     assert.deepEqual(await effortOptions(), [['default', '不传参数'], ['minimal', 'minimal'], ['low', 'low（网关列出）'], ['medium', 'medium（网关列出）'], ['high', 'high（网关列出）'], ['xhigh', 'xhigh'], ['max', 'max']], 'the levels the model lists are marked where they are');
     await page.locator('[name=gallery_reasoning_effort]').selectOption('medium');
     rejectSave = true; await page.getByRole('button', { name: '保存配置', exact: true }).click(); await page.getByText('所选 Key 已失效，请刷新后重试。', { exact: true }).waitFor(); assert.equal(await page.locator('[name=gallery_model]').inputValue(), 'new-group-model'); rejectSave = false;
     await page.getByRole('button', { name: '保存配置', exact: true }).click(); await page.getByText('配置已保存。', { exact: true }).waitFor(); assert.equal(configs.get(51).reasoning_effort, 'medium'); assert.equal(configs.get(51).enabled, false); assert.equal(await page.locator('[data-gallery-group-id]').count(), 3);
     assert.deepEqual([writes.at(-1).path, writes.at(-1).method, writes.at(-1).body.group_id], ['/_helper/api/admin/gallery/configs', 'POST', 3]);
+    assert.equal(writes.at(-1).body.max_output_tokens, null, 'a new setup saves its empty budget as null'); assert.equal(configs.get(51).max_output_tokens, null);
     await card(1).getByRole('button', { name: '添加模型' }).click();
     assert.equal(await page.locator('[name=gallery_key_id]').inputValue(), '10');
     assert.equal(await page.locator('[name=gallery_key_id] option[value="30"]').count(), 0);
-    await model.fill('same-group-model'); await page.getByRole('button', { name: '保存配置', exact: true }).click(); await row(52).waitFor();
-    assert.equal(configs.get(52).group_id, 1); assert.equal(configs.get(52).key_id, 10);
+    await model.fill('same-group-model'); await budgetControl.fill('4096'); await page.getByRole('button', { name: '保存配置', exact: true }).click(); await row(52).waitFor();
+    assert.equal(configs.get(52).group_id, 1); assert.equal(configs.get(52).key_id, 10); assert.equal(configs.get(52).max_output_tokens, 4096, 'a typed budget is saved with the new setup');
     assert.equal(await card(1).locator('[data-gallery-config-id]').count(), 8);
     const slowPath = '**/_helper/api/admin/gallery/configs/1';
     let releaseDetail;
@@ -421,6 +447,7 @@ window.controller=helperGalleryAdmin(document.getElementById('admin'),{request})
     assert.equal(await timeoutControl.isVisible(), true, 'shared participants keep per-group timeout setting');
     await timeoutControl.fill('900'); await page.getByRole('button', { name: '保存配置', exact: true }).click(); await page.getByText('配置已保存。', { exact: true }).waitFor();
     assert.equal(configs.get(52).timeout_seconds, 900);
+    assert.equal(writes.at(-1).body.max_output_tokens, 4096, 'changing the timeout of a shared participant keeps its saved budget');
     assert.equal('prompt' in writes.at(-1).body, false);
     await page.locator('[name=gallery_comparison_enabled]').check(); await page.getByText('同题定时已开启。', { exact: true }).waitFor(); await page.locator('[name=gallery_comparison_enabled]').uncheck(); await page.getByText('同题定时已暂停，当前一轮会继续完成。', { exact: true }).waitFor();
     // A run that finished while the panel was closed, with no client-visible running state to
@@ -687,16 +714,17 @@ window.controller=helperGalleryAdmin(document.getElementById('admin'),{request})
     const startTest = () => testDialog.getByRole('button', { name: '开始测试', exact: true });
     const closeTest = async () => { await testDialog.getByRole('button', { name: '关闭', exact: true }).click(); await testDialog.waitFor({ state: 'detached' }); };
     const testPosts = () => writes.filter(value => value.path === '/_helper/api/admin/gallery/test').length;
+    const testBodies = () => writes.filter(value => value.path === '/_helper/api/admin/gallery/test').map(value => value.body);
     const formTest = () => page.locator('.helper-gallery-admin-form').getByRole('button', { name: '测试生成', exact: true });
     assert.equal(await formTest().isDisabled(), false);
     await page.locator('[name=gallery_name]').fill('未保存的名称');
     const viewRefreshes = await page.evaluate(() => window.VIEW_REFRESHES || 0);
     await formTest().click(); await testDialog.waitFor();
-    assert.match(await testDialog.innerText(), /模型\s+new-model[\s\S]*API Key\s+Primary team key[\s\S]*思考强度\s+xhigh/);
+    assert.match(await testDialog.innerText(), /模型\s+new-model[\s\S]*API Key\s+Primary team key[\s\S]*思考强度\s+xhigh[\s\S]*最大输出 Token\s+8192 Token/);
     // Cancelling the confirmation sends nothing; a double click sends the paid request once.
     acceptDialog = false; let posts = testPosts();
     await startTest().click();
-    assert.match(lastDialog, /调用模型 new-model（Key：Primary team key，思考强度 xhigh）[\s\S]*实际消耗该分组 Key 的额度/);
+    assert.match(lastDialog, /调用模型 new-model（Key：Primary team key，思考强度 xhigh，最大输出 Token 8192）[\s\S]*实际消耗该分组 Key 的额度/);
     assert.equal(testPosts(), posts, 'a cancelled confirmation sends nothing'); acceptDialog = true;
     assert.equal(await startTest().isEnabled(), true);
     testHolds = 1;
@@ -705,7 +733,7 @@ window.controller=helperGalleryAdmin(document.getElementById('admin'),{request})
     assert.equal(testPosts(), posts + 1, 'a double click sends one paid request');
     // A catalog refresh while the test runs must not silence the poll that reads its result.
     await page.evaluate(() => window.controller.refresh());
-    assert.deepEqual(writes.at(-1).body, { group_id: 1, model: 'new-model', key_id: 10, api_format: 'responses', reasoning_effort: 'xhigh', timeout_seconds: null }, 'the draft on screen is what gets tested');
+    assert.deepEqual(writes.at(-1).body, { group_id: 1, model: 'new-model', key_id: 10, api_format: 'responses', reasoning_effort: 'xhigh', timeout_seconds: null, max_output_tokens: 8192 }, 'the draft on screen is what gets tested, the saved budget included');
     // The server has one generation slot: while a test runs nothing else starts, from any button.
     assert.equal(await startTest().isDisabled(), true); assert.equal(await formRun().isDisabled(), true);
     assert.equal(await row(51).getByRole('button', { name: '测试生成', exact: true }).isDisabled(), true); assert.equal(await row(65).getByRole('button', { name: '生成一轮', exact: true }).isDisabled(), true);
@@ -733,9 +761,10 @@ window.controller=helperGalleryAdmin(document.getElementById('admin'),{request})
     // named, and leaves the saved level and the flag untouched.
     testOutcome = 'fail'; testHolds = 0; posts = testPosts();
     await row(51).getByRole('button', { name: '测试生成', exact: true }).click(); await testDialog.waitFor();
-    assert.match(await testDialog.innerText(), /模型\s+new-group-model[\s\S]*API Key\s+New group key[\s\S]*思考强度\s+medium/);
+    assert.match(await testDialog.innerText(), /模型\s+new-group-model[\s\S]*API Key\s+New group key[\s\S]*思考强度\s+medium[\s\S]*最大输出 Token\s+由网关决定（不传参数）/);
     await startTest().click();
     await testDialog.getByText('生成失败', { exact: true }).waitFor({ timeout: 8000 });
+    assert.equal(testBodies().at(-1).max_output_tokens, null, 'a row tests the setup as saved: a setup without a budget is tested without the parameter');
     assert.match(await testDialog.innerText(), /HTTP 503[\s\S]*type=server_error[\s\S]*code=busy[\s\S]*request_id=req-test-1[\s\S]*模型服务暂不可用[\s\S]*诊断：http=503/);
     assert.match(await testDialog.innerText(), /本次请求为 medium；该次网关列出的档位：low、high、max。可手动选择后再试，不会自动重试。/);
     assert.equal(await testDialog.locator('iframe').count(), 0);
@@ -780,10 +809,156 @@ window.controller=helperGalleryAdmin(document.getElementById('admin'),{request})
     const workTest = workModal.getByRole('button', { name: '测试生成', exact: true });
     assert.equal(await workTest.getAttribute('title'), '按该配置当前保存的设置测试生成一次，不复现这件历史作品');
     await workTest.click(); await testDialog.waitFor();
-    assert.match(await testDialog.innerText(), /模型\s+new-model[\s\S]*思考强度\s+xhigh/, 'the modal tests the saved configuration, not the displayed work');
+    assert.match(await testDialog.innerText(), /模型\s+new-model[\s\S]*思考强度\s+xhigh[\s\S]*最大输出 Token\s+8192 Token/, 'the modal tests the saved configuration, not the displayed work');
     await closeTest();
     await workModal.getByRole('button', { name: '关闭', exact: true }).click();
     await page.evaluate(() => { window.realFeed.destroy(); document.getElementById('real-feed').remove(); });
+    // ---- Maximum output tokens ---------------------------------------------
+    // The budget is part of the setup a request sends. A test and a save of one form read the same
+    // field, so they send the same budget, and the pass mark, which the server keys by the whole
+    // setup, then covers what is saved. A setup saved before the field existed reports the budget it
+    // runs with; an empty field is sent as null, never as that budget.
+    const saves = () => writes.filter(value => value.path === '/_helper/api/admin/gallery/configs/1' && value.method === 'PUT').map(value => value.body);
+    const saveForm = () => page.getByRole('button', { name: '保存配置', exact: true }).click();
+    requireTestOnChange = true; configs.get(1).test_required = true;
+    await page.getByRole('button', { name: '刷新分组', exact: true }).click(); await refreshed();
+    await row(1).getByText('需测试', { exact: true }).waitFor();
+    await edit(1);
+    assert.equal(await budgetControl.inputValue(), '8192', 'a setup saved before the field existed shows the budget it runs with');
+    assert.equal(await budgetControl.getAttribute('placeholder'), '由网关决定（不传参数）');
+    assert.match(await page.locator('.helper-gallery-admin-form').innerText(), /上限较高可能多花额度，网关或模型也可能限制得更低/);
+    // Out of range or not an integer: it can be neither tested nor saved, and nothing is sent. The
+    // test button is no form submission, so no browser validation runs for it.
+    const sent = writes.length;
+    for (const value of ['0', '393217', '1.5']) {
+      await budgetControl.fill(value);
+      assert.equal(await budgetControl.evaluate(node => node.checkValidity()), false, `${value} is not a valid budget`);
+      assert.equal(await formTest().isDisabled(), true, `${value} withholds the test`);
+    }
+    await page.getByText('生成超时或最大输出 Token 无效：修正或清空后才能测试或保存。', { exact: true }).waitFor();
+    await saveForm();
+    assert.equal(writes.length, sent, 'an invalid budget is not saved');
+    for (const value of ['1', '393216']) {
+      await budgetControl.fill(value);
+      assert.equal(await budgetControl.evaluate(node => node.checkValidity()), true, `${value} is a valid budget`);
+      assert.equal(await formTest().isDisabled(), false, `${value} may be tested`);
+    }
+    // An unfinished entry reads as an empty value too. It is not a clearing, so it is never sent as null.
+    // It is typed as an administrator would: a tool that fills fields refuses such a value.
+    await budgetControl.focus(); await page.keyboard.press('Control+A'); await page.keyboard.type('-');
+    assert.equal(await budgetControl.inputValue(), ''); assert.equal(await budgetControl.evaluate(node => node.validity.badInput), true);
+    assert.equal(await formTest().isDisabled(), true, 'an unfinished entry is not taken for a cleared budget');
+    await saveForm();
+    assert.equal(writes.length, sent, 'an unfinished entry is not saved');
+    // Tested from the draft, then saved from the same form: one integer, sent twice. The pass earned
+    // by the draft covers the setup that is then saved, and nothing else before that.
+    await budgetControl.fill('65536');
+    await formTest().click(); await testDialog.waitFor();
+    assert.match(await testDialog.innerText(), /思考强度\s+xhigh[\s\S]*最大输出 Token\s+65536 Token/);
+    // The dialog is in the top layer, so only the viewport shows it.
+    await page.screenshot({ path: path.join(screenshots, 'output-budget-test-dialog.png') });
+    acceptDialog = false; const started = testBodies().length;
+    await startTest().click();
+    assert.match(lastDialog, /调用模型 new-model（Key：Primary team key，思考强度 xhigh，最大输出 Token 65536）[\s\S]*实际消耗该分组 Key 的额度/);
+    assert.equal(testBodies().length, started, 'a cancelled confirmation sends nothing'); acceptDialog = true;
+    await startTest().click();
+    await testDialog.getByText('测试通过', { exact: true }).waitFor({ timeout: 8000 });
+    assert.match(await row(1).innerText(), /需测试/, 'the pass belongs to the draft, not to the setup still saved with its old budget');
+    await closeTest();
+    await saveForm(); await page.getByText('配置已保存。', { exact: true }).waitFor();
+    const tested = testBodies().at(-1), saved = saves().at(-1);
+    assert.deepEqual(tested, { group_id: 1, model: 'new-model', key_id: 10, api_format: 'responses', reasoning_effort: 'xhigh', timeout_seconds: null, max_output_tokens: 65536 });
+    assert.deepEqual(saved, { name: malicious, model: 'new-model', key_id: 10, api_format: 'responses', reasoning_effort: 'xhigh', interval_minutes: 45, timeout_seconds: null, max_output_tokens: 65536, enabled: false });
+    // ``group_id`` names the configuration under ``/configs/1``; everything else is the call's setup.
+    const call = Object.fromEntries(Object.entries(tested).filter(([key]) => key !== 'group_id'));
+    assert.deepEqual(Object.fromEntries(Object.keys(call).map(key => [key, saved[key]])), call, 'the save sends exactly the setup that was tested, the budget included');
+    assert.equal(configs.get(1).max_output_tokens, 65536);
+    await row(1).getByText('需测试', { exact: true }).waitFor({ state: 'hidden' });
+    // Switching the timer on re-sends the saved setup as it is, the budget included.
+    await edit(1); assert.equal(await budgetControl.inputValue(), '65536');
+    assert.equal(await scheduleSwitch.isDisabled(), false, 'the saved setup is the one that passed');
+    await capture(page, 'output-budget-set.png');
+    await scheduleSwitch.check(); await page.getByText('自动生成已开启。', { exact: true }).waitFor();
+    assert.equal(saves().at(-1).max_output_tokens, 65536, 'enabling re-sends the saved budget'); assert.equal(configs.get(1).max_output_tokens, 65536);
+    await scheduleSwitch.uncheck(); await page.getByText('自动生成已暂停。', { exact: true }).waitFor();
+    // A changed budget is a changed setup. Like the real API, the server asks for a test again: a
+    // pass earned with another budget does not count, and the timer stays withheld until one does.
+    // A cleared field is such a change too; it is sent as null, and the gateway then decides.
+    for (const [typed, shown, budget, said] of [['4096', '4096', 4096, '4096'], ['', '', null, '由网关决定']]) {
+      await edit(1); await budgetControl.fill(typed); await saveForm(); await page.getByText('配置已保存。', { exact: true }).waitFor();
+      assert.equal(saves().at(-1).max_output_tokens, budget, 'the form saves the budget it shows, a cleared one as null');
+      assert.equal(configs.get(1).max_output_tokens, budget);
+      await row(1).getByText('需测试', { exact: true }).waitFor();
+      await edit(1);
+      assert.equal(await budgetControl.inputValue(), shown, 'the saved budget is shown again; a cleared one is not the budget it replaced');
+      assert.equal(await scheduleSwitch.isDisabled(), true, 'a changed budget withholds the timer until a test of its own passes');
+      await formTest().click(); await testDialog.waitFor();
+      assert.match(await testDialog.innerText(), new RegExp(`最大输出 Token\\s+${shown || '由网关决定（不传参数）'}`));
+      await startTest().click();
+      assert.match(lastDialog, new RegExp(`思考强度 xhigh，最大输出 Token ${said}）`));
+      await testDialog.getByText('测试通过', { exact: true }).waitFor({ timeout: 8000 });
+      assert.equal(testBodies().at(-1).max_output_tokens, budget, 'the test sends the same budget as the save');
+      await closeTest();
+      await row(1).getByText('需测试', { exact: true }).waitFor({ state: 'hidden' });
+      assert.equal(await scheduleSwitch.isDisabled(), false, 'the tested budget may run on the timer again');
+    }
+    // A saved setup whose budget this page may not send is not tested without it. The paid request
+    // waits for a fresh read or a correction instead of running with the limit silently dropped.
+    configs.get(1).max_output_tokens = 500000;
+    await page.getByRole('button', { name: '刷新分组', exact: true }).click(); await refreshed();
+    let withheld = testBodies().length;
+    await row(1).getByRole('button', { name: '测试生成', exact: true }).click(); await testDialog.waitFor();
+    assert.match(await testDialog.innerText(), /最大输出 Token\s+无法确认/);
+    await testDialog.getByText('无法确认该配置的最大输出 Token。请「刷新分组」后再测试；仍未解决时，请在编辑中填写 1～393216 的整数或留空后保存。', { exact: true }).waitFor();
+    assert.equal(await startTest().isDisabled(), true, 'a budget that cannot be sent withholds the paid request');
+    await startTest().evaluate(node => node.click());
+    assert.equal(testBodies().length, withheld, 'nothing is sent for a setup whose budget cannot be sent as saved');
+    await closeTest();
+    // The form shows the value as reported and refuses it the same way until it is corrected or cleared.
+    await edit(1); withheld = saves().length;
+    assert.equal(await budgetControl.inputValue(), '500000'); assert.equal(await formTest().isDisabled(), true, 'the form does not test it either');
+    await saveForm(); assert.equal(saves().length, withheld, 'nor is it saved');
+    await close();
+    // A response that states no budget at all is not read as a cleared one either.
+    delete configs.get(1).max_output_tokens;
+    await page.getByRole('button', { name: '刷新分组', exact: true }).click(); await refreshed();
+    withheld = testBodies().length;
+    await row(1).getByRole('button', { name: '测试生成', exact: true }).click(); await testDialog.waitFor();
+    assert.match(await testDialog.innerText(), /最大输出 Token\s+无法确认/); assert.equal(await startTest().isDisabled(), true, 'a missing budget is not a cleared one');
+    await startTest().evaluate(node => node.click()); await closeTest();
+    assert.equal(testBodies().length, withheld, 'nothing is sent for a setup whose budget was not reported');
+    // In the editor it is not read as a cleared one either. Untouched, the field sends nothing, so
+    // saving another change keeps the stored budget, and a test waits; what the administrator then
+    // types, or clears, is sent as exactly that.
+    await edit(1);
+    assert.equal(await budgetControl.inputValue(), ''); assert.equal(await budgetControl.getAttribute('placeholder'), '未能读取，保存时保持不变');
+    assert.equal(await formTest().isDisabled(), true, 'a budget that was not reported is not tested as if cleared');
+    await page.locator('[name=gallery_name]').fill('只改名称'); assert.equal(await formTest().isDisabled(), true, 'nor after another field is edited');
+    await page.getByText('未能读到该配置的最大输出 Token：保存时保持原值不变，填写或清空后才能测试。', { exact: true }).waitFor();
+    await saveForm(); await page.getByText('配置已保存。', { exact: true }).waitFor();
+    assert.equal(saves().at(-1).name, '只改名称');
+    assert.equal('max_output_tokens' in saves().at(-1), false, 'an untouched budget that was not reported is left out of the save');
+    assert.equal('max_output_tokens' in configs.get(1), false, 'the stored budget is kept'); configs.get(1).name = malicious;
+    await edit(1); await budgetControl.fill('2048');
+    assert.equal(await budgetControl.getAttribute('placeholder'), '由网关决定（不传参数）'); assert.equal(await formTest().isDisabled(), false, 'a typed budget may be tested');
+    await saveForm(); await page.getByText('配置已保存。', { exact: true }).waitFor();
+    assert.equal(saves().at(-1).max_output_tokens, 2048, 'a budget the administrator types is sent'); assert.equal(configs.get(1).max_output_tokens, 2048);
+    delete configs.get(1).max_output_tokens;
+    await page.getByRole('button', { name: '刷新分组', exact: true }).click(); await refreshed();
+    await edit(1); await budgetControl.fill('8'); await budgetControl.fill(''); await saveForm(); await page.getByText('配置已保存。', { exact: true }).waitFor();
+    assert.equal(saves().at(-1).max_output_tokens, null, 'a budget the administrator clears is sent as null'); assert.equal(configs.get(1).max_output_tokens, null);
+    // Saved without a budget, as a new setup is: the row tests it exactly so, without the parameter.
+    configs.get(1).max_output_tokens = null;
+    await page.getByRole('button', { name: '刷新分组', exact: true }).click(); await refreshed();
+    await row(1).getByRole('button', { name: '测试生成', exact: true }).click(); await testDialog.waitFor();
+    assert.match(await testDialog.innerText(), /最大输出 Token\s+由网关决定（不传参数）/); assert.equal(await startTest().isDisabled(), false);
+    await startTest().click();
+    await testDialog.getByText('测试通过', { exact: true }).waitFor({ timeout: 8000 });
+    assert.equal(testBodies().at(-1).max_output_tokens, null, 'a row tests a setup saved without a budget by sending null');
+    await closeTest();
+    requireTestOnChange = false;
+    assert.equal(rejectedBudgets, 0, 'the page never sends a budget the API would refuse');
+    await edit(1); await capture(page, 'output-budget-cleared.png'); await close();
     // ---- Untested comparison members ---------------------------------------
     // A saved member that still needs a test is kept: it can be unchecked and saved, while the
     // round and the timer wait. A setup needing a test cannot be checked in the first place.
@@ -821,6 +996,6 @@ window.controller=helperGalleryAdmin(document.getElementById('admin'),{request})
     configs.clear(); keys=[]; comparisonConfig=null; await page.reload(); await page.getByText('还没有配置模型分组',{exact:true}).waitFor(); await page.getByText('已读取 4 个上游分组，尚无可用的分组 API Key。',{exact:false}).waitFor(); assert.equal(await page.getByRole('button',{name:'新增分组',exact:true}).isEnabled(),true); await capture(page, 'empty-no-key.png');
     keyError='可用 Key 查询失败'; await page.getByRole('button',{name:'刷新分组',exact:true}).click(); await page.getByText('API Key 目录暂不可用，请刷新后确认可用的分组 Key。',{exact:true}).waitFor();
     assert.equal(await page.evaluate(()=>localStorage.length+sessionStorage.length),0); await page.locator('.helper-gallery-admin-preview > summary').click(); await page.waitForFunction(()=>window.VIEW_CREATED===true); await page.evaluate(()=>document.getElementById('admin').remove()); await page.waitForFunction(()=>window.VIEW_DESTROYED===true); assert.deepEqual(errors,[]);
-    console.log(JSON.stringify({passed:true,screenshots,checks:['persisted list without automatic form/grid','same-group add/edit/select by config ID and Key ownership', 'single run and in-flight guard', 'cancel, conflict and confirmed config deletion','scheduled run noticed on editor open releases the run buttons','opened round list survives run polling','stale poll read dropped after a pause','failed pause keeps polling the active run','Key names, reasoning strength and per-group timeout safe payload','native switch geometry','revoked-key and options-failure pause','official no-Key groups remain visible','new saves and failed edits retained','shared membership links and operations','stale stop never targets a newer round','stop read-back recovery, preserved work and editing participants/prompt','refresh retains draft and jobs','catalog failure and retry','meaningful empty state','mobile/dark and lazy-view cleanup','retired none level is neither offered nor submitted','converted legacy none equal to a sibling is kept, named and never run','round holding a blocked config is refused until the participants change','history keeps the level a past run was sent with','model picker lists what the Key really offers and keeps unlisted names as explicit custom values','late model list for a Key left meanwhile is dropped; a name typed meanwhile is kept','listed levels are marked in place and never move the saved level','an untested setup cannot switch its timer on or newly join a comparison, but runs by hand','cancelled confirmation sends nothing and a double click sends one paid request','test reply is rendered in a sandbox frame and never published as a work','failed and non-displayable replies are shown as such and do not pass','a lost status read is retried without repeating the request','an existing untested member can be unchecked and saved','a test elsewhere withholds generation until the server releases the slot']},null,2));
+    console.log(JSON.stringify({passed:true,screenshots,checks:['persisted list without automatic form/grid','same-group add/edit/select by config ID and Key ownership', 'single run and in-flight guard', 'cancel, conflict and confirmed config deletion','scheduled run noticed on editor open releases the run buttons','opened round list survives run polling','stale poll read dropped after a pause','failed pause keeps polling the active run','Key names, reasoning strength and per-group timeout safe payload','native switch geometry','revoked-key and options-failure pause','official no-Key groups remain visible','new saves and failed edits retained','shared membership links and operations','stale stop never targets a newer round','stop read-back recovery, preserved work and editing participants/prompt','refresh retains draft and jobs','catalog failure and retry','meaningful empty state','mobile/dark and lazy-view cleanup','retired none level is neither offered nor submitted','converted legacy none equal to a sibling is kept, named and never run','round holding a blocked config is refused until the participants change','history keeps the level a past run was sent with','model picker lists what the Key really offers and keeps unlisted names as explicit custom values','late model list for a Key left meanwhile is dropped; a name typed meanwhile is kept','listed levels are marked in place and never move the saved level','an untested setup cannot switch its timer on or newly join a comparison, but runs by hand','cancelled confirmation sends nothing and a double click sends one paid request','test reply is rendered in a sandbox frame and never published as a work','failed and non-displayable replies are shown as such and do not pass','a lost status read is retried without repeating the request','an existing untested member can be unchecked and saved','a test elsewhere withholds generation until the server releases the slot','a migrated setup shows the budget it runs with and a new one leaves it to the gateway','an invalid or unfinished budget can be neither tested nor saved','a draft test and the save of the same form send the same budget; a cleared field is sent as null','enabling, editing another field and a shared participant keep the saved budget','a changed budget needs a passing test of its own before the timer switches on','a saved budget that cannot be sent as reported withholds the test instead of being dropped','a saved budget a response did not state is kept by an untouched save and sent only once typed or cleared']},null,2));
   } finally { await browser.close(); await new Promise(resolve=>server.close(resolve)); }
 })().catch(error=>{console.error(error);process.exitCode=1});

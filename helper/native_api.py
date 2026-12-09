@@ -6,14 +6,25 @@ Only the server's bound management credential reaches the upstream admin API.
 
 from datetime import datetime, timezone
 import math
-from typing import Literal
+from typing import Annotated, Literal
 
-from fastapi import Depends, HTTPException, Path, Request
-from pydantic import Field, field_validator, model_validator
+from fastapi import Depends, HTTPException, Path, Query, Request
+from pydantic import Field, ValidationError, field_validator, model_validator
 
 from .engine import in_window
 from .mailer import SEND_FAILED
 from .schemas import Email, Input, Schedule
+
+
+MAX_SAFE_INTEGER = 2 ** 53 - 1
+
+# ``GET /accounts/schedule-summaries`` takes repeated ``account_id`` values: positive integers that
+# JavaScript still represents exactly. The cap counts the raw values, before duplicates are merged.
+ScheduleSummaryBatch = Annotated[
+    list[Annotated[int, Field(ge=1, le=MAX_SAFE_INTEGER)]], Query(min_length=1, max_length=100)]
+
+# Everything a saved plan carries besides its name and switch; a row marker is built from these only.
+SCHEDULE_WINDOW = ("account_ids", "start", "end", "timezone", "weekdays")
 
 
 BUILTIN_EMAIL_TEMPLATES = (
@@ -108,9 +119,11 @@ def install_native_api(app, store, upstream, mailer, engine, config_provider, na
             raise HTTPException(502, "上游账号状态不完整，已停止操作")
         return matches[0]
 
-    def ownership(account_id):
+    def ownership(account_id, plans=None):
         owned, shared, conflicts = [], [], []
-        for plan in store.list("schedules"):
+        # A caller judging several accounts passes one snapshot of the plans, so every account is
+        # read against the same set; the editing actions keep reading the store under the tick lock.
+        for plan in store.list("schedules") if plans is None else plans:
             ids = plan.get("account_ids")
             touches = isinstance(ids, list) and account_id in ids
             claims = plan.get("owner") == "native-account" and plan.get("native_account_id") == account_id
@@ -188,6 +201,37 @@ def install_native_api(app, store, upstream, mailer, engine, config_provider, na
             "available_schedules": available_schedules(row["id"], now),
         }
 
+    def summary(account_id, plan, mode):
+        """One valid plan that is switched on, for the native row marker; None for anything else.
+
+        This says such a plan exists for the account, not that the account is schedulable at this
+        moment: neither the clock nor ``schedulable`` is consulted.
+        """
+        # Only the saved boolean counts as switched on. The scheduler acts on any truthy value, so a
+        # stored "false" still toggles the account; that is corrupt data the marker cannot vouch for.
+        if plan.get("enabled") is not True:
+            return None
+        # Only a complete plan, as the application saves it, is reported: the scheduler cannot run
+        # one without its start or end, and no window is invented here for a missing field.
+        if any(field not in plan for field in SCHEDULE_WINDOW):
+            return None
+        try:
+            # Strict, so a stored True or 1.0 never passes for the account ID 1 that ownership()
+            # matched by equality.
+            checked = Schedule.model_validate(
+                {field: plan[field] for field in SCHEDULE_WINDOW} | {"name": "summary"}, strict=True)
+        except ValidationError:
+            return None
+        name = plan.get("name")
+        return {
+            "account_id": account_id, "mode": mode,
+            # The name never decides whether a plan is switched on, and the browser always gets text.
+            "name": name if isinstance(name, str) and name.strip() else (
+                f"规则 #{plan['id']}" if mode == "rule" else f"账号 #{account_id} 定时调度"),
+            "start": checked.start, "end": checked.end, "timezone": checked.timezone,
+            "weekdays": list(checked.weekdays),
+        }
+
     async def user(user_id):
         row = await upstream.get_user(user_id)
         if not isinstance(row, dict) or type(row.get("id")) is not int or row["id"] != user_id:
@@ -199,6 +243,30 @@ def install_native_api(app, store, upstream, mailer, engine, config_provider, na
         mail = await engine.mail_status()
         return {"timezone": config_provider().timezone, "mail_configured": mail["configured"],
                 "mail_problem_text": mail["problem_text"]}
+
+    @app.get(prefix + "/accounts/schedule-summaries")
+    async def get_schedule_summaries(account_id: ScheduleSummaryBatch, actor=Depends(native_admin)):
+        # No tick lock: this only reads and must not queue behind an engine tick that is itself
+        # talking to upstream. Visibility is one current listing under the bound management credential.
+        visible = {row["id"] for row in await upstream.list_accounts()
+                   if isinstance(row, dict) and type(row.get("id")) is int}
+        plans = store.list("schedules")
+        items = []
+        for account_id in dict.fromkeys(account_id):
+            if account_id not in visible:
+                continue
+            plan, conflict, shared_plan = ownership(account_id, plans)
+            # A lone shared rule comes back with a hint in ``conflict``; only the returned rule decides.
+            # Ownership is settled for every stored plan first; the switch is checked inside summary().
+            if shared_plan is not None:
+                item = summary(account_id, shared_plan, "rule")
+            elif plan is not None and not conflict:
+                item = summary(account_id, plan, "window")
+            else:
+                item = None
+            if item is not None:
+                items.append(item)
+        return {"items": items}
 
     @app.get(prefix + "/accounts/{account_id}/schedule")
     async def get_schedule(account_id: int = Path(gt=0), actor=Depends(native_admin)):

@@ -36,7 +36,7 @@ from .operations import CashbookError
 from .engine import Engine, eligible_user, reminder_mail
 from .gallery import Gallery, GalleryError
 from .gallery_api import install_gallery_api
-from .gallery_generation import GenerationFailure, generate_artwork
+from .gallery_generation import LEGACY_OUTPUT_TOKENS, GenerationFailure, generate_artwork
 from .key_guides import install_key_guide_api
 from .mailer import MailConfigurationError, Mailer, PROBLEM_TEXT, SEND_FAILED
 from .model_catalog import MAX_GROUPS, ModelCatalog, catalog_entry, effort_options, model_profile
@@ -213,7 +213,8 @@ def create_app(config=None, upstream=None, store=None, mailer=None, background=T
         selection = SimpleNamespace(model=job["model"], api_format=job["api_format"],
                                     prompt=job["prompt"], api_key=api_key,
                                     reasoning_effort=job.get("reasoning_effort", "default"),
-                                    timeout_seconds=job.get("timeout_seconds"))
+                                    timeout_seconds=job.get("timeout_seconds"),
+                                    max_output_tokens=job.get("max_output_tokens", LEGACY_OUTPUT_TOKENS))
         return await generate_artwork(bound, selection)
 
     # Configurations belong to the bound instance; the callback is read again because a rebind replaces config.

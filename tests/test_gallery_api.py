@@ -443,6 +443,26 @@ class GalleryApiTests(unittest.TestCase):
         self.assertEqual(response.status_code, 200)
         self.assertIsNone(response.json()["group"]["timeout_seconds"])
 
+    def test_output_budget_round_trips_without_older_clients_resetting_it(self):
+        self.assertIsNone(self.configure()['group']['max_output_tokens'])
+        route = f"/_helper/api/admin/gallery/configs/{self.config_ids[3]}"
+        changed = self.client.put(route, headers=self.auth, json=self.job(max_output_tokens=24576))
+        self.assertEqual(changed.status_code, 200, changed.text)
+        self.assertTrue(changed.json()['group']['test_required'])
+        saved = self.client.put(route, headers=self.auth, json=self.job(name='Old client rename'))
+        self.assertEqual(saved.status_code, 200, saved.text)
+        self.assertEqual(saved.json()['group']['max_output_tokens'], 24576)
+        self.generate_one()
+        self.assertEqual(self.generator.call_args.args[1].max_output_tokens, 24576)
+        for invalid in (0, 393217, True, '8192', 8192.0):
+            with self.subTest(invalid=invalid):
+                result = self.client.put(route, headers=self.auth, json=self.job(max_output_tokens=invalid))
+                self.assertEqual(result.status_code, 422, result.text)
+        reset = self.client.put(route, headers=self.auth, json=self.job(max_output_tokens=None))
+        self.assertEqual(reset.status_code, 200, reset.text)
+        self.assertIsNone(reset.json()['group']['max_output_tokens'])
+        self.assertFalse(reset.json()['group']['test_required'], 'the exact earlier qualified setup is restored')
+
     def test_interval_boundaries_are_supported(self):
         for interval in (5, 1440):
             with self.subTest(interval=interval):

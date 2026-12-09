@@ -2,7 +2,17 @@
 'use strict';
 (() => {
   const DEFAULT_PROMPT = '请生成一个精美、有创意、可交互的独立 HTML 或 SVG 作品。只输出完整代码，不使用外部资源。';
-  const fields = ['name', 'model', 'key_id', 'api_format', 'reasoning_effort', 'interval_minutes', 'timeout_seconds', 'enabled'];
+  const fields = ['name', 'model', 'key_id', 'api_format', 'reasoning_effort', 'interval_minutes', 'timeout_seconds', 'max_output_tokens', 'enabled'];
+  // The largest output budget this Helper submits. It is an input bound of Helper's own, not a promise
+  // that a gateway or a model accepts it: either may cap lower.
+  const MAX_OUTPUT_TOKENS = 393216;
+  // ``null`` leaves the limit parameter out of the request: the gateway or the model then decides.
+  const budgetAllowed = value => value === null || (Number.isInteger(value) && value >= 1 && value <= MAX_OUTPUT_TOKENS);
+  const BUDGET_UNSPECIFIED = '由网关决定（不传参数）';
+  const BUDGET_INVALID = `最大输出 Token 应为 1～${MAX_OUTPUT_TOKENS} 的整数，或留空由网关决定。`;
+  const BUDGET_UNKNOWN = `无法确认该配置的最大输出 Token。请「刷新分组」后再测试；仍未解决时，请在编辑中填写 1～${MAX_OUTPUT_TOKENS} 的整数或留空后保存。`;
+  // The placeholder of a saved setup whose budget a response did not state.
+  const BUDGET_UNCONFIRMED = '未能读取，保存时保持不变';
   // ``none`` is retired: it is no longer offered or submitted. Past runs keep the level they were
   // sent with, so history still renders it.
   // A level is shown exactly as it goes to the gateway, untranslated. ``default`` is the absence
@@ -47,7 +57,12 @@
   const input = (name, value, attributes = {}) => el('input', { class: 'input', name, value, ...attributes });
   const detailGroup = detail => detail && typeof detail.group === 'object' && detail.group !== null ? detail.group : null;
   function configPayload(group) {
-    return Object.fromEntries(fields.map(key => [key, key === 'reasoning_effort' ? selectableEffort(group[key]) : key === 'timeout_seconds' ? group[key] ?? null : group[key]]));
+    return Object.fromEntries(fields.flatMap(key => {
+      // A budget goes back only as the server reported it. A setup whose budget this page never
+      // received keeps its stored one: switching a timer on must not clear it.
+      if (key === 'max_output_tokens' && !budgetAllowed(group[key])) return [];
+      return [[key, key === 'reasoning_effort' ? selectableEffort(group[key]) : ['timeout_seconds', 'max_output_tokens'].includes(key) ? group[key] ?? null : group[key]]];
+    }));
   }
   function errorText(error) { return error?.message || '操作未完成，请稍后重试。'; }
   function effortLabel(value) { return value == null || value === '' || value === 'default' ? DEFAULT_EFFORT : String(value); }
@@ -428,15 +443,27 @@
     function destroy() { state.destroyed = true; state.epoch++; comparison.revision++; modelRead++; stopPolling(); clearTimeout(comparison.poll); clearTimeout(state.testPoll); clearTimeout(state.slotPoll); clearTimeout(attachTimeout); detachObserver.disconnect(); closeTest(true); state.viewer?.destroy?.(); }
     function comparisonMember() { return member(state.configID); }
     function modelValue(controls = state.controls) { return controls.customMode ? controls.custom.value : controls.model.value; }
+    // A number field as a request carries it: ``null`` when left empty, ``undefined`` when it holds
+    // something that is not a valid number of its range. The browser's verdict is read first, because
+    // an unfinished entry such as ``-`` reads as an empty value as well: it is never a clearing.
+    const numberValue = control => !control.validity.valid ? undefined : control.value.trim() === '' ? null : control.valueAsNumber;
+    // The call's setup as the form on screen holds it, saved or not. A test and a save both take it
+    // from here, so the budget they send is the same, and a pass matches what is then saved.
+    function formSetup(controls) {
+      return { model: modelValue(controls).trim(), key_id: id(controls.key.value), api_format: controls.format.value === 'responses' ? 'responses' : 'chat',
+        reasoning_effort: controls.effort.value, timeout_seconds: numberValue(controls.timeout), max_output_tokens: numberValue(controls.budget) };
+    }
     // What the form would test right now: the draft on screen, saved or not. Null means it cannot
     // be sent; the button is then disabled rather than the request being corrected silently.
     function testDraft() {
       const controls = state.controls;
       if (!controls || !state.groupID) return null;
-      const timeout = controls.timeout.value.trim() === '' ? null : Number(controls.timeout.value), model = modelValue(controls).trim();
-      if (!model || !liveKey(controls.key.value) || (timeout !== null && (!Number.isInteger(timeout) || timeout < 30 || timeout > 900))) return null;
-      return { config_id: state.adding ? null : state.configID, group_id: state.groupID, model, key_id: id(controls.key.value),
-        api_format: controls.format.value === 'responses' ? 'responses' : 'chat', reasoning_effort: controls.effort.value, timeout_seconds: timeout };
+      const setup = formSetup(controls), timeout = setup.timeout_seconds;
+      // The test button is no form submission, so no browser validation runs for it: an unfinished or
+      // out-of-range budget is refused here, like a timeout that cannot be sent. So is one a response
+      // did not state: an empty field then is not yet the administrator's decision.
+      if (!setup.model || !liveKey(controls.key.value) || timeout === undefined || (timeout !== null && (!Number.isInteger(timeout) || timeout < 30 || timeout > 900)) || controls.budgetUnconfirmed || !budgetAllowed(setup.max_output_tokens)) return null;
+      return { config_id: state.adding ? null : state.configID, group_id: state.groupID, ...setup };
     }
     function syncControls() {
       const controls = state.controls;
@@ -455,7 +482,7 @@
       controls.fieldset.disabled = busy;
       controls.save.disabled = busy || !liveKey(controls.key.value) || (state.adding && !canAdd(state.groupID));
       controls.run.hidden = member; controls.switch.hidden = member; controls.intervalField.hidden = member; controls.scheduleNote.hidden = member;
-      controls.costNote.textContent = member ? '此处可修改模型、Key 与生成超时；同题对比沿用各配置已保存的超时，提示词和生成间隔请在上方设置。' : '生成会实际调用所选模型并消耗该分组 Key 的额度。单独生成使用「同题对比」已保存的统一提示词，未保存过时用默认提示词。';
+      controls.costNote.textContent = member ? '此处可修改模型、Key、生成超时与最大输出 Token；同题对比沿用各配置已保存的超时与输出上限，提示词和生成间隔请在上方设置。' : '生成会实际调用所选模型并消耗该分组 Key 的额度。单独生成使用「同题对比」已保存的统一提示词，未保存过时用默认提示词。';
       // The conflict is read from the saved setup: an unsaved edit may be about to resolve it.
       controls.conflictNote.textContent = conflicts.length ? `旧的「关闭」思考强度现按「默认」使用，与配置 ${conflictNames(conflicts)} 的模型、Key、接口格式和档位重复。此配置不会自动或手动生成，也不会参与同题轮次；请选择不同思考强度后保存。` : '';
       controls.run.disabled = busy || member || !state.saved || state.dirty || slotBusy() || !liveKey(state.saved.key_id) || conflicts.length > 0;
@@ -471,7 +498,14 @@
       // The test uses the draft on screen, so it is offered for an untested or unsaved setup alike.
       // Only the shared generation slot withholds it, and the reason is stated instead of hidden.
       controls.test.disabled = busy || testLive() || generationActive() || state.testing || !testDraft();
-      controls.testNote.textContent = testLive() ? '测试进行中，结果在对话框中显示。' : generationActive() ? '有作品正在生成，结束后可以测试。' : state.testing ? '另一处正在测试生成，结束后可以测试。' : '';
+      // A number field that is unfinished or out of range is the other reason a draft cannot be sent.
+      // Saving is stopped by the browser with its own message; the test is a plain button, so the
+      // reason is stated here instead of being hidden behind a disabled button.
+      const unfinished = [controls.timeout, controls.budget].some(control => numberValue(control) === undefined);
+      controls.budget.placeholder = controls.budgetUnconfirmed ? BUDGET_UNCONFIRMED : BUDGET_UNSPECIFIED;
+      controls.testNote.textContent = testLive() ? '测试进行中，结果在对话框中显示。' : generationActive() ? '有作品正在生成，结束后可以测试。' : state.testing ? '另一处正在测试生成，结束后可以测试。'
+        : unfinished ? '生成超时或最大输出 Token 无效：修正或清空后才能测试或保存。'
+        : controls.budgetUnconfirmed ? '未能读到该配置的最大输出 Token：保存时保持原值不变，填写或清空后才能测试。' : '';
       const latestFailed = state.detail?.works?.[0]?.status === 'failed' && String(state.detail.works[0].error || '') === String(state.saved?.last_error || '') ? state.detail.works[0] : null;
       controls.lastError.textContent = state.saved?.last_error ? `最近生成失败：${String(state.saved.last_error)}${latestFailed?.diagnostic ? `（诊断：${String(latestFailed.diagnostic)}）` : ''}${latestFailed?.summary?.request_id ? ` · Request ID ${latestFailed.summary.request_id}` : ''}` : '';
       const hint = latestFailed?.effort_hint;
@@ -774,7 +808,7 @@
       const key = liveKeys(groupID)[0];
       const official = state.optionsGroups.find(group => id(group.id) === groupID);
       return { group_id: groupID, name: official?.name || key?.group_name || `分组 #${groupID}`, model: '', key_id: id(key?.id),
-        api_format: 'chat', reasoning_effort: 'default', interval_minutes: 30, timeout_seconds: null, enabled: false };
+        api_format: 'chat', reasoning_effort: 'default', interval_minutes: 30, timeout_seconds: null, max_output_tokens: null, enabled: false };
     }
     function populateKeys(control, selected) {
       control.replaceChildren(...liveKeys().map(option => el('option', { value: id(option.id) }, `${option.name || 'API Key'} · #${id(option.id)}`)));
@@ -802,6 +836,13 @@
       const effortHint = el('small', { class: 'helper-gallery-admin-model-hint', role: 'status' });
       const interval = input('gallery_interval_minutes', group.interval_minutes ?? 30, { type: 'number', min: 5, max: 1440, step: 1, required: true });
       const timeout = input('gallery_timeout_seconds', group.timeout_seconds ?? '', { type: 'number', min: 30, max: 900, step: 1, placeholder: `默认 ${state.defaultTimeout} 秒` });
+      // Shown as the server reports it: a migrated setup carries the budget it was created with, a
+      // new one nothing. Empty is sent as ``null``; nothing is filled in on the administrator's behalf.
+      const budget = input('gallery_max_output_tokens', group.max_output_tokens ?? '', { type: 'number', min: 1, max: MAX_OUTPUT_TOKENS, step: 1, placeholder: BUDGET_UNSPECIFIED });
+      // A saved setup whose budget the response did not state validly is not decided here. Until the
+      // administrator touches the field, a save leaves the stored budget alone and a test waits. A new
+      // setup has none yet: its empty field is its own decision.
+      const budgetUnconfirmed = saved === true && !budgetAllowed(group.max_output_tokens);
       const save = el('button', { type: 'submit', class: 'button primary' }, icon('checkCircle'), el('span', {}, '保存配置'));
       const cancel = button('取消', () => closeEditor(), 'button ghost');
       const run = button('生成一轮', () => runRow(state.saved), 'button', 'play');
@@ -824,11 +865,17 @@
           el('div', { class: 'field' }, el('span', {}, '模型'), model, custom, modelHint), field('调用 API Key', key),
           field('接口格式', format),
           el('div', { class: 'field' }, el('span', {}, '思考强度'), effort, effortHint),
+          field('最大输出 Token', budget, `1～${MAX_OUTPUT_TOKENS} 的整数。留空则不传该参数，由网关或模型决定上限（并非无限制）。作品在长度上限处被截断时可调高；上限较高可能多花额度，网关或模型也可能限制得更低。保存后对新的生成生效，同题对比沿用此设置。`),
           field('生成超时（秒）', timeout, `30～900 秒（最长 15 分钟）；留空使用服务端默认 ${state.defaultTimeout} 秒。同题对比沿用此设置；仅对保存后的新任务生效，超时不自动重试。上游可能有更短时限。`), intervalField), keyHint,
         el('div', { class: 'helper-gallery-admin-actions' }, el('div', { class: 'button-group' }, save, cancel, run, test), switchControl), testNote, scheduleNote, costNote);
       const form = el('form', { class: 'helper-gallery-admin-form' }, status, lastError, conflictNote, fieldset);
-      form.addEventListener('input', event => { if (event.target !== toggle) { state.dirty = true; syncControls(); } });
-      form.addEventListener('change', event => { if (event.target !== toggle) { state.dirty = true; syncControls(); } });
+      const changed = event => {
+        if (event.target === toggle) return;
+        // Typing a budget, or clearing it, is the administrator's decision about one that was not reported.
+        if (event.target === budget && state.controls?.budgetUnconfirmed) state.controls.budgetUnconfirmed = false;
+        state.dirty = true; syncControls();
+      };
+      form.addEventListener('input', changed); form.addEventListener('change', changed);
       model.addEventListener('change', () => {
         const controls = state.controls; if (!controls) return;
         // Choosing the custom field is a deliberate decision: it outranks a list that happens
@@ -843,21 +890,29 @@
         if (state.busy || comparison.busy || !liveKey(key.value)) return;
         if (state.adding && state.catalogError) { say('暂时无法确认已有配置，请刷新后再新增分组。', 'error'); return; }
         if (state.adding && !canAdd(state.groupID)) return;
-        const payload = { name: name.value.trim(), model: modelValue().trim(), key_id: id(key.value), api_format: format.value,
-          reasoning_effort: effort.value, interval_minutes: Number(interval.value), timeout_seconds: timeout.value.trim() === '' ? null : Number(timeout.value), enabled: state.saved?.enabled === true };
+        // The call's setup is read exactly as a test of this same form reads it.
+        const setup = formSetup(state.controls);
+        // A saved budget the response did not state is not sent while the field is untouched, so the
+        // server keeps the stored one. It is not replaced by an empty field on the administrator's behalf.
+        if (state.controls.budgetUnconfirmed) delete setup.max_output_tokens;
+        const payload = { name: name.value.trim(), ...setup, interval_minutes: Number(interval.value), enabled: state.saved?.enabled === true };
         if (!payload.name || !payload.model || !Number.isInteger(payload.interval_minutes) || payload.interval_minutes < 5 || payload.interval_minutes > 1440) {
           say('请填写名称、模型，并将间隔设置为 5～1440 的整数分钟。', 'error'); return;
         }
         if (payload.timeout_seconds !== null && (!Number.isInteger(payload.timeout_seconds) || payload.timeout_seconds < 30 || payload.timeout_seconds > 900)) {
           say('生成超时应为 30～900 的整数秒，或留空使用服务端默认值。', 'error'); return;
         }
+        // The browser already stops an unfinished or out-of-range budget from being submitted. This
+        // holds the same line whatever way the form is sent. Only a budget a response did not state
+        // is left out above; a value that cannot be sent is refused by its presence, not dropped.
+        if (Object.hasOwn(payload, 'max_output_tokens') && !budgetAllowed(payload.max_output_tokens)) { say(BUDGET_INVALID, 'error'); return; }
         const bytes = new TextEncoder();
         if (bytes.encode(payload.name).length > 120 || bytes.encode(payload.model).length > 150) {
           say('名称或模型名称过长，请缩短后保存。', 'error'); return;
         }
         if (await mutate(state.adding ? 'POST' : 'PUT', '', state.adding ? { ...payload, group_id: state.groupID } : payload, '配置已保存。')) { closeEditor(true); say('配置已保存。', 'success'); }
       });
-      state.controls = { fieldset, name, model, custom, modelHint, key, format, effort, effortHint, interval, timeout, save, run, test, testNote, toggle, toggleLabel, status, lastError, conflictNote, keyHint,
+      state.controls = { fieldset, name, model, custom, modelHint, key, format, effort, effortHint, interval, timeout, budget, budgetUnconfirmed, save, run, test, testNote, toggle, toggleLabel, status, lastError, conflictNote, keyHint,
         intervalField, scheduleNote, switch: switchControl, costNote, models: null, modelLoading: false, customMode: false, customPinned: false, seed: group.model || '' };
       paintModels(); paintEfforts();
       configuration.replaceChildren(form); syncControls(); loadModels();
@@ -1054,13 +1109,18 @@
     function openTest(source) {
       if (state.destroyed) return;
       if (state.test) closeTest(true);
-      const groupID = id(source?.group_id), keyID = id(source?.key_id), timeout = source?.timeout_seconds;
+      const groupID = id(source?.group_id), keyID = id(source?.key_id), timeout = source?.timeout_seconds, budget = source?.max_output_tokens;
+      // A row hands over the setup as saved now. Its budget is sent only as the server states it: the
+      // number, or ``null`` when the gateway decides. One this page may not send, or none at all, is
+      // never replaced by an empty one: the paid request then waits for a fresh read or a correction
+      // instead of running without the limit.
+      const budgetKnown = budgetAllowed(budget);
       const draft = { config_id: id(source?.config_id), group_id: groupID, model: String(source?.model ?? '').trim(), key_id: keyID,
         api_format: source?.api_format === 'responses' ? 'responses' : 'chat', reasoning_effort: selectableEffort(source?.reasoning_effort),
-        timeout_seconds: Number.isInteger(timeout) && timeout >= 30 && timeout <= 900 ? timeout : null };
+        timeout_seconds: Number.isInteger(timeout) && timeout >= 30 && timeout <= 900 ? timeout : null, max_output_tokens: budgetKnown ? budget : undefined };
       const keyName = liveKeys(groupID).find(item => id(item.id) === keyID)?.name || `Key #${keyID}`;
       const official = state.optionsGroups.find(group => id(group.id) === groupID);
-      const reason = !draft.model ? '尚未选择模型。' : !groupID ? '尚未选择分组。' : !liveKey(keyID, groupID) ? '该 Key 当前不可用，请更换后再测试。' : '';
+      const reason = !draft.model ? '尚未选择模型。' : !groupID ? '尚未选择分组。' : !liveKey(keyID, groupID) ? '该 Key 当前不可用，请更换后再测试。' : !budgetKnown ? BUDGET_UNKNOWN : '';
       const status = el('div', { class: 'helper-gallery-admin-status', role: 'status', 'aria-live': 'polite' });
       const output = el('div', { class: 'helper-gallery-test-output' });
       const start = el('button', { type: 'button', class: 'button primary' }, icon('sparkles'), el('span', {}, '开始测试'));
@@ -1073,6 +1133,7 @@
           el('dl', { class: 'detail-grid helper-gallery-test-facts' }, [
             ['分组', !groupID ? '未选择' : official?.name || `分组 #${groupID}`], ['模型', draft.model || '未选择'], ['API Key', keyName],
             ['接口格式', draft.api_format === 'responses' ? 'Responses' : 'Chat Completions'], ['思考强度', effortLabel(draft.reasoning_effort)],
+            ['最大输出 Token', !budgetKnown ? '无法确认' : draft.max_output_tokens === null ? BUDGET_UNSPECIFIED : `${draft.max_output_tokens} Token`],
             ['生成超时', draft.timeout_seconds ? `${draft.timeout_seconds} 秒` : `服务端默认 ${state.defaultTimeout} 秒`],
           ].map(([label, value]) => el('div', { class: 'detail-item' }, el('dt', {}, label), el('dd', {}, value)))),
           status, output),
@@ -1117,13 +1178,13 @@
       if (!test || test.phase !== 'ready' || test.reason || state.busy || comparison.busy) return;
       const { draft, keyName } = test;
       // The confirmation names what is really called, so nobody mistakes this for replaying a work.
-      if (!confirm(`测试生成将调用模型 ${draft.model}（Key：${keyName}，思考强度 ${effortLabel(draft.reasoning_effort)}），实际消耗该分组 Key 的额度。结果不会进入作品列表。继续？`)) return;
+      if (!confirm(`测试生成将调用模型 ${draft.model}（Key：${keyName}，思考强度 ${effortLabel(draft.reasoning_effort)}，最大输出 Token ${draft.max_output_tokens === null ? '由网关决定' : draft.max_output_tokens}），实际消耗该分组 Key 的额度。结果不会进入作品列表。继续？`)) return;
       // A second click that queued behind the confirmation finds the phase already moved on.
       if (state.test !== test || test.phase !== 'ready' || testLive()) return;
       test.phase = 'submitting'; paintTest(); syncControls();
       try {
-        const { group_id, model, key_id, api_format, reasoning_effort, timeout_seconds } = draft;
-        const reply = await request('/gallery/test', 'POST', { group_id, model, key_id, api_format, reasoning_effort, timeout_seconds });
+        const { group_id, model, key_id, api_format, reasoning_effort, timeout_seconds, max_output_tokens } = draft;
+        const reply = await request('/gallery/test', 'POST', { group_id, model, key_id, api_format, reasoning_effort, timeout_seconds, max_output_tokens });
         if (state.destroyed || state.test !== test) return;
         const token = testID(reply?.id);
         if (!token) throw new Error('测试任务响应不兼容，请刷新后重试。');

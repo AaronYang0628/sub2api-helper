@@ -85,7 +85,7 @@
   };
   const PAGES = {
     'admin/accounts': { title: '账号管理', description: '管理 AI 平台账号和 Cookie', draw: drawAccounts,
-      note: '账号行末的「定时」由 Helper 添加：设置运行时段，只改动本页的示例数据。' },
+      note: '账号行末的「定时」由 Helper 添加：设置运行时段，只改动本页的示例数据。有有效时段的账号，名称旁多一个闹钟，悬停可看时段。' },
     'admin/users': { title: '用户管理', description: '管理用户账户和权限', draw: drawUsers,
       note: '用户行末的「邮件」由 Helper 添加：选模板、预览、发信都在本页模拟，不会真的发送。' },
     'admin/groups': { title: '分组管理', description: '管理 API 密钥分组和费率配置', draw: drawGroups,
@@ -203,13 +203,20 @@
   const BADGE = { success: 'badge badge-success', gray: 'badge badge-gray', purple: 'badge badge-purple', primary: 'badge badge-primary' };
   const badge = (kind, text, extra) => node('span', { class: BADGE[kind], ...extra }, text);
 
+  // #cell-name of AccountsView.vue: the name and, for an API-key account only, the site's own button
+  // that syncs the upstream group name and notes; the sign-in address under them. The Helper puts its
+  // clock for an enabled schedule right after that button, and looks for it by these very words.
+  const SYNC = '同步并保存上游分组名称与备注';
   function drawAccounts() {
     return listPage({
       placeholder: '搜索账号...', action: '添加账号', search: account => `${account.name} demo-account-${account.id}`, rows: () => data.accounts, pin: [1],
       columns: [
         ['ID', account => '#' + account.id],
-        ['账号名称', account => node('div', { class: 'ds-cell-main' }, node('span', { class: TEXT_NAME }, account.name), node('span', { class: 'ds-cell-sub' }, `demo-account-${account.id}@example.invalid`))],
-        ['平台 / 类型', account => node('span', { class: `ds-pill ds-pill-${account.platform}` }, `${account.platform} / OAuth`)],
+        ['账号名称', account => node('div', { class: 'ds-cell-main' },
+          node('div', { class: 'flex items-center gap-1' }, node('span', { class: TEXT_NAME }, account.name),
+            account.type === 'apikey' ? node('button', { type: 'button', class: 'inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-lg text-primary-600 hover:bg-gray-100 dark:text-primary-400 dark:hover:bg-dark-700', title: SYNC, 'aria-label': SYNC, onclick: original }, icon('refresh', 'xs')) : null),
+          node('span', { class: 'ds-cell-sub' }, `demo-account-${account.id}@example.invalid`))],
+        ['平台 / 类型', account => node('span', { class: `ds-pill ds-pill-${account.platform}` }, `${account.platform} / ${account.type === 'apikey' ? 'API Key' : 'OAuth'}`)],
         ['分组', account => groupOf(account.group_ids[0])?.name || '未分配分组'],
         ['调度状态', account => badge(account.schedulable ? 'success' : 'gray', account.schedulable ? '可调度' : '暂停调度', { 'data-demo-account-status': account.id })],
         ['操作', () => node('div', { class: 'flex items-center gap-1' }, act('编辑', 'edit'), act('删除', 'trash', 'is-danger'), act('更多', 'more', 'is-more'))],

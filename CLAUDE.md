@@ -89,6 +89,8 @@ python3 tests/ingress_smoke.py sub2api-helper:test
 
 native_proxy.py 只代理“SPA 文档导航 GET”：`is_document_request` 要求 GET、Accept 含 text/html 或 xhtml、Sec-Fetch-Dest 为 document/iframe（或缺失）、且路径不属于 API/网关/静态资源根（NON_DOCUMENT_ROOTS）。非文档流量根本不会到达 Helper——nginx 直接送 sub2api；已进入文档路径的请求若返回内容不是可识别的 SPA shell（含 `id="app"` 挂载点与 `/assets/` 模块脚本），原样返回、不做注入。确认是 shell 后才复用上游 CSP nonce 注入 `/_helper/native.css` 与 `/_helper/native.js`；只有试点文档路径上的 404/502/503/504 由 nginx `error_page` 回退原站。nginx 的路由排除 map 与 native_proxy 的排除清单需同步维护（对照上游 gateway.go，见 docs/upstream-compatibility.md）。`HELPER_LEGACY_ROUTES=true` 仅用于旧独立域名迁移，临时暴露旧 `/api/*` 与 `/features/*` 别名。原生「定时」「邮件」面板只包含自身操作，不再内嵌管理台；`/_helper/console` 路由保留但没有界面入口（仅测试夹具使用）。
 
+账号列表的定时标识只表示存在有效、已启用的计划，与当前 `schedulable` 无关。`GET /_helper/api/accounts/schedule-summaries` 每次验证管理员身份，只按批查询当前可访问账号的窄摘要，无写入、无逐行上游请求。闹钟紧跟能唯一确认的原站同步按钮；没有锚点时仅强调「定时」按钮。
+
 分组接入指南不改官方主站：管理员在 `/admin/groups` 分组行按客户端、系统、命令或文件块编辑，用户在 `/keys` 原「使用密钥」弹窗的教程区域查看。按分组补充或替换，未配置、鉴权失败或弹窗不匹配时保留官方内容；不读取弹窗里的密钥或代码块。查看时只接受密钥 ID，每次用本人 JWT 验证归属和当前分组；不能直接凭浏览器传来的组 ID 读取指南，也不能为此放宽管理员接口。正文不要写入日志，不执行其中的命令或 HTML。
 
 ### 上游契约与安全边界（`helper/upstream.py`、`helper/schemas.py`）
@@ -99,7 +101,7 @@ Upstream 集中适配 sub2api 的管理与用户 API（含分页读取与菜单�
 
 - `benchmark.py`：固定 5 题文字题的确定性冒烟（“固定题自检”），走 `/v1/chat/completions` 或 `/v1/responses`。
 - `gallery.py`：模型配置（分组 + 模型 + 该分组的管理员普通 Key + 接口格式 + 思考强度 + 间隔，默认 30 分钟；没有单独的创作提示词）持久化在 SQLite 中，同一分组可保存多条配置，以 `config_id` 标识并各自保留作品与统计；`group_id` 不可变，决定可用 Key 与门户访问权限，权限判断绝不使用 `config_id`。新配置不接受 `none`；旧配置的 `none` 等效 `default`，后续请求不传思考强度，历史值保持不变。若转换后与同组已有配置冲突，先在管理台调整后再生成，不能重复发付费请求。重启把进行中任务标记为中断、过期时段直接跳过不补跑（避免付费重试）。“同题对比”（`gallery_comparison`）让多个配置收到完全相同的提示词、各自用本配置的模型与 Key 生成同一轮（round）作品；全局同时只允许一个生成任务。单独生成（手动或定时）沿用「同题对比」已保存的统一提示词，未保存过同题设置时用 `DEFAULT_PROMPT`；实际提示词随作品存入 `gallery_runs.prompt`。
-- 「测试生成」复用画廊生成器与全局单任务槽，只由管理员显式触发，不自动重试。最近一次预览只留在进程内，不计入作品、轮次和画廊统计；SQLite 仅保存匹配当前站点、分组、普通 Key ID、模型、接口、档位和超时的通过标记。只有可预览作品才通过，纯文字不算。未变更的旧配置保留原计划；新建或更改调用配置后，先测试再进入同题对比或周期生成。修改提示词不会改写旧作品，测试通过也不保证换题后的结果。档位显示的是请求原值，不是供应商实际采用的值。
+- 「测试生成」复用画廊生成器与全局单任务槽，只由管理员显式触发，不自动重试。最近一次预览只留在进程内，不计入作品、轮次和画廊统计；SQLite 仅保存匹配当前站点、分组、普通 Key ID、模型、接口、档位、超时和输出预算的通过标记。旧配置与旧通过标记沿用当时固定的 8192；新配置留空时不传输出上限，Chat 的显式值发为 `max_tokens`，Responses 发为 `max_output_tokens`。只有可预览作品才通过，纯文字不算。未变更的旧配置保留原计划；新建或更改调用配置后，先测试再进入同题对比或周期生成。修改提示词不会改写旧作品，测试通过也不保证换题后的结果。档位显示的是请求原值，不是供应商实际采用的值。
 - `gallery_generation.py`：模型输出经白名单净化（允许的 HTML/SVG 标签、CSS 属性与函数、本地引用），产物只有 html/text/image 三种；前端在空 `sandbox` iframe + 严格 CSP（`ARTWORK_CSP`）中渲染，绝不插入应用 DOM。
 - 生成日志：管理台「智商检测」页的「生成日志」面板读取 `GET /_helper/api/admin/gallery/logs`（仅元数据，不含提示词、作品与预览；`failures` 过滤先于条数上限，`before_id` 向前翻页），每条含公开错误文案、HTTP 状态、上游错误类型/代码、脱敏摘要与 Request ID，供管理员复制后转交开发人员。
 - 数据都在 `/data`（`helper.db` 与 `.key`），容器以 UID 10001 运行。
