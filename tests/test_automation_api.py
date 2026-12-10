@@ -45,20 +45,20 @@ def orchestration():
     return SimpleNamespace(
         preview=AsyncMock(return_value={"actions": [], "skipped": []}),
         run=AsyncMock(return_value={"actions": [], "executed": 1, "errors": []}),
-        deactivate=AsyncMock(return_value={"actions": [], "executed": 0, "errors": []}),
     )
-
-
-def subscription(**changes):
-    return {"name": "Near-expiry subsidy", "type": "subscription_multiplier", "enabled": False,
-            "group_id": 3, "expires_within_days": 2, "remaining_fraction_gt": .5,
-            "quota_period": "month", "multiplier": .5, "scope": "user_group", "restore_on_exit": True} | changes
 
 
 def rewards(**changes):
     return {"name": "Monthly top-three", "type": "monthly_rewards", "enabled": False,
             "timezone": "Asia/Shanghai", "mode": "automatic",
             "rewards": [{"rank": 1, "amount": "30.25"}, {"rank": 2, "amount": "20"}, {"rank": 3, "amount": "10"}]} | changes
+
+
+def legacy_multiplier(**changes):
+    # Rows written before the multiplier type was retired.
+    return {"name": "Near-expiry subsidy", "type": "subscription_multiplier", "enabled": False,
+            "group_id": 3, "expires_within_days": 2, "remaining_fraction_gt": .5,
+            "quota_period": "month", "multiplier": .5, "scope": "user_group", "restore_on_exit": True} | changes
 
 
 class AutomationApiTests(unittest.TestCase):
@@ -80,19 +80,19 @@ class AutomationApiTests(unittest.TestCase):
         self.temp.cleanup()
 
     def create(self, value=None):
-        response = self.client.post("/_helper/api/admin/automations", headers=self.auth, json=value or subscription())
+        response = self.client.post("/_helper/api/admin/automations", headers=self.auth, json=value or rewards())
         self.assertEqual(response.status_code, 200, response.text)
         return response.json()
 
     def update(self, item_id, value):
         return self.client.put(f"/_helper/api/admin/automations/{item_id}", headers=self.auth, json=value)
 
-    def test_automation_and_groups_routes_require_management_auth(self):
+    def test_automation_routes_require_management_auth(self):
         saved = self.create()
         for method, path, value in [
-            ("GET", "/_helper/api/admin/groups", None), ("GET", "/_helper/api/admin/automations", None),
-            ("POST", "/_helper/api/admin/automations", subscription()),
-            ("PUT", f"/_helper/api/admin/automations/{saved['id']}", subscription()),
+            ("GET", "/_helper/api/admin/automations", None),
+            ("POST", "/_helper/api/admin/automations", rewards()),
+            ("PUT", f"/_helper/api/admin/automations/{saved['id']}", rewards()),
             ("DELETE", f"/_helper/api/admin/automations/{saved['id']}", None),
             ("POST", f"/_helper/api/admin/automations/{saved['id']}/preview", None),
             ("POST", f"/_helper/api/admin/automations/{saved['id']}/run", None),
@@ -103,42 +103,53 @@ class AutomationApiTests(unittest.TestCase):
         self.assertEqual(len(self.store.list("automations")), 1)
         self.worker.preview.assert_not_awaited()
         self.worker.run.assert_not_awaited()
-        self.worker.deactivate.assert_not_awaited()
 
-    def test_groups_response_exposes_only_configuration_fields(self):
-        response = self.client.get("/_helper/api/admin/groups", headers=self.auth)
+    def test_retired_multiplier_type_is_rejected_and_never_echoed(self):
+        for change in ({}, {"type": "subscription_multiplier"}, {"type": "subscription_multiplier", "enabled": True}):
+            with self.subTest(change=change):
+                response = self.client.post("/_helper/api/admin/automations", headers=self.auth, json=legacy_multiplier(**change))
+                self.assertEqual(response.status_code, 422, response.text)
+                self.assertNotIn("subscription_multiplier", response.text)
+        self.assertEqual(self.store.list("automations"), [])
+
+    def test_retired_rule_fields_are_rejected_as_extra_input(self):
+        for key in ("group_id", "multiplier", "scope", "restore_on_exit", "quota_period", "expires_within_days", "remaining_fraction_gt"):
+            with self.subTest(key=key):
+                response = self.client.post("/_helper/api/admin/automations", headers=self.auth, json=rewards(**{key: 1}))
+                self.assertEqual(response.status_code, 422, response.text)
+                self.assertNotIn("multiplier", response.text)
+        self.assertEqual(self.store.list("automations"), [])
+
+    def test_legacy_multiplier_rows_are_hidden_and_unreachable(self):
+        saved = self.store.create("automations", legacy_multiplier(enabled=True))
+        response = self.client.get("/_helper/api/admin/automations", headers=self.auth)
         self.assertEqual(response.status_code, 200)
-        group = response.json()[0]
-        self.assertEqual(set(group), {"id", "name", "status", "subscription_type", "rate_multiplier", "daily_limit_usd", "weekly_limit_usd", "monthly_limit_usd"})
-        self.assertNotIn("never-return", response.text)
+        self.assertEqual(response.json(), [])
+        for method, suffix in (("PUT", ""), ("DELETE", ""), ("POST", "/preview"), ("POST", "/run")):
+            with self.subTest(method=method, suffix=suffix):
+                response = self.client.request(method, f"/_helper/api/admin/automations/{saved['id']}{suffix}",
+                                               headers=self.auth, json=rewards() if method == "PUT" else None)
+                self.assertEqual(response.status_code, 404, response.text)
+        self.assertIsNotNone(self.store.get("automations", saved["id"]), "Legacy rows are never deleted by the API")
+        self.worker.preview.assert_not_awaited()
+        self.worker.run.assert_not_awaited()
 
-    def test_subscription_requires_an_active_subscription_group(self):
-        for change in ({"group_id": None}, {"group_id": 0}, {"group_id": -1}, {"group_id": 999}):
-            with self.subTest(change=change):
-                response = self.client.post("/_helper/api/admin/automations", headers=self.auth, json=subscription(**change))
-                self.assertEqual(response.status_code, 422, response.text)
-        for group_change in ({"status": "disabled"}, {"subscription_type": "standard"}, {"status": None}):
-            with self.subTest(group_change=group_change):
-                original = deepcopy(self.upstream.groups[0])
-                self.upstream.groups[0].update(group_change)
-                response = self.client.post("/_helper/api/admin/automations", headers=self.auth, json=subscription())
-                self.assertEqual(response.status_code, 422, response.text)
-                self.upstream.groups[0] = original
-        self.assertEqual(self.store.list("automations"), [])
-
-    def test_subscription_invalid_conditions_never_create_rules(self):
-        invalid = [
-            {"multiplier": 0}, {"multiplier": -.1}, {"multiplier": 101}, {"multiplier": "NaN"},
-            {"multiplier": "Infinity"}, {"expires_within_days": 0}, {"expires_within_days": 366},
-            {"remaining_fraction_gt": -.1}, {"remaining_fraction_gt": 1.1},
-            {"remaining_fraction_gt": "NaN"}, {"quota_period": "wallet"},
-            {"scope": "all_users"}, {"timezone": "Invalid/Time_Zone"},
-        ]
-        for change in invalid:
-            with self.subTest(change=change):
-                response = self.client.post("/_helper/api/admin/automations", headers=self.auth, json=subscription(**change))
-                self.assertEqual(response.status_code, 422, response.text)
-        self.assertEqual(self.store.list("automations"), [])
+    def test_legacy_monthly_rows_with_stray_multiplier_fields_remain_editable(self):
+        # Rows saved before the schema change can carry stray multiplier keys. The
+        # store merges on update, so the inert keys are retained as history, but
+        # an ordinary edit must keep working and the rule must keep executing.
+        stored = self.store.create("automations", rewards() | {"multiplier": .5, "scope": "user_group", "group_id": 3, "restore_on_exit": True})
+        response = self.client.get("/_helper/api/admin/automations", headers=self.auth)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(len(response.json()), 1)
+        edited = self.update(stored["id"], rewards(name="Renamed campaign"))
+        self.assertEqual(edited.status_code, 200, edited.text)
+        row = self.store.get("automations", stored["id"])
+        self.assertEqual(row["name"], "Renamed campaign")
+        self.assertEqual(row["type"], "monthly_rewards")
+        preview = self.client.post(f"/_helper/api/admin/automations/{stored['id']}/preview", headers=self.auth)
+        self.assertEqual(preview.status_code, 200, preview.text)
+        self.worker.preview.assert_awaited_once()
 
     def test_reward_ranks_and_money_are_validated_before_persisting(self):
         invalid = [
@@ -156,24 +167,17 @@ class AutomationApiTests(unittest.TestCase):
                 self.assertEqual(response.status_code, 422, response.text)
         self.assertEqual(self.store.list("automations"), [])
 
+    def test_invalid_timezone_is_rejected(self):
+        response = self.client.post("/_helper/api/admin/automations", headers=self.auth, json=rewards(timezone="Invalid/Time_Zone"))
+        self.assertEqual(response.status_code, 422, response.text)
+        self.assertEqual(self.store.list("automations"), [])
+
     def test_zero_rewards_may_be_draft_but_cannot_be_enabled(self):
         zero = [{"rank": n, "amount": 0} for n in (1, 2, 3)]
         saved = self.create(rewards(rewards=zero))
         response = self.update(saved["id"], rewards(rewards=zero, enabled=True))
         self.assertEqual(response.status_code, 422)
         self.assertFalse(self.store.get("automations", saved["id"])["enabled"])
-
-    def test_enabled_multiplier_rule_conflicts_per_group_in_either_scope(self):
-        self.create(subscription(enabled=True))
-        for scope in ("user_group", "global_group"):
-            with self.subTest(scope=scope):
-                response = self.client.post("/_helper/api/admin/automations", headers=self.auth, json=subscription(name="conflict", enabled=True, scope=scope))
-                self.assertEqual(response.status_code, 409, response.text)
-        self.create(subscription(name="other group", enabled=True, group_id=4))
-        draft = self.create(subscription(name="draft"))
-        response = self.update(draft["id"], subscription(name="draft", enabled=True))
-        self.assertEqual(response.status_code, 409)
-        self.assertFalse(self.store.get("automations", draft["id"])["enabled"])
 
     def test_only_one_enabled_monthly_settlement_plan_is_allowed(self):
         self.create(rewards(enabled=True))
@@ -188,16 +192,16 @@ class AutomationApiTests(unittest.TestCase):
         later = datetime(2026, 12, 3, 12, tzinfo=timezone.utc)
         with patch("helper.app.datetime") as clock:
             clock.now.return_value = first
-            saved = self.create(subscription(enabled=True))
+            saved = self.create(rewards(enabled=True))
         enabled_at = saved["enabled_at"]
         with patch("helper.app.datetime") as clock:
             clock.now.return_value = later
-            renamed = self.update(saved["id"], subscription(name="renamed", enabled=True))
+            renamed = self.update(saved["id"], rewards(name="renamed", enabled=True))
             self.assertEqual(renamed.status_code, 200, renamed.text)
             self.assertEqual(renamed.json()["enabled_at"], enabled_at)
-            disabled = self.update(saved["id"], subscription(enabled=False))
+            disabled = self.update(saved["id"], rewards(enabled=False))
             self.assertEqual(disabled.status_code, 200)
-            enabled = self.update(saved["id"], subscription(enabled=True))
+            enabled = self.update(saved["id"], rewards(enabled=True))
             self.assertEqual(enabled.status_code, 200, enabled.text)
             self.assertEqual(enabled.json()["enabled_at"], later.isoformat())
             self.assertNotEqual(enabled.json()["enabled_at"], enabled_at)
@@ -241,20 +245,12 @@ class AutomationApiTests(unittest.TestCase):
         self.assertEqual(response.json()["name"], "Renamed campaign")
         self.assertTrue(response.json()["enabled"])
         self.assertEqual(response.json()["enabled_at"], original_activation.isoformat())
-        self.worker.deactivate.assert_not_awaited()
         self.worker.run.assert_not_awaited()
-
-    def test_rule_type_is_immutable(self):
-        saved = self.create(subscription())
-        response = self.update(saved["id"], rewards())
-        self.assertEqual(response.status_code, 409)
-        self.assertEqual(self.store.get("automations", saved["id"])["type"], "subscription_multiplier")
-        self.worker.deactivate.assert_not_awaited()
 
     def test_preview_works_for_disabled_rules_without_writes_and_run_is_blocked(self):
         saved = self.create()
         before = deepcopy(self.store.get("automations", saved["id"]))
-        self.worker.preview.return_value = {"type": "subscription_multiplier", "actions": [{"user_id": 7, "multiplier": .5}], "skipped": []}
+        self.worker.preview.return_value = {"type": "monthly_rewards", "actions": [{"user_id": 7, "amount": "30.25"}], "skipped": []}
         response = self.client.post(f"/_helper/api/admin/automations/{saved['id']}/preview", headers=self.auth)
         self.assertEqual(response.status_code, 200, response.text)
         self.assertEqual(response.json()["actions"][0]["user_id"], 7)
@@ -274,53 +270,12 @@ class AutomationApiTests(unittest.TestCase):
         self.assertEqual(len(events), 1)
         self.assertEqual(events[0]["target"], str(saved["id"]))
 
-    def test_delete_restores_multiplier_before_removing_rule(self):
-        saved = self.create(subscription(enabled=True))
-
-        async def check_still_exists(rule):
-            self.assertIsNotNone(self.store.get("automations", saved["id"]))
-            return {"actions": [{"action": "restore_user_group_rate"}], "errors": []}
-
-        self.worker.deactivate.side_effect = check_still_exists
-        response = self.client.delete(f"/_helper/api/admin/automations/{saved['id']}", headers=self.auth)
-        self.assertEqual(response.status_code, 200, response.text)
-        self.worker.deactivate.assert_awaited_once()
-        self.assertIsNone(self.store.get("automations", saved["id"]))
-
-    def test_delete_and_edit_refuse_to_discard_unrestored_multiplier(self):
-        saved = self.create(subscription(enabled=True))
-        self.worker.deactivate.return_value = {"actions": [], "errors": ["write not confirmed"]}
-        before = deepcopy(self.store.get("automations", saved["id"]))
-        for operation in ("delete", "edit", "disable"):
-            with self.subTest(operation=operation):
-                if operation == "delete":
-                    response = self.client.delete(f"/_helper/api/admin/automations/{saved['id']}", headers=self.auth)
-                else:
-                    response = self.update(saved["id"], subscription(enabled=operation != "disable", multiplier=.25 if operation == "edit" else .5))
-                self.assertEqual(response.status_code, 409, response.text)
-                self.assertEqual(self.store.get("automations", saved["id"]), before)
-
-    def test_changing_rate_cleans_up_old_value_before_committing_new_value(self):
-        saved = self.create(subscription(enabled=True))
-
-        async def check_original(rule):
-            self.assertEqual(rule["multiplier"], .5)
-            self.assertEqual(self.store.get("automations", saved["id"])["multiplier"], .5)
-            return {"actions": [], "errors": []}
-
-        self.worker.deactivate.side_effect = check_original
-        response = self.update(saved["id"], subscription(enabled=True, multiplier=.25))
-        self.assertEqual(response.status_code, 200, response.text)
-        self.assertEqual(self.store.get("automations", saved["id"])["multiplier"], .25)
-        self.worker.deactivate.assert_awaited_once()
-
     def test_monthly_rule_deletion_keeps_durable_award_history(self):
         saved = self.create(rewards())
         self.store.ledger_set("monthly-award:test:2026-10:user:7", {"status": "done", "amount": "30"})
         response = self.client.delete(f"/_helper/api/admin/automations/{saved['id']}", headers=self.auth)
         self.assertEqual(response.status_code, 200)
         self.assertEqual(self.store.ledger_get("monthly-award:test:2026-10:user:7")["status"], "done")
-        self.worker.deactivate.assert_not_awaited()
 
     def settlement(self, month="2026-10", **changes):
         snapshot = {"month": month, "start_date": month + "-01", "end_date": month + "-28",
@@ -392,7 +347,7 @@ class AutomationApiTests(unittest.TestCase):
 
     def test_missing_automation_does_not_call_the_worker(self):
         for method, path, value in [
-            ("PUT", "/_helper/api/admin/automations/999", subscription()), ("DELETE", "/_helper/api/admin/automations/999", None),
+            ("PUT", "/_helper/api/admin/automations/999", rewards()), ("DELETE", "/_helper/api/admin/automations/999", None),
             ("POST", "/_helper/api/admin/automations/999/preview", None), ("POST", "/_helper/api/admin/automations/999/run", None),
         ]:
             with self.subTest(path=path):
@@ -400,7 +355,6 @@ class AutomationApiTests(unittest.TestCase):
                 self.assertEqual(response.status_code, 404, response.text)
         self.worker.run.assert_not_awaited()
         self.worker.preview.assert_not_awaited()
-        self.worker.deactivate.assert_not_awaited()
 
 
 class AutomationApiSerializationTests(unittest.IsolatedAsyncioTestCase):
@@ -410,7 +364,7 @@ class AutomationApiSerializationTests(unittest.IsolatedAsyncioTestCase):
         app = create_app(config, upstream=AutomationUpstream(), store=store, mailer=FakeMailer(), background=False)
         worker = orchestration()
         app.state.engine.automation = worker
-        saved = store.create("automations", subscription(enabled=True))
+        saved = store.create("automations", rewards(enabled=True))
         auth = {"Authorization": "Bearer " + config.admin_token}
         try:
             async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://helper.test") as client:

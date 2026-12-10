@@ -1338,16 +1338,7 @@ def create_app(config=None, upstream=None, store=None, mailer=None, background=T
             return store.audits(200)
         return store.audits_page(page=page or 1, page_size=page_size or 20, max_id=max_id)
 
-    @admin_api.get("/groups", dependencies=[Depends(admin)])
-    async def groups():
-        fields = {"id", "name", "status", "subscription_type", "rate_multiplier", "daily_limit_usd", "weekly_limit_usd", "monthly_limit_usd"}
-        return [{k: v for k, v in item.items() if k in fields} for item in await upstream.list_groups()]
-
     async def check_automation(value, exclude=None):
-        if value.type == "subscription_multiplier":
-            group = await upstream.get_group(value.group_id)
-            if not isinstance(group, dict) or group.get("status") != "active" or group.get("subscription_type") != "subscription":
-                raise HTTPException(422, "请选择启用中的订阅分组")
         if not value.enabled:
             return
         for rule in store.list("automations"):
@@ -1355,8 +1346,6 @@ def create_app(config=None, upstream=None, store=None, mailer=None, background=T
                 continue
             if rule["type"] == value.type == "monthly_rewards":
                 raise HTTPException(409, "一个实例同一时间只能启用一个月度奖励计划，避免重复结算")
-            if rule["type"] == value.type == "subscription_multiplier" and rule.get("group_id") == value.group_id:
-                raise HTTPException(409, "该分组已有启用的倍率规则，请先停用它，避免多个规则覆盖同一倍率")
 
     def automation_data(value, old=None):
         data = value.model_dump(mode="json")
@@ -1366,15 +1355,19 @@ def create_app(config=None, upstream=None, store=None, mailer=None, background=T
             data["enabled_at"] = datetime.now(timezone.utc).isoformat()
         return data
 
-    async def cleanup_automation(rule):
-        if rule["type"] == "subscription_multiplier":
-            report = await engine.automation.deactivate(rule)
-            if report.get("errors"):
-                raise HTTPException(409, {"message": "部分倍率尚未安全恢复，请查看执行记录并处理后重试", "report": report})
+    def existing_automation(item_id):
+        # Legacy rows of the retired multiplier type stay in the database for the
+        # audit trail but are unreachable: the engine no longer knows how to run
+        # or deactivate them, so every management operation answers as missing.
+        rule = existing("automations", item_id)
+        if rule.get("type") != "monthly_rewards":
+            raise HTTPException(404, "记录不存在")
+        return rule
 
     @admin_api.get("/automations", dependencies=[Depends(admin)])
     async def automation_list():
-        return store.list("automations")
+        # Hide inert legacy rows of retired types; nothing can act on them.
+        return [rule for rule in store.list("automations") if rule.get("type") == "monthly_rewards"]
 
     @admin_api.get("/settlements", dependencies=[Depends(admin)])
     async def settlement_history():
@@ -1402,14 +1395,10 @@ def create_app(config=None, upstream=None, store=None, mailer=None, background=T
     @admin_api.put("/automations/{item_id}", dependencies=[Depends(admin)])
     async def automation_update(item_id: str, value: Automation):
         async with mutations:
-            old = existing("automations", item_id)
+            old = existing_automation(item_id)
             if old["type"] != value.type:
                 raise HTTPException(409, "规则类型不能更改，请新建规则")
             await check_automation(value, item_id)
-            changed = any(old.get(field) != value.model_dump(mode="json").get(field)
-                          for field in ("enabled", "group_id", "scope", "multiplier", "remaining_fraction_gt", "quota_period", "expires_within_days", "restore_on_exit"))
-            if changed:
-                await cleanup_automation(old)
             result = store.update("automations", item_id, automation_data(value, old))
             store.audit("automation.update", item_id, detail=value.name)
             return result
@@ -1417,8 +1406,7 @@ def create_app(config=None, upstream=None, store=None, mailer=None, background=T
     @admin_api.delete("/automations/{item_id}", dependencies=[Depends(admin)])
     async def automation_delete(item_id: str):
         async with mutations:
-            old = existing("automations", item_id)
-            await cleanup_automation(old)
+            existing_automation(item_id)
             store.delete("automations", item_id)
             store.audit("automation.delete", item_id)
             return {"ok": True}
@@ -1427,13 +1415,13 @@ def create_app(config=None, upstream=None, store=None, mailer=None, background=T
     async def automation_preview(item_id: str, request: Request):
         limit(request, "automation.preview", 10)
         async with mutations:
-            return await engine.automation.preview(existing("automations", item_id))
+            return await engine.automation.preview(existing_automation(item_id))
 
     @admin_api.post("/automations/{item_id}/run", dependencies=[Depends(admin)])
     async def automation_run(item_id: str, request: Request):
         limit(request, "automation.run", 5)
         async with mutations:
-            rule = existing("automations", item_id)
+            rule = existing_automation(item_id)
             if not rule.get("enabled"):
                 raise HTTPException(409, "请先启用规则；停用规则仅支持预览")
             result = await engine.automation.run(rule, manual=True)
@@ -1503,7 +1491,10 @@ def create_app(config=None, upstream=None, store=None, mailer=None, background=T
 
             try:
                 groups = await upstream.list_groups()
-                active = [group for group in groups if group.get("status") == "active"]
+                # Supplements matter only where they render: the catalog and the price
+                # comparison never list a subscription group, so its lineup is not read here.
+                active = [group for group in groups
+                          if group.get("status") == "active" and group.get("subscription_type") != "subscription"]
                 if len(groups) > MAX_GROUPS:
                     notes.append(f"分组数量超过 {MAX_GROUPS}，本次最多读取 {MAX_GROUPS} 个启用分组")
                 listings = await model_catalog.listings(active[:MAX_GROUPS]) if active else {}
@@ -1746,9 +1737,11 @@ def create_app(config=None, upstream=None, store=None, mailer=None, background=T
     async def portal_catalog(identity=Depends(portal), x_locale: str | None = Header(default=None, alias="X-Locale")):
         flags = module_access("catalog", identity)
         is_admin = identity["profile"].get("role") == "admin"
-        # Authorise first, then read: only the visitor's own active groups are listed or refreshed.
+        # Authorise first, then read: only the visitor's own active pay-as-you-go groups are
+        # listed or refreshed — a subscription group's lineup is fixed by the plan, so the
+        # page does not publish it at all, for members or administrators.
         groups = [{key: row.get(key) for key in ("id", "name", "platform")} for row in await named_groups(identity, x_locale)
-                  if row.get("status") == "active"]
+                  if row.get("status") == "active" and row.get("subscription_type") != "subscription"]
         listings = await model_catalog.listings(groups)
         has_catalog = await price_catalog.ensure()
         include_price = flags["catalog_prices"]

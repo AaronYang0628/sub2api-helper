@@ -251,7 +251,7 @@ class PublicCashbookTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(ValidationError):
             Entry(**fields, subscription_platform='private comment')
         self.assertEqual(set(SUBSCRIPTION_PLATFORMS), {'openai','gemini','anthropic','antigravity','grok','kimi',
-                         'zhipu','deepseek','minimax','opencode_go','typesafe','command_code','cline'})
+                         'zhipu','deepseek','minimax','opencode_go','typesafe','command_code','cline','ollama','devin'})
         item = Entry(**fields, subscription_platform='opencode_go')
         manual = await self.book.create(item, 'picked')
         self.assertEqual((manual['subscription_platform'], manual['subscription_platform_label']), ('opencode_go', 'OpenCode'))

@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## 项目概述
 
-sub2api-helper 是为 [Wei-Shaw/sub2api](https://github.com/Wei-Shaw/sub2api)（LLM API 网关）提供的 FastAPI 边车服务：账号定时调度（跨午夜时间窗切换 `schedulable`）、用户邮件维护、自动化规则（闲置提醒、订阅倍率、月度余额奖励）、同步到 sub2api 自定义菜单的功能页（智商检测画廊、模型用量与费用统计、用户用量排名、可用模型、运营流水），以及可选的原生列表行按钮试点。Helper 的页面、资源与 API 全部挂载在 `/_helper/`。版本号（helper/VERSION）与上游正式 Release 保持一致，不独立递增。
+sub2api-helper 是为 [Wei-Shaw/sub2api](https://github.com/Wei-Shaw/sub2api)（LLM API 网关）提供的 FastAPI 边车服务：账号定时调度（跨午夜时间窗切换 `schedulable`）、用户邮件维护、自动化规则（闲置提醒、月度余额奖励）、同步到 sub2api 自定义菜单的功能页（智商检测画廊、模型用量与费用统计、用户用量排名、可用模型、运营流水），以及可选的原生列表行按钮试点。Helper 的页面、资源与 API 全部挂载在 `/_helper/`。版本号（helper/VERSION）与上游正式 Release 保持一致，不独立递增。
 
 ## 常用命令
 
@@ -52,7 +52,7 @@ python3 tests/ingress_smoke.py sub2api-helper:test
 调度与三类自动化规则：
 - **账号时段（`_schedules`）**：仅按 `in_window()` 比对并切换上游账号 `schedulable`（一致则跳过写入，不碰账号 `status` 或凭据；跨午夜窗口归属开始日，如周五 23:00–周六 09:00 属周五）；冲突计划 fail-closed，显式保存“全天运行”会开启调度并清理该账号由行按钮创建的计划。
 - **闲置提醒（`_rules`）**：通过 `store.ledger` 追踪状态，仅处理 `status=active`、`role=user` 且 `last_used_at` 明确的用户；SMTP 结果不确定（如 `DATA` 之后连接中断）记为待人工核对，绝不自动重发或禁用；发信前与可选禁用前均重新回读上游用户状态。发信前按「sub2api 的 SMTP 设置 + Helper 加密保存的密码」实时解析配置：主机、端口、账号、发件人、TLS 每次从上游读取，只有密码由管理员在 Helper 管理台「运行与系统 → 邮件服务」填写一次，加密保存并与主机和账号绑定；上游设置读取失败视为未配置，不回退环境变量；上游未配置（或旧版上游没有这些字段）时才整体回退到 Helper 环境变量；始终校验证书并要求 TLS（`smtp_use_tls=true` 且 465 端口走隐式 TLS，其余强制 STARTTLS）。解析失败属于确定未发送：规则级预检不写用户台账，发信时失败记为 `mail_failed` 并退避 15 分钟，绝不进入待核对。管理台「用户维护」的「测试提醒」与规则行的「测试邮件」打开同一对话框：按已保存的规则（与引擎同一个 `reminder_mail`）渲染并可发送一封真实邮件；`reminder-preview` 只预览，`reminder-test` 发送时校验预览令牌。两者都不读写 `rule:` 台账、不改用户状态，成功后只在 `reminder-test:` 前缀记一条标记供用户行标黄。
-- **订阅倍率与月度奖励（`AutomationEngine`）**：同样依赖 `store.ledger` 保证幂等与所有权。`subscription_multiplier` 对临期且剩余额度高于阈值的订阅应用个人或分组默认倍率，条件失效后仅当当前值仍由本规则写入时才恢复基线；`monthly_rewards` 按规则时区结算上个完整自然月，逐用户汇总 `/api/v1/admin/usage/stats` 的 `actual_cost` 排名前三（候选是启用中的普通用户，`Modules.ranking_admins` 开启时——默认——还包括启用中的管理员，管理员同等发奖；该开关的取值随名单一起冻结进快照，发奖前按冻结时的取值复查，中途关闭不影响已冻结的结算；倍率规则始终只面向普通用户），首次调用 `add_balance`（带 `Idempotency-Key`）前在 `ledger` 冻结名单、金额与备注（年月、名次、奖励金额）快照，结果不确定时保留待核对记录，绝不重放入账。
+- **月度奖励（`AutomationEngine`）**：依赖 `store.ledger` 保证幂等。`monthly_rewards` 按规则时区结算上个完整自然月，逐用户汇总 `/api/v1/admin/usage/stats` 的 `actual_cost` 排名前三（候选是启用中的普通用户，`Modules.ranking_admins` 开启时——默认——还包括启用中的管理员，管理员同等发奖；该开关的取值随名单一起冻结进快照，发奖前按冻结时的取值复查，中途关闭不影响已冻结的结算），首次调用 `add_balance`（带 `Idempotency-Key`）前在 `ledger` 冻结名单、金额与备注（年月、名次、奖励金额）快照，结果不确定时保留待核对记录，绝不重放入账。已移除的「订阅到期倍率调整」规则类型：存量行保留在数据库中但完全惰性——调度器跳过、列表隐藏、所有操作返回 404，引擎不再执行或恢复它写入过的倍率，需要管理员在 sub2api 人工核对历史倍率。
 
 三种鉴权路径，session 均为内存态：
 - 管理端 `/_helper/api/admin/*`：`HELPER_ADMIN_TOKEN` 或绑定后的管理 Key 换取会话 token。

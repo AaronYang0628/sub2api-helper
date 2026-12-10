@@ -17,4 +17,9 @@ SUBSCRIPTION_PLATFORMS = {
     'typesafe': 'TypeSafe / Jev',
     'command_code': 'Command Code',
     'cline': 'Cline',
+    # Helper additions beyond upstream's platform list: public product names of
+    # further hosted subscriptions the administrator pays for. Appended at the end
+    # so upstream's own order is preserved verbatim ahead of them.
+    'ollama': 'Ollama',
+    'devin': 'Devin',
 }

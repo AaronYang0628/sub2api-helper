@@ -479,10 +479,12 @@ class CatalogUpstream(FakeUpstream):
                          {"id": 4, "name": "空分组", "platform": "openai", "status": "active", "i18n": {"zh": {"name": "空分组（中文）"}}},
                          {"id": 5, "name": "Grok 分组", "platform": "grok", "status": "active", "i18n": {"zh-CN": {"name": ""}}},
                          {"id": 6, "name": "无 Key 分组", "platform": "anthropic", "status": "active"},
-                         {"id": 7, "name": "停用分组", "platform": "openai", "status": "inactive"}]
+                         {"id": 7, "name": "停用分组", "platform": "openai", "status": "inactive"},
+                         {"id": 8, "name": "订阅分组", "platform": "openai", "status": "active"}]
         for group in self.directory:
             group.update(subscription_type="standard", is_exclusive=False)
-        self.allowed = {"user-jwt": [3, 4], "other-user-jwt": [5]}
+        self.directory[-1]["subscription_type"] = "subscription"
+        self.allowed = {"user-jwt": [3, 4, 8], "other-user-jwt": [5]}
         self.group_language = None
 
     async def list_groups(self):
@@ -549,6 +551,11 @@ class CatalogApiTests(unittest.TestCase):
         return response.json()
 
     def test_pricing_models_unites_usage_listings_and_saved_names_without_public_prices(self):
+        # The subscription group carries a key whose listing must never be read or offered:
+        # supplements only render for pay-as-you-go lineups.
+        key_eight = "group-eight-key-server-only"
+        self.upstream.fake.keys.append({"key": key_eight, "id": 81, "group_id": 8})
+        self.upstream.fake.answers[key_eight] = [{"name": "subscription-only-model"}]
         self.upstream.models = AsyncMock(return_value={'models': [{'model': name} for name in
             ('used-only', 'grok-4.7', 'existing', 'deepseek-chat', 'provider/GPT-5.2-20260101')]})
         self.prices.models['unknown-custom-model'] = {'mode': 'chat'}  # metadata alone isn't a price
@@ -561,6 +568,9 @@ class CatalogApiTests(unittest.TestCase):
         self.assertEqual((date.fromisoformat(end) - date.fromisoformat(start)).days, 365)
         self.assertFalse(self.upstream.models.await_args.kwargs)  # no group and no user credential
         self.assertEqual(sorted(self.upstream.fake.reads), sorted([KEY_THREE, KEY_FOUR, KEY_FIVE]))
+        self.assertNotIn(key_eight, self.upstream.fake.reads, "the subscription group's key is never read")
+        self.assertNotIn('subscription-only-model', [item['name'] for item in body['models']],
+                         "a subscription group's lineup is not offered for supplementation")
         all_missing = ['price', 'context_tokens', 'max_output_tokens', 'input_modalities', 'output_modalities', 'reasoning']
         self.assertEqual(body['models'], [
             {'name': 'deepseek-chat', 'used': True, 'priced': False, 'missing': all_missing[1:]},
@@ -654,8 +664,10 @@ class CatalogApiTests(unittest.TestCase):
         text, body = self.read()
         self.assertEqual([(item["id"], item["name"], item["platform"], item["status"]) for item in body["groups"]],
                          [(3, "OpenAI 主力", "openai", "ok"), (4, "空分组", "openai", "empty")])
-        for hidden in ("未授权分组", "Grok 分组", "无 Key 分组", "停用分组"):
+        for hidden in ("未授权分组", "Grok 分组", "无 Key 分组", "停用分组", "订阅分组"):
             self.assertNotIn(hidden, text)
+        self.assertNotIn(8, [item["id"] for item in body["groups"]],
+                         "a subscription group is never listed even when the visitor may use it")
         self.assertEqual(sorted(self.upstream.fake.reads), [KEY_FOUR, KEY_THREE])
         other = self.read("other-user-jwt")[1]
         self.assertEqual([item["name"] for item in other["groups"]], ["Grok 分组"])
@@ -666,6 +678,8 @@ class CatalogApiTests(unittest.TestCase):
         text, body = self.read("admin-jwt")
         self.assertEqual([(item["id"], item["status"]) for item in body["groups"]], [(3, "ok"), (4, "empty"), (5, "ok"), (6, "unavailable")])
         self.assertNotIn(7, [item["id"] for item in body["groups"]], "an inactive group is not listed")
+        self.assertNotIn(8, [item["id"] for item in body["groups"]], "administrators see no subscription group either")
+        self.assertNotIn("订阅分组", text)
         for forbidden in ("server-only", "not public", "rate_multiplier", "actual", "multiplier", "upstream-key", "helper-admin-token", "cost_per_token"):
             self.assertNotIn(forbidden, text)
 

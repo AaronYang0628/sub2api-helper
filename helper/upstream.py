@@ -238,58 +238,6 @@ class Upstream:
             raise UpstreamError("sub2api 分组响应不兼容")
         return payload
 
-    async def list_subscriptions(self, group_id: int) -> list[dict[str, Any]]:
-        return await self._list("/api/v1/admin/subscriptions", group_id=self._id(group_id), status="active")
-
-    async def get_subscription(self, subscription_id: int) -> dict[str, Any]:
-        payload = await self.request("GET", f"/api/v1/admin/subscriptions/{self._id(subscription_id)}")
-        if not isinstance(payload, dict) or payload.get("id") != subscription_id or type(payload.get("group_id")) is not int or payload["group_id"] <= 0:
-            raise UpstreamError("sub2api 订阅响应不兼容")
-        # Group limits in a list/join response may be stale after editing a plan.
-        return {**payload, "group": await self.get_group(payload["group_id"])}
-
-    async def subscription_progress(self, subscription_id: int) -> dict[str, Any]:
-        payload = await self.request("GET", f"/api/v1/admin/subscriptions/{self._id(subscription_id)}/progress")
-        if not isinstance(payload, dict) or payload.get("id") != subscription_id:
-            raise UpstreamError("sub2api 订阅额度进度响应不兼容")
-        # GET is read-only: stale or unactivated windows are not reset here.
-        # The rule engine must verify resets_at and numeric fields before use.
-        return payload
-
-    async def set_user_group_rate(self, user_id: int, group_id: int, rate: float | None) -> Any:
-        self._id(user_id)
-        self._id(group_id)
-        value = self._positive_number(rate, "倍率") if rate is not None else None
-        result = await self.request("PUT", f"/api/v1/admin/users/{user_id}", json={"group_rates": {str(group_id): value}})
-        # User updates can log a rate-write failure yet return HTTP 200. This
-        # group-side read propagates storage errors instead of hiding them.
-        observed = await self.user_group_rate(user_id, group_id)
-        if (value is None and observed is not None) or (value is not None and not self._numbers_equal(value, observed)):
-            raise UpstreamError("sub2api 未应用所选用户的分组倍率，请检查上游存储及权限")
-        return result
-
-    async def user_group_rate(self, user_id: int, group_id: int) -> float | None:
-        self._id(user_id)
-        self._id(group_id)
-        entries = await self.request("GET", f"/api/v1/admin/groups/{group_id}/rate-multipliers")
-        if not isinstance(entries, list) or any(not isinstance(entry, dict) or type(entry.get("user_id")) is not int for entry in entries):
-            raise UpstreamError("sub2api 用户分组倍率验证响应不兼容")
-        matching = [entry for entry in entries if entry["user_id"] == user_id]
-        if len(matching) > 1:
-            raise UpstreamError("sub2api 返回了重复的用户分组倍率，无法确认操作结果")
-        observed = matching[0].get("rate_multiplier") if matching else None
-        if observed is not None and (not self._finite_number(observed) or observed <= 0):
-            raise UpstreamError("sub2api 返回了无效的用户分组倍率，已停止操作")
-        return float(observed) if observed is not None else None
-
-    async def set_group_rate(self, group_id: int, rate: float) -> dict[str, Any]:
-        value = self._positive_number(rate, "倍率")
-        await self.request("PUT", f"/api/v1/admin/groups/{self._id(group_id)}", json={"rate_multiplier": value})
-        result = await self.get_group(group_id)
-        if not self._numbers_equal(value, result.get("rate_multiplier")):
-            raise UpstreamError("sub2api 未应用分组默认倍率，请检查上游存储及权限")
-        return result
-
     async def monthly_spending(self, start_date: str, end_date: str, timezone: str, include_admins: bool = False) -> list[dict[str, Any]]:
         """Complete current eligible-user ranking, not the truncated top-50 API.
 
@@ -354,10 +302,6 @@ class Upstream:
         if not cls._finite_number(value) or value <= 0:
             raise ValueError(f"{label}必须为有限正数")
         return float(value)
-
-    @classmethod
-    def _numbers_equal(cls, expected: float, observed: Any) -> bool:
-        return cls._finite_number(observed) and math.isclose(expected, observed, rel_tol=1e-10, abs_tol=1e-10)
 
     async def get_user(self, user_id: int) -> dict[str, Any]:
         return await self.request("GET", f"/api/v1/admin/users/{self._id(user_id)}")

@@ -373,17 +373,12 @@ class RankReward(Input):
 
 
 class Automation(Input):
+    # Monthly rewards are the only automation type. The near-expiry subscription
+    # multiplier was retired: legacy stored rows stay inert and unreachable here.
     name: str = Field(min_length=1, max_length=100)
-    type: Literal["subscription_multiplier", "monthly_rewards"]
+    type: Literal["monthly_rewards"]
     enabled: bool = False
     timezone: str = "Asia/Shanghai"
-    group_id: int | None = Field(default=None, gt=0)
-    expires_within_days: int = Field(default=2, ge=1, le=365)
-    remaining_fraction_gt: float = Field(default=.5, ge=0, le=1, allow_inf_nan=False)
-    quota_period: Literal["day", "week", "month"] = "month"
-    multiplier: float = Field(default=.5, gt=0, le=100, allow_inf_nan=False)
-    scope: Literal["user_group", "global_group"] = "user_group"
-    restore_on_exit: bool = True
     mode: Literal["automatic", "approval"] = "automatic"
     rewards: list[RankReward] = Field(default_factory=lambda: [RankReward(rank=n) for n in (1, 2, 3)], min_length=3, max_length=3)
 
@@ -394,10 +389,8 @@ class Automation(Input):
 
     @model_validator(mode="after")
     def valid_automation(self):
-        if self.type == "subscription_multiplier" and self.group_id is None:
-            raise ValueError("订阅倍率规则必须选择分组")
         if {r.rank for r in self.rewards} != {1, 2, 3}:
             raise ValueError("奖励名次必须为第 1、2、3 名且不能重复")
-        if self.type == "monthly_rewards" and self.enabled and not any(r.amount > 0 for r in self.rewards):
+        if self.enabled and not any(r.amount > 0 for r in self.rewards):
             raise ValueError("启用月度奖励前请至少设置一个大于零的奖励金额")
         return self

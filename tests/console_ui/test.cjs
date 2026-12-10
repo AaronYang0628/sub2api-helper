@@ -250,13 +250,11 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
       }
       else if (route === '/automations' || route.startsWith('/automations/')) {
         const parts = route.split('/');
-        if (req.method === 'GET') result = automations;
+        if (req.method === 'GET') result = automations.filter(item => item.type === 'monthly_rewards');
         else if (req.method === 'POST' && parts[3] === 'preview') {
           if (delayPreviewMs > 0) await new Promise(resolve => setTimeout(resolve, delayPreviewMs));
           const item = automations.find(a => String(a.id) === parts[2]);
-          result = item?.type === 'monthly_rewards'
-            ? { type: 'monthly_rewards', month: '2026-10', actions: [{ action: 'credit_balance', rank: 1, user_id: 101, amount: item.rewards[0].amount, status: 'ready' }], skipped: [], errors: [] }
-            : { type: 'subscription_multiplier', actions: [{ action: 'set_user_group_rate', user_id: 101, group_id: 1, multiplier: item?.multiplier || 0.5, status: 'ready' }], skipped: [], errors: [] };
+          result = { type: 'monthly_rewards', month: '2026-10', actions: [{ action: 'credit_balance', rank: 1, user_id: 101, amount: item?.rewards?.[0]?.amount ?? 0, status: 'ready' }], skipped: [], errors: [] };
         }
         else if (req.method === 'POST' && parts[3] === 'run') result = { executed: 1, actions: [{ action: 'credit_balance', user_id: 101, status: 'done' }], errors: [] };
         else if (req.method === 'POST') { const created = { id: String(automations.length + 1), ...body }; automations.push(created); result = created; }
@@ -804,20 +802,15 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
     // Sending a test reminder from #rules refreshed the mail history card in place.
     await mailHistoryCardEl.getByText('显示第 1 到 20 条，共 27 条', { exact: true }).waitFor();
 
-    await page.goto(origin + '/_helper/setup#automations'); await automationsSection.getByText('旧订阅倍率规则', { exact: true }).waitFor();
+    await page.goto(origin + '/_helper/setup#automations'); await automationsSection.getByText('旧月度奖励规则', { exact: true }).waitFor();
+    assert.equal(await automationsSection.getByText('旧订阅倍率规则', { exact: true }).count(), 0, 'retired multiplier rows are hidden from the console list');
+    assert.equal(await automationsSection.getByRole('button', { name: '编辑', exact: true }).count(), 1, 'only the monthly rule offers an editor');
+    assert.equal(automations.filter(item => item.type === 'subscription_multiplier').length, 1, 'the legacy fixture row stays in the backing store');
+    const previewCallsBefore = writes.filter(w => w.path.endsWith('/preview')).length;
     await automationsSection.getByRole('button', { name: '编辑', exact: true }).first().click();
     assert.equal(await dialog.locator('details.more-settings').evaluate(node => node.open), false);
-    await dialog.locator('input[name="multiplier"]').fill('0.4');
-    await dialog.getByRole('button', { name: '保存', exact: true }).click();
-    await page.getByText('自动化规则已保存', { exact: true }).waitFor();
-    assert.equal(automations[0].name, '旧订阅倍率规则');
-    assert.equal(automations[0].timezone, 'Europe/London', 'editing legacy automation preserves its own timezone');
-    assert.equal(automations[0].group_id, 88, 'editing legacy automation preserves unreturned group_id instead of switching to first group');
-    assert.equal(automations[0].restore_on_exit, false);
-    assert.equal(automations[0].multiplier, 0.4);
-    const previewCallsBefore = writes.filter(w => w.path.endsWith('/preview')).length;
-    await automationsSection.getByRole('button', { name: '编辑', exact: true }).nth(1).click();
-    assert.equal(await dialog.locator('details.more-settings').evaluate(node => node.open), false);
+    assert.equal(await dialog.locator('select[name="group_id"]').count(), 0, 'monthly editor has no subscription-group selector');
+    assert.equal(await dialog.locator('input[name="multiplier"]').count(), 0, 'monthly editor has no multiplier input');
     assert.equal(writes.filter(w => w.path.endsWith('/preview')).length, previewCallsBefore, 'opening monthly rewards editor does not auto-request preview');
     await dialog.getByRole('button', { name: '加载预览', exact: true }).click();
     await dialog.locator('[data-automation-inline-preview] table').waitFor();
@@ -830,10 +823,10 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
     await dialog.getByRole('button', { name: '保存', exact: true }).click();
     await automationsSection.getByText(/第 1 名 \$80/).waitFor();
     assert.equal(automations[1].name, '旧月度奖励规则');
-    assert.equal(automations[1].timezone, 'Europe/London');
+    assert.equal(automations[1].timezone, 'Europe/London', 'editing preserves the rule timezone');
     assert.equal(automations[1].rewards[0].amount, 80);
     // Verify in-flight preview response is ignored if parameters are edited before it returns
-    await automationsSection.getByRole('button', { name: '编辑', exact: true }).nth(1).click();
+    await automationsSection.getByRole('button', { name: '编辑', exact: true }).first().click();
     delayPreviewMs = 200;
     await dialog.getByRole('button', { name: '加载预览', exact: true }).click();
     await dialog.getByText('正在加载已保存规则的执行预览…', { exact: true }).waitFor();
@@ -845,14 +838,16 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
     assert.equal(writes.filter(w => w.path.endsWith('/run')).length, 0, 'no execute endpoint called during in-flight preview cancellation');
     await dialog.getByRole('button', { name: '取消', exact: true }).click();
     await automationsSection.getByRole('button', { name: /新建自动化/ }).click();
-    await dialog.locator('select[name="group_id"]').selectOption('2');
-    await dialog.locator('input[name="multiplier"]').fill('0.75');
+    assert.deepEqual(await dialog.locator('select[name="type"] option').allTextContents(), ['月度用量排名奖励'], 'the multiplier type is no longer offered');
+    await dialog.locator('input[name="reward_amount"]').first().fill('75');
     await dialog.getByRole('button', { name: '保存', exact: true }).click();
     await page.getByText('自动化规则已保存', { exact: true }).waitFor();
+    assert.equal(automations[2].type, 'monthly_rewards');
     assert.equal(automations[2].timezone, 'America/New_York', 'new automation uses configured default timezone');
-    assert(automations[2].name.length <= 100 && automations[2].name.endsWith('到期倍率 0.75x'), `auto-generated name respects 100-char limit: len=${automations[2].name.length}`);
+    assert.equal(automations[2].name, '月度用量排名奖励', 'new automation uses the default name');
+    assert.equal(automations[2].rewards[0].amount, 75);
     await automationsSection.getByRole('button', { name: '预览 / 执行', exact: true }).nth(1).click();
-    await dialog.getByText('规则预览 · 旧月度奖励规则', { exact: true }).waitFor();
+    await dialog.getByText('规则预览 · 月度用量排名奖励', { exact: true }).waitFor();
     await dialog.getByRole('button', { name: '关闭', exact: true }).first().click();
     // Rules keep rule configuration only: no settlement history request or card.
     const statisticsRequests = () => requests.map(r => r.path).filter(path => /^\/(analytics|settlements|benchmark)/.test(path));
@@ -1300,8 +1295,9 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
     await page.setViewportSize({ width: 1280, height: 1000 });
     await page.goto(origin + '/_helper/setup#settlements'); await records.locator('table').waitFor();
     assert.equal(await page.getByRole('link', { name: '排名与奖励', exact: true }).getAttribute('aria-current'), 'page', 'legacy #settlements opens 排名与奖励');
-    requests.length = 0; await page.goto(origin + '/_helper/setup#automations'); await automationsSection.getByText('旧订阅倍率规则', { exact: true }).waitFor(); await page.waitForLoadState('networkidle');
-    assert.equal(await automationsSection.getByRole('button', { name: '预览 / 执行', exact: true }).count(), automations.length, 'automation configuration and preview stay in rules');
+    requests.length = 0; await page.goto(origin + '/_helper/setup#automations'); await automationsSection.getByText('旧月度奖励规则', { exact: true }).waitFor(); await page.waitForLoadState('networkidle');
+    const monthlyCount = automations.filter(item => item.type === 'monthly_rewards').length;
+    assert.equal(await automationsSection.getByRole('button', { name: '预览 / 执行', exact: true }).count(), monthlyCount, 'automation configuration and preview stay in rules; hidden legacy rows offer none');
     assert.deepEqual(statisticsRequests(), [], 'legacy #automations stays on rule configuration without requesting history or metrics');
     await page.setViewportSize({ width: 1280, height: 1000 }); await page.goto(origin + '/host');
     const embedded = page.frameLocator('iframe'); await embedded.getByRole('button', { name: '保存域名', exact: true }).waitFor();

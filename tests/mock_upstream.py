@@ -15,10 +15,6 @@ USERS = [
 ]
 GROUP = {"id": 3, "name": "订阅分组", "status": "active", "subscription_type": "subscription",
          "rate_multiplier": 1, "daily_limit_usd": 100, "weekly_limit_usd": 100, "monthly_limit_usd": 100}
-RATES = {}
-NOW = datetime.now(timezone.utc)
-SUBSCRIPTION = {"id": 11, "user_id": 2, "group_id": 3, "status": "active", "starts_at": (NOW-timedelta(days=10)).isoformat(),
-                "expires_at": (NOW+timedelta(hours=12)).isoformat(), "group": GROUP}
 BALANCES = {1: 0, 2: 0, 4: 0, 5: 0}
 BALANCE_NOTES = {}
 SETTINGS = {"smtp_host": "", "smtp_port": 587, "smtp_username": "", "smtp_from_email": "", "smtp_from_name": "",
@@ -66,7 +62,8 @@ class Handler(BaseHTTPRequestHandler):
         elif self.headers.get("x-api-key"):
             return self.reply(400, {"error": "management credential leaked"})
         if path in ('/fixture-prices.json', '/fixture-prices.sha256'):
-            prices = b'{"fixture-model":{"input_cost_per_token":1e-6,"output_cost_per_token":2e-6}}'
+            prices = (b'{"fixture-model":{"input_cost_per_token":1e-6,"output_cost_per_token":2e-6},'
+                      b'"fixture-other-model":{"input_cost_per_token":3e-6,"output_cost_per_token":4e-6}}')
             payload = prices if path.endswith('.json') else hashlib.sha256(prices).hexdigest().encode('ascii')
             self.send_response(200)
             self.send_header('Content-Length', str(len(payload)))
@@ -90,30 +87,17 @@ class Handler(BaseHTTPRequestHandler):
             uid = int(path.split("/")[-1])
             data = next(user for user in USERS if user["id"] == uid)
             if self.command == "PUT":
-                for gid, value in body.get("group_rates", {}).items():
-                    if value is None:
-                        RATES.pop((uid, int(gid)), None)
-                    else:
-                        RATES[(uid, int(gid))] = value
-                data.update({key: value for key, value in body.items() if key != "group_rates"})
+                data.update(body)
             data = {**data, "balance": BALANCES[uid]}
         elif path == "/api/v1/admin/groups":
             # The admin API returns base names together with their translations.
-            data = self.page([{**GROUP, "i18n": {"zh-CN": {"name": "订阅分组（中文）"}}}])
+            data = self.page([{**GROUP, "i18n": {"zh-CN": {"name": "订阅分组（中文）"}}},
+                              {**GROUP, "id": 4, "name": "第二分组", "subscription_type": "standard",
+                               "i18n": {"zh-CN": {"name": "第二分组（中文）"}}}])
         elif path == "/api/v1/admin/groups/3":
             if self.command == "PUT":
                 GROUP.update(body)
             data = GROUP
-        elif path == "/api/v1/admin/groups/3/rate-multipliers":
-            data = [{"user_id": uid, "rate_multiplier": rate} for (uid, gid), rate in RATES.items() if gid == 3]
-        elif path == "/api/v1/admin/subscriptions":
-            data = self.page([SUBSCRIPTION])
-        elif path == "/api/v1/admin/subscriptions/11":
-            data = SUBSCRIPTION
-        elif path == "/api/v1/admin/subscriptions/11/progress":
-            quota = {"limit_usd": 100, "used_usd": 20, "remaining_usd": 80,
-                     "window_start": (NOW-timedelta(days=1)).isoformat(), "resets_at": (NOW+timedelta(days=2)).isoformat()}
-            data = {"id": 11, "expires_at": SUBSCRIPTION["expires_at"], "daily": quota, "weekly": quota, "monthly": quota}
         elif path == "/api/v1/admin/usage/stats":
             uid = int(query["user_id"][0])
             data = {"total_actual_cost": {1: 120, 2: 100, 4: 80, 5: 60}[uid], "total_requests": 10, "total_tokens": 100}

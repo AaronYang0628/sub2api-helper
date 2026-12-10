@@ -475,144 +475,100 @@ function editRule(item = {}) {
     await api(`/rules${item.id ? `/${item.id}` : ''}`, item.id ? 'PUT' : 'POST', { name, days, subject: data.get('subject'), body: data.get('body'), disable_after_email: data.has('disable_after_email'), enabled }); toast('自动化规则已保存');
   });
 }
-const automationTypes = { subscription_multiplier: '订阅到期倍率调整', monthly_rewards: '月度用量排名奖励' };
+const automationTypes = { monthly_rewards: '月度用量排名奖励' };
 function automationPayload(item, enabled = item.enabled) {
-  const common = { name: item.name, type: item.type, timezone: item.timezone, enabled };
-  if (item.type === 'subscription_multiplier') return { ...common, group_id: item.group_id, expires_within_days: item.expires_within_days, remaining_fraction_gt: item.remaining_fraction_gt, quota_period: item.quota_period, multiplier: item.multiplier, scope: item.scope, restore_on_exit: item.restore_on_exit };
-  return { ...common, mode: item.mode, rewards: item.rewards.map(tier => ({ rank: tier.rank, amount: tier.amount })) };
+  return { name: item.name, type: 'monthly_rewards', timezone: item.timezone, enabled, mode: item.mode, rewards: item.rewards.map(tier => ({ rank: tier.rank, amount: tier.amount })) };
 }
 async function editAutomation(item = {}) {
-  let allGroups = [], groups = [];
-  try {
-    allGroups = await api('/groups');
-    groups = allGroups.filter(g => g.status === 'active' && g.subscription_type === 'subscription');
-  } catch (error) { toast(`分组加载失败：${errorText(error)}；仍可配置月度奖励规则。`, true); }
-  if (item.group_id !== undefined && item.group_id !== null && !groups.some(g => g.id === item.group_id)) {
-    const matched = allGroups.find(g => g.id === item.group_id);
-    groups = [{ id: item.group_id, name: matched ? `${matched.name}（原关联分组）` : `原关联分组 #${item.group_id}` }, ...groups];
-  }
   const defaultZone = state.status.timezone || 'Asia/Shanghai';
-  const type = el('select', { name: 'type' }, Object.entries(automationTypes).map(([key, title]) => el('option', { value: key, ...(item.type === key ? { selected: true } : {}) }, title)));
+  const type = el('select', { name: 'type' }, Object.entries(automationTypes).map(([key, title]) => el('option', { value: key, selected: true }, title)));
   if (item.id) type.disabled = true;
   const details = el('div');
   function paint() {
-    const nameInput = input('name', item.name || '', 'text', { maxlength: 100, placeholder: type.value === 'subscription_multiplier' ? '留空将按分组与目标倍率自动生成' : '默认：月度用量排名奖励' });
+    const nameInput = input('name', item.name || '', 'text', { maxlength: 100, placeholder: '默认：月度用量排名奖励' });
     const zoneInput = input('timezone', item.timezone || defaultZone, 'text', { required: true });
-    if (type.value === 'subscription_multiplier') {
-      const group = el('select', { name: 'group_id', required: true }, groups.length ? groups.map(g => el('option', { value: g.id, ...(g.id === item.group_id ? { selected: true } : {}) }, `${g.name} · #${g.id}`)) : el('option', { value: '' }, '没有可用分组'));
-      const period = el('select', { name: 'quota_period' }, [['day', '日额度'], ['week', '周额度'], ['month', '月额度']].map(([value, label]) => el('option', { value, ...((item.quota_period || 'month') === value ? { selected: true } : {}) }, label)));
-      const scope = el('select', { name: 'scope' }, [['user_group', '个人覆盖：仅该用户 × 分组'], ['global_group', '分组默认倍率（个人专属倍率优先）']].map(([value, label]) => el('option', { value, ...((item.scope || 'user_group') === value ? { selected: true } : {}) }, label)));
-      const warning = notice('', 'warning');
-      const updateWarning = () => {
-        warning.replaceChildren(helperIcon('exclamationCircle', 'notice-icon'), el('span', {}, scope.value === 'global_group' ? '将修改整个分组的默认倍率；已设置个人专属倍率的用户仍优先使用其个人倍率。请确认影响范围后再启用。' : '仅为符合条件的用户设置该分组的个人倍率覆盖，不修改其他用户或分组基础倍率。'));
-      };
-      scope.addEventListener('change', updateWarning); updateWarning();
-      const moreSettings = el('details', { class: 'more-settings' },
-        el('summary', {}, '更多设置'),
-        el('div', { class: 'more-settings-body' },
-          field('规则名称', nameInput),
-          field('规则时区', zoneInput),
-          el('div', { class: 'field' }, el('label', { class: 'check-row' }, input('restore_on_exit', 'yes', 'checkbox', { checked: item.restore_on_exit ?? true }), '不再满足条件时恢复原倍率'))));
-      details.replaceChildren(
-        field('订阅分组', group),
-        el('div', { class: 'field-row' }, field('距离到期不超过（天）', input('expires_within_days', item.expires_within_days ?? 2, 'number', { required: true, min: 1, max: 365 })), field('检查额度周期', period)),
-        el('div', { class: 'field-row' }, field('剩余额度比例超过（%）', input('remaining_percent', (item.remaining_fraction_gt ?? .5) * 100, 'number', { required: true, min: 0, max: 100, step: .1 })), field('调整后的倍率', input('multiplier', item.multiplier ?? .5, 'number', { required: true, min: .000001, max: 100, step: .000001 }), '直接设置目标倍率，不在原倍率上重复相乘。')),
-        field('倍率作用范围', scope),
-        warning,
-        moreSettings);
-    } else {
-      const mode = el('select', { name: 'mode' }, [['approval', '管理员预览后手动发放'], ['automatic', '每月 1 日自动发放']].map(([value, label]) => el('option', { value, ...((item.mode || 'automatic') === value ? { selected: true } : {}) }, label)));
-      const tiers = el('div', { class: 'reward-tiers-row' });
-      for (const rank of [1, 2, 3]) {
-        const tier = (item.rewards || []).find(value => value.rank === rank) || { rank, amount: 0 };
-        tiers.append(el('div', { class: 'reward-tier-item' }, input('reward_rank', rank, 'hidden'), field(`第 ${rank} 名奖励（USD）`, input('reward_amount', tier.amount, 'number', { required: true, min: 0, max: 1000000, step: .000001 }))));
-      }
-      const previewContent = el('div', { class: 'inline-preview-body' },
-        null);
-      let previewEpoch = 0;
-      let previewDirty = false;
-      const loadInlinePreview = async () => {
-        if (!item.id) return;
-        if (previewDirty) {
-          previewContent.replaceChildren(el('p', { class: 'caption', 'data-preview-stale': 'true' }, '规则参数已修改，请保存后重新预览。'));
-          return;
-        }
-        const reqEpoch = ++previewEpoch;
-        previewContent.replaceChildren(el('p', { class: 'caption' }, '正在加载已保存规则的执行预览…'));
-        try {
-          const preview = await api(`/automations/${item.id}/preview`, 'POST');
-          if (reqEpoch !== previewEpoch || previewDirty) return;
-          const actions = Array.isArray(preview.actions) ? preview.actions : [];
-          const period = preview.period || preview.month;
-          previewContent.replaceChildren(
-            period ? el('p', { class: 'caption' }, `结算周期：${typeof period === 'object' ? JSON.stringify(period) : period}（按已保存规则计算）`) : null,
-            previewTable(actions));
-        } catch (error) {
-          if (reqEpoch !== previewEpoch || previewDirty) return;
-          previewContent.replaceChildren(el('p', { class: 'form-error' }, errorText(error)));
-        }
-      };
-      const previewButton = item.id ? button('加载预览', loadInlinePreview, 'small') : null;
-      const invalidateInlinePreview = () => {
-        if (!item.id) return;
-        previewEpoch++;
-        previewDirty = true;
-        if (previewButton) previewButton.disabled = true;
-        previewContent.replaceChildren(el('p', { class: 'caption', 'data-preview-stale': 'true' }, '规则参数已修改，请保存后重新预览。'));
-      };
-      tiers.addEventListener('input', invalidateInlinePreview);
-      tiers.addEventListener('change', invalidateInlinePreview);
-      mode.addEventListener('change', invalidateInlinePreview);
-      zoneInput.addEventListener('input', invalidateInlinePreview);
-      zoneInput.addEventListener('change', invalidateInlinePreview);
-      const previewBox = el('div', { class: 'inline-preview', 'data-automation-inline-preview': 'true' },
-        el('div', { class: 'inline-preview-head' },
-          el('strong', {}, '执行预览'),
-          previewButton),
-        item.id ? previewContent : null);
-      const moreSettings = el('details', { class: 'more-settings' },
-        el('summary', {}, '更多设置'),
-        el('div', { class: 'more-settings-body' },
-          field('规则名称', nameInput),
-          field('规则时区', zoneInput)));
-      details.replaceChildren(
-        tiers,
-        field('执行方式', mode),
-        previewBox,
-        moreSettings);
+    const mode = el('select', { name: 'mode' }, [['approval', '管理员预览后手动发放'], ['automatic', '每月 1 日自动发放']].map(([value, label]) => el('option', { value, ...((item.mode || 'automatic') === value ? { selected: true } : {}) }, label)));
+    const tiers = el('div', { class: 'reward-tiers-row' });
+    for (const rank of [1, 2, 3]) {
+      const tier = (item.rewards || []).find(value => value.rank === rank) || { rank, amount: 0 };
+      tiers.append(el('div', { class: 'reward-tier-item' }, input('reward_rank', rank, 'hidden'), field(`第 ${rank} 名奖励（USD）`, input('reward_amount', tier.amount, 'number', { required: true, min: 0, max: 1000000, step: .000001 }))));
     }
+    const previewContent = el('div', { class: 'inline-preview-body' },
+      null);
+    let previewEpoch = 0;
+    let previewDirty = false;
+    const loadInlinePreview = async () => {
+      if (!item.id) return;
+      if (previewDirty) {
+        previewContent.replaceChildren(el('p', { class: 'caption', 'data-preview-stale': 'true' }, '规则参数已修改，请保存后重新预览。'));
+        return;
+      }
+      const reqEpoch = ++previewEpoch;
+      previewContent.replaceChildren(el('p', { class: 'caption' }, '正在加载已保存规则的执行预览…'));
+      try {
+        const preview = await api(`/automations/${item.id}/preview`, 'POST');
+        if (reqEpoch !== previewEpoch || previewDirty) return;
+        const actions = Array.isArray(preview.actions) ? preview.actions : [];
+        const period = preview.period || preview.month;
+        previewContent.replaceChildren(
+          period ? el('p', { class: 'caption' }, `结算周期：${typeof period === 'object' ? JSON.stringify(period) : period}（按已保存规则计算）`) : null,
+          previewTable(actions));
+      } catch (error) {
+        if (reqEpoch !== previewEpoch || previewDirty) return;
+        previewContent.replaceChildren(el('p', { class: 'form-error' }, errorText(error)));
+      }
+    };
+    const previewButton = item.id ? button('加载预览', loadInlinePreview, 'small') : null;
+    const invalidateInlinePreview = () => {
+      if (!item.id) return;
+      previewEpoch++;
+      previewDirty = true;
+      if (previewButton) previewButton.disabled = true;
+      previewContent.replaceChildren(el('p', { class: 'caption', 'data-preview-stale': 'true' }, '规则参数已修改，请保存后重新预览。'));
+    };
+    tiers.addEventListener('input', invalidateInlinePreview);
+    tiers.addEventListener('change', invalidateInlinePreview);
+    mode.addEventListener('change', invalidateInlinePreview);
+    zoneInput.addEventListener('input', invalidateInlinePreview);
+    zoneInput.addEventListener('change', invalidateInlinePreview);
+    const previewBox = el('div', { class: 'inline-preview', 'data-automation-inline-preview': 'true' },
+      el('div', { class: 'inline-preview-head' },
+        el('strong', {}, '执行预览'),
+        previewButton),
+      item.id ? previewContent : null);
+    const moreSettings = el('details', { class: 'more-settings' },
+      el('summary', {}, '更多设置'),
+      el('div', { class: 'more-settings-body' },
+        field('规则名称', nameInput),
+        field('规则时区', zoneInput)));
+    details.replaceChildren(
+      tiers,
+      field('执行方式', mode),
+      previewBox,
+      moreSettings);
   }
-  type.addEventListener('change', paint); paint();
+  paint();
   modal(item.id ? '编辑自动化规则' : '新建自动化规则', [field('规则类型', type), details, el('div', { class: 'field mt' }, el('label', { class: 'check-row' }, input('enabled', 'yes', 'checkbox', { checked: item.enabled ?? false }), '启用此规则'))], async form => {
     const data = new FormData(form);
     const timezone = String(data.get('timezone') || '').trim() || item.timezone || defaultZone;
     const rawName = String(data.get('name') || '').trim();
-    const value = { name: rawName, type: type.value, timezone, enabled: data.has('enabled') };
-    if (type.value === 'subscription_multiplier') {
-      if (!data.get('group_id')) throw new Error('请先选择一个分组。');
-      const groupId = Number(data.get('group_id')), multiplier = Number(data.get('multiplier'));
-      const groupObj = groups.find(g => g.id === groupId);
-      value.name = rawName || item.name || autoRuleName(groupObj ? groupObj.name : `分组 #${groupId}`, ` 到期倍率 ${multiplier}x`);
-      Object.assign(value, { group_id: groupId, expires_within_days: Number(data.get('expires_within_days')), remaining_fraction_gt: Number(data.get('remaining_percent')) / 100, quota_period: data.get('quota_period'), multiplier, scope: data.get('scope'), restore_on_exit: data.has('restore_on_exit') });
-    } else {
-      const ranks = data.getAll('reward_rank').map(Number), amounts = data.getAll('reward_amount').map(Number);
-      if (!ranks.length) throw new Error('请至少配置一个奖励名次。');
-      if (new Set(ranks).size !== ranks.length) throw new Error('奖励名次不能重复。');
-      value.name = rawName || item.name || '月度用量排名奖励';
-      Object.assign(value, { mode: data.get('mode'), rewards: ranks.map((rank, i) => ({ rank, amount: amounts[i] })) });
-    }
-    if (value.enabled && !confirm(`确认启用「${value.name}」？${value.type === 'subscription_multiplier' && value.scope === 'global_group' ? '将修改分组默认倍率，已有个人专属倍率仍优先。' : value.type === 'monthly_rewards' && value.mode === 'automatic' ? '规则将按月自动向用户余额发放奖励。' : '规则将按配置执行。'}`)) throw new Error('已取消保存。');
+    const value = { name: rawName, type: 'monthly_rewards', timezone, enabled: data.has('enabled') };
+    const ranks = data.getAll('reward_rank').map(Number), amounts = data.getAll('reward_amount').map(Number);
+    if (!ranks.length) throw new Error('请至少配置一个奖励名次。');
+    if (new Set(ranks).size !== ranks.length) throw new Error('奖励名次不能重复。');
+    value.name = rawName || item.name || '月度用量排名奖励';
+    Object.assign(value, { mode: data.get('mode'), rewards: ranks.map((rank, i) => ({ rank, amount: amounts[i] })) });
+    if (value.enabled && !confirm(`确认启用「${value.name}」？${value.mode === 'automatic' ? '规则将按月自动向用户余额发放奖励。' : '规则将按配置执行。'}`)) throw new Error('已取消保存。');
     await api(`/automations${item.id ? `/${item.id}` : ''}`, item.id ? 'PUT' : 'POST', value); toast('自动化规则已保存');
   });
 }
 function automationScope(item) {
-  if (item.type === 'subscription_multiplier') return item.scope === 'global_group' ? '分组默认倍率（个人专属倍率仍优先）' : '用户 × 分组个人覆盖';
   return item.mode === 'automatic' ? '月初自动余额奖励' : '管理员确认后余额奖励';
 }
-const automationFieldLabels = { id: '对象 ID', user_id: '用户 ID', email: '邮箱', username: '用户', group_id: '分组 ID', group_name: '分组', rank: '名次', amount: '奖励（USD）', reward: '奖励（USD）', old_multiplier: '当前倍率', previous_multiplier: '当前倍率', new_multiplier: '目标倍率', multiplier: '目标倍率', previous: '原值', target: '目标值', action: '操作', operation: '处理方式', reason: '原因', error: '错误', detail: '详情', scope: '作用范围', expires_at: '到期时间', remaining_fraction: '剩余额度比例', period: '结算月份', month: '结算月份', status: '状态', actual_cost: '实际费用（USD）' };
+const automationFieldLabels = { id: '对象 ID', user_id: '用户 ID', email: '邮箱', username: '用户', rank: '名次', amount: '奖励（USD）', reward: '奖励（USD）', action: '操作', reason: '原因', error: '错误', detail: '详情', period: '结算月份', month: '结算月份', status: '状态', actual_cost: '实际费用（USD）' };
 function automationEntries(item) { return Object.entries(item).filter(([key]) => !['ledger_key', 'ownership', 'idempotency_key', 'snapshot', 'rule'].includes(key)); }
 function automationValue(key, value) {
-  const words = { set_multiplier: '设置倍率', set_user_group_rate: '设置个人分组倍率', set_group_rate: '设置全局分组倍率', restore_user_group_rate: '恢复个人分组倍率', restore_group_rate: '恢复全局分组倍率', credit_balance: '发放余额奖励', user_group: '个人分组覆盖', global_group: '分组默认倍率（个人专属倍率仍优先）', ready: '待执行', pending: '待核对', needs_review: '待人工核对', done: '已完成', skipped: '已跳过', error: '失败', apply: '应用规则', restore: '恢复原值', release: '停止管理并保留现值' };
+  const words = { credit_balance: '发放余额奖励', ready: '待执行', pending: '待核对', needs_review: '待人工核对', done: '已完成', skipped: '已跳过', error: '失败' };
   if (value === undefined || value === null) return '—';
   return typeof value === 'object' ? JSON.stringify(value) : Object.hasOwn(words, String(value)) ? words[value] : String(value);
 }
@@ -629,7 +585,7 @@ async function previewAutomation(item) {
     const skipped = Array.isArray(preview.skipped) ? preview.skipped : [];
     const errors = Array.isArray(preview.errors) ? preview.errors : [];
     const period = preview.period || preview.month;
-    const body = el('div', { class: 'dialog-body automation-preview' }, notice(`作用范围：${automationScope(item)}。本次预览 ${actions.length} 个动作，跳过 ${skipped.length} 条${errors.length ? `，另有 ${errors.length} 条检查错误` : ''}。`, item.scope === 'global_group' ? 'warning' : ''), preview.frozen ? notice('本月名单和金额已冻结，按原结算记录处理；修改规则不会重复发奖。', 'warning') : null, period ? el('p', { class: 'caption' }, `结算周期：${typeof period === 'object' ? JSON.stringify(period) : period}`) : null, el('h3', { class: 'preview-title' }, '拟执行的变更'), previewTable(actions), skipped.length ? [el('h3', { class: 'preview-title' }, '跳过的记录'), previewTable(skipped)] : null, errors.length ? [el('h3', { class: 'preview-title' }, '无法完成检查的记录'), previewTable(errors)] : null);
+    const body = el('div', { class: 'dialog-body automation-preview' }, notice(`作用范围：${automationScope(item)}。本次预览 ${actions.length} 个动作，跳过 ${skipped.length} 条${errors.length ? `，另有 ${errors.length} 条检查错误` : ''}。`), preview.frozen ? notice('本月名单和金额已冻结，按原结算记录处理；修改规则不会重复发奖。', 'warning') : null, period ? el('p', { class: 'caption' }, `结算周期：${typeof period === 'object' ? JSON.stringify(period) : period}`) : null, el('h3', { class: 'preview-title' }, '拟执行的变更'), previewTable(actions), skipped.length ? [el('h3', { class: 'preview-title' }, '跳过的记录'), previewTable(skipped)] : null, errors.length ? [el('h3', { class: 'preview-title' }, '无法完成检查的记录'), previewTable(errors)] : null);
     const footer = el('div', { class: 'dialog-footer' }, button('关闭', () => editor.close()));
     if (item.enabled && actions.length) footer.append(button('确认执行', async event => {
       const detail = actions.slice(0, 12).map(a => typeof a === 'object' ? automationEntries(a).map(([k, v]) => `${automationFieldLabels[k] || k}: ${automationValue(k, v)}`).join('，') : String(a)).join('\n');
@@ -1812,8 +1768,8 @@ async function rulesHubPage() {
 
   const autoRows = state.automations.map(item => row([
     nameCell(item.name, automationTypes[item.type] || item.type),
-    item.type === 'subscription_multiplier' ? `分组 #${item.group_id} · 到期前 ${item.expires_within_days} 天 · 余量 > ${item.remaining_fraction_gt * 100}%` : (item.rewards || []).map(t => `第 ${t.rank} 名 $${t.amount}`).join(' / '),
-    pill(automationScope(item), item.scope === 'global_group' ? 'amber' : 'blue'),
+    (item.rewards || []).map(t => `第 ${t.rank} 名 $${t.amount}`).join(' / '),
+    pill(automationScope(item), 'blue'),
     item.timezone,
     switcher(item.enabled, async enabled => {
       if (enabled && !confirm(`确认启用「${item.name}」？作用范围：${automationScope(item)}。`)) throw new Error('已取消操作');
@@ -1824,7 +1780,7 @@ async function rulesHubPage() {
     el('div', { class: 'button-group' },
       button('预览 / 执行', () => previewAutomation(item), 'link'),
       button('编辑', () => editAutomation(item), 'link'),
-      button('删除', () => { if (confirm(`确认删除「${item.name}」？服务端会先尝试安全恢复本规则写入的倍率；存在恢复错误时会阻止删除。`)) run(() => api(`/automations/${item.id}`, 'DELETE'), '规则已删除'); }, 'link danger'))
+      button('删除', () => { if (confirm(`确认删除「${item.name}」？已冻结的结算记录会保留。`)) run(() => api(`/automations/${item.id}`, 'DELETE'), '规则已删除'); }, 'link danger'))
   ]));
   const automationsSection = el('section', { id: 'rules-automations', class: 'rules-section' },
     el('div', { class: 'rules-section-head' },
