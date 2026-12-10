@@ -152,3 +152,15 @@ textarea.helper-guide-code-input { white-space: pre; overflow-x: auto; }
 .dark .helper-native-plan-tip { background: #1f2937; }
 .helper-native-plan-tip-title { font-weight: 600; }
 .helper-native-plan-tip-note { color: #9ca3af; }
+
+/* Reminded user rows on /admin/users: mirror .table tbody tr.reminded from ui/adapters.css. */
+tr.helper-native-reminded > td { background-color: #fffbeb !important; }
+tr.helper-native-reminded:hover > td { background-color: #fef3c7 !important; }
+[data-helper-native-card="true"].helper-native-reminded { background-color: #fffbeb !important; border-color: #fcd34d !important; }
+.helper-native-reminded-btn, .helper-native-action.helper-native-reminded-btn { background: #fef3c7; color: #92400e; }
+.helper-native-reminded-btn:hover, .helper-native-action.helper-native-reminded-btn:hover { background: #fde68a; color: #92400e; }
+.dark tr.helper-native-reminded > td { background-color: #2b2726 !important; }
+.dark tr.helper-native-reminded:hover > td { background-color: #403b33 !important; }
+.dark [data-helper-native-card="true"].helper-native-reminded { background-color: #2b2726 !important; border-color: #78350f !important; }
+.dark .helper-native-reminded-btn, .dark .helper-native-action.helper-native-reminded-btn { background: rgba(245, 158, 11, .2); color: #fcd34d; }
+.dark .helper-native-reminded-btn:hover, .dark .helper-native-action.helper-native-reminded-btn:hover { background: rgba(245, 158, 11, .3); color: #fde68a; }

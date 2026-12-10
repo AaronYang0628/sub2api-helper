@@ -299,6 +299,7 @@
   }
   async function userDialog(id) {
     const view = openDialog('发送邮件');
+    const key = state.key, saved = () => { if (state.key === key) recheckUserMail(id); };
     try {
       const user = await request(`/users/${id}`);
       if (!view.current()) return;
@@ -349,13 +350,15 @@
       form.addEventListener('submit', async event => {
         event.preventDefault(); if (!state.status.mail_configured) return;
         submit.disabled = true; feedback.hidden = true;
+        let sent = false;
         try {
           await request(`/users/${id}/email`, 'POST', { subject: subject.value, body: body.value });
+          sent = true;
           if (!view.current()) return;
           view.body.replaceChildren(message(`邮件已发送给用户 #${id}。`, 'success'));
           view.footer.replaceChildren(button('关闭', closeDialog));
         } catch (error) { if (view.current()) { feedback.textContent = errorMessage(error); feedback.hidden = false; } }
-        finally { submit.disabled = !state.status.mail_configured; }
+        finally { submit.disabled = !state.status.mail_configured; if (sent) saved(); }
       });
       view.body.replaceChildren(form); view.footer.replaceChildren(button('取消', closeDialog), submit);
     } catch (error) { if (view.current()) { view.body.replaceChildren(message(errorMessage(error), 'error')); view.footer.replaceChildren(button('关闭', closeDialog)); } }
@@ -665,6 +668,127 @@
     if (event.key !== 'Escape' || !tip.node) return;
     tipHide(); // The note goes; the focus stays where it is
   }
+  // ---- User mail highlights ---------------------------------------------------------------------
+  // A user who received a confirmed idle reminder or test reminder gets the same yellow row tint
+  // as the console's user maintenance table. Manual-only mail leaves the row background plain and
+  // only adds a hover hint on the 邮件 button.
+  const REMINDED = 'helper-native-reminded', REMINDED_BTN = 'helper-native-reminded-btn';
+  const userMails = { key: '', items: new Map(), failed: new Set(), recheck: new Set(), ticket: 0, pending: false, asked: null, controller: null };
+  function userRowID(row, id) {
+    if (!id) return null;
+    // Desktop /admin/users renders plain String(id) in the ID column; accept both plain and #id.
+    if (!row.matches('tr[data-index]') || row.dataset.index !== id) return id;
+    const headers = [...(row.closest('table')?.tHead?.rows[0]?.cells || [])];
+    const column = headers.findIndex(h => h.textContent.trim() === 'ID');
+    const cell = column >= 0 ? row.cells[column]?.textContent.trim() : '';
+    return cell === id || cell === `#${id}` ? id : null;
+  }
+  function rowUserID(node) {
+    const row = node.closest('tr[data-row-id], [data-helper-native-card]');
+    return row ? userRowID(row, currentRowID(node)) : null;
+  }
+  function formatMailTime(value) {
+    if (typeof value !== 'string' || !value.trim()) return '';
+    const date = new Date(value);
+    if (Number.isNaN(date.getTime())) return '';
+    try {
+      const parts = new Intl.DateTimeFormat('zh-CN', { year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hour12: false }).formatToParts(date);
+      const get = type => parts.find(p => p.type === type)?.value || '';
+      return `${get('year')}/${get('month')}/${get('day')} ${get('hour')}:${get('minute')}`;
+    } catch (_) { return value; }
+  }
+  function userMailSummary(item) {
+    if (!item || typeof item !== 'object') return null;
+    const reminded = item.reminded === true;
+    const count = Number.isInteger(item.count) && item.count > 0 ? item.count : 0;
+    if (!reminded && !count) return null;
+    if (reminded) {
+      const idleObj = item.idle_reminder && typeof item.idle_reminder === 'object' ? item.idle_reminder : null;
+      const testObj = item.reminder_test && typeof item.reminder_test === 'object' ? item.reminder_test : null;
+      const isIdle = item.kind === 'idle_reminder' || (item.kind !== 'reminder_test' && (Boolean(idleObj) || item.idle_reminder === true));
+      const isTest = !isIdle && (item.kind === 'reminder_test' || Boolean(testObj) || item.reminder_test === true);
+      const detail = isIdle ? idleObj : isTest ? testObj : (idleObj || testObj);
+      const ruleName = typeof detail?.rule_name === 'string' && detail.rule_name.trim()
+        ? detail.rule_name.trim()
+        : (typeof item.rule_name === 'string' && item.rule_name.trim() ? item.rule_name.trim() : '');
+      const at = formatMailTime(detail?.at || item.at);
+      const prefix = isIdle ? '已发闲置提醒' : isTest ? '已发测试提醒' : '已发提醒邮件';
+      return { reminded: true, title: `${prefix}${ruleName ? `（${ruleName}）` : ''}${at ? ` · ${at}` : ''}` };
+    }
+    const at = formatMailTime(item.at || item.manual?.at);
+    return { reminded: false, title: `最近发信${at ? ` · ${at}` : ''}` };
+  }
+  function reconcileUserMails(usable) {
+    const live = new Map(usable);
+    for (const node of document.querySelectorAll(`.${REMINDED}, [data-helper-reminded]`)) {
+      const id = rowUserID(node), info = id ? live.get(id) : null, summary = info && info.row === node ? userMails.items.get(id) : null;
+      if (!summary?.reminded) { node.classList.remove(REMINDED); node.removeAttribute('data-helper-reminded'); }
+    }
+    for (const btn of document.querySelectorAll(`.${REMINDED_BTN}, [data-helper-native-action="users"]`)) {
+      const id = rowUserID(btn), info = id ? live.get(id) : null, summary = info && info.group === btn.parentElement ? userMails.items.get(id) : null;
+      if (!summary) {
+        btn.classList.remove(REMINDED_BTN);
+        if (btn.getAttribute('title') !== actions.users[1]) btn.setAttribute('title', actions.users[1]);
+        if (btn.getAttribute('aria-label') !== actions.users[1]) btn.setAttribute('aria-label', actions.users[1]);
+      } else if (summary.reminded) {
+        btn.classList.add(REMINDED_BTN);
+        // The aria-label overrides the visible text, so it must keep the action name
+        // (same pattern as markPlan) or screen readers lose what the button does.
+        const accessible = `${actions.users[1]} · ${summary.title}`;
+        if (btn.getAttribute('title') !== summary.title) btn.setAttribute('title', summary.title);
+        if (btn.getAttribute('aria-label') !== accessible) btn.setAttribute('aria-label', accessible);
+      } else {
+        btn.classList.remove(REMINDED_BTN);
+        if (btn.getAttribute('title') !== summary.title) btn.setAttribute('title', summary.title);
+        if (btn.getAttribute('aria-label') !== actions.users[1]) btn.setAttribute('aria-label', actions.users[1]);
+      }
+    }
+    for (const [id, info] of live) {
+      const summary = userMails.items.get(id);
+      if (!summary?.reminded) continue;
+      info.row.classList.add(REMINDED);
+      info.row.setAttribute('data-helper-reminded', 'true');
+    }
+  }
+  function userMailsFor(key) {
+    if (userMails.key === key) return;
+    userMails.key = key; userMails.items.clear(); userMails.failed.clear(); userMails.recheck.clear();
+    userMails.ticket++; userMails.pending = false; userMails.asked = null; userMails.controller?.abort(); userMails.controller = null;
+  }
+  function recheckUserMail(id) {
+    userMails.items.delete(id); userMails.failed.delete(id); userMails.recheck.add(id); scheduleScan();
+  }
+  function loadUserMails(usable, key) {
+    const wanted = new Set(usable.map(([id]) => id));
+    for (const group of [userMails.items, userMails.failed, userMails.recheck, userMails.asked]) {
+      for (const id of group?.keys() || []) if (!wanted.has(id)) group.delete(id);
+    }
+    const missing = [...wanted].filter(id => userMails.recheck.has(id) || (!userMails.items.has(id) && !userMails.failed.has(id)));
+    if (!missing.length || userMails.pending) return;
+    const ids = missing.slice(0, 100), credential = token(), ticket = ++userMails.ticket, asked = new Set(ids);
+    for (const id of ids) userMails.recheck.delete(id);
+    userMails.pending = true;
+    userMails.asked = asked;
+    userMails.controller = new AbortController();
+    const live = () => userMails.ticket === ticket && state.key === key && currentKind() === 'users' && token() === credential;
+    request(`/users/mail-summaries?${ids.map(id => `user_id=${id}`).join('&')}`, 'GET', undefined, userMails.controller.signal)
+      .then(data => {
+        if (!live()) return;
+        for (const id of asked) if (!userMails.recheck.has(id)) userMails.items.set(id, null);
+        for (const item of Array.isArray(data?.items) ? data.items : []) {
+          const id = item && String(item.user_id);
+          if (!asked.has(id) || userMails.recheck.has(id)) continue;
+          const summary = userMailSummary(item);
+          if (summary) userMails.items.set(id, summary);
+        }
+      })
+      .catch(() => { if (live()) for (const id of asked) if (!userMails.recheck.has(id)) userMails.failed.add(id); })
+      .finally(() => {
+        if (userMails.ticket === ticket) {
+          userMails.pending = false; userMails.asked = null; userMails.controller = null; scheduleScan();
+        }
+      });
+  }
   // ---- A group's guide inside the official Use Key dialog ---------------------------------------
   // state.useKey follows one click on the official Use Key button:
   //   { id, credential, button, seen, at }                      the click, waiting for the dialog Vue opens
@@ -854,6 +978,7 @@
     scanUseKey(availableRows);
     if (!kind) {
       plansFor(''); reconcilePlans([]);
+      userMailsFor(''); reconcileUserMails([]);
       state.key = ''; state.phase = 'idle'; document.querySelector('[data-helper-native-unavailable]')?.remove(); updateMobileHint(null, []); return;
     }
     if (state.key !== key) {
@@ -876,6 +1001,12 @@
     const usable = ready ? availableRows.map(info => [guideRowID(info.row, info.id), info]).filter(([id]) => id) : [];
     reconcilePlans(usable);
     if (ready) loadPlans(usable, key);
+    // Reminded-user row highlights follow the same lifecycle on /admin/users.
+    const usersReady = kind === 'users' && state.phase === 'ready';
+    userMailsFor(usersReady ? key : '');
+    const usableUsers = usersReady ? availableRows.map(info => [userRowID(info.row, info.id), info]).filter(([id]) => id) : [];
+    reconcileUserMails(usableUsers);
+    if (usersReady) loadUserMails(usableUsers, key);
   }
   function scheduleScan() { if (!state.scheduled) { state.scheduled = true; requestAnimationFrame(scan); } }
   const observer = new MutationObserver(scheduleScan);
@@ -887,6 +1018,7 @@
   function onNavigation() {
     // Invalidate immediately, even if the router returns to accounts before the next frame.
     if (plans.key && currentKind() !== 'accounts') { plansFor(''); reconcilePlans([]); }
+    if (userMails.key && currentKind() !== 'users') { userMailsFor(''); reconcileUserMails([]); }
     closeDialog(); checkIdentity(); scheduleScan();
   }
   for (const name of ['pushState', 'replaceState']) {

@@ -400,6 +400,76 @@ class EngineTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(self.store.get("rules", rule["id"])["last_error"])
         self.assertIsNone(self.engine.status["last_error"])
 
+    async def test_idle_reminder_records_mail_history_only_on_success_and_isolates_scopes(self):
+        rule = self.rule(name="30天闲置", subject="提醒 {username}", body="秘密正文不应落库")
+        # Configuration failure, retryable SMTP error, and ambiguous error must never record mail history.
+        for error in (MailNotSent("settings_unavailable"), MailDeliveryError(retryable=True), MailDeliveryError(retryable=False)):
+            store = Store(":memory:")
+            upstream, mailer = Upstream(), Mailer()
+            mailer.error = error
+            r = store.create("rules", {"name": "30天闲置", "days": 30, "enabled": True, "subject": "提醒", "body": "秘密正文", "disable_after_email": False})
+            eng = Engine(store, upstream, mailer, site=lambda: "https://site-a.test")
+            await eng.tick(NOW)
+            self.assertEqual(store.mail_history_page(scope="https://site-a.test")["total"], 0)
+            self.assertEqual(store.mail_summaries(scope="https://site-a.test"), {})
+            store.close()
+
+        # Successful send records durable history without body and updates user mark.
+        eng = Engine(self.store, self.upstream, self.mailer, site=lambda: "https://site-a.test/")
+        await eng.tick(NOW)
+        page = self.store.mail_history_page(scope="https://site-a.test")
+        self.assertEqual(page["total"], 1)
+        row = page["items"][0]
+        self.assertEqual(row["kind"], "idle_reminder")
+        self.assertEqual(row["user_id"], 7)
+        self.assertEqual(row["recipient"], "user@example.test")
+        self.assertEqual(row["username"], "user")
+        self.assertEqual(row["rule_id"], rule["id"])
+        self.assertEqual(row["rule_name"], "30天闲置")
+        self.assertEqual(row["subject"], "提醒 user")
+        self.assertNotIn("body", row)
+        self.assertNotIn("秘密正文不应落库", str(row))
+        cols = {r["name"] for r in self.store._db.execute("PRAGMA table_info(mail_history)").fetchall()}
+        self.assertNotIn("body", cols)
+
+        # Home site sees summary; another site scope is isolated.
+        summaries_a = self.store.mail_summaries(scope="https://site-a.test")
+        self.assertIn(7, summaries_a)
+        self.assertTrue(summaries_a[7]["reminded"])
+        self.assertEqual(summaries_a[7]["idle_reminder"]["rule_name"], "30天闲置")
+        self.assertEqual(summaries_a[7]["count"], 1)
+        self.assertEqual(self.store.mail_summaries(scope="https://site-b.test"), {})
+        self.assertEqual(self.store.mail_history_page(scope="https://site-b.test")["total"], 0)
+
+    async def test_mail_summaries_backfill_only_confirmed_legacy_ledger_on_home_site_and_survive_pruning(self):
+        store = Store(":memory:")
+        try:
+            rule = store.create("rules", {"name": "历史规则", "days": 30, "enabled": True})
+            store.ledger_set(f"rule:{rule['id']}:user:11:usage:aaa", {"status": "done", "email_sent": True, "at": "2026-10-01T00:00:00+00:00"})
+            store.ledger_set(f"rule:{rule['id']}:user:12:usage:bbb", {"status": "sending", "at": "2026-10-02T00:00:00+00:00"})
+            store.ledger_set(f"rule:{rule['id']}:user:13:usage:ccc", {"status": "mail_failed", "at": "2026-10-03T00:00:00+00:00"})
+            store.ledger_set(f"rule:{rule['id']}:user:14:usage:ddd", {"status": "needs_review", "at": "2026-10-04T00:00:00+00:00"})
+            store.ledger_set("reminder-test:user:15", {"rule_id": rule["id"], "rule_name": "测试规则", "at": "2026-10-05T00:00:00+00:00"})
+            home = store.mail_summaries(scope="https://home.test")
+            self.assertEqual(sorted(home), [11, 15])
+            self.assertEqual(home[11]["idle_reminder"], {"rule_id": rule["id"], "rule_name": "历史规则", "at": "2026-10-01T00:00:00+00:00"})
+            self.assertTrue(home[11]["reminded"])
+            self.assertEqual(home[15]["reminder_test"], {"rule_id": rule["id"], "rule_name": "测试规则", "at": "2026-10-05T00:00:00+00:00"})
+            self.assertTrue(home[15]["reminded"])
+            # Legacy entries never leak to a different upstream site.
+            self.assertEqual(store.mail_summaries(scope="https://other.test"), {})
+            # Pruning mail_history never drops a user's durable mark.
+            with patch("helper.store.MAIL_HISTORY_LIMIT", 3):
+                store.record_mail(scope="https://home.test", kind="idle_reminder", user_id=20, rule_id=1, rule_name="R1", subject="s0")
+                for i in range(5):
+                    store.record_mail(scope="https://home.test", kind="manual_console", user_id=30 + i, subject=f"m{i}")
+            self.assertEqual(store.mail_history_page(scope="https://home.test")["total"], 3)
+            after = store.mail_summaries(scope="https://home.test", user_ids=[20])
+            self.assertIn(20, after)
+            self.assertTrue(after[20]["reminded"])
+        finally:
+            store.close()
+
     async def test_run_stop(self):
         task = asyncio.create_task(self.engine.run())
         await asyncio.sleep(0)

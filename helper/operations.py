@@ -769,7 +769,9 @@ class Cashbook:
                 # Actual expense is management arithmetic alone: the embedded page's totals, categories
                 # and items stay byte-for-byte the book it always read.
                 result['summary']['actual_expense'] = money(actual_expense)
+                result['summary']['actual_net'] = money(income - actual_expense)
                 result['annual_summary']['actual_expense'] = money(annual_actual)
+                result['annual_summary']['actual_net'] = money(annual_income - annual_actual)
                 for entry in result['categories']['expense']:
                     entry['actual_amount'] = money(actual_totals[entry['category']])
                 error = sync['error'] if sync else ''

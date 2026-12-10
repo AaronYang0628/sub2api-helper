@@ -16,6 +16,7 @@ from pathlib import Path
 import secrets
 import time
 from types import SimpleNamespace
+from typing import Literal
 from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
 
@@ -39,12 +40,13 @@ from .gallery_api import install_gallery_api
 from .gallery_generation import LEGACY_OUTPUT_TOKENS, GenerationFailure, generate_artwork
 from .key_guides import install_key_guide_api
 from .mailer import MailConfigurationError, Mailer, PROBLEM_TEXT, SEND_FAILED
-from .model_catalog import MAX_GROUPS, ModelCatalog, catalog_entry, effort_options, model_profile
+from .model_catalog import (MAX_GROUPS, ModelCatalog, catalog_entry, effort_options, model_profile,
+                            official_missing_fields, prune_custom_with_official)
 from .native_proxy import NativeProxy, is_document_request
 from .native_api import install_native_api
 from .operations_api import install_operations_api
 from .pricing_catalog import CustomPrices, PriceCatalog, PriceComparison, admin_models, console_analytics, model_row
-from .schemas import Automation, Benchmark, BenchmarkSelection, Connection, Email, EmailTemplate, Modules, PriceBasis, PricingSettings, ReminderTest, Rule, Schedule, Session, SmtpPassword, Toggle, UserStatus
+from .schemas import Automation, Benchmark, BenchmarkSelection, Connection, Email, EmailTemplate, ModelSyncRequest, Modules, PriceBasis, PricingSettings, ReminderTest, Rule, Schedule, Session, SmtpPassword, Toggle, UserStatus
 from .store import Store
 from .upstream import Upstream, UpstreamError, USER_BREAKDOWN_LIMIT, localized_group_name, safe_locale
 
@@ -54,7 +56,7 @@ MODULE_NAMES = {"benchmark": "智商检测", "pricing": "模型价格统计", "r
                 "operations": "站点收支公开"}
 ACCOUNT_FIELDS = {"id", "name", "platform", "type", "status", "schedulable", "group_ids"}
 USER_FIELDS = {"id", "username", "email", "role", "status", "last_used_at", "last_active_at", "created_at"}
-HELPER_API_ROOTS = {"status", "connection", "accounts", "schedules", "users", "rules", "reminder-marks", "email-templates", "modules", "audit", "groups",
+HELPER_API_ROOTS = {"status", "connection", "accounts", "schedules", "users", "rules", "reminder-marks", "mail-history", "mail-summaries", "email-templates", "modules", "audit", "groups",
                     "automations", "settlements", "analytics", "benchmark", "gallery", "portal", "compatibility", "menu-settings", "smtp-settings", "pricing-settings", "pricing-models", "price-comparison", "operations"}
 ADMIN_SESSION_COOKIE = "helper_admin_session"
 ADMIN_SESSION_TTL = 7 * 24 * 3600
@@ -183,7 +185,9 @@ def create_app(config=None, upstream=None, store=None, mailer=None, background=T
     model_catalog = model_catalog or ModelCatalog(upstream)
     if mailer is None:
         mailer = Mailer(config, upstream, vault)
-    engine = Engine(store, upstream, mailer)
+    if config.sub2api_url:
+        store.bind_mail_scope(config.sub2api_url)
+    engine = Engine(store, upstream, mailer, site=lambda: config.sub2api_url)
     native_proxy = native_proxy or NativeProxy(lambda: config.sub2api_url,
                                               public_url_provider=lambda: config.sub2api_public_url or config.public_url)
     sessions = {}
@@ -806,6 +810,7 @@ def create_app(config=None, upstream=None, store=None, mailer=None, background=T
                 if not newconfig.public_url:
                     newconfig = replace(newconfig, public_url=_default_public_origin(newconfig))
                 vault.write(value.url, value.admin_key)
+                store.bind_mail_scope(value.url)
                 if discovered:
                     store.set_setting("public_url", newconfig.public_url)
                 if config.sub2api_admin_key != value.admin_key:
@@ -919,11 +924,20 @@ def create_app(config=None, upstream=None, store=None, mailer=None, background=T
         if not mail["configured"]:
             raise HTTPException(409, mail["problem_text"])
         user = await upstream.get_user(user_id)
+        recipient = user.get("email", "")
         try:
-            await mailer.send(user.get("email", ""), value.subject, value.body)
+            await mailer.send(recipient, value.subject, value.body)
         except Exception:
             store.audit("user.email", str(user_id), status="error", detail="SMTP 发送失败，请检查配置；响应中不包含凭据")
             raise HTTPException(502, SEND_FAILED) from None
+        store.record_mail(
+            scope=config.sub2api_url,
+            kind="manual_console",
+            user_id=user_id,
+            recipient=str(recipient or ""),
+            username=str(user.get("username") or ""),
+            subject=value.subject,
+        )
         store.audit("user.email", str(user_id))
         return {"ok": True}
 
@@ -995,14 +1009,40 @@ def create_app(config=None, upstream=None, store=None, mailer=None, background=T
             store.audit("rule.test_email", user_id, "error", SEND_FAILED)
             raise HTTPException(502, SEND_FAILED) from None
         at = datetime.now(timezone.utc).isoformat()
-        store.ledger_set(f"reminder-test:user:{user_id}", {"rule_id": value.rule_id, "rule_name": rule["name"], "at": at})
+        store.record_mail(
+            scope=config.sub2api_url,
+            kind="reminder_test",
+            user_id=user_id,
+            recipient=recipient,
+            username=str(user.get("username") or ""),
+            rule_id=value.rule_id,
+            rule_name=str(rule["name"]),
+            subject=subject,
+            at=at,
+        )
         store.audit("rule.test_email", user_id, detail=f"rule={value.rule_id}")
         return {"ok": True, "at": at}
 
     @admin_api.get("/reminder-marks", dependencies=[Depends(admin)])
     async def reminder_marks():
-        return {"marks": {key.removeprefix("reminder-test:user:"): value
-                          for key, value in store.ledger_list("reminder-test:user:").items()}}
+        return {"marks": store.reminder_test_marks(scope=config.sub2api_url)}
+
+    @admin_api.get("/mail-history", dependencies=[Depends(admin)])
+    async def mail_history(
+        page: int = Query(default=1, ge=1, le=100000),
+        page_size: int = Query(default=20, ge=1, le=100),
+        max_id: int | None = Query(default=None, ge=1, le=2**63 - 1),
+        kind: Literal["all", "idle_reminder", "reminder_test", "manual"] = Query(default="all"),
+        user_id: int | None = Query(default=None, ge=1, le=2**53 - 1),
+    ):
+        return store.mail_history_page(
+            scope=config.sub2api_url, page=page, page_size=page_size,
+            max_id=max_id, kind=kind, user_id=user_id,
+        )
+
+    @admin_api.get("/mail-summaries", dependencies=[Depends(admin)])
+    async def mail_summaries():
+        return {"summaries": {str(uid): item for uid, item in store.mail_summaries(scope=config.sub2api_url).items()}}
 
     @admin_api.post("/users/{user_id}/status", dependencies=[Depends(admin)])
     async def user_status(value: UserStatus, user_id: int = ApiPath(gt=0)):
@@ -1103,6 +1143,51 @@ def create_app(config=None, upstream=None, store=None, mailer=None, background=T
                 raise HTTPException(exc.status, exc.detail) from None
             response.headers["ETag"] = costs.etag(settings)
             return settings
+
+    @admin_api.post("/pricing-settings/sync-model", dependencies=[Depends(admin)])
+    async def sync_pricing_model(value: ModelSyncRequest, request: Request,
+                                 if_match: str | None = Header(default=None, alias="If-Match")):
+        limit(request, "pricing.sync", 20)
+        refreshed = await price_catalog.refresh()
+        if not refreshed:
+            raise HTTPException(502, "官方模型库刷新失败，未能获取最新官方信息，已保留当前补录")
+        async with mutations:
+            settings = pricing_settings()
+            current_etag = costs.etag(settings)
+            if if_match is not None and if_match.strip() != current_etag:
+                raise HTTPException(412, "定价设置已被其他管理员修改，请重新打开页面后重试")
+            model_prices = settings.get("model_prices") or {}
+            target_key = value.model if value.model in model_prices else next(
+                (key for key in model_prices if key.lower() == value.model.lower()), None)
+            if target_key is None:
+                raise HTTPException(404, "未找到该模型的补录记录")
+            pruned, synced_fields, remaining_fields = prune_custom_with_official(
+                model_prices[target_key], price_catalog, target_key)
+            if not synced_fields:
+                return JSONResponse(
+                    {"status": "unchanged", "model": target_key, "synced_fields": [],
+                     "remaining_fields": remaining_fields, "settings": settings},
+                    headers={"ETag": current_etag},
+                )
+            updated_prices = dict(model_prices)
+            if pruned is None:
+                updated_prices.pop(target_key, None)
+                sync_status = "removed"
+            else:
+                updated_prices[target_key] = pruned
+                sync_status = "updated"
+            updated_doc = {**settings, "model_prices": updated_prices}
+            try:
+                saved = costs.save(PricingSettings.model_validate(updated_doc), if_match)
+            except CashbookError as exc:
+                raise HTTPException(exc.status, exc.detail) from None
+            store.audit("pricing.sync_model", target_key,
+                        detail=f"status={sync_status}, synced={','.join(synced_fields)}")
+            return JSONResponse(
+                {"status": sync_status, "model": target_key, "synced_fields": synced_fields,
+                 "remaining_fields": remaining_fields, "settings": saved},
+                headers={"ETag": costs.etag(saved)},
+            )
 
     @admin_api.get("/operations/cost-items", dependencies=[Depends(admin)])
     async def operation_cost_items(response: Response):
@@ -1432,14 +1517,21 @@ def create_app(config=None, upstream=None, store=None, mailer=None, background=T
             except (UpstreamError, TimeoutError):
                 notes.append("暂时无法读取分组模型清单")
 
-        return {"models": [{"name": names[key], "used": key in used, "priced": key in priced} for key in sorted(names)
-                           if not available or price_catalog.lookup(names[key]) is None],
+        items = []
+        for key in sorted(names):
+            missing = official_missing_fields(price_catalog, names[key]) if available else []
+            if not available or missing or key in priced:
+                items.append({"name": names[key], "used": key in used, "priced": key in priced, "missing": missing})
+        return {"models": items,
                 "incomplete": not available or bool(notes), "coverage": "ok" if available else "unavailable",
                 "notes": list(dict.fromkeys(notes)), "days": days}
 
     @admin_api.get("/analytics/ranking", dependencies=[Depends(admin)])
     async def ranking(start_date: str | None = None, end_date: str | None = None):
-        return await upstream.ranking(*dates(start_date, end_date))
+        start, end = dates(start_date, end_date)
+        data = await upstream.ranking(start, end)
+        return {**(data if isinstance(data, dict) else {"ranking": data}),
+                "start_date": start, "end_date": end, "timezone": config.timezone}
 
     async def do_benchmark(value, identity, group_id=None):
         if identity in benchmark_users or benchmark_slots.locked():
@@ -1660,9 +1752,9 @@ def create_app(config=None, upstream=None, store=None, mailer=None, background=T
         listings = await model_catalog.listings(groups)
         has_catalog = await price_catalog.ensure()
         include_price = flags["catalog_prices"]
-        # The administrator's entered prices stand in where the public catalog carries none, labelled
-        # by price_source. Only those four unit prices leave, never the settings document itself.
-        custom = CustomPrices(pricing_settings()["model_prices"]) if include_price else None
+        # The administrator's entered prices and capabilities stand in where the public catalog
+        # carries none; reference prices stay omitted when catalog_prices is switched off.
+        custom = CustomPrices(pricing_settings()["model_prices"])
 
         def catalog_group(group):
             listing = listings[group["id"]]

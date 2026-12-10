@@ -4,7 +4,7 @@ from typing import Annotated, Literal
 from unicodedata import category
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from pydantic import AfterValidator, BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import AfterValidator, BaseModel, ConfigDict, Field, field_validator, model_serializer, model_validator
 
 from .subscription_platforms import SUBSCRIPTION_PLATFORMS
 
@@ -27,7 +27,11 @@ class Schedule(Input):
     def valid_time(cls, value):
         if len(value) != 5 or value[2] != ":":
             raise ValueError("时间格式必须为 HH:MM")
-        time.fromisoformat(value)
+        try:
+            time.fromisoformat(value)
+        except ValueError:
+            # The library error echoes the submitted string; 422 responses must not.
+            raise ValueError("时间格式必须为 HH:MM") from None
         return value
 
     @field_validator("timezone")
@@ -194,11 +198,24 @@ class CostItem(Input):
     def calendar_date(cls, value):
         from datetime import date
         if isinstance(value, str):
-            date.fromisoformat(value)
+            try:
+                date.fromisoformat(value)
+            except ValueError:
+                # The library error echoes the submitted string; 422 responses must not.
+                raise ValueError("支付日期格式无效，应为 YYYY-MM-DD") from None
         return value
 
 
 UnitPrice = Annotated[Decimal, Field(ge=0, le=1000000, decimal_places=8)]
+MODEL_MODALITIES = ("text", "image", "audio", "video")
+MODEL_REASONING_EFFORTS = ("minimal", "low", "medium", "high", "xhigh", "max")
+ModelModality = Literal["text", "image", "audio", "video"]
+ModelReasoningEffort = Literal["minimal", "low", "medium", "high", "xhigh", "max"]
+_MODEL_CAPABILITY_FIELDS = (
+    "context_tokens", "max_output_tokens",
+    "input_modalities", "output_modalities",
+    "reasoning_efforts", "supports_reasoning",
+)
 
 
 class ModelPrice(Input):
@@ -206,12 +223,78 @@ class ModelPrice(Input):
     output: UnitPrice | None = None
     cache_read: UnitPrice | None = None
     cache_write: UnitPrice | None = None
+    context_tokens: int | None = None
+    max_output_tokens: int | None = None
+    input_modalities: list[ModelModality] | None = None
+    output_modalities: list[ModelModality] | None = None
+    reasoning_efforts: list[ModelReasoningEffort] | None = None
+    supports_reasoning: bool | None = Field(default=None, strict=True)
+
+    @field_validator("context_tokens", "max_output_tokens", mode="before")
+    @classmethod
+    def valid_token_limit(cls, value):
+        if value is None:
+            return None
+        if isinstance(value, bool):
+            raise ValueError("Token 上限必须为正整数")
+        if isinstance(value, int):
+            parsed = value
+        elif isinstance(value, str):
+            text = value.strip()
+            if not text.isascii() or not text.isdigit():
+                raise ValueError("Token 上限必须为正整数")
+            parsed = int(text)
+        else:
+            raise ValueError("Token 上限必须为正整数")
+        if not 1 <= parsed <= 100_000_000:
+            raise ValueError("Token 上限须在 1 至 100000000 之间")
+        return parsed
+
+    @field_validator("input_modalities", "output_modalities")
+    @classmethod
+    def normalize_modalities(cls, value):
+        if value is None:
+            return None
+        return [item for item in MODEL_MODALITIES if item in value] or None
+
+    @field_validator("reasoning_efforts")
+    @classmethod
+    def normalize_efforts(cls, value):
+        if value is None:
+            return None
+        return [item for item in MODEL_REASONING_EFFORTS if item in value] or None
 
     @model_validator(mode="after")
-    def has_price(self):
-        if all(price is None for price in (self.input, self.output, self.cache_read, self.cache_write)):
-            raise ValueError("至少填写一种单价")
+    def has_info(self):
+        if self.reasoning_efforts and self.supports_reasoning is False:
+            raise ValueError("已选择思考档位时不能同时标记为不支持思考")
+        if all(value is None for value in (
+            self.input, self.output, self.cache_read, self.cache_write,
+            self.context_tokens, self.max_output_tokens,
+            self.input_modalities, self.output_modalities,
+            self.reasoning_efforts, self.supports_reasoning,
+        )):
+            raise ValueError("至少填写一种单价或模型信息")
         return self
+
+    @model_serializer(mode="wrap")
+    def _serialize(self, handler):
+        data = handler(self)
+        for key in _MODEL_CAPABILITY_FIELDS:
+            if data.get(key) is None:
+                data.pop(key, None)
+        return data
+
+
+class ModelSyncRequest(Input):
+    model: str = Field(min_length=1, max_length=200)
+
+    @field_validator("model", mode="before")
+    @classmethod
+    def valid_model(cls, value):
+        if isinstance(value, str) and any(category(char) == "Cc" for char in value):
+            raise ValueError("模型名称格式无效")
+        return value
 
 
 class PricingSettings(Input):

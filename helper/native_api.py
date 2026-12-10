@@ -22,6 +22,8 @@ MAX_SAFE_INTEGER = 2 ** 53 - 1
 # JavaScript still represents exactly. The cap counts the raw values, before duplicates are merged.
 ScheduleSummaryBatch = Annotated[
     list[Annotated[int, Field(ge=1, le=MAX_SAFE_INTEGER)]], Query(min_length=1, max_length=100)]
+UserSummaryBatch = Annotated[
+    list[Annotated[int, Field(ge=1, le=MAX_SAFE_INTEGER)]], Query(min_length=1, max_length=100)]
 
 # Everything a saved plan carries besides its name and switch; a row marker is built from these only.
 SCHEDULE_WINDOW = ("account_ids", "start", "end", "timezone", "weekdays")
@@ -369,6 +371,37 @@ def install_native_api(app, store, upstream, mailer, engine, config_provider, na
             store.audit("native.schedule", account_id, detail=f"actor={actor['id']} mode={value.mode}")
             return describe(row, plan, None, None, now)
 
+    def mail_scope():
+        return (getattr(config_provider(), "sub2api_url", "")
+                or getattr(upstream, "base_url", "")
+                or getattr(upstream, "url", "")
+                or "")
+
+    @app.get(prefix + "/users/mail-summaries")
+    async def get_user_mail_summaries(user_id: UserSummaryBatch, actor=Depends(native_admin)):
+        # No tick lock: read-only batch summary for visible users. Zero writes, zero audits.
+        visible = {row["id"] for row in await upstream.list_users()
+                   if isinstance(row, dict) and type(row.get("id")) is int}
+        requested = [uid for uid in dict.fromkeys(user_id) if uid in visible]
+        if not requested:
+            return {"items": []}
+        summaries = store.mail_summaries(scope=mail_scope(), user_ids=requested)
+        items = []
+        for uid in requested:
+            info = summaries.get(uid)
+            if info is None:
+                continue
+            items.append({
+                "user_id": uid,
+                "reminded": info["reminded"],
+                "kind": info["last_kind"],
+                "idle_reminder": info["idle_reminder"],
+                "reminder_test": info["reminder_test"],
+                "at": info["last_at"],
+                "count": info["count"],
+            })
+        return {"items": items}
+
     @app.get(prefix + "/users/{user_id}")
     async def get_user(user_id: int = Path(gt=0), actor=Depends(native_admin)):
         row = await user(user_id)
@@ -400,5 +433,14 @@ def install_native_api(app, store, upstream, mailer, engine, config_provider, na
         except Exception:
             store.audit("native.user.email", user_id, "error", f"actor={actor['id']} SMTP delivery failed")
             raise HTTPException(502, SEND_FAILED) from None
+        store.record_mail(
+            scope=mail_scope(),
+            kind="manual_native",
+            user_id=user_id,
+            recipient=row["email"],
+            username=str(row.get("username") or ""),
+            subject=value.subject,
+            actor_id=actor.get("id"),
+        )
         store.audit("native.user.email", user_id, detail=f"actor={actor['id']}")
         return {"ok": True}

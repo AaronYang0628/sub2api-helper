@@ -24,7 +24,7 @@ PLATFORM = {'subscription_platform', 'subscription_platform_label'}
 MARK = {'payment_icon', 'payment_label'}
 # Management keys and texts that never belong to the embedded page.
 PRIVATE = ('private', 'cny_per_usd', 'original_amount', 'payment_method', 'note', 'reference', 'source', 'order_id', 'person',
-           'discounted_original_amount', 'actual_amount', 'actual_expense')
+           'discounted_original_amount', 'actual_amount', 'actual_expense', 'actual_net')
 
 
 class SubscriptionPlatformApiTests(unittest.TestCase):
@@ -198,7 +198,9 @@ class PortalDiscountIsolationApiTests(unittest.TestCase):
                 self.assertEqual((managed[ids['usd']]['discounted_original_amount'], managed[ids['usd']]['actual_amount']), ('15.00', '108.00'))
                 self.assertEqual((managed[ids['free']]['discounted_original_amount'], managed[ids['free']]['actual_amount']), ('0.00', '0.00'))
                 self.assertEqual((managed[ids['plain']]['discounted_original_amount'], managed[ids['plain']]['actual_amount']), (None, '2.00'))
-                self.assertEqual((admin_body['summary']['actual_expense'], admin_body['annual_summary']['actual_expense']), ('110.00', '110.00'))
+                self.assertEqual((admin_body['summary']['actual_expense'], admin_body['summary']['actual_net'],
+                                  admin_body['annual_summary']['actual_expense'], admin_body['annual_summary']['actual_net']),
+                                 ('110.00', '-110.00', '110.00', '-110.00'))
                 self.assertEqual({row['category']: row['actual_amount'] for row in admin_body['categories']['expense']},
                                  {'subscription': '108.00', 'servers': '2.00'})
 
@@ -236,11 +238,11 @@ class PublicCashbookTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(public['annual_summary'], balanced)
                 self.assertEqual((public['total'], public['summary']['net']), (total, net))
                 private = await self.book.view(period, page=page, page_size=2, include_voided=True)
-                self.assertEqual(private['annual_summary'], {**balanced, 'actual_expense': '134.65'})
+                self.assertEqual(private['annual_summary'], {**balanced, 'actual_expense': '134.65', 'actual_net': '0.00'})
         self.assertEqual((await self.book.view('2025-01'))['annual_summary'],
-                         {'year': 2025, 'income': '0.00', 'expense': '2.00', 'net': '-2.00', 'count': 1, 'actual_expense': '2.00'})
+                         {'year': 2025, 'income': '0.00', 'expense': '2.00', 'net': '-2.00', 'count': 1, 'actual_expense': '2.00', 'actual_net': '-2.00'})
         self.assertEqual((await self.book.view('2027-01'))['annual_summary'],
-                         {'year': 2027, 'income': '0.00', 'expense': '0.00', 'net': '0.00', 'count': 0, 'actual_expense': '0.00'})
+                         {'year': 2027, 'income': '0.00', 'expense': '0.00', 'net': '0.00', 'count': 0, 'actual_expense': '0.00', 'actual_net': '0.00'})
 
     async def test_platform_is_required_on_new_subscriptions_and_conditional_on_edits(self):
         fields = dict(date='2026-12-05', direction='expense', amount='7.20', category='subscription')

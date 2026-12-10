@@ -116,8 +116,8 @@ class CashbookCurrencyTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((entry['amount'], entry['actual_amount'], entry['original_amount'], entry['discounted_original_amount'], entry['cny_per_usd']),
                          ('144.00', '108.00', '20.00', '15.00', '7.20'))
         view = await self.book.view('2026-12')
-        self.assertEqual(view['summary'], {'income': '0.00', 'expense': '144.00', 'net': '-144.00', 'actual_expense': '108.00'})
-        self.assertEqual(view['annual_summary'], {'year': 2026, 'income': '0.00', 'expense': '144.00', 'net': '-144.00', 'count': 1, 'actual_expense': '108.00'})
+        self.assertEqual(view['summary'], {'income': '0.00', 'expense': '144.00', 'net': '-144.00', 'actual_expense': '108.00', 'actual_net': '-108.00'})
+        self.assertEqual(view['annual_summary'], {'year': 2026, 'income': '0.00', 'expense': '144.00', 'net': '-144.00', 'count': 1, 'actual_expense': '108.00', 'actual_net': '-108.00'})
         self.assertEqual(view['categories']['expense'], [{'category': 'subscription', 'amount': '144.00', 'actual_amount': '108.00'}])
         # A new or cleared rate never reprices what the book already froze, on read or on edit.
         for basis in ('8.00', None):
@@ -182,7 +182,7 @@ class CashbookCurrencyTests(unittest.IsolatedAsyncioTestCase):
         row = self.store._db.execute('SELECT discounted_original_amount, discounted_amount FROM cashbook_entries WHERE id=?', (free['id'],)).fetchone()
         self.assertEqual((row['discounted_original_amount'], row['discounted_amount']), (0, 0))  # exactly zero, never NULL
         view = await self.book.view('2026-12')
-        self.assertEqual((view['summary']['expense'], view['summary']['actual_expense']), ('144.00', '0.00'))
+        self.assertEqual((view['summary']['expense'], view['summary']['actual_expense'], view['summary']['actual_net']), ('144.00', '0.00', '0.00'))
         self.assertEqual(view['categories']['expense'][0]['actual_amount'], '0.00')
         # Zero survives an edit that keeps it, and it still differs from a missing discount.
         kept = await self.book.update(free['id'], change(free, '补备注', note='赠券全额抵扣'))

@@ -18,6 +18,7 @@ from .gallery_generation import (
 
 
 MAX_CONFIGS = 32
+MAX_WORKS_PER_MODEL = 5
 MAX_WORKS_PER_CONFIG = 500
 CONTENT_LIMITS = {"html": 128 * 1024, "text": 16 * 1024, "image": 3 * 1024 * 1024}
 # A complete latest round (32 images of at most 3 MiB) remains retainable.
@@ -518,8 +519,33 @@ class Gallery:
         self._db.execute("INSERT INTO gallery_stats(config_id,bucket,counts) VALUES (?,?,?) ON CONFLICT(config_id,bucket) DO UPDATE SET counts=excluded.counts",
                          (config_id, bucket, json.dumps(counts, separators=(",", ":"))))
 
+    def _prune_round_refs(self):
+        for row in self._db.execute("SELECT id,items FROM gallery_rounds").fetchall():
+            items = json.loads(row["items"])
+            work_ids = [item["work_id"] for item in items if item.get("work_id") is not None]
+            if not work_ids:
+                continue
+            marks = ",".join("?" for _ in work_ids)
+            existing = {r[0] for r in self._db.execute(f"SELECT id FROM gallery_runs WHERE id IN ({marks})", work_ids)}
+            changed = False
+            for item in items:
+                work_id = item.get("work_id")
+                if work_id is not None and work_id not in existing:
+                    item.pop("work_id", None)
+                    changed = True
+            if changed:
+                self._db.execute("UPDATE gallery_rounds SET items=? WHERE id=?", (json.dumps(items), row["id"]))
+
     def _prune(self, now):
         self._db.execute("DELETE FROM gallery_stats WHERE bucket<?", ((int(now.timestamp()) - 24 * 3600) // 60 * 60,))
+        # Keep at most MAX_WORKS_PER_MODEL successful artworks per model across all configs
+        # (manual, scheduled, and comparison rounds share the limit; failed and running runs do not count).
+        self._db.execute(
+            "DELETE FROM gallery_runs WHERE id IN ("
+            "SELECT id FROM (SELECT id, ROW_NUMBER() OVER(PARTITION BY model ORDER BY id DESC) AS position "
+            "FROM gallery_runs WHERE status='success') WHERE position>?)",
+            (MAX_WORKS_PER_MODEL,),
+        )
         latest_round = self._db.execute("SELECT COALESCE(MAX(id),0) FROM gallery_rounds").fetchone()[0]
         for row in self._db.execute("SELECT config_id FROM gallery_jobs").fetchall():
             protected = self._db.execute("SELECT COUNT(*) FROM gallery_runs WHERE config_id=? AND (status='running' OR round_id=?)", (row[0], latest_round)).fetchone()[0]
@@ -533,6 +559,7 @@ class Gallery:
                 used -= row["storage_bytes"]
                 if used <= MAX_HISTORY_BYTES:
                     break
+        self._prune_round_refs()
 
     def _finish(self, config_id, work_id, now, *, status, result=None, error=None, diagnostic=None, summary=None, hint=None, latency_ms=0):
         row = self._db.execute("SELECT * FROM gallery_runs WHERE id=? AND config_id=? AND status='running'", (work_id, config_id)).fetchone()
@@ -802,7 +829,8 @@ class Gallery:
                 for item in json.loads(round_row["items"]):
                     public = {key: item[key] for key in ("config_id", "group_id", "name", "model", "status")}
                     public["reasoning_effort"] = item.get("reasoning_effort", item.get("config", {}).get("reasoning_effort", "default"))
-                    work = self._db.execute(f"SELECT {PREVIEW_COLUMNS} FROM gallery_runs WHERE id=? AND config_id=? AND round_id=?", (item.get("work_id"), item["config_id"], round_row["id"])).fetchone()
+                    work_id = item.get("work_id")
+                    work = self._db.execute(f"SELECT {PREVIEW_COLUMNS} FROM gallery_runs WHERE id=? AND config_id=? AND round_id=?", (work_id, item["config_id"], round_row["id"])).fetchone() if work_id is not None else None
                     if work:
                         public["work"] = self._metadata(work)
                         content = work["content"]
@@ -905,14 +933,18 @@ class Gallery:
             return
         items = json.loads(row["items"])
         for item in items:
-            work = self._db.execute("SELECT * FROM gallery_runs WHERE id=? AND config_id=? AND round_id=?", (item.get("work_id"), item["config_id"], row["id"])).fetchone()
+            work_id = item.get("work_id")
+            work = self._db.execute("SELECT * FROM gallery_runs WHERE id=? AND config_id=? AND round_id=?", (work_id, item["config_id"], row["id"])).fetchone() if work_id is not None else None
             if work and work["status"] == "running":
                 self._finish(item["config_id"], work["id"], now, status="failed", error=INTERRUPTED)
                 item["status"] = "interrupted"
             elif work and work["status"] != "running":
                 item["status"] = "interrupted" if work["error"] == INTERRUPTED else work["status"]
-            elif item["status"] in {"queued", "running"}:
-                item["status"] = "interrupted"
+            else:
+                if work_id is not None:
+                    item.pop("work_id", None)
+                if item["status"] in {"queued", "running"}:
+                    item["status"] = "interrupted"
         status = self._round_status(items)
         self._db.execute("UPDATE gallery_rounds SET items=?,status=?,finished_at=? WHERE id=?", (json.dumps(items), status, None if status == "running" else now.isoformat(), row["id"]))
         if status != "running":
@@ -940,6 +972,11 @@ class Gallery:
             with self._lock, self._db:
                 if self._stopping_round == round_id:
                     break
+                current_row = self._db.execute("SELECT items FROM gallery_rounds WHERE id=? AND status='running'", (round_id,)).fetchone()
+                if current_row is None:
+                    break
+                items = json.loads(current_row["items"])
+                item = items[index]
                 work = self._db.execute("SELECT status,error FROM gallery_runs WHERE id=?", (work_id,)).fetchone()
                 item["status"] = "interrupted" if work and work["error"] == INTERRUPTED else work["status"] if work else "failed"
                 self._db.execute("UPDATE gallery_rounds SET items=? WHERE id=? AND status='running'", (json.dumps(items), round_id))

@@ -10,6 +10,7 @@
   const SVG_NS = 'http://www.w3.org/2000/svg';
   const PERIOD = /^(\d{4})(?:-(0[1-9]|1[0-2]))?$/;
   const MONEY = /^\d{1,15}\.\d{2}$/;
+  const SIGNED_MONEY = /^-?\d{1,15}\.\d{2}$/;
   const PAGE_SIZES = [10, 20, 50, 100];
   const DEFAULT_PAGE_SIZE = 20;
   const NODE_WIDTH = 10;
@@ -48,6 +49,12 @@
     if (!MONEY.test(value)) return null;
     const [yuan, cents] = value.split('.');
     return BigInt(yuan) * 100n + BigInt(cents);
+  }
+  function toSignedFen(value) {
+    if (typeof value !== 'string' || !SIGNED_MONEY.test(value)) return null;
+    const negative = value.startsWith('-');
+    const fen = toFen(negative ? value.slice(1) : value);
+    return fen === null ? null : negative ? -fen : fen;
   }
   // Grouped yuan with exactly two decimals, from integer fen.
   function yuan(fen) {
@@ -176,7 +183,7 @@
   // Everything the diagram and the legend need, in integer fen. Invalid amounts never become zero:
   // they mark the data as not drawable and are reported instead. The discounted `actual` figures are
   // management-only annotations: `detail` is the same gate the ledger rows use, and nothing here ever
-  // feeds them into the net cash flow or a ribbon's thickness.
+  // changes nominal totals or a ribbon's thickness.
   function buildModel(data, detail) {
     const labels = new Map(Object.entries(data.category_labels || {}));
     const labelOf = key => CATEGORIES.get(key)?.label || labels.get(key) || '待选分类';
@@ -216,16 +223,21 @@
       ? expenseFlows.reduce((total, flow) => total + flow.actualAmount, 0n) : null;
     if (balance < 0n) left.push({ kind: 'balance', side: 'income', label: '资金缺口', amount: -balance });
     if (balance > 0n) right.push({ kind: 'balance', side: 'expense', label: '盈余', amount: balance });
-    const server = { income: toFen(data.summary?.income), expense: toFen(data.summary?.expense), net: toFen(data.summary?.net) };
+    const server = { income: toFen(data.summary?.income), expense: toFen(data.summary?.expense), net: toSignedFen(data.summary?.net) };
     const serverActualExpense = detail ? toFen(data.summary?.actual_expense) : null;
+    const serverActualNet = detail ? toSignedFen(data.summary?.actual_net) : null;
     const summary = server.income === null || server.expense === null || server.net === null ? { income: incomeTotal, expense: expenseTotal, net: balance } : server;
     summary.actualExpense = serverActualExpense !== null ? serverActualExpense : localActualTotal;
+    summary.actualNet = serverActualNet !== null ? serverActualNet : (summary.actualExpense !== null ? summary.income - summary.actualExpense : null);
     const mismatch = server.net !== null && (server.income !== incomeTotal || server.expense !== expenseTotal);
+    const diagramActualExpense = localActualTotal !== null ? localActualTotal : (!mismatch || expenseFlows.length === 0 ? serverActualExpense : null);
+    const actualBalance = detail && diagramActualExpense !== null ? incomeTotal - diagramActualExpense : null;
     return {
       // The cash that passed through the pool: the larger side, which the balancing flow tops up.
       through: incomeTotal > expenseTotal ? incomeTotal : expenseTotal,
       left, right, incomeTotal, expenseTotal, balance, summary, mismatch, problems, labelOf,
       actualExpenseTotal: summary.actualExpense,
+      actualBalance,
       drawable: !problems.length && (incomeTotal > 0n || expenseTotal > 0n),
       colourOf(side, key) {
         const slot = column(side).find(flow => flow.key === key)?.slot;
@@ -320,6 +332,36 @@
     function actualHint(fen) {
       if (!detail || typeof fen !== 'bigint') return null;
       return el('span', { class: 'ov-actual', title: `实际支出：${money(fen)}` }, `（${money(fen)}）`);
+    }
+    function actualBalanceText(nominalNet, actualNet, { signedMode = false } = {}) {
+      if (!detail || typeof actualNet !== 'bigint') return null;
+      if (signedMode) {
+        if (nominalNet < 0n && actualNet > 0n) return { text: `（折后结余 ${signed(actualNet)}）`, title: `折后实际净现金流：${signed(actualNet)}` };
+        if (nominalNet > 0n && actualNet < 0n) return { text: `（折后缺口 ${signed(actualNet)}）`, title: `折后实际净现金流：${signed(actualNet)}` };
+        if (nominalNet !== 0n && actualNet === 0n) return { text: '（折后持平 ¥0.00）', title: '折后实际净现金流：¥0.00' };
+        return { text: `（${signed(actualNet)}）`, title: `折后实际净现金流：${signed(actualNet)}` };
+      }
+      if (nominalNet < 0n) {
+        if (actualNet < 0n) return { text: `（${money(-actualNet)}）`, title: `折后实际资金缺口：${money(-actualNet)}` };
+        if (actualNet === 0n) return { text: '（折后持平）', title: '折后实际收支平衡：¥0.00' };
+        return { text: `（折后结余 ${money(actualNet)}）`, title: `折后实际结余：${money(actualNet)}` };
+      }
+      if (nominalNet > 0n) {
+        if (actualNet > 0n) return { text: `（${money(actualNet)}）`, title: `折后实际结余：${money(actualNet)}` };
+        if (actualNet === 0n) return { text: '（折后持平）', title: '折后实际收支平衡：¥0.00' };
+        return { text: `（折后缺口 ${money(-actualNet)}）`, title: `折后实际资金缺口：${money(-actualNet)}` };
+      }
+      if (actualNet === 0n) return { text: '（¥0.00）', title: '折后实际收支平衡：¥0.00' };
+      if (actualNet > 0n) return { text: `（折后结余 ${money(actualNet)}）`, title: `折后实际结余：${money(actualNet)}` };
+      return { text: `（折后缺口 ${money(-actualNet)}）`, title: `折后实际资金缺口：${money(-actualNet)}` };
+    }
+    function actualBalanceHint(nominalNet, actualNet) {
+      const pair = actualBalanceText(nominalNet, actualNet);
+      return pair ? el('span', { class: 'ov-actual', title: pair.title }, pair.text) : null;
+    }
+    function actualNetHint(nominalNet, actualNet) {
+      const pair = actualBalanceText(nominalNet, actualNet, { signedMode: true });
+      return pair ? el('span', { class: 'ov-actual', title: pair.title }, pair.text) : null;
     }
     // A failed load clears the period's content: stale figures under a newly chosen period would mislead.
     function showError(failure) {
@@ -452,8 +494,10 @@
       }
       if (!summary.count) { section.append(el('p', { class: 'ov-muted' }, '本年度暂无已记账流水')); return section; }
       const net = income - expense;
+      const serverActualNet = detail ? toSignedFen(summary?.actual_net) : null;
+      const actualNet = serverActualNet !== null ? serverActualNet : (actualExpense !== null ? income - actualExpense : null);
       section.append(el('dl', { class: 'ov-year-values' }, statTile('已记账收入', income, 'income'), statTile('已记账支出', expense, 'expense', money, actualHint(actualExpense)),
-        statTile(net > 0n ? '已记账结余' : net < 0n ? '资金缺口' : '收支平衡', net < 0n ? -net : net, net < 0n ? 'deficit' : '')),
+        statTile(net > 0n ? '已记账结余' : net < 0n ? '资金缺口' : '收支平衡', net < 0n ? -net : net, net < 0n ? 'deficit' : '', money, actualBalanceHint(net, actualNet))),
         el('p', { class: 'ov-muted' }, '年度差额是已记账收入减支出，未扣除用户尚未使用的充值余额，不代表利润或可支配资金。'));
       return section;
     }
@@ -462,15 +506,15 @@
         el('dd', { class: `ov-stat-value${amount && tone ? ` ov-${tone}` : ''}` }, format(amount), extra));
     }
     function stats(model) {
-      const { income, expense, net } = model.summary;
-      return el('dl', { class: 'ov-stats' }, statTile('收入', income, 'income'), statTile('支出', expense, 'expense', money, actualHint(model.summary.actualExpense)),
-        statTile('净现金流', net, net < 0n ? 'deficit' : '', signed));
+      const { income, expense, net, actualExpense, actualNet } = model.summary;
+      return el('dl', { class: 'ov-stats' }, statTile('收入', income, 'income'), statTile('支出', expense, 'expense', money, actualHint(actualExpense)),
+        statTile('净现金流', net, net < 0n ? 'deficit' : '', signed, actualNetHint(net, actualNet)));
     }
     // Without trustworthy numbers the figure is not drawn: the recorded net is stated and the gap named.
     function fallback(model) {
       const empty = !model.problems.length && !model.left.length && !model.right.length;
       return el('div', { class: 'ov-fallback', role: 'status' },
-        el('p', { class: 'ov-fallback-net' }, empty ? '该期间暂无收支记录' : `已记账净现金流 ${signed(model.summary.net)}`),
+        el('p', { class: 'ov-fallback-net' }, empty ? '该期间暂无收支记录' : ['已记账净现金流 ', signed(model.summary.net), actualNetHint(model.summary.net, model.summary.actualNet)]),
         empty ? null : el('p', { class: 'ov-muted' }, '数据待核对，暂不绘制现金流图', model.problems.length ? `：${model.problems.join('、')}` : ''));
     }
     // A balancing amount on the left is a deficit, never an income category.
@@ -484,8 +528,9 @@
           if (flow.members) return el('tr', {}, el('td', { colspan: '2' }, el('details', { class: 'ov-more' },
             el('summary', {}, name, el('span', { class: 'ov-num ov-strong' }, money(flow.amount), actualHint(flow.actualAmount))),
             el('dl', {}, flow.members.map(member => el('div', {}, el('dt', {}, member.label), el('dd', { class: 'ov-num' }, money(member.amount), actualHint(member.actualAmount))))))));
+          const hint = flow.kind === 'balance' ? actualBalanceHint(model.balance, model.actualBalance) : actualHint(flow.actualAmount);
           return el('tr', {}, el('td', {}, el('span', { class: `ov-swatch ${colourClass(flow)}`, 'aria-hidden': 'true' }), name),
-            el('td', { class: isDeficit(flow) ? 'ov-num ov-deficit' : 'ov-num ov-strong' }, money(flow.amount), actualHint(flow.actualAmount)));
+            el('td', { class: isDeficit(flow) ? 'ov-num ov-deficit' : 'ov-num ov-strong' }, money(flow.amount), hint));
         })));
       const balance = model.balance !== 0n;
       return el('div', { class: 'ov-legend' },
@@ -512,25 +557,34 @@
       const left = stack(model.left, H), right = stack(model.right, H);
       const amountOf = flow => `¥${yuan(flow.amount)}`;
       const amountWeight = flow => isDeficit(flow) ? 700 : 400;
-      // The actual-expense suffix is measured and drawn in a smaller, lighter step than the amount.
-      // Base widths (without suffixes) take priority so optional annotations on the right never
-      // squeeze nominal amounts on the left or leave dead space when the suffix cannot fit.
-      const actualTextOf = flow => detail && flow.side === 'expense' && flow.kind !== 'balance' && typeof flow.actualAmount === 'bigint' ? `（${money(flow.actualAmount)}）` : '';
+      // The actual-expense and actual-balance suffixes are measured and drawn in a smaller, lighter
+      // step than the amount. Base widths (without suffixes) take priority on both sides so optional
+      // annotations never squeeze nominal amounts or leave dead space when a suffix cannot fit.
+      const actualTextOf = flow => {
+        if (!detail) return '';
+        if (flow.kind === 'balance') return actualBalanceText(model.balance, model.actualBalance)?.text || '';
+        return flow.side === 'expense' && typeof flow.actualAmount === 'bigint' ? `（${money(flow.actualAmount)}）` : '';
+      };
       const baseWidth = flow => twoLine
         ? Math.max(measure(flow.label, 500), measure(amountOf(flow), amountWeight(flow)))
         : measure(`${flow.label} `, 500) + measure(amountOf(flow), amountWeight(flow));
       const fullWidth = flow => twoLine
         ? Math.max(measure(flow.label, 500), measure(amountOf(flow), amountWeight(flow)) + measure(actualTextOf(flow), 400, 10.5))
         : measure(`${flow.label} `, 500) + measure(amountOf(flow), amountWeight(flow)) + measure(actualTextOf(flow), 400, 10.5);
-      const leftWant = Math.max(0, ...left.map(segment => baseWidth(segment.flow)));
+      const leftBase = Math.max(0, ...left.map(segment => baseWidth(segment.flow)));
+      const leftFull = Math.max(0, ...left.map(segment => fullWidth(segment.flow)));
       const rightBase = Math.max(0, ...right.map(segment => baseWidth(segment.flow)));
       const rightFull = Math.max(0, ...right.map(segment => fullWidth(segment.flow)));
       const room = W - 2 * pad - 3 * NODE_WIDTH - 2 * minSpan - 2 * labelGap;
-      let rightWant = rightFull;
-      if (leftWant + rightFull > room) {
-        rightWant = leftWant + rightBase <= room
-          ? Math.max(rightBase, ...right.map(segment => fullWidth(segment.flow)).filter(w => w <= room - leftWant))
-          : rightBase;
+      let leftWant = leftFull, rightWant = rightFull;
+      if (leftFull + rightFull > room) {
+        if (leftBase + rightBase > room) {
+          leftWant = leftBase;
+          rightWant = rightBase;
+        } else {
+          leftWant = Math.max(leftBase, ...left.map(segment => fullWidth(segment.flow)).filter(w => w <= room - rightBase));
+          rightWant = Math.max(rightBase, ...right.map(segment => fullWidth(segment.flow)).filter(w => w <= room - leftWant));
+        }
       }
       const scale = leftWant + rightWant > room ? room / (leftWant + rightWant) : 1;
       // A few pixels of slack: a label measured on canvas must not be shortened by a rounding difference.
@@ -646,7 +700,7 @@
       }
       function tipLines(segment) {
         const flow = segment.flow, side = SIDE_LABELS[flow.side];
-        const actual = detail && flow.side === 'expense' && flow.kind !== 'balance' && typeof flow.actualAmount === 'bigint' ? `（${money(flow.actualAmount)}）` : '';
+        const actual = actualTextOf(flow);
         const value = money(flow.amount) + actual;
         if (flow.kind === 'pool') {
           const poolActual = detail && model.actualExpenseTotal !== null ? `（${money(model.actualExpenseTotal)}）` : '';

@@ -42,6 +42,11 @@ const { chromium } = requireDependency(process.env.HELPER_PLAYWRIGHT_PATH || 'pl
     failWrite(code) { writeFailure = code; },
   };
   const observed = new Map([[1, false], [2, true], [33, false]]);
+  const userMailsMap = new Map([
+    [7, { user_id: 7, reminded: true, kind: 'idle_reminder', idle_reminder: { rule_id: 1, rule_name: '30 天未活跃提醒', at: '2026-11-02T08:00:00Z' }, reminder_test: null, at: '2026-11-02T08:00:00Z', count: 1 }],
+    [8, { user_id: 8, reminded: false, kind: 'manual_native', idle_reminder: null, reminder_test: null, at: '2026-11-02T09:30:00Z', count: 1 }],
+  ]);
+  let userMailFail = 0;
   // What native_api.py derives a row's summary from: the same plans as the detail endpoint below.
   const planSummary = id => {
     const value = schedules.get(id);
@@ -134,10 +139,24 @@ const { chromium } = requireDependency(process.env.HELPER_PLAYWRIGHT_PATH || 'pl
             weekdays: value?.weekdays || [0, 1, 2, 3, 4, 5, 6]
           });
         }
+        if (url.pathname === '/_helper/api/users/mail-summaries') {
+          const ids = url.searchParams.getAll('user_id');
+          assert(ids.length >= 1 && ids.length <= 100 && ids.every(v => /^[1-9]\d*$/.test(v)), 'user_id params are valid positive integers');
+          if (userMailFail) { const status = userMailFail; userMailFail = 0; return send(status, { detail: '模拟用户邮件摘要读取失败' }); }
+          const items = [...new Set(ids)].map(id => userMailsMap.get(Number(id))).filter(Boolean);
+          return send(200, { items });
+        }
         match = url.pathname.match(/\/users\/(\d+)(\/email)?$/);
         if (match) {
           const id = Number(match[1]);
-          if (match[2]) { if (emailRateLimit) { emailRateLimit = false; return send(429, { detail: 'rate limit' }, { 'Retry-After': '60' }); } return send(200, { ok: true }); }
+          if (match[2]) {
+            if (emailRateLimit) { emailRateLimit = false; return send(429, { detail: 'rate limit' }, { 'Retry-After': '60' }); }
+            const prev = userMailsMap.get(id);
+            userMailsMap.set(id, prev
+              ? { ...prev, count: (prev.count || 0) + 1 }
+              : { user_id: id, reminded: false, kind: 'manual_native', idle_reminder: null, reminder_test: null, at: '2026-11-03T10:00:00Z', count: 1 });
+            return send(200, { ok: true });
+          }
           return send(200, {
             id: id === 9 ? 999 : id,
             username: '<img src=x onerror=alert(1)>',
@@ -353,9 +372,77 @@ const { chromium } = requireDependency(process.env.HELPER_PLAYWRIGHT_PATH || 'pl
     const guideChecks = await require('./guide.cjs')({ page, origin, directory, calls, api: guideApi });
     // Account plan marks: the clock by the account name, the enabled 定时 action, and their reads.
     const planChecks = await require('./plans.cjs')({ page, directory, calls, api: summaryApi, schedules, dialog });
+    // User mail highlights on /admin/users: yellow tint for confirmed idle/test reminders, plain row for manual-only mail.
+    const frames = () => page.evaluate(() => new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done))));
+    const mailSummaryCalls = from => calls.slice(from).filter(c => c.path.startsWith('/_helper/api/users/mail-summaries'));
+    const usersStart = calls.length;
+    await page.evaluate(() => fixture.route('users'));
+    await page.locator('tr[data-row-id="7"].helper-native-reminded').waitFor();
+    await frames();
+    assert.deepEqual(mailSummaryCalls(usersStart).map(c => c.path), ['/_helper/api/users/mail-summaries?user_id=7&user_id=8'], 'users mail summaries batch visible user IDs');
+    const row7 = page.locator('tr[data-row-id="7"]'), row8 = page.locator('tr[data-row-id="8"]');
+    assert.equal(await row7.getAttribute('data-helper-reminded'), 'true');
+    assert.deepEqual(await row7.locator('td').evaluateAll(cells => [...new Set(cells.map(c => getComputedStyle(c).backgroundColor))]), ['rgb(255, 251, 235)'], 'light mode reminded user row is yellow');
+    const row7Btn = row7.locator('[data-helper-native-action="users"]');
+    assert.equal(await row7Btn.evaluate(node => node.classList.contains('helper-native-reminded-btn')), true);
+    assert.match(await row7Btn.getAttribute('title'), /^已发闲置提醒（30 天未活跃提醒） · \d{4}\/\d{2}\/\d{2} \d{2}:\d{2}$/);
+    assert.match(await row7Btn.getAttribute('aria-label'), /^给此用户发送邮件 · 已发闲置提醒（30 天未活跃提醒）/, 'reminded row keeps the action name in the accessible label');
+    assert.equal(await row8.evaluate(node => node.classList.contains('helper-native-reminded') || node.hasAttribute('data-helper-reminded')), false, 'manual-only user row is not highlighted yellow');
+    const row8Btn = row8.locator('[data-helper-native-action="users"]');
+    assert.equal(await row8Btn.evaluate(node => node.classList.contains('helper-native-reminded-btn')), false);
+    assert.match(await row8Btn.getAttribute('title'), /^最近发信 · \d{4}\/\d{2}\/\d{2} \d{2}:\d{2}$/);
+    // Dark mode tint matches ui/adapters.css #2b2726 -> rgb(43, 39, 38).
+    await page.evaluate(() => document.documentElement.classList.add('dark'));
+    assert.deepEqual(await row7.locator('td').evaluateAll(cells => [...new Set(cells.map(c => getComputedStyle(c).backgroundColor))]), ['rgb(43, 39, 38)'], 'dark mode reminded user row matches console dark amber tint');
+    await page.evaluate(() => document.documentElement.classList.remove('dark'));
+    // Desktop /admin/users renders plain String(id) without #; corroborate when data-index === id.
+    userMailsMap.set(1, { user_id: 1, reminded: true, kind: 'reminder_test', idle_reminder: null, reminder_test: { rule_id: 2, rule_name: '测试规则', at: '2026-11-02T10:00:00Z' }, at: '2026-11-02T10:00:00Z', count: 1 });
+    await page.evaluate(() => fixture.rows([8, 1]));
+    await page.locator('tr[data-row-id="1"].helper-native-reminded').waitFor();
+    assert.match(await page.locator('tr[data-row-id="1"] [data-helper-native-action="users"]').getAttribute('title'), /^已发测试提醒（测试规则） · /);
+    // Recycled row immediately clears stale yellow highlight.
+    await page.evaluate(() => fixture.rows([7, 8]));
+    await page.locator('tr[data-row-id="7"].helper-native-reminded').waitFor();
+    await page.evaluate(() => fixture.recycle(99));
+    await frames(); await frames();
+    assert.equal(await page.locator('tr[data-row-id="99"]').evaluate(node => node.classList.contains('helper-native-reminded') || node.hasAttribute('data-helper-reminded')), false, 'recycled row clears stale reminded class and attribute');
+    assert.equal(await page.locator('tr[data-row-id="99"] [data-helper-native-action="users"]').evaluate(node => node.classList.contains('helper-native-reminded-btn')), false);
+    // Mobile card view highlights reminded user card cleanly.
+    await page.evaluate(() => fixture.rows([7, 8]));
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.locator('[data-helper-native-card="true"].helper-native-reminded').waitFor();
+    assert.equal(await page.locator('[data-helper-native-card="true"].helper-native-reminded').count(), 1, 'only the reminded mobile card is highlighted');
+    assert.equal(await page.locator('[data-helper-native-card="true"].helper-native-reminded').evaluate(node => getComputedStyle(node).backgroundColor), 'rgb(255, 251, 235)');
+    await page.setViewportSize({ width: 1440, height: 1100 });
+    await page.locator('tr[data-row-id="7"].helper-native-reminded').waitFor();
+    // Sending manual email triggers recheck of /users/mail-summaries for that user.
+    const beforeSendMail = calls.length;
+    await row8Btn.click();
+    await dialog.getByText('fresh8@example.invalid', { exact: true }).waitFor();
+    await dialog.locator('[name="template"]').selectOption('builtin:maintenance');
+    const recheckPromise = page.waitForResponse(res => new URL(res.url()).pathname === '/_helper/api/users/mail-summaries' && new URL(res.url()).search === '?user_id=8');
+    await dialog.getByRole('button', { name: '发送邮件', exact: true }).click();
+    await dialog.getByText('邮件已发送给用户 #8。', { exact: true }).waitFor();
+    assert.equal((await recheckPromise).status(), 200, 'sending email rechecks user mail summary');
+    assert(mailSummaryCalls(beforeSendMail).some(c => c.path === '/_helper/api/users/mail-summaries?user_id=8'));
+    await close();
+    // Identity change clears stale reminded highlight immediately when the new identity has none.
+    const saved7 = userMailsMap.get(7);
+    userMailsMap.delete(7);
+    await page.evaluate(() => fixture.identity('fixture-admin-two'));
+    await frames(); await frames();
+    assert.equal(await page.locator('.helper-native-reminded, [data-helper-reminded]').count(), 0, 'identity switch clears stale reminded highlights');
+    userMailsMap.set(7, saved7);
+    await page.evaluate(() => fixture.identity('fixture-admin-jwt'));
+    await page.locator('tr[data-row-id="7"].helper-native-reminded').waitFor();
+    // Navigating away from /admin/users clears all reminded classes/attributes.
+    await page.evaluate(() => fixture.route('accounts'));
+    await frames();
+    assert.equal(await page.locator('.helper-native-reminded, [data-helper-reminded]').count(), 0, 'leaving /admin/users clears reminded highlights');
+    userMailsMap.delete(1);
     assert.deepEqual(browserDialogs, [], 'native flows use explicit modal buttons, no browser confirm');
     assert.equal(await page.evaluate(() => window.fetch === window.fixtureOriginalFetch && XMLHttpRequest.prototype.open === window.fixtureOriginalXHROpen && XMLHttpRequest.prototype.send === window.fixtureOriginalXHRSend), true, 'navigation/logout must keep native fetch/XHR unchanged');
     assert.deepEqual(errors, []);
-    console.log(JSON.stringify({ passed: true, screenshots: directory, apiCalls: calls.length, checks: ['unmanaged read makes zero writes', 'explicit all-day/window saves', 'foreign plan read-only', 'virtual row current-ID lookup', 'observer dedupe/no polling', 'SPA route changes', 'fresh selected user only', 'untrusted labels text-only', '429 no retry', 'dialogs have no console launcher or extra session', 'identity change closes dialog and revokes session', 'explicit best-effort session revoke', 'no business fetch/XHR interception', 'regular user denied', 'mobile visible ID only', 'transient failure explicit retry', 'dark/mobile modal bounds', 'no browser confirm', ...guideChecks, ...planChecks] }, null, 2));
+    console.log(JSON.stringify({ passed: true, screenshots: directory, apiCalls: calls.length, checks: ['unmanaged read makes zero writes', 'explicit all-day/window saves', 'foreign plan read-only', 'virtual row current-ID lookup', 'observer dedupe/no polling', 'SPA route changes', 'fresh selected user only', 'untrusted labels text-only', '429 no retry', 'dialogs have no console launcher or extra session', 'identity change closes dialog and revokes session', 'explicit best-effort session revoke', 'no business fetch/XHR interception', 'regular user denied', 'mobile visible ID only', 'transient failure explicit retry', 'dark/mobile modal bounds', 'no browser confirm', ...guideChecks, ...planChecks, 'native /admin/users yellow highlight (light/dark/mobile/recycle/identity/recheck)'] }, null, 2));
   } finally { await browser.close(); await new Promise(resolve => server.close(resolve)); }
 })().catch(error => { console.error(error); process.exitCode = 1; });

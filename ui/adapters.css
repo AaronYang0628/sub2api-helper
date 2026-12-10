@@ -159,6 +159,7 @@
   textarea { @apply resize-y; }
   .checklist { @apply flex flex-wrap gap-2; }
   .check-chip { @apply flex items-center gap-2 rounded-lg border border-gray-200 bg-gray-50 px-3 py-1.5 text-xs dark:border-dark-600 dark:bg-dark-800; }
+  .check-chip:has(input:disabled) { @apply cursor-not-allowed opacity-50; }
   .check-chip input, .account-picker input, .check-row > input { @apply h-4 w-4 shrink-0; }
   .account-picker { @apply grid max-h-48 gap-2 overflow-y-auto rounded-xl border border-gray-200 p-3 dark:border-dark-600; }
   .account-picker label { @apply flex items-center gap-2 text-sm font-normal; }
@@ -265,4 +266,6 @@
   .secondary-analytics-body > .card:last-child { @apply mb-0; }
   .fallback-links { @apply flex flex-wrap items-center gap-3; }
   .template-preview { @apply max-w-md whitespace-pre-wrap break-words text-xs text-gray-600 dark:text-gray-300; }
+  .mail-history-filter { @apply w-auto max-w-full shrink-0; }
+  .user-marks { @apply mt-1 flex flex-wrap items-center gap-1.5; }
 }

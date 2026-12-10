@@ -26,11 +26,16 @@ class Upstream:
         self.applies = True
         self.error = None
         self.user_reads = 0
+        self.user_list_reads = 0
         self.account_reads = 0
 
     async def list_accounts(self):
         self.account_reads += 1
         return deepcopy(self.accounts)
+
+    async def list_users(self):
+        self.user_list_reads += 1
+        return [deepcopy(row) for row in self.users.values()]
 
     async def set_schedulable(self, account_id, desired):
         self.writes.append((account_id, desired))
@@ -592,6 +597,89 @@ class NativeApiTests(unittest.TestCase):
                 response = self.client.get("/_helper/api/users/7")
                 self.assertEqual(response.status_code, 200)
                 self.assertNotIn("balance", response.json())
+
+    def test_native_send_email_records_history_only_on_success_without_body(self):
+        self.mailer.error = MailDeliveryError(retryable=True)
+        self.assertEqual(
+            self.client.post("/_helper/api/users/7/email", json={"subject": "失败主题", "body": "敏感正文"}).status_code,
+            502,
+        )
+        self.assertEqual(self.store.mail_history_page()["total"], 0)
+        self.mailer.error = None
+        ok = self.client.post("/_helper/api/users/7/email", json={"subject": "原生提醒", "body": "敏感正文"})
+        self.assertEqual(ok.status_code, 200)
+        page = self.store.mail_history_page()
+        self.assertEqual(page["total"], 1)
+        row = page["items"][0]
+        self.assertEqual(row["kind"], "manual_native")
+        self.assertEqual(row["user_id"], 7)
+        self.assertEqual(row["recipient"], "current@example.test")
+        self.assertEqual(row["username"], "Alice")
+        self.assertEqual(row["subject"], "原生提醒")
+        self.assertEqual(row["actor_id"], 99)
+        self.assertNotIn("body", row)
+        self.assertNotIn("敏感正文", str(row))
+
+    def test_user_mail_summaries_batch_visibility_narrow_projection_cap_and_zero_writes(self):
+        self.upstream.users[8] = {"id": 8, "username": "Bob", "email": "bob@example.test", "role": "user", "status": "active"}
+        self.store.record_mail(kind="idle_reminder", user_id=7, recipient="current@example.test",
+                               username="Alice", rule_id=3, rule_name="闲置30天", subject="私密主题A",
+                               at="2026-12-01T00:00:00+00:00")
+        self.store.record_mail(kind="reminder_test", user_id=7, recipient="current@example.test",
+                               username="Alice", rule_id=3, rule_name="闲置30天", subject="私密主题B",
+                               at="2026-12-02T00:00:00+00:00")
+        self.store.record_mail(kind="manual_console", user_id=8, recipient="bob@example.test",
+                               username="Bob", subject="手工通知", at="2026-12-03T00:00:00+00:00")
+        self.store.record_mail(kind="idle_reminder", user_id=999, recipient="hidden@example.test",
+                               rule_id=1, rule_name="不可见", subject="不可见", at="2026-12-04T00:00:00+00:00")
+
+        class LockSpy:
+            entered = 0
+
+            async def __aenter__(self):
+                self.entered += 1
+
+            async def __aexit__(self, *exc):
+                return False
+
+        spy = LockSpy()
+        self.engine._tick_lock = spy
+        path = "/_helper/api/users/mail-summaries"
+        response = self.client.get(path, params=[("user_id", "8"), ("user_id", "7"), ("user_id", "7"), ("user_id", "999")])
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(spy.entered, 0, "read-only mail summaries must not wait on tick lock")
+        self.assertEqual(self.upstream.user_list_reads, 1)
+        self.assertEqual(self.upstream.writes, [])
+        self.assertEqual(self.store.audits(), [])
+        body = response.json()
+        self.assertEqual([item["user_id"] for item in body["items"]], [8, 7])
+        self.assertEqual(body["items"][0], {
+            "user_id": 8, "reminded": False, "kind": "manual_console",
+            "idle_reminder": None, "reminder_test": None,
+            "at": "2026-12-03T00:00:00+00:00", "count": 1,
+        })
+        self.assertEqual(body["items"][1], {
+            "user_id": 7, "reminded": True, "kind": "reminder_test",
+            "idle_reminder": {"rule_id": 3, "rule_name": "闲置30天", "at": "2026-12-01T00:00:00+00:00"},
+            "reminder_test": {"rule_id": 3, "rule_name": "闲置30天", "at": "2026-12-02T00:00:00+00:00"},
+            "at": "2026-12-02T00:00:00+00:00", "count": 2,
+        })
+        for forbidden in ("current@example.test", "bob@example.test", "hidden@example.test", "私密主题A", "手工通知", "Alice", "Bob"):
+            self.assertNotIn(forbidden, response.text)
+
+        # Batch cap 100 and validation
+        hundred = path + "?" + "&".join(f"user_id={n}" for n in range(1, 101))
+        self.assertEqual(self.client.get(hundred).status_code, 200)
+        self.assertEqual(self.client.get(hundred + "&user_id=7").status_code, 422)
+        for query in ("", "user_id=0", "user_id=-1", "user_id=abc", "user_id=9007199254740992"):
+            with self.subTest(query=query):
+                self.assertEqual(self.client.get(path + "?" + query).status_code, 422)
+
+        # Auth required
+        reads_before = self.upstream.user_list_reads
+        self.client.headers.clear()
+        self.assertEqual(self.client.get(path + "?user_id=7").status_code, 401)
+        self.assertEqual(self.upstream.user_list_reads, reads_before)
         self.assertEqual(self.upstream.writes, [])
 
 

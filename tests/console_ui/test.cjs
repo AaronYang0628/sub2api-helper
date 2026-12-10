@@ -29,9 +29,36 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
   }));
   let rules = [{ id: '1', name: '旧闲置提醒规则', days: 30, subject: '账户长期未使用提醒', body: '您好 {username}', disable_after_email: false, enabled: false }];
   rules.push({ ...rules[0], id: '2', name: '启用中的提醒', enabled: true, subject: '提醒 · {username}' });
-  const reminderUsers = ['first', 'second', 'no-email'].map((username, i) => ({ id: i + 1, email: i === 2 ? '' : `${username}@example.test`, username, status: 'active', role: 'user' }));
+  const reminderUsers = [
+    ...['first', 'second', 'no-email'].map((username, i) => ({ id: i + 1, email: i === 2 ? '' : `${username}@example.test`, username, status: 'active', role: 'user' })),
+    { id: 4, email: 'idle@example.test', username: 'idle-user', status: 'active', role: 'user' },
+    { id: 5, email: 'manual@example.test', username: 'manual-user', status: 'active', role: 'user' },
+  ];
   const reminderAt = '2026-11-02T08:00:00Z';
   const reminderMarks = { 1: { rule_id: 1, rule_name: rules[0].name, at: reminderAt } };
+  const mailSummaries = {
+    1: { reminded: true, idle_reminder: null, reminder_test: { rule_id: 1, rule_name: rules[0].name, at: reminderAt }, manual: null, last_at: reminderAt, last_kind: 'reminder_test', count: 1 },
+    4: { reminded: true, idle_reminder: { rule_id: 1, rule_name: rules[0].name, at: '2026-11-01T10:00:00Z' }, reminder_test: null, manual: null, last_at: '2026-11-01T10:00:00Z', last_kind: 'idle_reminder', count: 1 },
+    5: { reminded: false, idle_reminder: null, reminder_test: null, manual: { at: '2026-11-02T09:15:00Z', kind: 'manual_console' }, last_at: '2026-11-02T09:15:00Z', last_kind: 'manual_console', count: 1 },
+  };
+  let nextMailHistoryId = 26;
+  const mailHistoryEntries = Array.from({ length: 25 }, (_, index) => {
+    const kinds = ['idle_reminder', 'reminder_test', 'manual_console', 'manual_native'];
+    const kind = kinds[index % 4];
+    return {
+      id: 25 - index,
+      at: `2026-11-02T06:${String(59 - index).padStart(2, '0')}:00Z`,
+      kind,
+      user_id: (index % 5) + 1,
+      recipient: `user${(index % 5) + 1}@example.test`,
+      username: `user-${(index % 5) + 1}`,
+      rule_id: kind.startsWith('manual') ? null : 1,
+      rule_name: kind.startsWith('manual') ? '' : rules[0].name,
+      subject: `测试主题 #${25 - index}`,
+      actor_id: kind === 'idle_reminder' ? null : 1,
+    };
+  });
+  let failMailHistory = false, syncModelMode = 'unchanged';
   const previewToken = (userId, ruleId) => `preview-${userId}-${ruleId}`;
   let rejectReminder = false;
   let emailTemplates = [];
@@ -72,7 +99,7 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
       total_tokens: 1101205000 + 3 * index + (index === metricRows - 1 ? 2000 + index : 0), cost: 0.5 + index, ...modelMetric(index, group),
       ...(metricCoverage === 'ok' ? { account_cost: 0.3 + index } : {}), model: index ? `fixture-model-${index + 1}` : 'fixture-model'
     })) }
-    : { ranking: Array.from({ length: metricRows }, (_, index) => {
+    : { start_date: '2026-11-11', end_date: '2026-12-10', timezone: 'Asia/Shanghai', ranking: Array.from({ length: metricRows }, (_, index) => {
       const name = index ? `fixture-user-${index + 1}` : 'fixture-user';
       const email = index === 1 ? '' : index === 2 ? longEmail : `${name}@example.test`;
       // The long-list fixture returns explicit ranks out of order, including a tentative one.
@@ -159,6 +186,29 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
         else result = { coverage: catalogCoverage, incomplete: true, notes: ['测试分组暂不可用'], days: 366,
           models: [...new Set(['fixture-empty', 'fixture-other', ...Object.keys(pricingSettings.model_prices)])].map(name => ({ name, used: name !== 'fixture-other', priced: Object.hasOwn(pricingSettings.model_prices, name) })) };
       }
+      else if (route === '/pricing-settings/sync-model' && req.method === 'POST') {
+        const tag = () => `"${createHash('sha256').update(JSON.stringify(pricingSettings)).digest('hex').slice(0, 32)}"`;
+        if (syncModelMode === 'error') {
+          code = 502; result = { detail: '官方模型库刷新失败，未能获取最新官方信息，已保留当前补录' };
+        } else if (req.headers['if-match'] && req.headers['if-match'] !== tag()) {
+          code = 412; result = { detail: '定价设置已被其他管理员修改，请重新打开页面后重试' };
+        } else if (!Object.hasOwn(pricingSettings.model_prices, body.model)) {
+          code = 404; result = { detail: '未找到该模型的补录记录' };
+        } else if (syncModelMode === 'removed') {
+          const nextPrices = { ...pricingSettings.model_prices }; delete nextPrices[body.model];
+          pricingSettings = { ...pricingSettings, model_prices: nextPrices };
+          result = { status: 'removed', model: body.model, synced_fields: ['input'], remaining_fields: [], settings: pricingSettings };
+          extraHeaders = { ETag: tag() };
+        } else if (syncModelMode === 'updated') {
+          const nextEntry = { ...pricingSettings.model_prices[body.model], context_tokens: null };
+          pricingSettings = { ...pricingSettings, model_prices: { ...pricingSettings.model_prices, [body.model]: nextEntry } };
+          result = { status: 'updated', model: body.model, synced_fields: ['context_tokens'], remaining_fields: ['max_output_tokens'], settings: pricingSettings };
+          extraHeaders = { ETag: tag() };
+        } else {
+          result = { status: 'unchanged', model: body.model, synced_fields: [], remaining_fields: ['input'], settings: pricingSettings };
+          extraHeaders = { ETag: tag() };
+        }
+      }
       else if (route === '/pricing-settings') {
         // The same contract as the server: a content-derived ETag on reads, If-Match on writes.
         const tag = () => `"${createHash('sha256').update(JSON.stringify(pricingSettings)).digest('hex').slice(0, 32)}"`;
@@ -214,6 +264,21 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
       }
       else if (route === '/users') result = reminderUsers;
       else if (route === '/reminder-marks') result = { marks: reminderMarks };
+      else if (route === '/mail-summaries') result = { summaries: mailSummaries };
+      else if (route === '/mail-history') {
+        if (failMailHistory) { code = 503; result = { detail: '邮件发送记录暂不可用' }; }
+        else {
+          const page = Math.max(1, Number(url.searchParams.get('page')) || 1);
+          const size = Math.min(100, Math.max(1, Number(url.searchParams.get('page_size')) || 20));
+          const kind = url.searchParams.get('kind') || 'all';
+          const maxParam = url.searchParams.has('max_id') ? Number(url.searchParams.get('max_id')) : null;
+          const byKind = mailHistoryEntries.filter(entry =>
+            kind === 'all' ? true : kind === 'manual' ? ['manual_console', 'manual_native'].includes(entry.kind) : entry.kind === kind);
+          const scoped = maxParam ? byKind.filter(entry => entry.id <= maxParam) : byKind;
+          const snapshot = maxParam ?? (scoped.length ? Math.max(...scoped.map(entry => entry.id)) : null);
+          result = { items: scoped.slice((page - 1) * size, page * size), page, page_size: size, total: scoped.length, max_id: snapshot };
+        }
+      }
       else if (/^\/users\/\d+\/reminder-(preview|test)$/.test(route)) {
         const user = reminderUsers.find(u => String(u.id) === route.split('/')[2]);
         const rule = rules.find(r => r.id === String(body?.rule_id ?? url.searchParams.get('rule_id')));
@@ -224,7 +289,13 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
             disable_after_email: rule.disable_after_email, recipient: user.email, subject: rule.subject.replace('{username}', user.username), body: rule.body.replace('{username}', user.username), idle: false, last_used_at: null, token };
           else if (req.method === 'POST' && route.endsWith('/reminder-test')) {
             if (rejectReminder || body.token !== token) { code = 409; result = { detail: '规则或用户资料在预览后发生了变化，请重新预览后再发送' }; }
-            else { reminderMarks[user.id] = { rule_id: body.rule_id, rule_name: rule.name, at: reminderAt }; result = { ok: true, at: reminderAt }; }
+            else {
+              reminderMarks[user.id] = { rule_id: body.rule_id, rule_name: rule.name, at: reminderAt };
+              const prev = mailSummaries[user.id] || { reminded: false, idle_reminder: null, reminder_test: null, manual: null, count: 0 };
+              mailSummaries[user.id] = { ...prev, reminded: true, reminder_test: { rule_id: body.rule_id, rule_name: rule.name, at: reminderAt }, last_at: reminderAt, last_kind: 'reminder_test', count: prev.count + 1 };
+              mailHistoryEntries.unshift({ id: nextMailHistoryId++, at: reminderAt, kind: 'reminder_test', user_id: user.id, recipient: user.email, username: user.username, rule_id: body.rule_id, rule_name: rule.name, subject: rule.subject.replace('{username}', user.username), actor_id: 1 });
+              result = { ok: true, at: reminderAt };
+            }
           }
         }
       }
@@ -585,7 +656,9 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
     await page.getByText('规则已启用', { exact: true }).waitFor();
     assert.equal(schedules[0].enabled, true);
 
-    await page.goto(origin + '/_helper/setup#rules'); await usersSection.getByText('旧闲置提醒规则', { exact: true }).waitFor();
+    // The rules-table title shares its name with mail-history rows' rule names; scope to the rules card.
+    const reminderRulesCard = usersSection.locator('.card').filter({ has: page.getByRole('heading', { name: '闲置用户提醒规则', exact: true }) });
+    await page.goto(origin + '/_helper/setup#rules'); await reminderRulesCard.getByText('旧闲置提醒规则', { exact: true }).waitFor();
     await usersSection.getByRole('button', { name: '编辑', exact: true }).first().click();
     assert.equal(await dialog.locator('details.more-settings').evaluate(node => node.open), false);
     // A plain form checkbox must never borrow the small pill .switch track: it should read as one
@@ -624,10 +697,17 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
     const userRow = name => page.locator('#main tbody tr').filter({ has: page.getByText(name, { exact: true }) });
     await page.goto(origin + '/_helper/setup#users');
     const firstUser = userRow('first@example.test'), secondUser = userRow('second@example.test');
+    const idleUser = userRow('idle@example.test'), manualUser = userRow('manual@example.test');
     await firstUser.locator('.pill.amber').getByText(/已发测试提醒 · /).waitFor();
+    await idleUser.locator('.pill.amber').getByText(/已发闲置提醒 · /).waitFor();
+    await manualUser.locator('.pill').getByText(/已发邮件 · /).waitFor();
     await page.mouse.move(0, 0);
     assert.equal(await firstUser.getAttribute('class'), 'reminded');
     assert.equal(await firstUser.locator('td').first().evaluate(td => getComputedStyle(td).backgroundColor), 'rgb(255, 251, 235)');
+    assert.equal(await idleUser.getAttribute('class'), 'reminded');
+    assert.equal(await idleUser.locator('td').first().evaluate(td => getComputedStyle(td).backgroundColor), 'rgb(255, 251, 235)');
+    assert.equal(await manualUser.getAttribute('class'), '', 'manual-only user row has no yellow highlight');
+    assert.equal(await manualUser.locator('.pill.amber').count(), 0, 'manual-only pill is neutral gray, not amber');
     assert.equal(await secondUser.locator('.pill.amber').count(), 0);
     await checkPhoneWidth('用户维护');
     // Hold the first preview while a different rule is selected. The late token must never replace the one being confirmed.
@@ -655,6 +735,40 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
     assert.equal(reminderWrites()[0].path, '/_helper/api/admin/users/2/reminder-test');
 
     await page.goto(origin + '/_helper/setup#rules');
+    // Mail history card in #rules-users: paginated locally, filterable by kind, never calls render().
+    const mailHistoryCardEl = usersSection.locator('.card').filter({ has: page.getByRole('heading', { name: '邮件发送记录', exact: true }) });
+    await mailHistoryCardEl.locator('tbody tr').first().waitFor();
+    assert.equal(await mailHistoryCardEl.locator('tbody tr').count(), 20, 'mail history page 1 shows 20 rows');
+    await mailHistoryCardEl.getByText('显示第 1 到 20 条，共 26 条', { exact: true }).waitFor();
+    assert.ok(await mailHistoryCardEl.locator('.pill.amber').filter({ hasText: '闲置提醒' }).count() > 0, 'idle reminder uses amber pill');
+    assert.ok(await mailHistoryCardEl.locator('.pill.blue').filter({ hasText: '测试提醒' }).count() > 0, 'test reminder uses blue pill');
+    assert.ok(await mailHistoryCardEl.locator('.pill:not(.amber):not(.blue)').filter({ hasText: '手工邮件' }).count() > 0, 'manual mail uses gray pill');
+    assert.ok(await mailHistoryCardEl.getByText('原站页内发送', { exact: true }).count() > 0, 'manual_native shows origin caption');
+    requests.length = 0;
+    await mailHistoryCardEl.getByRole('button', { name: '下一页', exact: true }).click();
+    await mailHistoryCardEl.getByText('显示第 21 到 26 条，共 26 条', { exact: true }).waitFor();
+    assert.equal(await mailHistoryCardEl.locator('tbody tr').count(), 6);
+    assert.deepEqual(requests.map(r => r.method + ' ' + r.path), ['GET /mail-history'], 'mail history pagination never calls render()');
+    assert.match(requests[0].search, /page=2&page_size=20&kind=all&max_id=26/);
+    const mailKindSelect = mailHistoryCardEl.getByRole('combobox', { name: '邮件类型', exact: true });
+    requests.length = 0;
+    await mailKindSelect.selectOption('idle_reminder');
+    await mailHistoryCardEl.getByText('显示第 1 到 7 条，共 7 条', { exact: true }).waitFor();
+    assert.equal(await mailHistoryCardEl.locator('.pill.blue').count(), 0, 'idle_reminder filter excludes test reminders');
+    assert.equal(requests.at(-1).search, '?page=1&page_size=20&kind=idle_reminder', 'changing kind resets to page 1 without stale max_id');
+    await mailKindSelect.selectOption('manual');
+    await mailHistoryCardEl.getByText('显示第 1 到 12 条，共 12 条', { exact: true }).waitFor();
+    await mailKindSelect.selectOption('all');
+    await mailHistoryCardEl.getByText('显示第 1 到 20 条，共 26 条', { exact: true }).waitFor();
+    // Failed mail-history load shows in-place retry without re-rendering the page.
+    failMailHistory = true;
+    await mailHistoryCardEl.getByRole('button', { name: '下一页', exact: true }).click();
+    await mailHistoryCardEl.getByText('邮件发送记录读取失败：邮件发送记录暂不可用', { exact: true }).waitFor();
+    failMailHistory = false;
+    await mailHistoryCardEl.getByRole('button', { name: '重试', exact: true }).click();
+    await mailHistoryCardEl.getByText('显示第 21 到 26 条，共 26 条', { exact: true }).waitFor();
+    await mailHistoryCardEl.locator('.table-page-nav button[data-page="1"]').click();
+    await mailHistoryCardEl.getByText('显示第 1 到 20 条，共 26 条', { exact: true }).waitFor();
     await usersSection.getByRole('row').filter({ hasText: rules[0].name }).getByRole('button', { name: '测试邮件' }).click();
     await reminderTitle.waitFor(); assert.equal(await reminderRule.inputValue(), '1');
     assert.match(await reminderRule.locator('option:checked').textContent(), /已暂停/);
@@ -687,6 +801,8 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
     assert(await dialog.isVisible(), 'late send completion preserves the new editor');
     assert.equal(await draftName.inputValue(), '保留未保存的草稿');
     await dialog.getByRole('button', { name: '取消', exact: true }).click();
+    // Sending a test reminder from #rules refreshed the mail history card in place.
+    await mailHistoryCardEl.getByText('显示第 1 到 20 条，共 27 条', { exact: true }).waitFor();
 
     await page.goto(origin + '/_helper/setup#automations'); await automationsSection.getByText('旧订阅倍率规则', { exact: true }).waitFor();
     await automationsSection.getByRole('button', { name: '编辑', exact: true }).first().click();
@@ -740,7 +856,7 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
     await dialog.getByRole('button', { name: '关闭', exact: true }).first().click();
     // Rules keep rule configuration only: no settlement history request or card.
     const statisticsRequests = () => requests.map(r => r.path).filter(path => /^\/(analytics|settlements|benchmark)/.test(path));
-    requests.length = 0; await page.goto(origin + '/_helper/setup#rules'); await usersSection.getByText('旧闲置提醒规则', { exact: true }).waitFor(); await page.waitForLoadState('networkidle');
+    requests.length = 0; await page.goto(origin + '/_helper/setup#rules'); await reminderRulesCard.getByText('旧闲置提醒规则', { exact: true }).waitFor(); await page.waitForLoadState('networkidle');
     assert.equal(await page.locator('#main').getByText('月度结算记录', { exact: true }).count(), 0, 'monthly settlement history no longer renders in rules');
     assert.deepEqual(statisticsRequests(), [], 'rules requests no settlement history or metrics');
     assert.equal(await automationsSection.getByRole('link', { name: '结算记录', exact: true }).getAttribute('href'), '#rewards', 'rules link to the relocated settlement history');
@@ -770,7 +886,7 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
     await pricing.getByText('折算基准用于模型价格比较、成本项和外币流水，不改变站点计费。', { exact: true }).waitFor();
     await pricing.getByRole('button', { name: '编辑折算基准' }).waitFor();
     assert.equal(await pricing.getByRole('button', { name: '新增成本项' }).count(), 0, 'costs are managed only in operations');
-    await pricing.locator('.empty').getByText('暂无补录官方价').waitFor();
+    await pricing.locator('.empty').getByText('暂无补录模型信息').waitFor();
     assert.deepEqual([...new Set(requests.map(r => r.path).filter(path => !['/status', '/gallery'].includes(path)))].sort(), ['/analytics/models', '/analytics/ranking', '/automations', '/price-comparison', '/pricing-settings', '/settlements'], 'rewards loads records, pricing settings and both metrics');
     assert((await rowText(0)).startsWith('2026-102026-10-01 — 2026-10-311#101$80$245.80已发放旧月度奖励规则'), 'latest month ranks first and resolves the originating rule');
     assert.equal(await records.locator('tbody tr').first().locator('td').last().textContent(), '已核对余额记录');
@@ -802,6 +918,7 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
     assert.equal(await page.getByRole('link', { name: '排名与奖励', exact: true }).getAttribute('aria-current'), 'page');
     // Metric tables: column 0 is pinned, the column order never follows the server's JSON field order, and rows page client-side.
     const [modelsCard, rankingCard] = [0, 1].map(index => mainRegion.locator('#rewards-pricing + .overview-grid > .card').nth(index));
+    assert.equal(await rankingCard.locator('.card-header p').textContent(), '近 30 天：2026 年 11 月 11 日至 12 月 10 日', 'ranking card header subtitle displays exact date range');
     assert.deepEqual(await modelsCard.locator('thead th').allTextContents(), ['模型', '请求数', '输入 Token', '输出 Token', '缓存读取 Token', '缓存写入 Token', '总 Token', '用量扣费（额度）', '本站折算价', '参考用量价', '价格对比', '站内标准计费', '上游账号记账成本'], 'models lead with the model name, then usage and cost; a field only the last row carries still gets its column');
     assert.deepEqual(await rankingCard.locator('thead th').allTextContents(), ['邮箱', '排名', '用户', '请求数', '输入 Token', '输出 Token', 'Token', '用量扣费（额度）', '用户 ID'], 'ranking leads with the email and closes with the numeric user ID although the server listed user_id first');
     for (const [card, first] of [[modelsCard, 'fixture-model'], [rankingCard, 'fixture-user@example.test']]) {
@@ -956,9 +1073,9 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
     metricRows = 12;
     // Opening an editor does not freeze the other card's data: simulate another admin saving before submit.
     const costCard = mainRegion.locator('.card').filter({ has: page.getByRole('heading', { name: '成本项', exact: true }) });
-    const priceCard = pricing.locator('.card').filter({ has: page.getByRole('heading', { name: '模型官方价补录', exact: true }) });
+    const priceCard = pricing.locator('.card').filter({ has: page.getByRole('heading', { name: '模型官方信息补录', exact: true }) });
     const openCosts = async () => { await page.goto(origin + '/_helper/setup#operations'); await costCard.getByRole('button', { name: '新增成本项' }).waitFor(); };
-    const openPrices = async () => { await page.goto(origin + '/_helper/setup#rewards'); await priceCard.getByRole('button', { name: '补录官方价' }).waitFor(); };
+    const openPrices = async () => { await page.goto(origin + '/_helper/setup#rewards'); await priceCard.getByRole('button', { name: '补录模型信息' }).waitFor(); };
     await openCosts();
     const lastPricingPut = () => writes.filter(w => w.path.endsWith('/pricing-settings') && w.method === 'PUT').at(-1).body;
     const submitPricing = () => dialog.getByRole('button', { name: '保存', exact: true }).click();
@@ -1024,10 +1141,11 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
     const annual = { name: '域名', period: 'year', amount: '10.00' };
     pricingSettings.cost_items.unshift(annual);
     await submitPricing(); await dialog.waitFor({ state: 'hidden' });
-    const changedPrices = { ...otherPrices, 'fixture-alpha': { ...price, input: null, output: '0' } };
+    const nullCaps = { context_tokens: null, max_output_tokens: null, input_modalities: null, output_modalities: null, reasoning_efforts: null, supports_reasoning: null };
+    const changedPrices = { ...otherPrices, 'fixture-alpha': { ...price, ...nullCaps, input: null, output: '0' } };
     assert.deepEqual(lastPricingPut(), { cost_items: [annual, cost], model_prices: changedPrices });
     assert.equal(await costCard.count(), 0, 'saving prices did not remount the operating budget on the rewards tab');
-    const addPrice = priceCard.getByRole('button', { name: '补录官方价' });
+    const addPrice = priceCard.getByRole('button', { name: '补录模型信息' });
     const chooseModel = dialog.getByRole('combobox', { name: '模型', exact: true });
     const savePrice = dialog.getByRole('button', { name: '保存', exact: true });
     let releaseCatalog;
@@ -1046,12 +1164,38 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
     await chooseModel.selectOption('fixture-empty');
     assert.equal(await dialog.getByPlaceholder('未知', { exact: true }).count(), 4);
     const putsBeforeEmptyPrice = writes.filter(w => w.path.endsWith('/pricing-settings') && w.method === 'PUT').length;
-    await submitPricing(); await dialog.getByRole('alert').getByText('至少填写一种单价').waitFor();
-    assert.equal(writes.filter(w => w.path.endsWith('/pricing-settings') && w.method === 'PUT').length, putsBeforeEmptyPrice, 'an empty price never reaches the server');
+    await submitPricing(); await dialog.getByRole('alert').getByText('至少填写一种单价或模型信息').waitFor();
+    assert.equal(writes.filter(w => w.path.endsWith('/pricing-settings') && w.method === 'PUT').length, putsBeforeEmptyPrice, 'an empty entry never reaches the server');
     await dialog.locator('[name=input]').fill('1000001');
     await submitPricing(); await dialog.getByRole('alert').getByText(/Input should be less than or equal to 1000000/).waitFor();
     assert.deepEqual(pricingSettings.model_prices, changedPrices, 'a 422 leaves the saved document untouched');
-    await dialog.getByRole('button', { name: '取消', exact: true }).click();
+    // Capability-only entry (no prices at all) and reasoning mode / effort coupling.
+    await dialog.locator('[name=input]').fill('');
+    await dialog.locator('[name=context_tokens]').fill('200000');
+    await dialog.locator('[name=max_output_tokens]').fill('64000');
+    await dialog.locator('input[name=input_modalities][value=text]').check();
+    await dialog.locator('input[name=input_modalities][value=image]').check();
+    await dialog.locator('input[name=output_modalities][value=text]').check();
+    await dialog.locator('input[name=reasoning_efforts][value=low]').check();
+    await dialog.locator('input[name=reasoning_efforts][value=high]').check();
+    assert.equal(await dialog.locator('select[name=reasoning_mode]').inputValue(), 'supported', 'checking an effort sets reasoning mode to supported');
+    await dialog.locator('select[name=reasoning_mode]').selectOption('unsupported');
+    assert.equal(await dialog.locator('input[name=reasoning_efforts]:checked').count(), 0, 'selecting unsupported unchecks all effort checkboxes');
+    assert.equal(await dialog.locator('input[name=reasoning_efforts]:disabled').count(), 6, 'selecting unsupported disables all effort checkboxes');
+    await dialog.locator('select[name=reasoning_mode]').selectOption('supported');
+    await dialog.locator('input[name=reasoning_efforts][value=low]').check();
+    await dialog.locator('input[name=reasoning_efforts][value=high]').check();
+    await submitPricing(); await priceCard.getByText('fixture-empty', { exact: true }).waitFor();
+    const capOnly = {
+      input: null, output: null, cache_read: null, cache_write: null,
+      context_tokens: 200000, max_output_tokens: 64000,
+      input_modalities: ['text', 'image'], output_modalities: ['text'],
+      reasoning_efforts: ['low', 'high'], supports_reasoning: true,
+    };
+    const withCapOnly = { ...changedPrices, 'fixture-empty': capOnly };
+    assert.deepEqual(lastPricingPut().model_prices, withCapOnly, 'capability-only model info saves without any prices');
+    const capRowCells = await priceCard.locator('tbody tr').filter({ hasText: 'fixture-empty' }).locator('td').allTextContents();
+    assert.deepEqual(capRowCells.slice(0, 5), ['fixture-empty', '—', '200K / 64K', '文本 图片 → 文本', 'low / high']);
     await openCosts(); await costCard.getByText('0.83333333', { exact: true }).waitFor();
     // A newly inserted cost may shift the index of the item about to be deleted.
     const monthly = { name: '存储', period: 'month', amount: '8.00' };
@@ -1060,7 +1204,7 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
     await costCard.locator('tr').filter({ hasText: cost.name }).getByRole('button', { name: '删除' }).click();
     assert((await confirmation).message().includes(cost.name));
     await costCard.getByText(monthly.name, { exact: true }).waitFor();
-    assert.deepEqual(lastPricingPut(), { cost_items: [monthly, annual], model_prices: changedPrices });
+    assert.deepEqual(lastPricingPut(), { cost_items: [monthly, annual], model_prices: withCapOnly });
     assert.equal(await costCard.getByText(cost.name, { exact: true }).count(), 0);
     // Another administrator saved between the editor's read and its write: the stale version is
     // refused with a readable reason, the editor stays open and the other change survives.
@@ -1077,11 +1221,41 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
     assert(!pricingSettings.cost_items.some(item => item.name === '并发冲突'), 'the refused edit never replaced the stored document');
     assert(pricingSettings.cost_items.some(item => item.name === '他人新增'), 'the other administrator\'s edit survives');
     await dialog.getByRole('button', { name: '取消', exact: true }).click();
-    await openPrices(); await addPrice.click(); await chooseModel.selectOption('fixture-other'); await dialog.locator('[name=input]').fill('1.75');
+    // Mixed entry (price + capabilities) + per-row 刷新同步 (unchanged / updated / 502 error / removed).
+    await openPrices(); await addPrice.click(); await chooseModel.selectOption('fixture-other');
+    await dialog.locator('[name=input]').fill('1.75');
+    await dialog.locator('[name=context_tokens]').fill('400000');
+    await dialog.locator('[name=max_output_tokens]').fill('128000');
     await submitPricing(); await priceCard.getByText('fixture-other', { exact: true }).waitFor();
-    assert.deepEqual(lastPricingPut().model_prices, { ...changedPrices, 'fixture-other': { input: '1.75', output: null, cache_read: null, cache_write: null } }, 'saving uses the selected model name');
+    assert.deepEqual(lastPricingPut().model_prices, { ...withCapOnly, 'fixture-other': { input: '1.75', output: null, cache_read: null, cache_write: null, context_tokens: 400000, max_output_tokens: 128000, input_modalities: null, output_modalities: null, reasoning_efforts: null, supports_reasoning: null } }, 'saving mixed entry uses the selected model name');
+    const otherRow = priceCard.locator('tbody tr').filter({ hasText: 'fixture-other' });
+    assert.deepEqual((await otherRow.locator('td').allTextContents()).slice(0, 3), ['fixture-other', '输入 1.75', '400K / 128K']);
+    // 1) unchanged -> toast, no page reload
+    syncModelMode = 'unchanged';
+    requests.length = 0;
+    await otherRow.getByRole('button', { name: '刷新同步', exact: true }).click();
+    await page.getByText('官方目录暂未公布「fixture-other」的补录项，已保留当前补录', { exact: true }).waitFor();
+    assert.deepEqual(requests.map(r => r.method + ' ' + r.path), ['POST /pricing-settings/sync-model'], 'unchanged sync does not reload page');
+    assert.match(writes.at(-1).ifMatch, /^"[0-9a-f]{32}"$/, 'sync-model sends current If-Match ETag');
+    // 2) updated -> toast, reloads and updates displayed limits
+    syncModelMode = 'updated';
+    await otherRow.getByRole('button', { name: '刷新同步', exact: true }).click();
+    await page.getByText('「fixture-other」已同步官方信息，保留官方缺失项', { exact: true }).waitFor();
+    await otherRow.getByText('— / 128K', { exact: true }).waitFor();
+    // 3) 502 error -> error toast, local entry untouched
+    syncModelMode = 'error';
+    await otherRow.getByRole('button', { name: '刷新同步', exact: true }).click();
+    await page.getByText('官方模型库刷新失败，未能获取最新官方信息，已保留当前补录', { exact: true }).waitFor();
+    assert.equal(await otherRow.count(), 1, '502 sync failure keeps local entry untouched');
+    // 4) removed -> toast, reloads and removes row
+    syncModelMode = 'removed';
+    await otherRow.getByRole('button', { name: '刷新同步', exact: true }).click();
+    await page.getByText('「fixture-other」官方信息已收录，已切换为官方数据', { exact: true }).waitFor();
+    await priceCard.getByText('fixture-alpha', { exact: true }).waitFor();
+    assert.equal(await otherRow.count(), 0, 'removed sync switches to official data and removes row');
+    syncModelMode = 'unchanged';
     catalogCoverage = 'unavailable';
-    await addPrice.click(); await dialog.getByText('价格库暂不可用，暂时无法补录官方价', { exact: true }).waitFor();
+    await addPrice.click(); await dialog.getByText('价格库暂不可用，暂时无法补录官方信息', { exact: true }).waitFor();
     assert.equal(await savePrice.isDisabled(), true);
     await dialog.getByRole('button', { name: '取消', exact: true }).click();
     catalogCoverage = 'ok'; catalogFailed = true;

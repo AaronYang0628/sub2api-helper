@@ -181,6 +181,9 @@
     email_templates: [
       { id: 1, name: '账户续费提醒', subject: '账户额度与续费提醒', body: '您好 {username}，您的邮箱 {email} 关联账户最近使用时间为 {last_used_at}，如需调整套餐请及时联系管理员。' },
     ],
+    user_mails: new Map([
+      [103, { reminded: true, kind: 'idle_reminder', idle_reminder: { at: '2026-11-16T09:00:00+08:00', rule_name: '30 天未活跃提醒' }, reminder_test: null, at: '2026-11-16T09:00:00+08:00', count: 1 }],
+    ]),
     // Which Helper pages are on, and for whom: both are placed in the visitor's own menu.
     modules: { benchmark: true, pricing: true, visibility: { benchmark: 'user', pricing: 'user' } },
   };
@@ -364,7 +367,19 @@
       if (!key) return bad('密钥不存在或无权查看', 404);
       return served(guides.get(key.group_id)); // An unbound key has no group, and therefore no guide.
     }
-    let native = path.match(/^\/_helper\/api\/users\/(\d+)(\/email)?$/);
+    let native = path.match(/^\/_helper\/api\/users\/mail-summaries$/);
+    if (native && method === 'GET') {
+      const ids = query.getAll('user_id').map(Number);
+      if (!ids.length || ids.length > 100 || ids.some(id => !Number.isInteger(id) || id < 1)) return bad('一次最多查询 100 个用户。', 422);
+      const items = [];
+      for (const id of new Set(ids)) {
+        if (!users.some(user => user.id === id)) continue;
+        const summary = state.user_mails.get(id);
+        if (summary) items.push({ user_id: id, ...clone(summary) });
+      }
+      return { items };
+    }
+    native = path.match(/^\/_helper\/api\/users\/(\d+)(\/email)?$/);
     if (native) {
       const user = users.find(item => item.id === Number(native[1]));
       if (!user) return bad('示例用户不存在。', 404);
@@ -378,6 +393,10 @@
       }
       if (native[2] && method === 'POST') {
         if (!data.subject?.trim() || !data.body?.trim()) return bad('请填写邮件标题和正文。');
+        const prev = state.user_mails.get(user.id), now = new Date().toISOString();
+        state.user_mails.set(user.id, prev
+          ? { ...prev, count: (prev.count || 0) + 1, at: prev.reminded ? prev.at : now }
+          : { reminded: false, kind: 'manual_native', idle_reminder: null, reminder_test: null, at: now, count: 1 });
         changed();
         return { ok: true, demo: true };
       }

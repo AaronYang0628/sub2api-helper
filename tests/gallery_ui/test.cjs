@@ -1037,7 +1037,8 @@ uvicorn.Server(uvicorn.Config(app, host='127.0.0.1', log_level='error', access_l
     assert.match(await text(models.locator('.fv-cat-toolbar')), /^3 个分组 · 4 个模型 · 更新于 \d{2}:\d{2}$/);
     const rows = models.locator('.fv-cat-row'), row = rows.nth(0);
     const cells = async locator => locator.locator('td').evaluateAll(nodes => nodes.map(node => node.textContent.replace(/\s+/g, ' ').trim()));
-    assert.deepEqual(await cells(row), ['gpt-5.2', '文本 图片 → 文本', 'lowmediumhighxhigh默认', '400.0K / 128.0K', '输入 $1.25 · 输出 $10缓存读 $0.125']);
+    assert.deepEqual(await cells(row), ['gpt-5.2', '文本 图片 → 文本', 'lowmediumhighxhigh', '400.0K / 128.0K', '输入 $1.25 · 输出 $10缓存读 $0.125']);
+    assert.equal(await row.locator('.fv-cat-reasoning .fv-muted').count(), 0, 'no trailing 默认 label beside effort pills');
     // `none` is never published, whichever source states it, and the remaining levels are buttons in the catalog's order.
     assert.equal((await text(models.locator('.fv-cat'))).includes('none'), false, 'the off level is not a level the page offers');
     assert.deepEqual(await row.locator('.fv-cat-effort').evaluateAll(nodes => nodes.map(node => [node.tagName, node.textContent, node.classList.contains('is-default')])),
@@ -1057,7 +1058,7 @@ uvicorn.Server(uvicorn.Config(app, host='127.0.0.1', log_level='error', access_l
     assert((await text(models.locator('.fv-cat-group').nth(2))).includes('暂时无法读取该分组的模型清单'));
     assert.equal(await models.locator('.fv-cat-group').nth(2).locator('button').count(), 0);
     assert.equal(await text(models.locator('.fv-cat-group').nth(2).locator('.fv-cat-count')), '', 'an unreadable listing is never announced as a group with no models');
-    assert.match(await text(models.locator('.fv-cat-foot')), /公开模型库，仅供参考。 参考价优先为公开模型库的厂商公开价（USD \/ 百万 Token）；标「管理员补录」的为管理员补录的参考价，未核验为官方价。均不是本站售价。/);
+    assert.match(await text(models.locator('.fv-cat-foot')), /标「补录」的为管理员补录，仅供参考。 参考价优先为公开模型库的厂商公开价（USD \/ 百万 Token）；标「管理员补录」的为管理员补录的参考价，未核验为官方价。均不是本站售价。/);
     assert.equal(await models.locator('.fv-cat-note').count(), 0, 'why a listing is missing is administrator detail');
     // Copy: the Clipboard API first, the hidden selection in a frame that is not allowed to use it, a selected name if both fail.
     const copy = row.getByRole('button', { name: '复制 gpt-5.2', exact: true }), status = models.locator('#feature-main [role="status"]');
@@ -1139,6 +1140,22 @@ uvicorn.Server(uvicorn.Config(app, host='127.0.0.1', log_level='error', access_l
     assert.deepEqual(await rows.nth(0).locator('td').allTextContents(), ['gpt-5.2', '—'], 'a model without an entered price is unknown while the catalog is down, not absent');
     assert.equal((await text(models.locator('.fv-cat'))).includes('未收录'), false);
     assert.match(await text(models.locator('.fv-cat-foot')), /公开模型库暂不可用，暂无法展示模型能力与公开参考价。 标「管理员补录」的参考价为管理员补录，未核验为官方价，不是本站售价。$/);
+    // During the same outage, administrator-supplemented capabilities keep their columns,
+    // each marked as supplemented rather than the public catalog's word.
+    const outageSupplemented = catalogOutage();
+    outageSupplemented.groups[0].models[0] = { ...outageSupplemented.groups[0].models[0],
+      input_modalities: ['text', 'image'], output_modalities: ['text'], context_tokens: 131072, max_output_tokens: 16384,
+      reasoning: { supported: true, efforts: ['low', 'high'], default: null },
+      provenance: { input_modalities: true, output_modalities: true, context_tokens: true, max_output_tokens: true, efforts: true } };
+    outageSupplemented.groups[0].models.splice(1);
+    await openCatalog(outageSupplemented);
+    assert.deepEqual(await models.locator('.fv-cat-table th').evaluateAll(nodes => nodes.map(node => node.textContent.trim())),
+      ['模型', '输入 → 输出', '思考强度', '上下文 / 最大输出'], 'supplemented capabilities keep their columns during a catalog outage');
+    assert.deepEqual(await rows.first().locator('td').allTextContents(),
+      ['gpt-5.2', '文本 图片 → 文本', 'lowhigh（补录）', '131.1K / 16.4K'], 'supplemented facts render with the supplement mark');
+    assert.equal(await rows.first().locator('.fv-cat-supplement').getAttribute('title'), '档位为管理员补录，非公开模型库数据');
+    assert.match(await text(models.locator('.fv-cat-foot')), /公开模型库暂不可用：模型能力仅展示管理员补录的信息（未核验）/, 'the outage footnote attributes the capabilities honestly');
+    assert((await text(models.locator('.fv-cat-foot'))).includes('暂无法展示模型能力') === false, 'the blanket unavailability note is gone when supplements render');
     const stale = catalogContract(); stale.groups[0] = { ...stale.groups[0], stale: true, note: '读取模型清单超时，请稍后重试' };
     await openCatalog(stale);
     assert.equal(await text(models.locator('.fv-cat-stale')), '暂时无法更新，以下为上次读取的清单：读取模型清单超时，请稍后重试', 'a stale listing says so, and why to an administrator');

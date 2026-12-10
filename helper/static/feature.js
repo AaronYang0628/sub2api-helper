@@ -587,19 +587,26 @@ function catalogCells(model, data) {
   // The published levels never include none, whichever source states them; a default that is gone goes with it.
   const efforts = (Array.isArray(reasoning?.efforts) ? reasoning.efforts : []).filter(level => level !== 'none');
   const defaultLevel = efforts.includes(reasoning?.default) ? reasoning.default : null;
+  // Facts the administrator supplemented (the API marks them in `provenance`) read as entered
+  // reference values, never as the verified public catalog's word.
+  const prov = model.provenance && typeof model.provenance === 'object' ? model.provenance : {};
+  const supClass = keys => (keys.some(key => prov[key]) || !known) ? 'fv-muted' : '';
   const cells = {
     model: node('td', { class: 'fv-cat-model' }, node('div', { class: 'fv-cat-model-cell' },
       node('div', { class: 'fv-cat-name' }, name, mode), copyButton(model.name, data.live, model.name, name))),
     modalities: node('td', { class: 'fv-cat-modal', 'data-label': '输入 → 输出' },
-      inputs || outputs ? [node('span', { class: known ? '' : 'fv-muted' }, inputs || '—'), node('span', { 'aria-hidden': 'true' }, ' → '),
-        node('span', { class: known ? '' : 'fv-muted' }, outputs || '—')] : null),
+      inputs || outputs ? [node('span', { class: supClass(['input_modalities']), title: prov.input_modalities ? '管理员补录，非公开模型库数据' : '' }, inputs || '—'),
+        node('span', { 'aria-hidden': 'true' }, ' → '),
+        node('span', { class: supClass(['output_modalities']), title: prov.output_modalities ? '管理员补录，非公开模型库数据' : '' }, outputs || '—')] : null),
     reasoning: node('td', { class: 'fv-cat-reasoning', 'data-label': '思考强度' },
-      efforts.length ? [node('span', { class: 'fv-cat-efforts' }, efforts.map(level => effortButton(level, level === defaultLevel, data.live))),
-        defaultLevel ? node('span', { class: 'fv-muted' }, '默认') : null]
+      efforts.length ? node('span', { class: 'fv-cat-efforts' }, efforts.map(level => effortButton(level, level === defaultLevel, data.live)),
+        prov.efforts ? node('span', { class: 'fv-muted fv-cat-supplement', title: '档位为管理员补录，非公开模型库数据' }, '（补录）') : null)
         : reasoning?.supported ? node('span', { class: 'fv-cat-thinking', title: '公开模型库未公布具体档位' }, '支持思考') : null),
     tokens: node('td', { class: 'fv-cat-tokens', 'data-label': '上下文 / 最大输出' },
       model.context_tokens || model.max_output_tokens
-        ? [model.context_tokens ? compact(model.context_tokens) : '—', node('span', { class: 'fv-cat-sep' }, ' / '), model.max_output_tokens ? compact(model.max_output_tokens) : '—'] : null),
+        ? [node('span', { title: prov.context_tokens ? '管理员补录，非公开模型库数据' : '' }, model.context_tokens ? compact(model.context_tokens) : '—'),
+          node('span', { class: 'fv-cat-sep' }, ' / '),
+          node('span', { title: prov.max_output_tokens ? '管理员补录，非公开模型库数据' : '' }, model.max_output_tokens ? compact(model.max_output_tokens) : '—')] : null),
     price: node('td', { class: 'fv-cat-price', 'data-label': '参考价' }, priceCell(model, data)),
   };
   // A missing fact reads as "not stated", never as a blank or an invented value.
@@ -619,15 +626,20 @@ function priceCell(model, data) {
       [index ? node('span', { class: 'fv-cat-sep' }, ' · ') : null, node('span', { class: 'fv-muted' }, `${label} `), unitPrice(price[key])])) : null,
     model.price_source === 'custom' ? node('span', { class: 'pill amber fv-cat-source', title: '管理员补录 · 未核验为官方价' }, '管理员补录 · 参考价') : null);
 }
-// Column, header, and a header tooltip saying where the fact comes from.
-const CATALOG_COLUMNS = [['model', '模型'], ['modalities', '输入 → 输出', '公开模型库给出的输入与输出模态'],
-  ['reasoning', '思考强度', 'reasoning_effort 的取值：网关另有说明时以网关为准，否则为公开模型库公布的档位；点击档位可复制'], ['tokens', '上下文 / 最大输出', '公开模型库给出的 Token 上限'],
+// Column, header, and a header tooltip saying where the fact comes from: the verified public
+// catalog by default, the administrator's supplement where a cell says so.
+const CATALOG_COLUMNS = [['model', '模型'], ['modalities', '输入 → 输出', '输入与输出模态：优先为公开模型库数据；标「管理员补录」的为管理员补录，未核验'],
+  ['reasoning', '思考强度', 'reasoning_effort 的取值：网关另有说明时以网关为准，否则为公开模型库公布的档位；标「补录」的为管理员补录。点击档位可复制'],
+  ['tokens', '上下文 / 最大输出', 'Token 上限：优先为公开模型库数据；标「管理员补录」的为管理员补录，未核验'],
   ['price', '参考价', '优先为公开模型库的厂商公开价；标「管理员补录」的为管理员补录的参考价，未核验为官方价。USD / 百万 Token，不是本站售价', 'right']];
 // The price column needs the administrator's switch and at least one price to show, public or supplied.
 const catalogHasPrice = data => data.prices && (data.catalog || data.groups?.some(item => item.models?.some(model => model.price)));
+// Capability columns appear with the public catalog, or without it when a listed model carries
+// that fact anyway — the only source then is the administrator's supplement, marked per cell.
+const catalogHasCapability = data => data.catalog || data.groups?.some(item => item.models?.some(model =>
+  model.input_modalities?.length || model.output_modalities?.length || model.reasoning || model.context_tokens || model.max_output_tokens));
 function catalogGroup(item, data) {
-  // Facts and prices need the public catalog; supplied prices are the one thing shown without it.
-  const columns = CATALOG_COLUMNS.filter(([key]) => key === 'model' || (key === 'price' ? catalogHasPrice(data) : data.catalog));
+  const columns = CATALOG_COLUMNS.filter(([key]) => key === 'model' || (key === 'price' ? catalogHasPrice(data) : catalogHasCapability(data)));
   const rows = item.models.map(model => {
     const cells = catalogCells(model, data);
     return { name: model.name, key: model.name.toLowerCase(), element: node('tr', { class: 'fv-cat-row' }, columns.map(([key]) => cells[key])) };
@@ -685,7 +697,11 @@ async function catalog() {
   summary.textContent = `${cards.length} 个分组 · ${total} 个模型` + (data.updated_at ? ` · 更新于 ${localTime(data.updated_at)}` : '');
   const notes = ['清单为各分组网关当前公布的模型，不保证每个模型此刻都可调用。'];
   // With the switch off no price and no word about where a price would come from is shown.
-  notes.push(data.catalog ? '输入/输出模态与思考强度来自公开模型库，仅供参考。' : '公开模型库暂不可用，暂无法展示模型能力与公开参考价。');
+  notes.push(data.catalog
+    ? '输入/输出模态、思考强度与 Token 上限优先来自公开模型库；标「补录」的为管理员补录，仅供参考。'
+    : (catalogHasCapability(data)
+      ? '公开模型库暂不可用：模型能力仅展示管理员补录的信息（未核验），公开参考价暂无法展示。'
+      : '公开模型库暂不可用，暂无法展示模型能力与公开参考价。'));
   if (data.catalog_bundled) notes.push(`使用${data.prices ? '内置参考价' : '内置模型目录'} · 公开目录快照 ${stamp(data.catalog_verified_at)} UTC（非实时）。`);
   else if (data.catalog_stale && data.catalog_verified_at) notes.push(`当前使用公开模型库缓存，上次核验于 ${stamp(data.catalog_verified_at)} UTC。`);
   if (data.prices && data.catalog) notes.push('参考价优先为公开模型库的厂商公开价（USD / 百万 Token）；标「管理员补录」的为管理员补录的参考价，未核验为官方价。均不是本站售价。');
