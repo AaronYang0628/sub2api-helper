@@ -696,9 +696,14 @@ async function catalog() {
   const total = cards.reduce((sum, card) => sum + card.total, 0);
   summary.textContent = `${cards.length} 个分组 · ${total} 个模型` + (data.updated_at ? ` · 更新于 ${localTime(data.updated_at)}` : '');
   const notes = ['清单为各分组网关当前公布的模型，不保证每个模型此刻都可调用。'];
-  // With the switch off no price and no word about where a price would come from is shown.
+  // The supplement provenance is only mentioned where a supplement actually renders:
+  // with the price switch off the page must not even name what a price would come from.
+  const allModels = (data.groups || []).flatMap(item => item.models || []);
+  const hasSupplementedFacts = allModels.some(model => model.provenance && typeof model.provenance === 'object' && Object.keys(model.provenance).length);
   notes.push(data.catalog
-    ? '输入/输出模态、思考强度与 Token 上限优先来自公开模型库；标「补录」的为管理员补录，仅供参考。'
+    ? (hasSupplementedFacts
+      ? '输入/输出模态、思考强度与 Token 上限优先来自公开模型库；标「补录」的为管理员补录，仅供参考。'
+      : '输入/输出模态与思考强度来自公开模型库，仅供参考。')
     : (catalogHasCapability(data)
       ? '公开模型库暂不可用：模型能力仅展示管理员补录的信息（未核验），公开参考价暂无法展示。'
       : '公开模型库暂不可用，暂无法展示模型能力与公开参考价。'));

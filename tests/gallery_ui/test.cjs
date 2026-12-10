@@ -1058,7 +1058,7 @@ uvicorn.Server(uvicorn.Config(app, host='127.0.0.1', log_level='error', access_l
     assert((await text(models.locator('.fv-cat-group').nth(2))).includes('暂时无法读取该分组的模型清单'));
     assert.equal(await models.locator('.fv-cat-group').nth(2).locator('button').count(), 0);
     assert.equal(await text(models.locator('.fv-cat-group').nth(2).locator('.fv-cat-count')), '', 'an unreadable listing is never announced as a group with no models');
-    assert.match(await text(models.locator('.fv-cat-foot')), /标「补录」的为管理员补录，仅供参考。 参考价优先为公开模型库的厂商公开价（USD \/ 百万 Token）；标「管理员补录」的为管理员补录的参考价，未核验为官方价。均不是本站售价。/);
+    assert.match(await text(models.locator('.fv-cat-foot')), /公开模型库，仅供参考。 参考价优先为公开模型库的厂商公开价（USD \/ 百万 Token）；标「管理员补录」的为管理员补录的参考价，未核验为官方价。均不是本站售价。/);
     assert.equal(await models.locator('.fv-cat-note').count(), 0, 'why a listing is missing is administrator detail');
     // Copy: the Clipboard API first, the hidden selection in a frame that is not allowed to use it, a selected name if both fail.
     const copy = row.getByRole('button', { name: '复制 gpt-5.2', exact: true }), status = models.locator('#feature-main [role="status"]');
@@ -1156,6 +1156,13 @@ uvicorn.Server(uvicorn.Config(app, host='127.0.0.1', log_level='error', access_l
     assert.equal(await rows.first().locator('.fv-cat-supplement').getAttribute('title'), '档位为管理员补录，非公开模型库数据');
     assert.match(await text(models.locator('.fv-cat-foot')), /公开模型库暂不可用：模型能力仅展示管理员补录的信息（未核验）/, 'the outage footnote attributes the capabilities honestly');
     assert((await text(models.locator('.fv-cat-foot'))).includes('暂无法展示模型能力') === false, 'the blanket unavailability note is gone when supplements render');
+    // The same supplemented model with the catalog online keeps the per-cell marks and the
+    // footnote names the supplement provenance — which it must not do without any supplement.
+    await openCatalog({ ...outageSupplemented, catalog: true });
+    assert.match(await text(models.locator('.fv-cat-foot')), /标「补录」的为管理员补录，仅供参考/, 'online footnote names the supplement provenance only when one renders');
+    assert.equal(await rows.first().locator('.fv-cat-supplement').count(), 1);
+    await openCatalog(catalogContract());
+    assert((await text(models.locator('.fv-cat-foot'))).includes('标「补录」') === false, 'no supplement mark in the footnote when nothing is supplemented');
     const stale = catalogContract(); stale.groups[0] = { ...stale.groups[0], stale: true, note: '读取模型清单超时，请稍后重试' };
     await openCatalog(stale);
     assert.equal(await text(models.locator('.fv-cat-stale')), '暂时无法更新，以下为上次读取的清单：读取模型清单超时，请稍后重试', 'a stale listing says so, and why to an administrator');
