@@ -153,14 +153,20 @@ textarea.helper-guide-code-input { white-space: pre; overflow-x: auto; }
 .helper-native-plan-tip-title { font-weight: 600; }
 .helper-native-plan-tip-note { color: #9ca3af; }
 
-/* Reminded user rows on /admin/users: mirror .table tbody tr.reminded from ui/adapters.css. */
-tr.helper-native-reminded > td { background-color: #fffbeb !important; }
-tr.helper-native-reminded:hover > td { background-color: #fef3c7 !important; }
-[data-helper-native-card="true"].helper-native-reminded { background-color: #fffbeb !important; border-color: #fcd34d !important; }
-.helper-native-reminded-btn, .helper-native-action.helper-native-reminded-btn { background: #fef3c7; color: #92400e; }
-.helper-native-reminded-btn:hover, .helper-native-action.helper-native-reminded-btn:hover { background: #fde68a; color: #92400e; }
-.dark tr.helper-native-reminded > td { background-color: #2b2726 !important; }
-.dark tr.helper-native-reminded:hover > td { background-color: #403b33 !important; }
-.dark [data-helper-native-card="true"].helper-native-reminded { background-color: #2b2726 !important; border-color: #78350f !important; }
-.dark .helper-native-reminded-btn, .dark .helper-native-action.helper-native-reminded-btn { background: rgba(245, 158, 11, .2); color: #fcd34d; }
-.dark .helper-native-reminded-btn:hover, .dark .helper-native-action.helper-native-reminded-btn:hover { background: rgba(245, 158, 11, .3); color: #fde68a; }
+/* Tinted user rows on /admin/users: one rule set painted from per-tone variables. Yellow mirrors
+ * .table tbody tr.reminded from ui/adapters.css; the other tones follow the same pattern. */
+tr.helper-native-tone > td { background-color: var(--tone-bg) !important; }
+tr.helper-native-tone:hover > td { background-color: var(--tone-hover) !important; }
+[data-helper-native-card="true"].helper-native-tone { background-color: var(--tone-bg) !important; border-color: var(--tone-edge) !important; }
+.helper-native-tone-btn, .helper-native-action.helper-native-tone-btn { background: var(--tone-btn); color: var(--tone-ink); }
+.helper-native-tone-btn:hover, .helper-native-action.helper-native-tone-btn:hover { background: var(--tone-btn-hover); color: var(--tone-ink); }
+.helper-native-tone-yellow { --tone-bg: #fffbeb; --tone-hover: #fef3c7; --tone-edge: #fcd34d; --tone-btn: #fef3c7; --tone-btn-hover: #fde68a; --tone-ink: #92400e; }
+.helper-native-tone-gray { --tone-bg: #f3f4f6; --tone-hover: #e5e7eb; --tone-edge: #d1d5db; --tone-btn: #e5e7eb; --tone-btn-hover: #d1d5db; --tone-ink: #374151; }
+.helper-native-tone-green { --tone-bg: #f0fdf4; --tone-hover: #dcfce7; --tone-edge: #86efac; --tone-btn: #dcfce7; --tone-btn-hover: #bbf7d0; --tone-ink: #166534; }
+.helper-native-tone-red { --tone-bg: #fef2f2; --tone-hover: #fee2e2; --tone-edge: #fca5a5; --tone-btn: #fee2e2; --tone-btn-hover: #fecaca; --tone-ink: #991b1b; }
+.helper-native-tone-blue { --tone-bg: #eff6ff; --tone-hover: #dbeafe; --tone-edge: #93c5fd; --tone-btn: #dbeafe; --tone-btn-hover: #bfdbfe; --tone-ink: #1e40af; }
+.dark .helper-native-tone-yellow { --tone-bg: #2b2726; --tone-hover: #403b33; --tone-edge: #78350f; --tone-btn: rgba(245, 158, 11, .2); --tone-btn-hover: rgba(245, 158, 11, .3); --tone-ink: #fcd34d; }
+.dark .helper-native-tone-gray { --tone-bg: #2a2e35; --tone-hover: #353a43; --tone-edge: #4b5563; --tone-btn: rgba(156, 163, 175, .2); --tone-btn-hover: rgba(156, 163, 175, .3); --tone-ink: #d1d5db; }
+.dark .helper-native-tone-green { --tone-bg: #1f2a24; --tone-hover: #29392f; --tone-edge: #166534; --tone-btn: rgba(34, 197, 94, .2); --tone-btn-hover: rgba(34, 197, 94, .3); --tone-ink: #86efac; }
+.dark .helper-native-tone-red { --tone-bg: #2c2323; --tone-hover: #3b2c2c; --tone-edge: #7f1d1d; --tone-btn: rgba(239, 68, 68, .2); --tone-btn-hover: rgba(239, 68, 68, .3); --tone-ink: #fca5a5; }
+.dark .helper-native-tone-blue { --tone-bg: #212733; --tone-hover: #2b3446; --tone-edge: #1e3a8a; --tone-btn: rgba(59, 130, 246, .2); --tone-btn-hover: rgba(59, 130, 246, .3); --tone-ink: #93c5fd; }

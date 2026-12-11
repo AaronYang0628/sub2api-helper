@@ -54,6 +54,10 @@ def rewards(**changes):
             "rewards": [{"rank": 1, "amount": "30.25"}, {"rank": 2, "amount": "20"}, {"rank": 3, "amount": "10"}]} | changes
 
 
+def balance_rule(**changes):
+    return {"name": "余额标色", "type": "balance_below_usage", "enabled": False, "timezone": "Asia/Shanghai", "color": "green"} | changes
+
+
 def legacy_multiplier(**changes):
     # Rows written before the multiplier type was retired.
     return {"name": "Near-expiry subsidy", "type": "subscription_multiplier", "enabled": False,
@@ -166,6 +170,39 @@ class AutomationApiTests(unittest.TestCase):
                 response = self.client.post("/_helper/api/admin/automations", headers=self.auth, json=rewards(rewards=value))
                 self.assertEqual(response.status_code, 422, response.text)
         self.assertEqual(self.store.list("automations"), [])
+
+    def test_balance_rule_stores_only_its_own_fields_and_validates_the_colour(self):
+        saved = self.create(balance_rule(color="red"))
+        row = self.store.get("automations", saved["id"])
+        self.assertEqual(set(row) - {"id", "created_at", "updated_at"}, {"name", "type", "enabled", "timezone", "color"})
+        self.assertEqual(row["color"], "red")
+        self.assertEqual(self.create(balance_rule(name="default colour") | {"color": "green"})["color"], "green")
+        for bad in ({"color": "hotpink"}, {"color": "#ff0000"}, {"color": ""}, {"timezone": "Nope/Zone"}, {"rewards": []}):
+            with self.subTest(bad=bad):
+                response = self.client.post("/_helper/api/admin/automations", headers=self.auth, json=balance_rule(**bad))
+                self.assertEqual(response.status_code, 422, response.text)
+        # A monthly rule does not grow a colour.
+        monthly = self.store.get("automations", self.create(rewards(name="m"))["id"])
+        self.assertNotIn("color", monthly)
+
+    def test_only_one_balance_rule_may_be_enabled_and_it_does_not_block_monthly_rewards(self):
+        self.create(balance_rule(enabled=True))
+        response = self.client.post("/_helper/api/admin/automations", headers=self.auth, json=balance_rule(name="second", enabled=True))
+        self.assertEqual(response.status_code, 409, response.text)
+        self.create(balance_rule(name="draft"))
+        self.create(rewards(name="monthly", enabled=True))
+
+    def test_balance_rule_can_be_edited_previewed_run_and_deleted_but_never_changes_type(self):
+        saved = self.create(balance_rule(enabled=True))
+        edited = self.update(saved["id"], balance_rule(enabled=True, color="blue", name="renamed"))
+        self.assertEqual(edited.status_code, 200, edited.text)
+        self.assertEqual(self.store.get("automations", saved["id"])["color"], "blue")
+        self.assertEqual(self.update(saved["id"], rewards()).status_code, 409)
+        self.assertEqual(self.client.post(f"/_helper/api/admin/automations/{saved['id']}/preview", headers=self.auth).status_code, 200)
+        self.worker.preview.assert_awaited_once()
+        self.assertEqual(self.client.post(f"/_helper/api/admin/automations/{saved['id']}/run", headers=self.auth).status_code, 200)
+        self.worker.run.assert_awaited_once()
+        self.assertEqual(self.client.delete(f"/_helper/api/admin/automations/{saved['id']}", headers=self.auth).status_code, 200)
 
     def test_invalid_timezone_is_rejected(self):
         response = self.client.post("/_helper/api/admin/automations", headers=self.auth, json=rewards(timezone="Invalid/Time_Zone"))

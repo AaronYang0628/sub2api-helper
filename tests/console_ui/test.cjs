@@ -33,13 +33,15 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
     ...['first', 'second', 'no-email'].map((username, i) => ({ id: i + 1, email: i === 2 ? '' : `${username}@example.test`, username, status: 'active', role: 'user' })),
     { id: 4, email: 'idle@example.test', username: 'idle-user', status: 'active', role: 'user' },
     { id: 5, email: 'manual@example.test', username: 'manual-user', status: 'active', role: 'user' },
+    { id: 6, email: 'low@example.test', username: 'low-user', status: 'active', role: 'user' },
   ];
   const reminderAt = '2026-11-02T08:00:00Z';
   const reminderMarks = { 1: { rule_id: 1, rule_name: rules[0].name, at: reminderAt } };
   const mailSummaries = {
-    1: { reminded: true, idle_reminder: null, reminder_test: { rule_id: 1, rule_name: rules[0].name, at: reminderAt }, manual: null, last_at: reminderAt, last_kind: 'reminder_test', count: 1 },
-    4: { reminded: true, idle_reminder: { rule_id: 1, rule_name: rules[0].name, at: '2026-11-01T10:00:00Z' }, reminder_test: null, manual: null, last_at: '2026-11-01T10:00:00Z', last_kind: 'idle_reminder', count: 1 },
-    5: { reminded: false, idle_reminder: null, reminder_test: null, manual: { at: '2026-11-02T09:15:00Z', kind: 'manual_console' }, last_at: '2026-11-02T09:15:00Z', last_kind: 'manual_console', count: 1 },
+    1: { reminded: true, idle_reminder: null, reminder_test: { rule_id: 1, rule_name: rules[0].name, at: reminderAt }, manual: null, last_at: reminderAt, last_kind: 'reminder_test', count: 1, tone: 'yellow', tone_label: `已发测试提醒（${rules[0].name}）`, tone_at: reminderAt, source: 'mail', has_mail: true },
+    4: { reminded: true, idle_reminder: { rule_id: 1, rule_name: rules[0].name, at: '2026-11-01T10:00:00Z' }, reminder_test: null, manual: null, last_at: '2026-11-01T10:00:00Z', last_kind: 'idle_reminder', count: 1, tone: 'yellow', tone_label: `已发闲置提醒（${rules[0].name}）`, tone_at: '2026-11-01T10:00:00Z', source: 'mail', has_mail: true },
+    5: { reminded: false, idle_reminder: null, reminder_test: null, manual: { at: '2026-11-02T09:15:00Z', kind: 'manual_console' }, last_at: '2026-11-02T09:15:00Z', last_kind: 'manual_console', count: 1, tone: null, tone_label: '', tone_at: '', source: '', has_mail: true },
+    6: { reminded: false, idle_reminder: null, reminder_test: null, manual: null, last_at: '', last_kind: '', count: 0, tone: 'green', tone_label: '余额 $1 低于今日已消耗 $3', tone_at: '', source: 'balance', has_mail: false },
   };
   let nextMailHistoryId = 26;
   const mailHistoryEntries = Array.from({ length: 25 }, (_, index) => {
@@ -250,7 +252,7 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
       }
       else if (route === '/automations' || route.startsWith('/automations/')) {
         const parts = route.split('/');
-        if (req.method === 'GET') result = automations.filter(item => item.type === 'monthly_rewards');
+        if (req.method === 'GET') result = automations.filter(item => ['monthly_rewards', 'balance_below_usage'].includes(item.type));
         else if (req.method === 'POST' && parts[3] === 'preview') {
           if (delayPreviewMs > 0) await new Promise(resolve => setTimeout(resolve, delayPreviewMs));
           const item = automations.find(a => String(a.id) === parts[2]);
@@ -295,7 +297,7 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
             else {
               reminderMarks[user.id] = { rule_id: body.rule_id, rule_name: rule.name, at: reminderAt };
               const prev = mailSummaries[user.id] || { reminded: false, idle_reminder: null, reminder_test: null, manual: null, count: 0 };
-              mailSummaries[user.id] = { ...prev, reminded: true, reminder_test: { rule_id: body.rule_id, rule_name: rule.name, at: reminderAt }, last_at: reminderAt, last_kind: 'reminder_test', count: prev.count + 1 };
+              mailSummaries[user.id] = { ...prev, reminded: true, reminder_test: { rule_id: body.rule_id, rule_name: rule.name, at: reminderAt }, last_at: reminderAt, last_kind: 'reminder_test', count: prev.count + 1, tone: 'yellow', tone_label: `已发测试提醒（${rule.name}）`, tone_at: reminderAt, source: 'mail', has_mail: true };
               mailHistoryEntries.unshift({ id: nextMailHistoryId++, at: reminderAt, kind: 'reminder_test', user_id: user.id, recipient: user.email, username: user.username, rule_id: body.rule_id, rule_name: rule.name, subject: rule.subject.replace('{username}', user.username), actor_id: 1 });
               result = { ok: true, at: reminderAt };
             }
@@ -689,9 +691,15 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
     await dialog.locator('input[name="name"]').fill('节假日维护模板');
     await dialog.locator('input[name="subject"]').fill('维护通知 · {username}');
     await dialog.locator('textarea[name="body"]').fill('您好 {username}，系统将在晚间维护。');
+    assert.equal(await dialog.locator('select[name="color"]').inputValue(), 'gray', 'a template defaults to gray');
+    assert.deepEqual(await dialog.locator('select[name="color"] option').allTextContents(), ['灰色', '黄色', '绿色', '红色', '蓝色']);
+    await dialog.locator('select[name="color"]').selectOption('green');
     await dialog.getByRole('button', { name: '保存', exact: true }).click();
     await usersSection.getByText('节假日维护模板', { exact: true }).waitFor();
     assert.equal(emailTemplates.length, 1);
+    assert.equal(emailTemplates[0].color, 'green');
+    assert.equal(await usersSection.locator('.tone-swatch[data-tone="green"]').count(), 1, 'the template list shows its colour');
+    assert.equal(await usersSection.getByRole('row').filter({ hasText: '节假日维护模板' }).getByText('绿色', { exact: true }).count(), 1);
 
     const reminderTitle = dialog.getByRole('heading', { name: '测试提醒', exact: true });
     const reminderSend = dialog.getByRole('button', { name: '发送测试提醒', exact: true });
@@ -704,6 +712,13 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
     await firstUser.locator('.pill.amber').getByText(/已发测试提醒 · /).waitFor();
     await idleUser.locator('.pill.amber').getByText(/已发闲置提醒 · /).waitFor();
     await manualUser.locator('.pill').getByText(/已发邮件 · /).waitFor();
+    // A row only the balance rule colours: its own tone, a pill saying why, and no mail marks to clear.
+    const lowUser = userRow('low@example.test');
+    assert.equal(await lowUser.getAttribute('data-tone'), 'green');
+    assert.equal(await lowUser.locator('td').first().evaluate(td => getComputedStyle(td).backgroundColor), 'rgb(240, 253, 244)');
+    await lowUser.locator('.pill.green').getByText('余额 $1 低于今日已消耗 $3', { exact: true }).waitFor();
+    assert.equal(await lowUser.getByRole('button', { name: '清除标记', exact: true }).count(), 0, 'nothing mail-related to clear');
+    assert.equal(await manualUser.getAttribute('data-tone'), null, 'free-form manual mail leaves the row plain');
     // 清除标记: only rows that carry a mark offer it, and it returns that one row to normal.
     const clearButton = row => row.getByRole('button', { name: '清除标记', exact: true });
     assert.equal(await clearButton(secondUser).count(), 0, 'an unmarked user has nothing to clear');
@@ -714,13 +729,14 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
     assert.deepEqual(writes.slice(clearWrites).map(w => [w.method, w.path]), [['POST', '/_helper/api/admin/users/5/mail-marks/clear']]);
     assert.equal(await clearButton(manualUser).count(), 0, 'a cleared row loses the button');
     await idleUser.locator('.pill.amber').getByText(/已发闲置提醒 · /).waitFor();
-    assert.equal(await idleUser.evaluate(node => node.classList.contains('reminded')), true, 'other rows keep their marks');
+    assert.equal(await idleUser.getAttribute('data-tone'), 'yellow', 'other rows keep their marks');
     await page.mouse.move(0, 0);
-    assert.equal(await firstUser.getAttribute('class'), 'reminded');
+    assert.equal(await firstUser.getAttribute('data-tone'), 'yellow');
     assert.equal(await firstUser.locator('td').first().evaluate(td => getComputedStyle(td).backgroundColor), 'rgb(255, 251, 235)');
-    assert.equal(await idleUser.getAttribute('class'), 'reminded');
+    assert.equal(await idleUser.getAttribute('data-tone'), 'yellow');
     assert.equal(await idleUser.locator('td').first().evaluate(td => getComputedStyle(td).backgroundColor), 'rgb(255, 251, 235)');
-    assert.equal(await manualUser.getAttribute('class'), '', 'manual-only user row has no yellow highlight');
+    assert.equal(await manualUser.getAttribute('data-tone'), null, 'manual-only user row has no tint');
+    assert.equal(await manualUser.locator('td').first().evaluate(td => getComputedStyle(td).backgroundColor), 'rgba(0, 0, 0, 0)', 'a plain row keeps the table background');
     assert.equal(await manualUser.locator('.pill.amber').count(), 0, 'manual-only pill is neutral gray, not amber');
     assert.equal(await secondUser.locator('.pill.amber').count(), 0);
     await checkPhoneWidth('用户维护');
@@ -743,7 +759,7 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
     assert((await confirmReminder).message().includes('second@example.test'));
     await page.getByText('测试提醒已发送给 second@example.test', { exact: true }).waitFor();
     await secondUser.locator('.pill.amber').getByText(/已发测试提醒 · /).waitFor();
-    assert.equal(await secondUser.getAttribute('class'), 'reminded');
+    assert.equal(await secondUser.getAttribute('data-tone'), 'yellow');
     assert.equal(reminderWrites().length, 1);
     assert.deepEqual(reminderWrites()[0].body, { rule_id: 2, token: previewToken(2, 2) });
     assert.equal(reminderWrites()[0].path, '/_helper/api/admin/users/2/reminder-test');
@@ -854,7 +870,7 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
     assert.equal(writes.filter(w => w.path.endsWith('/run')).length, 0, 'no execute endpoint called during in-flight preview cancellation');
     await dialog.getByRole('button', { name: '取消', exact: true }).click();
     await automationsSection.getByRole('button', { name: /新建自动化/ }).click();
-    assert.deepEqual(await dialog.locator('select[name="type"] option').allTextContents(), ['月度用量排名奖励'], 'the multiplier type is no longer offered');
+    assert.deepEqual(await dialog.locator('select[name="type"] option').allTextContents(), ['月度用量排名奖励', '余额低于今日消耗标色'], 'the multiplier type is no longer offered');
     await dialog.locator('input[name="reward_amount"]').first().fill('75');
     await dialog.getByRole('button', { name: '保存', exact: true }).click();
     await page.getByText('自动化规则已保存', { exact: true }).waitFor();
@@ -865,6 +881,25 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
     await automationsSection.getByRole('button', { name: '预览 / 执行', exact: true }).nth(1).click();
     await dialog.getByText('规则预览 · 月度用量排名奖励', { exact: true }).waitFor();
     await dialog.getByRole('button', { name: '关闭', exact: true }).first().click();
+    // The balance rule only picks a colour: no reward inputs, green unless changed, and nothing else in its payload.
+    await automationsSection.getByRole('button', { name: /新建自动化/ }).click();
+    await dialog.locator('select[name="type"]').selectOption('balance_below_usage');
+    assert.equal(await dialog.locator('input[name="reward_amount"]').count(), 0, 'no reward inputs on the balance rule');
+    assert.equal(await dialog.locator('select[name="color"]').inputValue(), 'green', 'the balance rule defaults to green');
+    assert.deepEqual(await dialog.locator('select[name="color"] option').allTextContents(), ['灰色', '黄色', '绿色', '红色', '蓝色']);
+    await dialog.getByText('不发邮件、不改余额、不改用户状态', { exact: false }).waitFor();
+    await dialog.locator('select[name="color"]').selectOption('red');
+    await dialog.getByRole('button', { name: '保存', exact: true }).click();
+    await page.getByText('自动化规则已保存', { exact: true }).waitFor();
+    const balanceSaved = writes.filter(w => w.method === 'POST' && w.path === '/_helper/api/admin/automations').at(-1).body;
+    assert.deepEqual(balanceSaved, { name: '余额低于今日消耗标色', type: 'balance_below_usage', timezone: 'America/New_York', enabled: false, color: 'red' });
+    await automationsSection.getByText('余额 < 今日已消耗 →', { exact: false }).waitFor();
+    assert.equal(await automationsSection.locator('.tone-swatch[data-tone="red"]').count(), 1);
+    // Switching it on sends the whole rule back with its colour (the list switch round-trips through PUT).
+    await automationsSection.getByRole('row').filter({ hasText: '余额低于今日消耗标色' }).getByRole('checkbox', { name: '已暂停' }).check({ force: true });
+    await page.getByText('规则已启用', { exact: true }).waitFor();
+    assert.deepEqual(writes.filter(w => w.method === 'PUT' && w.path.startsWith('/_helper/api/admin/automations/')).at(-1).body,
+      { name: '余额低于今日消耗标色', type: 'balance_below_usage', timezone: 'America/New_York', enabled: true, color: 'red' });
     // Rules keep rule configuration only: no settlement history request or card.
     const statisticsRequests = () => requests.map(r => r.path).filter(path => /^\/(analytics|settlements|benchmark)/.test(path));
     requests.length = 0; await page.goto(origin + '/_helper/setup#rules'); await reminderRulesCard.getByText('旧闲置提醒规则', { exact: true }).waitFor(); await page.waitForLoadState('networkidle');
@@ -1312,7 +1347,7 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
     await page.goto(origin + '/_helper/setup#settlements'); await records.locator('table').waitFor();
     assert.equal(await page.getByRole('link', { name: '排名与奖励', exact: true }).getAttribute('aria-current'), 'page', 'legacy #settlements opens 排名与奖励');
     requests.length = 0; await page.goto(origin + '/_helper/setup#automations'); await automationsSection.getByText('旧月度奖励规则', { exact: true }).waitFor(); await page.waitForLoadState('networkidle');
-    const monthlyCount = automations.filter(item => item.type === 'monthly_rewards').length;
+    const monthlyCount = automations.filter(item => ['monthly_rewards', 'balance_below_usage'].includes(item.type)).length;
     assert.equal(await automationsSection.getByRole('button', { name: '预览 / 执行', exact: true }).count(), monthlyCount, 'automation configuration and preview stay in rules; hidden legacy rows offer none');
     assert.deepEqual(statisticsRequests(), [], 'legacy #automations stays on rule configuration without requesting history or metrics');
     await page.setViewportSize({ width: 1280, height: 1000 }); await page.goto(origin + '/host');

@@ -11,6 +11,7 @@ from typing import Annotated, Literal
 from fastapi import Depends, HTTPException, Path, Query, Request
 from pydantic import Field, ValidationError, field_validator, model_validator
 
+from .email_templates import BUILTIN_EMAIL_TEMPLATES, resolve_template, template_color
 from .engine import in_window
 from .mailer import SEND_FAILED
 from .schemas import Email, Input, Schedule
@@ -27,24 +28,6 @@ UserSummaryBatch = Annotated[
 
 # Everything a saved plan carries besides its name and switch; a row marker is built from these only.
 SCHEDULE_WINDOW = ("account_ids", "start", "end", "timezone", "weekdays")
-
-
-BUILTIN_EMAIL_TEMPLATES = (
-    {
-        "id": "builtin:inactive",
-        "name": "长期未使用提醒",
-        "subject": "账户长期未使用提醒",
-        "body": "您好 {username}，您的账户近期未使用（最近使用：{last_used_at}），请及时登录查看。如有疑问请联系管理员。",
-        "builtin": True,
-    },
-    {
-        "id": "builtin:maintenance",
-        "name": "服务维护通知",
-        "subject": "服务维护通知",
-        "body": "您好 {username}，服务将进行维护，请留意管理员后续通知。",
-        "builtin": True,
-    },
-)
 
 
 def _wallet_balance(value):
@@ -385,7 +368,7 @@ def install_native_api(app, store, upstream, mailer, engine, config_provider, na
         requested = [uid for uid in dict.fromkeys(user_id) if uid in visible]
         if not requested:
             return {"items": []}
-        summaries = store.mail_summaries(scope=mail_scope(), user_ids=requested)
+        summaries = store.row_states(scope=mail_scope(), user_ids=requested)
         items = []
         for uid in requested:
             info = summaries.get(uid)
@@ -399,6 +382,11 @@ def install_native_api(app, store, upstream, mailer, engine, config_provider, na
                 "reminder_test": info["reminder_test"],
                 "at": info["last_at"],
                 "count": info["count"],
+                "tone": info["tone"],
+                "tone_label": info["tone_label"],
+                "tone_at": info["tone_at"],
+                "source": info["source"],
+                "has_mail": info["has_mail"],
             })
         return {"items": items}
 
@@ -417,7 +405,7 @@ def install_native_api(app, store, upstream, mailer, engine, config_provider, na
         row = await user(user_id)
         saved = [
             {"id": str(item["id"]), "name": item["name"], "subject": item["subject"],
-             "body": item["body"], "builtin": False}
+             "body": item["body"], "builtin": False, "color": template_color(item.get("color"))}
             for item in store.list("email_templates")
         ]
         result = {key: row.get(key) for key in ("id", "username", "email", "status", "role", "last_used_at")}
@@ -443,6 +431,7 @@ def install_native_api(app, store, upstream, mailer, engine, config_provider, na
         except Exception:
             store.audit("native.user.email", user_id, "error", f"actor={actor['id']} SMTP delivery failed")
             raise HTTPException(502, SEND_FAILED) from None
+        tone, tone_label = resolve_template(store, value.template_id)
         store.record_mail(
             scope=mail_scope(),
             kind="manual_native",
@@ -451,6 +440,8 @@ def install_native_api(app, store, upstream, mailer, engine, config_provider, na
             username=str(row.get("username") or ""),
             subject=value.subject,
             actor_id=actor.get("id"),
+            tone=tone,
+            tone_label=tone_label,
         )
         store.audit("native.user.email", user_id, detail=f"actor={actor['id']}")
         return {"ok": True}

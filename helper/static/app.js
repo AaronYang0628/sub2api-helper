@@ -53,6 +53,11 @@ function button(text, action, kind = '', attrs = {}) {
   return el('button', { type: 'button', class: `button ${kind}`, onclick: action, ...attrs }, iconName ? helperIcon(iconName) : null, typeof text === 'string' ? text.replace(/^[↻＋✉✕]\s*/, '').replace(/\s*→$/, '') : text);
 }
 function pill(text, kind = '') { return el('span', { class: `pill ${kind}` }, text); }
+// Row tints. The server names a tone and the stylesheet owns the colours; templates and the balance rule pick one by name.
+const tones = { gray: '灰色', yellow: '黄色', green: '绿色', red: '红色', blue: '蓝色' };
+const tonePills = { gray: '', yellow: 'amber', green: 'green', red: 'red', blue: 'blue' };
+function toneSelect(name, value) { return el('select', { name }, Object.entries(tones).map(([key, label]) => el('option', { value: key, ...(key === value ? { selected: true } : {}) }, label))); }
+function swatch(tone) { return el('span', { class: 'tone-swatch', 'data-tone': tone, title: tones[tone] || tone }); }
 function notice(text, kind = '') { return el('div', { class: `notice ${kind}` }, helperIcon(kind === 'error' ? 'exclamationCircle' : 'infoCircle', 'notice-icon'), el('span', {}, text)); }
 function empty(title, text = '') { return el('div', { class: 'empty' }, helperIcon('inbox', 'empty-icon'), el('strong', {}, title), text ? el('p', {}, text) : null); }
 function fmtTime(value) { if (!value) return '暂无记录'; const d = new Date(value); return Number.isNaN(d.getTime()) ? String(value) : d.toLocaleString('zh-CN', { hour12: false }); }
@@ -414,6 +419,10 @@ async function usersPage() {
       const mark = reminded[u.id];
       const summary = mailSummaries[u.id];
       const isReminded = Boolean(summary?.reminded || mark);
+      // The server decides the tint; without a summary (it failed to load) a known test mark still shows yellow.
+      const tone = tones[summary?.tone] ? summary.tone : (!summary && mark ? 'yellow' : null);
+      const hasMail = summary ? summary.has_mail !== false : Boolean(mark);
+      const toneIsReminder = /^已发(闲置|测试)提醒/.test(summary?.tone_label || '');
       const hasIdle = Boolean(summary?.idle_reminder || summary?.kind === 'idle_reminder');
       const idleAt = summary?.idle_reminder && typeof summary.idle_reminder === 'object' ? summary.idle_reminder.at : summary?.at;
       const hasTest = Boolean(summary?.reminder_test || summary?.kind === 'reminder_test' || mark);
@@ -424,14 +433,18 @@ async function usersPage() {
       const badges = [];
       if (hasIdle) badges.push(pill(idleAt ? `已发闲置提醒 · ${fmtTime(idleAt)}` : '已发闲置提醒', 'amber'));
       if (hasTest) badges.push(pill(testAt ? `已发测试提醒 · ${fmtTime(testAt)}` : '已发测试提醒', 'amber'));
+      if (tone && summary && (summary.source === 'balance' || !toneIsReminder)) {
+        const when = summary.source === 'balance' || !summary.tone_at ? '' : ` · ${fmtTime(summary.tone_at)}`;
+        badges.push(pill(`${summary.tone_label || '已标记'}${when}`, tonePills[tone]));
+      }
       if (!badges.length && hasManual) badges.push(pill(manualAt ? `已发邮件 · ${fmtTime(manualAt)}` : '已发邮件'));
-      return el('tr', { class: isReminded ? 'reminded' : '' },
+      return el('tr', { ...(tone ? { 'data-tone': tone } : {}) },
         el('td', {}, nameCell(u.email, u.username ? `${u.username} · #${u.id}` : `#${u.id}`), badges.length ? el('div', { class: 'user-marks' }, ...badges) : null),
         el('td', {}, pill(u.status, u.status === 'active' ? 'green' : 'red')), el('td', {}, pill(u.role || 'user')),
         el('td', {}, fmtTime(u.last_used_at)), el('td', {}, fmtTime(u.created_at)),
         el('td', {}, el('div', { class: 'button-group' }, button('✉ 发邮件', () => sendEmail(u), 'small', { disabled: !state.status.mail_configured }),
           button('测试提醒', () => reminderTestDialog({ user: u }), 'small', { disabled: !u.email || !state.rules.length }),
-          isReminded || hasManual ? button('清除标记', () => {
+          hasMail && (isReminded || hasManual || summary?.tone) ? button('清除标记', () => {
             if (confirm(`确认清除 ${u.email} 的邮件标记？行将恢复正常显示；发信记录与防重复发信的台账保留，之后再发信会重新标记。`)) run(() => api(`/users/${u.id}/mail-marks/clear`, 'POST'), '邮件标记已清除');
           }, 'small') : null,
           button(u.status === 'active' ? '禁用' : '启用', () => {
@@ -451,10 +464,11 @@ function editEmailTemplate(item = {}) {
   modal(item.id ? '编辑邮件模板' : '新建邮件模板', [
     field('模板名称', input('name', item.name || '', 'text', { required: true, maxlength: 80, placeholder: '例如 额度续费提醒' })),
     field('默认邮件主题', input('subject', item.subject || '', 'text', { required: true, maxlength: 200, placeholder: '例如 账户提醒通知' })),
-    field('默认邮件正文', textArea('body', item.body || '', { required: true, rows: 6, maxlength: 5000, placeholder: '您好 {username}，...' }), '支持模板变量：{username}、{email}、{last_used_at}、{balance}（钱包余额，USD，不含订阅额度）。')
+    field('默认邮件正文', textArea('body', item.body || '', { required: true, rows: 6, maxlength: 5000, placeholder: '您好 {username}，...' }), '支持模板变量：{username}、{email}、{last_used_at}、{balance}（钱包余额，USD，不含订阅额度）。'),
+    field('标注颜色', toneSelect('color', item.color || 'gray'), '用此模板发信后，用户列表中该用户的行会标成这个颜色，默认灰色。自定义邮件内容不标色。')
   ], async form => {
     const data = new FormData(form);
-    const payload = { name: String(data.get('name') || '').trim(), subject: String(data.get('subject') || '').trim(), body: String(data.get('body') || '').trim() };
+    const payload = { name: String(data.get('name') || '').trim(), subject: String(data.get('subject') || '').trim(), body: String(data.get('body') || '').trim(), color: String(data.get('color') || 'gray') };
     await api(`/email-templates${item.id ? `/${item.id}` : ''}`, item.id ? 'PUT' : 'POST', payload);
     toast('邮件模板已保存');
   });
@@ -478,16 +492,27 @@ function editRule(item = {}) {
     await api(`/rules${item.id ? `/${item.id}` : ''}`, item.id ? 'PUT' : 'POST', { name, days, subject: data.get('subject'), body: data.get('body'), disable_after_email: data.has('disable_after_email'), enabled }); toast('自动化规则已保存');
   });
 }
-const automationTypes = { monthly_rewards: '月度用量排名奖励' };
+const automationTypes = { monthly_rewards: '月度用量排名奖励', balance_below_usage: '余额低于今日消耗标色' };
 function automationPayload(item, enabled = item.enabled) {
+  if (item.type === 'balance_below_usage') return { name: item.name, type: item.type, timezone: item.timezone, enabled, color: item.color || 'green' };
   return { name: item.name, type: 'monthly_rewards', timezone: item.timezone, enabled, mode: item.mode, rewards: item.rewards.map(tier => ({ rank: tier.rank, amount: tier.amount })) };
 }
 async function editAutomation(item = {}) {
   const defaultZone = state.status.timezone || 'Asia/Shanghai';
-  const type = el('select', { name: 'type' }, Object.entries(automationTypes).map(([key, title]) => el('option', { value: key, selected: true }, title)));
+  const type = el('select', { name: 'type' }, Object.entries(automationTypes).map(([key, title]) => el('option', { value: key, ...((item.type || 'monthly_rewards') === key ? { selected: true } : {}) }, title)));
   if (item.id) type.disabled = true;
   const details = el('div');
-  function paint() {
+  function paintBalance() {
+    const nameInput = input('name', item.name || '', 'text', { maxlength: 100, placeholder: '默认：余额低于今日消耗标色' });
+    const zoneInput = input('timezone', item.timezone || defaultZone, 'text', { required: true });
+    details.replaceChildren(
+      notice('当用户的钱包余额小于今天已经从余额扣掉的额度时，在用户列表里把该用户的行标成下面的颜色。只标色：不发邮件、不改余额、不改用户状态；订阅额度的消耗不计入。约每 5 分钟刷新一次，余额充值后最多几分钟恢复。仅统计启用中的普通用户。'),
+      field('标注颜色', toneSelect('color', item.color || 'green'), '默认绿色。同一用户同时有此标色和邮件标色时，显示此标色。'),
+      el('details', { class: 'more-settings' }, el('summary', {}, '更多设置'),
+        el('div', { class: 'more-settings-body' }, field('规则名称', nameInput), field('「今天」的时区', zoneInput, '按此时区的自然日统计今日消耗。'))));
+  }
+  function paint() { (type.value === 'balance_below_usage' ? paintBalance : paintMonthly)(); }
+  function paintMonthly() {
     const nameInput = input('name', item.name || '', 'text', { maxlength: 100, placeholder: '默认：月度用量排名奖励' });
     const zoneInput = input('timezone', item.timezone || defaultZone, 'text', { required: true });
     const mode = el('select', { name: 'mode' }, [['approval', '管理员预览后手动发放'], ['automatic', '每月 1 日自动发放']].map(([value, label]) => el('option', { value, ...((item.mode || 'automatic') === value ? { selected: true } : {}) }, label)));
@@ -550,11 +575,17 @@ async function editAutomation(item = {}) {
       previewBox,
       moreSettings);
   }
-  paint();
+  type.addEventListener('change', paint); paint();
   modal(item.id ? '编辑自动化规则' : '新建自动化规则', [field('规则类型', type), details, el('div', { class: 'field mt' }, el('label', { class: 'check-row' }, input('enabled', 'yes', 'checkbox', { checked: item.enabled ?? false }), '启用此规则'))], async form => {
     const data = new FormData(form);
     const timezone = String(data.get('timezone') || '').trim() || item.timezone || defaultZone;
     const rawName = String(data.get('name') || '').trim();
+    if (type.value === 'balance_below_usage') {
+      const value = { name: rawName || item.name || '余额低于今日消耗标色', type: 'balance_below_usage', timezone, enabled: data.has('enabled'), color: String(data.get('color') || 'green') };
+      if (value.enabled && !confirm(`确认启用「${value.name}」？将定期读取用户余额与今日消耗，仅在用户列表里标成${tones[value.color]}，不发邮件、不改余额。`)) throw new Error('已取消保存。');
+      await api(`/automations${item.id ? `/${item.id}` : ''}`, item.id ? 'PUT' : 'POST', value); toast('自动化规则已保存');
+      return;
+    }
     const value = { name: rawName, type: 'monthly_rewards', timezone, enabled: data.has('enabled') };
     const ranks = data.getAll('reward_rank').map(Number), amounts = data.getAll('reward_amount').map(Number);
     if (!ranks.length) throw new Error('请至少配置一个奖励名次。');
@@ -566,9 +597,10 @@ async function editAutomation(item = {}) {
   });
 }
 function automationScope(item) {
+  if (item.type === 'balance_below_usage') return '用户列表标色（不发信、不改余额）';
   return item.mode === 'automatic' ? '月初自动余额奖励' : '管理员确认后余额奖励';
 }
-const automationFieldLabels = { id: '对象 ID', user_id: '用户 ID', email: '邮箱', username: '用户', rank: '名次', amount: '奖励（USD）', reward: '奖励（USD）', action: '操作', reason: '原因', error: '错误', detail: '详情', period: '结算月份', month: '结算月份', status: '状态', actual_cost: '实际费用（USD）' };
+const automationFieldLabels = { id: '对象 ID', user_id: '用户 ID', email: '邮箱', username: '用户', rank: '名次', amount: '奖励（USD）', reward: '奖励（USD）', action: '操作', reason: '原因', error: '错误', detail: '详情', period: '结算月份', month: '结算月份', status: '状态', actual_cost: '实际费用（USD）', balance: '当前余额（USD）', spent: '今日已消耗（USD）' };
 function automationEntries(item) { return Object.entries(item).filter(([key]) => !['ledger_key', 'ownership', 'idempotency_key', 'snapshot', 'rule'].includes(key)); }
 function automationValue(key, value) {
   const words = { credit_balance: '发放余额奖励', ready: '待执行', pending: '待核对', needs_review: '待人工核对', done: '已完成', skipped: '已跳过', error: '失败' };
@@ -588,7 +620,7 @@ async function previewAutomation(item) {
     const skipped = Array.isArray(preview.skipped) ? preview.skipped : [];
     const errors = Array.isArray(preview.errors) ? preview.errors : [];
     const period = preview.period || preview.month;
-    const body = el('div', { class: 'dialog-body automation-preview' }, notice(`作用范围：${automationScope(item)}。本次预览 ${actions.length} 个动作，跳过 ${skipped.length} 条${errors.length ? `，另有 ${errors.length} 条检查错误` : ''}。`), preview.frozen ? notice('本月名单和金额已冻结，按原结算记录处理；修改规则不会重复发奖。', 'warning') : null, period ? el('p', { class: 'caption' }, `结算周期：${typeof period === 'object' ? JSON.stringify(period) : period}`) : null, el('h3', { class: 'preview-title' }, '拟执行的变更'), previewTable(actions), skipped.length ? [el('h3', { class: 'preview-title' }, '跳过的记录'), previewTable(skipped)] : null, errors.length ? [el('h3', { class: 'preview-title' }, '无法完成检查的记录'), previewTable(errors)] : null);
+    const body = el('div', { class: 'dialog-body automation-preview' }, notice(`作用范围：${automationScope(item)}。本次预览 ${actions.length} 个动作，跳过 ${skipped.length} 条${errors.length ? `，另有 ${errors.length} 条检查错误` : ''}。`), preview.frozen ? notice('本月名单和金额已冻结，按原结算记录处理；修改规则不会重复发奖。', 'warning') : null, preview.truncated ? notice('今天有消耗的用户数量已达到上游明细的上限，结果可能不完整。', 'warning') : null, period ? el('p', { class: 'caption' }, `结算周期：${typeof period === 'object' ? JSON.stringify(period) : period}`) : null, el('h3', { class: 'preview-title' }, '拟执行的变更'), previewTable(actions), skipped.length ? [el('h3', { class: 'preview-title' }, '跳过的记录'), previewTable(skipped)] : null, errors.length ? [el('h3', { class: 'preview-title' }, '无法完成检查的记录'), previewTable(errors)] : null);
     const footer = el('div', { class: 'dialog-footer' }, button('关闭', () => editor.close()));
     if (item.enabled && actions.length) footer.append(button('确认执行', async event => {
       const detail = actions.slice(0, 12).map(a => typeof a === 'object' ? automationEntries(a).map(([k, v]) => `${automationFieldLabels[k] || k}: ${automationValue(k, v)}`).join('，') : String(a)).join('\n');
@@ -1748,6 +1780,7 @@ async function rulesHubPage() {
   ]));
   const templateRows = state.emailTemplates.map(t => row([
     nameCell(t.name, `模板 #${t.id}`),
+    el('span', { class: 'inline-flex items-center gap-1.5' }, swatch(t.color || 'gray'), tones[t.color] || tones.gray),
     t.subject,
     el('div', { class: 'template-preview' }, t.body),
     el('div', { class: 'button-group' },
@@ -1765,13 +1798,15 @@ async function rulesHubPage() {
       ? table(['规则', '触发条件', '执行动作', '启用状态', '操作'], ruleRows)
       : empty('还没有闲置提醒规则')),
     templateErr ? notice(`邮件模板读取失败：${templateErr}`, 'error') : card('可复用邮件模板', `共 ${templateRows.length} 个自定义模板`, templateRows.length
-      ? table(['模板名称', '默认主题', '正文预览', '操作'], templateRows)
+      ? table(['模板名称', '标注颜色', '默认主题', '正文预览', '操作'], templateRows)
       : empty('还没有自定义邮件模板')),
     mailHistory.node);
 
   const autoRows = state.automations.map(item => row([
     nameCell(item.name, automationTypes[item.type] || item.type),
-    (item.rewards || []).map(t => `第 ${t.rank} 名 $${t.amount}`).join(' / '),
+    item.type === 'balance_below_usage'
+      ? el('span', { class: 'inline-flex items-center gap-1.5' }, '余额 < 今日已消耗 → ', swatch(item.color || 'green'), tones[item.color] || tones.green)
+      : (item.rewards || []).map(t => `第 ${t.rank} 名 $${t.amount}`).join(' / '),
     pill(automationScope(item), 'blue'),
     item.timezone,
     switcher(item.enabled, async enabled => {

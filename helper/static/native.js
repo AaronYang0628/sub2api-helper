@@ -342,7 +342,7 @@
         element('div', { class: 'helper-native-recipient' }, element('strong', {}, user.email), element('span', {}, `用户 #${id}${user.username ? ` · ${user.username}` : ''}`)),
         message('仅向当前选中的用户发信，不批量发送、不自动修改用户状态。'),
         !state.status.mail_configured ? message('邮件服务尚未就绪：请在 Helper 管理台「运行与系统 → 邮件服务」确认 sub2api 的 SMTP 设置并填写 SMTP 密码' + (state.status.mail_problem_text ? `。${state.status.mail_problem_text}` : ''), 'warning') : null,
-        field('邮件模板', template, '可在 Helper 管理台（/_helper/setup）的「规则」页新增或编辑可复用模板。'),
+        field('邮件模板', template, '选择模板发信后，这个用户的行会标成该模板设置的颜色；自定义邮件不标色。模板与颜色可在 Helper 管理台（/_helper/setup）的「规则」页新增或编辑。'),
         field('主题', subject),
         field('正文', body, '以纯文本邮件发送。'),
         previewBox,
@@ -352,7 +352,7 @@
         submit.disabled = true; feedback.hidden = true;
         let sent = false;
         try {
-          await request(`/users/${id}/email`, 'POST', { subject: subject.value, body: body.value });
+          await request(`/users/${id}/email`, 'POST', { subject: subject.value, body: body.value, ...(template.value === 'custom' ? {} : { template_id: template.value }) });
           sent = true;
           if (!view.current()) return;
           view.body.replaceChildren(message(`邮件已发送给用户 #${id}。`, 'success'));
@@ -669,10 +669,12 @@
     tipHide(); // The note goes; the focus stays where it is
   }
   // ---- User mail highlights ---------------------------------------------------------------------
-  // A user who received a confirmed idle reminder or test reminder gets the same yellow row tint
-  // as the console's user maintenance table. Manual-only mail leaves the row background plain and
-  // only adds a hover hint on the 邮件 button.
-  const REMINDED = 'helper-native-reminded', REMINDED_BTN = 'helper-native-reminded-btn';
+  // The server decides each row's tint (idle and test reminders are yellow, a mail sent from a template takes
+  // the template's colour, the balance rule paints its own) and sends only a tone name; the colours live in
+  // native.css. A row with no tone stays plain and only its 邮件 button gets a hover hint.
+  const TONES = ['gray', 'yellow', 'green', 'red', 'blue'];
+  const TONE = 'helper-native-tone', TONE_BTN = 'helper-native-tone-btn';
+  const toneClasses = [TONE, ...TONES.map(name => `${TONE}-${name}`)];
   const userMails = { key: '', items: new Map(), failed: new Set(), recheck: new Set(), ticket: 0, pending: false, asked: null, controller: null };
   function userRowID(row, id) {
     if (!id) return null;
@@ -699,55 +701,52 @@
   }
   function userMailSummary(item) {
     if (!item || typeof item !== 'object') return null;
-    const reminded = item.reminded === true;
+    const tone = TONES.includes(item.tone) ? item.tone : null;
     const count = Number.isInteger(item.count) && item.count > 0 ? item.count : 0;
-    if (!reminded && !count) return null;
-    if (reminded) {
-      const idleObj = item.idle_reminder && typeof item.idle_reminder === 'object' ? item.idle_reminder : null;
-      const testObj = item.reminder_test && typeof item.reminder_test === 'object' ? item.reminder_test : null;
-      const isIdle = item.kind === 'idle_reminder' || (item.kind !== 'reminder_test' && (Boolean(idleObj) || item.idle_reminder === true));
-      const isTest = !isIdle && (item.kind === 'reminder_test' || Boolean(testObj) || item.reminder_test === true);
-      const detail = isIdle ? idleObj : isTest ? testObj : (idleObj || testObj);
-      const ruleName = typeof detail?.rule_name === 'string' && detail.rule_name.trim()
-        ? detail.rule_name.trim()
-        : (typeof item.rule_name === 'string' && item.rule_name.trim() ? item.rule_name.trim() : '');
-      const at = formatMailTime(detail?.at || item.at);
-      const prefix = isIdle ? '已发闲置提醒' : isTest ? '已发测试提醒' : '已发提醒邮件';
-      return { reminded: true, title: `${prefix}${ruleName ? `（${ruleName}）` : ''}${at ? ` · ${at}` : ''}` };
+    // The clear action is only for marks the mail history created; a row tinted by the balance rule alone has none.
+    const hasMail = item.has_mail === true || count > 0;
+    if (!tone && !hasMail) return null;
+    if (tone) {
+      const label = typeof item.tone_label === 'string' && item.tone_label.trim() ? item.tone_label.trim() : '已标记';
+      const at = item.source === 'balance' ? '' : formatMailTime(item.tone_at);
+      return { tone, hasMail, title: `${label}${at ? ` · ${at}` : ''}` };
     }
-    const at = formatMailTime(item.at || item.manual?.at);
-    return { reminded: false, title: `最近发信${at ? ` · ${at}` : ''}` };
+    const at = formatMailTime(item.at);
+    return { tone: null, hasMail, title: `最近发信${at ? ` · ${at}` : ''}` };
   }
   function reconcileUserMails(usable) {
     const live = new Map(usable);
-    for (const node of document.querySelectorAll(`.${REMINDED}, [data-helper-reminded]`)) {
+    const untint = node => { node.classList.remove(...toneClasses); node.removeAttribute('data-helper-tone'); };
+    for (const node of document.querySelectorAll(`.${TONE}, [data-helper-tone]`)) {
       const id = rowUserID(node), info = id ? live.get(id) : null, summary = info && info.row === node ? userMails.items.get(id) : null;
-      if (!summary?.reminded) { node.classList.remove(REMINDED); node.removeAttribute('data-helper-reminded'); }
+      if (!summary?.tone || node.getAttribute('data-helper-tone') !== summary.tone) untint(node);
     }
-    for (const btn of document.querySelectorAll(`.${REMINDED_BTN}, [data-helper-native-action="users"]`)) {
+    for (const btn of document.querySelectorAll(`.${TONE_BTN}, [data-helper-native-action="users"]`)) {
       const id = rowUserID(btn), info = id ? live.get(id) : null, summary = info && info.group === btn.parentElement ? userMails.items.get(id) : null;
       if (!summary) {
-        btn.classList.remove(REMINDED_BTN);
+        btn.classList.remove(TONE_BTN);
         if (btn.getAttribute('title') !== actions.users[1]) btn.setAttribute('title', actions.users[1]);
         if (btn.getAttribute('aria-label') !== actions.users[1]) btn.setAttribute('aria-label', actions.users[1]);
-      } else if (summary.reminded) {
-        btn.classList.add(REMINDED_BTN);
+      } else if (summary.tone) {
+        btn.classList.add(TONE_BTN);
         // The aria-label overrides the visible text, so it must keep the action name
         // (same pattern as markPlan) or screen readers lose what the button does.
         const accessible = `${actions.users[1]} · ${summary.title}`;
         if (btn.getAttribute('title') !== summary.title) btn.setAttribute('title', summary.title);
         if (btn.getAttribute('aria-label') !== accessible) btn.setAttribute('aria-label', accessible);
       } else {
-        btn.classList.remove(REMINDED_BTN);
+        btn.classList.remove(TONE_BTN);
         if (btn.getAttribute('title') !== summary.title) btn.setAttribute('title', summary.title);
         if (btn.getAttribute('aria-label') !== actions.users[1]) btn.setAttribute('aria-label', actions.users[1]);
       }
     }
     for (const [id, info] of live) {
       const summary = userMails.items.get(id);
-      if (!summary?.reminded) continue;
-      info.row.classList.add(REMINDED);
-      info.row.setAttribute('data-helper-reminded', 'true');
+      if (!summary?.tone) continue;
+      if (info.row.getAttribute('data-helper-tone') === summary.tone && info.row.classList.contains(TONE)) continue;
+      info.row.classList.remove(...toneClasses);
+      info.row.classList.add(TONE, `${TONE}-${summary.tone}`);
+      info.row.setAttribute('data-helper-tone', summary.tone);
     }
   }
   function userMailsFor(key) {
@@ -807,7 +806,7 @@
       const items = [...list.querySelectorAll(':scope > button')], remove = items[items.length - 1];
       if (!ready || items.length < 3 || !remove || !/text-red-/.test(remove.className) || !moreMenu.id || Date.now() - moreMenu.at > 60000) continue;
       const id = moreMenu.id, summary = userMails.items.get(id);
-      if (!summary) continue; // Nothing to clear: a plain row gets a plain menu.
+      if (!summary?.hasMail) continue; // Nothing to clear: a plain or balance-tinted row gets the plain menu.
       const divider = remove.previousElementSibling;
       const label = '清除提醒标记', title = '清除此用户的邮件标记，行恢复正常显示；发信记录保留';
       const item = element('button', { type: 'button', class: MENU_ITEM, 'data-helper-native-menu': 'clear-marks', title }, icon('x'), label);

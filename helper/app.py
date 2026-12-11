@@ -46,7 +46,8 @@ from .native_proxy import NativeProxy, is_document_request
 from .native_api import install_native_api
 from .operations_api import install_operations_api
 from .pricing_catalog import CustomPrices, PriceCatalog, PriceComparison, admin_models, console_analytics, model_row
-from .schemas import Automation, Benchmark, BenchmarkSelection, Connection, Email, EmailTemplate, ModelSyncRequest, Modules, PriceBasis, PricingSettings, ReminderTest, Rule, Schedule, Session, SmtpPassword, Toggle, UserStatus
+from .email_templates import resolve_template, template_color
+from .schemas import AUTOMATION_FIELDS, Automation, Benchmark, BenchmarkSelection, Connection, Email, EmailTemplate, ModelSyncRequest, Modules, PriceBasis, PricingSettings, ReminderTest, Rule, Schedule, Session, SmtpPassword, Toggle, UserStatus
 from .store import Store
 from .upstream import Upstream, UpstreamError, USER_BREAKDOWN_LIMIT, localized_group_name, safe_locale
 
@@ -930,6 +931,7 @@ def create_app(config=None, upstream=None, store=None, mailer=None, background=T
         except Exception:
             store.audit("user.email", str(user_id), status="error", detail="SMTP 发送失败，请检查配置；响应中不包含凭据")
             raise HTTPException(502, SEND_FAILED) from None
+        tone, tone_label = resolve_template(store, value.template_id)
         store.record_mail(
             scope=config.sub2api_url,
             kind="manual_console",
@@ -937,6 +939,8 @@ def create_app(config=None, upstream=None, store=None, mailer=None, background=T
             recipient=str(recipient or ""),
             username=str(user.get("username") or ""),
             subject=value.subject,
+            tone=tone,
+            tone_label=tone_label,
         )
         store.audit("user.email", str(user_id))
         return {"ok": True}
@@ -1042,7 +1046,7 @@ def create_app(config=None, upstream=None, store=None, mailer=None, background=T
 
     @admin_api.get("/mail-summaries", dependencies=[Depends(admin)])
     async def mail_summaries():
-        return {"summaries": {str(uid): item for uid, item in store.mail_summaries(scope=config.sub2api_url).items()}}
+        return {"summaries": {str(uid): item for uid, item in store.row_states(scope=config.sub2api_url).items()}}
 
     @admin_api.post("/users/{user_id}/mail-marks/clear", dependencies=[Depends(admin)])
     async def clear_mail_marks(request: Request, user_id: int = ApiPath(gt=0, le=2**53 - 1)):
@@ -1101,7 +1105,8 @@ def create_app(config=None, upstream=None, store=None, mailer=None, background=T
 
     @admin_api.get("/email-templates", dependencies=[Depends(admin)])
     async def email_templates():
-        return store.list("email_templates")
+        # A template saved before colours existed reads as the default gray.
+        return [{**item, "color": template_color(item.get("color"))} for item in store.list("email_templates")]
 
     @admin_api.post("/email-templates", dependencies=[Depends(admin)])
     async def email_template_create(value: EmailTemplate):
@@ -1353,9 +1358,11 @@ def create_app(config=None, upstream=None, store=None, mailer=None, background=T
                 continue
             if rule["type"] == value.type == "monthly_rewards":
                 raise HTTPException(409, "一个实例同一时间只能启用一个月度奖励计划，避免重复结算")
+            if rule["type"] == value.type == "balance_below_usage":
+                raise HTTPException(409, "一个实例同一时间只能启用一个余额标色规则，避免同一用户出现两种颜色")
 
     def automation_data(value, old=None):
-        data = value.model_dump(mode="json")
+        data = value.model_dump(mode="json", include=set(AUTOMATION_FIELDS[value.type]))
         monthly_changed = bool(old and value.type == "monthly_rewards" and any(
             old.get(field) != data.get(field) for field in ("timezone", "mode", "rewards")))
         if value.enabled and (not (old or {}).get("enabled") or monthly_changed):
@@ -1367,14 +1374,14 @@ def create_app(config=None, upstream=None, store=None, mailer=None, background=T
         # audit trail but are unreachable: the engine no longer knows how to run
         # or deactivate them, so every management operation answers as missing.
         rule = existing("automations", item_id)
-        if rule.get("type") != "monthly_rewards":
+        if rule.get("type") not in AUTOMATION_FIELDS:
             raise HTTPException(404, "记录不存在")
         return rule
 
     @admin_api.get("/automations", dependencies=[Depends(admin)])
     async def automation_list():
         # Hide inert legacy rows of retired types; nothing can act on them.
-        return [rule for rule in store.list("automations") if rule.get("type") == "monthly_rewards"]
+        return [rule for rule in store.list("automations") if rule.get("type") in AUTOMATION_FIELDS]
 
     @admin_api.get("/settlements", dependencies=[Depends(admin)])
     async def settlement_history():

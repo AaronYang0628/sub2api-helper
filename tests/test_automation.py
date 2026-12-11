@@ -4,6 +4,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from helper.automation import AutomationEngine, settlement_period
 from helper.store import Store
@@ -25,6 +26,16 @@ class FakeAutomationUpstream:
         self.reads = {}
         self.before_user_read = None
         self.credit_error = None
+        # Balance rule: wallet balances, today's total usage per user, and usage split by billing type.
+        for uid, balance in ((1, 1.0), (2, 0.0), (3, 10.0), (4, 5.0), (99, 0.0)):
+            self.users[uid]["balance"] = balance
+            self.users[uid]["email"] = f"user{uid}@example.test"
+        self.users[5] = {"id": 5, "status": "disabled", "role": "user", "balance": 0.0, "email": "off@example.test"}
+        self.today = [{"user_id": 1, "actual_cost": 3.0}, {"user_id": 2, "actual_cost": 5.0}, {"user_id": 3, "actual_cost": 2.0},
+                      {"user_id": 5, "actual_cost": 9.0}, {"user_id": 99, "actual_cost": 50.0}]
+        self.spent = {(1, None): 3.0, (1, 0): 3.0, (1, 1): 0.0, (2, None): 5.0, (2, 0): 0.0, (2, 1): 5.0}
+        self.breakdown_calls, self.spend_calls = [], []
+        self.ignore_billing_filter = False
 
     async def get_group(self, group_id):
         return {"id": group_id, "status": "active", "subscription_type": "subscription"}
@@ -34,6 +45,19 @@ class FakeAutomationUpstream:
         if self.before_user_read:
             self.before_user_read(user_id, self.reads[user_id])
         return deepcopy(self.users[user_id])
+
+    async def list_users(self):
+        return [deepcopy(user) for user in self.users.values()]
+
+    async def user_breakdown(self, start, end, timezone_name=None):
+        self.breakdown_calls.append((start, end, timezone_name))
+        return deepcopy(self.today)
+
+    async def day_spend(self, user_id, day, timezone_name, *, billing_type=None):
+        self.spend_calls.append((user_id, day, timezone_name, billing_type))
+        if self.ignore_billing_filter:
+            billing_type = None
+        return self.spent[(user_id, billing_type)]
 
     async def monthly_spending(self, start, end, timezone_name, include_admins=False):
         self.spending_calls.append((start, end, timezone_name, include_admins))
@@ -96,6 +120,67 @@ class AutomationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(results), 1)
         self.assertEqual(self.store.get("automations", saved["id"])["last_run_at"], NOW.isoformat())
         self.assertEqual(self.upstream.credit_writes, [])
+
+    def balance_rule(self, **changes):
+        return {"id": 3, "name": "余额标色", "type": "balance_below_usage", "enabled": True, "color": "green", "timezone": "Asia/Shanghai"} | changes
+
+    async def test_balance_rule_flags_only_wallet_shortfalls_of_ordinary_active_users(self):
+        report = await self.engine.preview(self.balance_rule(), NOW)
+        # User 1 spent 3 from a 1.0 wallet. User 2 is a subscriber: 5 of usage, none of it from the wallet.
+        self.assertEqual([(a["user_id"], a["balance"], a["spent"]) for a in report["actions"]], [(1, "1", "3")])
+        self.assertEqual(report["actions"][0]["email"], "user1@example.test")
+        # User 3 is within balance, user 5 is disabled, 99 is an admin: none cost a per-user request.
+        asked = {call[0] for call in self.upstream.spend_calls}
+        self.assertEqual(asked, {1, 2})
+        self.assertEqual(self.upstream.breakdown_calls, [("2026-11-01", "2026-11-01", "Asia/Shanghai")])
+        self.assertIsNone(self.store.get_setting("user_flags"), "a preview never persists")
+        self.assertFalse(report["truncated"])
+
+    async def test_balance_rule_uses_the_rule_timezone_for_today(self):
+        late = datetime(2026, 12, 10, 20, 0, tzinfo=timezone.utc)  # already the 11th in Shanghai
+        await self.engine.preview(self.balance_rule(), late)
+        await self.engine.preview(self.balance_rule(timezone="America/Los_Angeles"), late)
+        self.assertEqual([call[0] for call in self.upstream.breakdown_calls], ["2026-12-11", "2026-12-10"])
+
+    async def test_balance_rule_run_persists_flags_and_tick_refreshes_only_every_five_minutes(self):
+        saved = self.store.create("automations", self.balance_rule(id=None) | {"name": "余额标色"})
+        first = await self.engine.tick(NOW)
+        self.assertEqual([r["executed"] for r in first], [1])
+        flags = self.store.get_setting("user_flags")
+        self.assertEqual((flags["rule_id"], flags["site"], flags["users"]), (saved["id"], "https://sub2api.example.test", {"1": {"balance": "1", "spent": "3"}}))
+        reads = len(self.upstream.breakdown_calls)
+        self.assertEqual(await self.engine.tick(NOW + timedelta(seconds=290)), [], "not due yet")
+        self.assertEqual(len(self.upstream.breakdown_calls), reads)
+        self.upstream.users[1]["balance"] = 50.0
+        again = await self.engine.tick(NOW + timedelta(seconds=301))
+        self.assertEqual([r["executed"] for r in again], [0])
+        self.assertEqual(self.store.get_setting("user_flags")["users"], {})
+        self.store.update("automations", saved["id"], {"enabled": False})
+        reads = len(self.upstream.breakdown_calls)
+        self.assertEqual(await self.engine.tick(NOW + timedelta(hours=1)), [])
+        self.assertEqual(len(self.upstream.breakdown_calls), reads, "a disabled rule costs no upstream reads")
+
+    async def test_balance_rule_refuses_to_act_when_the_billing_filter_is_ignored(self):
+        saved = self.store.create("automations", self.balance_rule(id=None))
+        self.upstream.ignore_billing_filter = True
+        results = await self.engine.tick(NOW)
+        self.assertEqual(results[0]["errors"], ["ValueError"])
+        self.assertIsNone(self.store.get_setting("user_flags"), "no flags are written from unreliable numbers")
+        self.assertEqual(self.store.get(  "automations", saved["id"])["last_error"], "ValueError")
+
+    async def test_balance_rule_marks_a_possibly_incomplete_daily_list(self):
+        with patch("helper.automation.USER_BREAKDOWN_LIMIT", 5):
+            report = await self.engine.preview(self.balance_rule(), NOW)
+        self.assertTrue(report["truncated"])
+
+    async def test_balance_rule_manual_run_requires_an_enabled_rule_and_persists(self):
+        disabled = await self.engine.run(self.balance_rule(enabled=False), NOW, manual=True)
+        self.assertEqual(disabled["executed"], 0)
+        self.assertIsNone(self.store.get_setting("user_flags"))
+        rule = self.store.create("automations", self.balance_rule(id=None))
+        result = await self.engine.run(rule, NOW, manual=True)
+        self.assertEqual(result["executed"], 1)
+        self.assertIn("1", self.store.get_setting("user_flags")["users"])
 
     async def test_rewards_use_previous_full_month_and_positive_actual_spend(self):
         self.upstream.spending += [{"user_id": 99, "actual_cost": 999, "tokens": 999}, {"user_id": 4, "actual_cost": 0, "tokens": 0}]

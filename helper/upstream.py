@@ -238,6 +238,22 @@ class Upstream:
             raise UpstreamError("sub2api 分组响应不兼容")
         return payload
 
+    async def day_spend(self, user_id: int, day: str, timezone: str, *, billing_type: int | None = None) -> float:
+        """One user's ``actual_cost`` for one calendar day in ``timezone``.
+
+        ``billing_type=0`` keeps only usage that was deducted from the wallet balance (1 is subscription
+        usage, which never touches it). Read-only, one aggregate request.
+        """
+        ZoneInfo(timezone)
+        params = {**self._dates(day, day), "timezone": timezone, "nocache": "true", "user_id": self._id(user_id)}
+        if billing_type is not None:
+            params["billing_type"] = billing_type
+        stats = await self.request("GET", "/api/v1/admin/usage/stats", params=params)
+        cost = stats.get("total_actual_cost") if isinstance(stats, dict) else None
+        if not self._finite_number(cost) or cost < 0:
+            raise UpstreamError("sub2api 用户当日消费汇总响应不兼容")
+        return float(cost)
+
     async def monthly_spending(self, start_date: str, end_date: str, timezone: str, include_admins: bool = False) -> list[dict[str, Any]]:
         """Complete current eligible-user ranking, not the truncated top-50 API.
 

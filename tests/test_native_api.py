@@ -620,6 +620,33 @@ class NativeApiTests(unittest.TestCase):
         self.assertNotIn("body", row)
         self.assertNotIn("敏感正文", str(row))
 
+    def test_template_mail_tints_the_row_by_the_servers_colour_for_that_template_only(self):
+        saved = self.store.create("email_templates", {"name": "续费提醒", "subject": "s", "body": "b", "color": "red"})
+        old = self.store.create("email_templates", {"name": "旧模板", "subject": "s", "body": "b"})  # saved before colours
+        templates = {t["id"]: t["color"] for t in self.client.get("/_helper/api/users/7").json()["templates"]}
+        self.assertEqual(templates[str(saved["id"])], "red")
+        self.assertEqual(templates[str(old["id"])], "gray")
+        self.assertEqual((templates["builtin:inactive"], templates["builtin:maintenance"]), ("yellow", "gray"))
+
+        def send(template_id=None):
+            body = {"subject": "主题", "body": "正文"} | ({"template_id": template_id} if template_id is not None else {})
+            return self.client.post("/_helper/api/users/7/email", json=body)
+
+        self.assertEqual(send().status_code, 200)
+        self.assertIsNone(self.store.mail_summaries()[7]["tone"], "free-form mail leaves the row alone")
+        self.assertEqual(send(str(saved["id"])).status_code, 200)
+        state = self.store.mail_summaries()[7]
+        self.assertEqual((state["tone"], state["tone_label"]), ("red", "已发模板邮件「续费提醒」"))
+        self.assertEqual(send(str(old["id"])).status_code, 200)
+        self.assertEqual(self.store.mail_summaries()[7]["tone"], "gray")
+        # A template deleted while the dialog was open, or an id that never existed: the mail still goes out, untinted.
+        self.store.delete("email_templates", saved["id"])
+        for gone in (str(saved["id"]), "builtin:missing", "not-an-id"):
+            self.assertEqual(send(gone).status_code, 200, gone)
+        self.assertEqual(self.store.mail_summaries()[7]["tone"], "gray", "the previous tint stands")
+        self.assertEqual(self.client.post("/_helper/api/users/7/email", json={"subject": "s", "body": "b", "color": "red"}).status_code, 422,
+                         "a browser can never name the colour")
+
     def test_clear_mail_marks_native_requires_admin_a_visible_user_and_touches_only_marks(self):
         self.store.record_mail(kind="idle_reminder", user_id=7, recipient="current@example.test", username="Alice",
                                rule_id=3, rule_name="闲置30天", subject="主题", at="2026-12-01T00:00:00+00:00")
@@ -676,12 +703,16 @@ class NativeApiTests(unittest.TestCase):
             "user_id": 8, "reminded": False, "kind": "manual_console",
             "idle_reminder": None, "reminder_test": None,
             "at": "2026-12-03T00:00:00+00:00", "count": 1,
+            # A free-form manual mail records no tint.
+            "tone": None, "tone_label": "", "tone_at": "", "source": "", "has_mail": True,
         })
         self.assertEqual(body["items"][1], {
             "user_id": 7, "reminded": True, "kind": "reminder_test",
             "idle_reminder": {"rule_id": 3, "rule_name": "闲置30天", "at": "2026-12-01T00:00:00+00:00"},
             "reminder_test": {"rule_id": 3, "rule_name": "闲置30天", "at": "2026-12-02T00:00:00+00:00"},
             "at": "2026-12-02T00:00:00+00:00", "count": 2,
+            "tone": "yellow", "tone_label": "已发测试提醒（闲置30天）", "tone_at": "2026-12-02T00:00:00+00:00",
+            "source": "mail", "has_mail": True,
         })
         for forbidden in ("current@example.test", "bob@example.test", "hidden@example.test", "私密主题A", "手工通知", "Alice", "Bob"):
             self.assertNotIn(forbidden, response.text)

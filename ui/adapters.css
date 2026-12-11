@@ -92,8 +92,27 @@
   .table tbody tr:hover td.sticky-col { @apply bg-gray-50 dark:bg-dark-700; }
   /* Tint cells, not the row underneath them: the sticky cell must remain opaque while scrolling. */
   .table.metric-ranking .sticky-col { @apply lg:max-w-[22rem]; }
-  .table tbody tr.metric-top-1 > td, .table tbody tr.reminded > td { @apply bg-amber-50 dark:bg-[#2b2726]; }
-  .table tbody tr.metric-top-1:hover > td, .table tbody tr.reminded:hover > td { @apply bg-amber-100 dark:bg-[#403b33]; }
+  .table tbody tr.metric-top-1 > td { @apply bg-amber-50 dark:bg-[#2b2726]; }
+  .table tbody tr.metric-top-1:hover > td { @apply bg-amber-100 dark:bg-[#403b33]; }
+  /* User rows tinted by mail or by the balance rule: the server names a tone, never a colour. Same palette as native.css. */
+  .table tbody tr[data-tone] > td { background-color: var(--tone-bg); }
+  .table tbody tr[data-tone]:hover > td { background-color: var(--tone-hover); }
+  .table tbody tr[data-tone='yellow'] { --tone-bg: #fffbeb; --tone-hover: #fef3c7; }
+  .table tbody tr[data-tone='gray'] { --tone-bg: #f3f4f6; --tone-hover: #e5e7eb; }
+  .table tbody tr[data-tone='green'] { --tone-bg: #f0fdf4; --tone-hover: #dcfce7; }
+  .table tbody tr[data-tone='red'] { --tone-bg: #fef2f2; --tone-hover: #fee2e2; }
+  .table tbody tr[data-tone='blue'] { --tone-bg: #eff6ff; --tone-hover: #dbeafe; }
+  .dark .table tbody tr[data-tone='yellow'] { --tone-bg: #2b2726; --tone-hover: #403b33; }
+  .dark .table tbody tr[data-tone='gray'] { --tone-bg: #2a2e35; --tone-hover: #353a43; }
+  .dark .table tbody tr[data-tone='green'] { --tone-bg: #1f2a24; --tone-hover: #29392f; }
+  .dark .table tbody tr[data-tone='red'] { --tone-bg: #2c2323; --tone-hover: #3b2c2c; }
+  .dark .table tbody tr[data-tone='blue'] { --tone-bg: #212733; --tone-hover: #2b3446; }
+  .tone-swatch { @apply inline-block h-3 w-3 rounded-full align-middle ring-1 ring-black/10; }
+  .tone-swatch[data-tone='gray'] { background: #9ca3af; }
+  .tone-swatch[data-tone='yellow'] { background: #f59e0b; }
+  .tone-swatch[data-tone='green'] { background: #22c55e; }
+  .tone-swatch[data-tone='red'] { background: #ef4444; }
+  .tone-swatch[data-tone='blue'] { background: #3b82f6; }
   .table .metric-top-1 > td.sticky-col { @apply shadow-[inset_3px_0_#f59e0b] dark:shadow-[inset_3px_0_#fbbf24]; }
   .table tbody tr.metric-top-2 > td { @apply bg-gray-100 dark:bg-[#20273b]; }
   .table tbody tr.metric-top-2:hover > td { @apply bg-gray-200 dark:bg-[#323d4d]; }

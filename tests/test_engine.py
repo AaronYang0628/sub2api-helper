@@ -519,6 +519,73 @@ class EngineTests(unittest.IsolatedAsyncioTestCase):
         finally:
             store.close()
 
+    async def test_template_mail_tints_the_row_free_form_does_not_and_reminders_are_yellow(self):
+        site = "https://home.test"
+        store = Store(":memory:")
+        try:
+            # A free-form manual mail leaves no tint (the row is still recorded for the history and count).
+            store.record_mail(scope=site, kind="manual_native", user_id=1, subject="x", at="2026-11-01T00:00:00+00:00")
+            plain = store.mail_summaries(scope=site)[1]
+            self.assertEqual((plain["tone"], plain["tone_label"], plain["count"]), (None, "", 1))
+            # A template mail carries the template's tone; the latest toned mail wins.
+            store.record_mail(scope=site, kind="manual_native", user_id=1, subject="x", tone="gray", tone_label="已发模板邮件「A」", at="2026-11-02T00:00:00+00:00")
+            store.record_mail(scope=site, kind="manual_console", user_id=1, subject="x", tone="blue", tone_label="已发模板邮件「B」", at="2026-11-03T00:00:00+00:00")
+            self.assertEqual(store.mail_summaries(scope=site)[1]["tone"], "blue")
+            # A later free-form mail does not erase it.
+            store.record_mail(scope=site, kind="manual_native", user_id=1, subject="x", at="2026-11-04T00:00:00+00:00")
+            kept = store.mail_summaries(scope=site)[1]
+            self.assertEqual((kept["tone"], kept["tone_label"], kept["count"]), ("blue", "已发模板邮件「B」", 4))
+            # A reminder is always yellow and, being newer, replaces the template tint.
+            store.record_mail(scope=site, kind="idle_reminder", user_id=1, rule_id=3, rule_name="闲置规则", subject="s", at="2026-11-05T00:00:00+00:00")
+            yellow = store.mail_summaries(scope=site)[1]
+            self.assertEqual((yellow["tone"], yellow["tone_label"], yellow["reminded"]), ("yellow", "已发闲置提醒（闲置规则）", True))
+            # An unknown tone, or a tone on a reminder kind, is ignored rather than stored.
+            store.record_mail(scope=site, kind="manual_native", user_id=2, subject="x", tone="hotpink", at="2026-11-01T00:00:00+00:00")
+            store.record_mail(scope=site, kind="idle_reminder", user_id=3, rule_name="r", subject="x", tone="green", at="2026-11-01T00:00:00+00:00")
+            states = store.mail_summaries(scope=site)
+            self.assertIsNone(states[2]["tone"])
+            self.assertEqual(states[3]["tone"], "yellow")
+            # Clearing removes the template tint too; the next toned mail starts again.
+            store.clear_mail_marks(scope=site, user_id=1)
+            self.assertNotIn(1, store.mail_summaries(scope=site))
+            store.record_mail(scope=site, kind="manual_native", user_id=1, subject="x", tone="green", tone_label="L")
+            self.assertEqual(store.mail_summaries(scope=site)[1]["tone"], "green")
+        finally:
+            store.close()
+
+    async def test_balance_flags_need_an_enabled_fresh_rule_for_this_site_and_outrank_mail_tint(self):
+        site = "https://home.test"
+        store = Store(":memory:")
+        try:
+            rule = store.create("automations", {"name": "余额", "type": "balance_below_usage", "enabled": True, "color": "red", "timezone": "Asia/Shanghai"})
+            now = datetime(2026, 12, 11, 4, 0, tzinfo=timezone.utc)
+            store.set_setting("user_flags", {"rule_id": rule["id"], "site": site, "computed_at": now.isoformat(), "truncated": False,
+                                             "users": {"40": {"balance": "1.2", "spent": "3.4"}}})
+            flags = store.balance_flags(scope=site, now=now)
+            self.assertEqual(flags[40]["tone"], "red", "the rule's colour as saved now")
+            self.assertEqual(flags[40]["label"], "余额 $1.2 低于今日已消耗 $3.4")
+            # A flag-only user has nothing mail-related to clear.
+            states = store.row_states(scope=site, now=now)
+            self.assertEqual((states[40]["tone"], states[40]["source"], states[40]["has_mail"], states[40]["count"]), ("red", "balance", False, 0))
+            # Live state outranks a past mail tint.
+            store.record_mail(scope=site, kind="idle_reminder", user_id=40, rule_name="r", subject="s", at=now.isoformat())
+            merged = store.row_states(scope=site, now=now)[40]
+            self.assertEqual((merged["tone"], merged["source"], merged["has_mail"], merged["reminded"]), ("red", "balance", True, True))
+            self.assertEqual(store.row_states(scope=site, user_ids=[41], now=now), {})
+            # No flag survives: another site, a stalled evaluator, a disabled rule or a replaced rule.
+            self.assertEqual(store.balance_flags(scope="https://other.test", now=now), {})
+            self.assertEqual(store.balance_flags(scope=site, now=now + timedelta(minutes=16)), {})
+            self.assertIn(40, store.balance_flags(scope=site, now=now + timedelta(minutes=14)))
+            store.update("automations", rule["id"], {"color": "bogus"})
+            self.assertEqual(store.balance_flags(scope=site, now=now)[40]["tone"], "green", "an unknown colour falls back to the default")
+            store.update("automations", rule["id"], {"enabled": False})
+            self.assertEqual(store.balance_flags(scope=site, now=now), {})
+            store.update("automations", rule["id"], {"enabled": True})
+            store.set_setting("user_flags", {"rule_id": rule["id"] + 1, "site": site, "computed_at": now.isoformat(), "users": {"40": {"balance": "1", "spent": "2"}}})
+            self.assertEqual(store.balance_flags(scope=site, now=now), {})
+        finally:
+            store.close()
+
     async def test_run_stop(self):
         task = asyncio.create_task(self.engine.run())
         await asyncio.sleep(0)

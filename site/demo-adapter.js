@@ -179,10 +179,10 @@
       { id: 3, name: '夜间运行', account_ids: [2, 4], start: '23:00', end: '09:00', timezone: 'Asia/Shanghai', weekdays: [4], enabled: true },
     ],
     email_templates: [
-      { id: 1, name: '账户续费提醒', subject: '账户额度与续费提醒', body: '您好 {username}，您的邮箱 {email} 关联账户最近使用时间为 {last_used_at}，如需调整套餐请及时联系管理员。' },
+      { id: 1, color: 'green', name: '账户续费提醒', subject: '账户额度与续费提醒', body: '您好 {username}，您的邮箱 {email} 关联账户最近使用时间为 {last_used_at}，如需调整套餐请及时联系管理员。' },
     ],
     user_mails: new Map([
-      [103, { reminded: true, kind: 'idle_reminder', idle_reminder: { at: '2026-11-16T09:00:00+08:00', rule_name: '30 天未活跃提醒' }, reminder_test: null, at: '2026-11-16T09:00:00+08:00', count: 1 }],
+      [103, { reminded: true, kind: 'idle_reminder', idle_reminder: { at: '2026-11-16T09:00:00+08:00', rule_name: '30 天未活跃提醒' }, reminder_test: null, at: '2026-11-16T09:00:00+08:00', count: 1, tone: 'yellow', tone_label: '已发闲置提醒（30 天未活跃提醒）', tone_at: '2026-11-16T09:00:00+08:00', source: 'mail', has_mail: true }],
     ]),
     // Which Helper pages are on, and for whom: both are placed in the visitor's own menu.
     modules: { benchmark: true, pricing: true, visibility: { benchmark: 'user', pricing: 'user' } },
@@ -385,18 +385,22 @@
       if (!user) return bad('示例用户不存在。', 404);
       if (!native[2] && method === 'GET') {
         const templates = [
-          ...state.email_templates.map(item => ({ id: `template:${item.id}`, name: item.name, subject: item.subject, body: item.body, builtin: false })),
-          { id: 'builtin:inactive', name: '长期未使用提醒', subject: '账户长期未使用提醒', body: '您好 {username}，您的账户已较长时间未使用，如需继续使用请及时登录查看。', builtin: true },
-          { id: 'builtin:maintenance', name: '服务维护通知', subject: '服务维护通知', body: '您好 {username}，服务将进行例行维护，请提前做好安排。', builtin: true },
+          ...state.email_templates.map(item => ({ id: `template:${item.id}`, name: item.name, subject: item.subject, body: item.body, color: item.color, builtin: false })),
+          { id: 'builtin:inactive', name: '长期未使用提醒', subject: '账户长期未使用提醒', body: '您好 {username}，您的账户已较长时间未使用，如需继续使用请及时登录查看。', color: 'yellow', builtin: true },
+          { id: 'builtin:maintenance', name: '服务维护通知', subject: '服务维护通知', body: '您好 {username}，服务将进行例行维护，请提前做好安排。', color: 'gray', builtin: true },
         ];
         return { ...clone(user), templates };
       }
       if (native[2] && method === 'POST') {
         if (!data.subject?.trim() || !data.body?.trim()) return bad('请填写邮件标题和正文。');
         const prev = state.user_mails.get(user.id), now = new Date().toISOString();
-        state.user_mails.set(user.id, prev
-          ? { ...prev, count: (prev.count || 0) + 1, at: prev.reminded ? prev.at : now }
-          : { reminded: false, kind: 'manual_native', idle_reminder: null, reminder_test: null, at: now, count: 1 });
+        const tpl = String(data.template_id || '');
+        const tone = tpl === 'builtin:inactive' ? 'yellow' : tpl === 'builtin:maintenance' ? 'gray'
+          : (state.email_templates.find(item => `template:${item.id}` === tpl) || {}).color || null;
+        const base = prev || { reminded: false, kind: 'manual_native', idle_reminder: null, reminder_test: null, count: 0, has_mail: true, source: '' };
+        const next = { ...base, count: (base.count || 0) + 1, at: base.reminded ? base.at : now, has_mail: true };
+        if (tone && next.source !== 'balance') Object.assign(next, { tone, tone_label: '已发模板邮件', tone_at: now, source: 'mail' });
+        state.user_mails.set(user.id, next);
         changed();
         return { ok: true, demo: true };
       }

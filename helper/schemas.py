@@ -75,9 +75,15 @@ class ReminderTest(Input):
     token: str = Field(min_length=1, max_length=64)
 
 
+Tone = Literal["gray", "yellow", "green", "red", "blue"]
+
+
 class Email(Input):
     subject: str = Field(min_length=1, max_length=200)
     body: str = Field(min_length=1, max_length=20000)
+    # The template the mail was composed from, if any. The server derives the row tint from it;
+    # a free-form mail sends none and leaves the row alone.
+    template_id: str | None = Field(default=None, min_length=1, max_length=64)
 
     @field_validator("subject")
     @classmethod
@@ -95,6 +101,7 @@ class EmailTemplate(Input):
     name: str = Field(min_length=1, max_length=100)
     subject: str = Field(min_length=1, max_length=200)
     body: str = Field(min_length=1, max_length=20000)
+    color: Tone = "gray"
 
     @field_validator("subject")
     @classmethod
@@ -373,14 +380,15 @@ class RankReward(Input):
 
 
 class Automation(Input):
-    # Monthly rewards are the only automation type. The near-expiry subscription
-    # multiplier was retired: legacy stored rows stay inert and unreachable here.
+    # Two types: monthly balance rewards, and the live list tint for users whose balance has fallen below
+    # today's spend. The retired near-expiry multiplier is not accepted: legacy stored rows stay inert.
     name: str = Field(min_length=1, max_length=100)
-    type: Literal["monthly_rewards"]
+    type: Literal["monthly_rewards", "balance_below_usage"]
     enabled: bool = False
     timezone: str = "Asia/Shanghai"
     mode: Literal["automatic", "approval"] = "automatic"
     rewards: list[RankReward] = Field(default_factory=lambda: [RankReward(rank=n) for n in (1, 2, 3)], min_length=3, max_length=3)
+    color: Tone = "green"
 
     @field_validator("timezone")
     @classmethod
@@ -389,8 +397,16 @@ class Automation(Input):
 
     @model_validator(mode="after")
     def valid_automation(self):
-        if {r.rank for r in self.rewards} != {1, 2, 3}:
-            raise ValueError("奖励名次必须为第 1、2、3 名且不能重复")
-        if self.enabled and not any(r.amount > 0 for r in self.rewards):
-            raise ValueError("启用月度奖励前请至少设置一个大于零的奖励金额")
+        if self.type == "monthly_rewards":
+            if {r.rank for r in self.rewards} != {1, 2, 3}:
+                raise ValueError("奖励名次必须为第 1、2、3 名且不能重复")
+            if self.enabled and not any(r.amount > 0 for r in self.rewards):
+                raise ValueError("启用月度奖励前请至少设置一个大于零的奖励金额")
         return self
+
+
+# Fields that belong to one automation type only; the other type's rows do not carry them.
+AUTOMATION_FIELDS = {
+    "monthly_rewards": ("name", "type", "enabled", "timezone", "mode", "rewards"),
+    "balance_below_usage": ("name", "type", "enabled", "timezone", "color"),
+}

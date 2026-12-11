@@ -10,6 +10,13 @@ import threading
 
 MAIL_KINDS = frozenset(("idle_reminder", "reminder_test", "manual_console", "manual_native"))
 MAIL_HISTORY_LIMIT = 20000
+# Row tints a user can carry. The names are the whole contract: templates and the balance rule
+# store one of these, the server never accepts a CSS value from a browser.
+TONES = ("gray", "yellow", "green", "red", "blue")
+IDLE_TONE = "yellow"  # automatic idle reminders and test reminders
+# A balance flag is recomputed every few minutes; one that stopped refreshing must not keep a row coloured.
+BALANCE_FLAG_MAX_AGE_SECONDS = 15 * 60
+BALANCE_RULE_TYPE = "balance_below_usage"
 _LEGACY_RULE_KEY = re.compile(r"^rule:([1-9][0-9]*):user:([1-9][0-9]*):usage:")
 _LEGACY_TEST_KEY = re.compile(r"^reminder-test:user:([1-9][0-9]*)$")
 
@@ -82,6 +89,14 @@ class Store:
                   PRIMARY KEY (scope, user_id, kind)
                 );
                 CREATE INDEX IF NOT EXISTS idx_mail_user_marks_scope_user ON mail_user_marks(scope, user_id);
+                CREATE TABLE IF NOT EXISTS mail_user_tones (
+                  scope TEXT NOT NULL DEFAULT '',
+                  user_id INTEGER NOT NULL,
+                  tone TEXT NOT NULL,
+                  at TEXT NOT NULL,
+                  label TEXT NOT NULL DEFAULT '',
+                  PRIMARY KEY (scope, user_id)
+                );
                 CREATE TABLE IF NOT EXISTS mail_user_clears (
                   scope TEXT NOT NULL DEFAULT '',
                   user_id INTEGER NOT NULL,
@@ -297,9 +312,14 @@ class Store:
         return self._mail_scope(site, bind=True)
 
     def record_mail(self, *, scope="", kind, user_id, recipient="", username="",
-                    rule_id=None, rule_name="", subject="", actor_id=None, at=None):
+                    rule_id=None, rule_name="", subject="", actor_id=None, at=None,
+                    tone=None, tone_label=""):
         if kind not in MAIL_KINDS:
             raise ValueError("Unknown mail kind")
+        # Only a manual send made from a template can tint a row (idle and test reminders are always yellow,
+        # derived from their marks). A free-form mail passes no tone and leaves the row as it was.
+        if tone is not None and (tone not in TONES or kind not in ("manual_console", "manual_native")):
+            tone = None
         uid = int(user_id)
         rid = None if rule_id is None else int(rule_id)
         aid = None if actor_id is None else int(actor_id)
@@ -327,6 +347,15 @@ class Store:
                      count = mail_user_marks.count + 1""",
                 (scope_key, uid, kind, stamp, rid, rname),
             )
+            if tone is not None:
+                self._db.execute(
+                    """INSERT INTO mail_user_tones(scope, user_id, tone, at, label) VALUES (?,?,?,?,?)
+                       ON CONFLICT(scope, user_id) DO UPDATE SET
+                         tone = CASE WHEN excluded.at >= mail_user_tones.at THEN excluded.tone ELSE mail_user_tones.tone END,
+                         label = CASE WHEN excluded.at >= mail_user_tones.at THEN excluded.label ELSE mail_user_tones.label END,
+                         at = CASE WHEN excluded.at >= mail_user_tones.at THEN excluded.at ELSE mail_user_tones.at END""",
+                    (scope_key, uid, tone, stamp, str(tone_label or "")[:200]),
+                )
             self._db.execute(
                 """DELETE FROM mail_history
                    WHERE scope=? AND id <= COALESCE(
@@ -429,6 +458,7 @@ class Store:
             scope_key, _ = self._mail_scope(scope, bind=True)
             before = self.mail_summaries(scope=scope, user_ids=[uid]).get(uid)
             self._db.execute("DELETE FROM mail_user_marks WHERE scope=? AND user_id=?", (scope_key, uid))
+            self._db.execute("DELETE FROM mail_user_tones WHERE scope=? AND user_id=?", (scope_key, uid))
             self._db.execute(
                 """INSERT INTO mail_user_clears(scope, user_id, cleared_at) VALUES (?,?,?)
                    ON CONFLICT(scope, user_id) DO UPDATE SET cleared_at = excluded.cleared_at""",
@@ -571,6 +601,13 @@ class Store:
                         existing["at"] = at
                         existing["rule_id"] = rid
                         existing["rule_name"] = rname
+            if filter_ids is not None:
+                tone_rows = self._db.execute(
+                    f"SELECT user_id, tone, at, label FROM mail_user_tones WHERE scope=? AND user_id IN ({','.join('?' for _ in filter_ids)})",
+                    (scope_key, *filter_ids)).fetchall()
+            else:
+                tone_rows = self._db.execute("SELECT user_id, tone, at, label FROM mail_user_tones WHERE scope=?", (scope_key,)).fetchall()
+            template_tones = {int(r["user_id"]): r for r in tone_rows if r["tone"] in TONES}
             result = {}
             for uid in sorted(marks):
                 user_marks = marks[uid]
@@ -595,8 +632,25 @@ class Store:
                 else:
                     manual_info = None
                 latest_kind, latest_mark = max(user_marks.items(), key=lambda kv: (kv[1]["at"], kv[0]))
+                # The tint is that of the most recent mail that carries one. Reminders are always yellow.
+                tinted = []
+                if idle_info:
+                    tinted.append((idle_info["at"], IDLE_TONE, "已发闲置提醒" + (f"（{idle_info['rule_name']}）" if idle_info["rule_name"] else "")))
+                if test_info:
+                    tinted.append((test_info["at"], IDLE_TONE, "已发测试提醒" + (f"（{test_info['rule_name']}）" if test_info["rule_name"] else "")))
+                template = template_tones.get(uid)
+                if template is not None and manual_info is not None:
+                    tinted.append((template["at"], template["tone"], template["label"] or "已发模板邮件"))
+                if tinted:
+                    floor = datetime.min.replace(tzinfo=timezone.utc)
+                    tone_at, tone, tone_label = max(tinted, key=lambda item: (self._when(item[0]) or floor, item[1]))
+                else:
+                    tone_at, tone, tone_label = "", None, ""
                 result[uid] = {
                     "user_id": uid,
+                    "tone": tone,
+                    "tone_label": tone_label,
+                    "tone_at": tone_at,
                     "reminded": bool(idle_info or test_info),
                     "idle_reminder": idle_info,
                     "reminder_test": test_info,
@@ -605,6 +659,55 @@ class Store:
                     "last_kind": latest_kind,
                     "count": sum(m["count"] for m in user_marks.values()),
                 }
+            return result
+
+    def balance_flags(self, *, scope="", now=None):
+        """Users the balance rule currently flags, ``{user_id: {tone, label, balance, spent}}``.
+
+        Empty unless an enabled rule produced them for this site recently: a disabled rule, a rule
+        replaced since, a changed upstream or a stalled evaluator all mean no tint rather than a stale one.
+        The tint is the rule's colour as saved now, so editing the colour applies without waiting for a refresh.
+        """
+        with self._lock:
+            rule = next((r for r in self.list("automations") if r.get("enabled") and r.get("type") == BALANCE_RULE_TYPE), None)
+            data = self.get_setting("user_flags", None)
+            if rule is None or not isinstance(data, dict) or data.get("rule_id") != rule["id"]:
+                return {}
+            if str(scope or "").strip().rstrip("/") != data.get("site", ""):
+                return {}
+            computed = self._when(data.get("computed_at"))
+            moment = now or datetime.now(timezone.utc)
+            if computed is None or (moment - computed).total_seconds() > BALANCE_FLAG_MAX_AGE_SECONDS:
+                return {}
+            tone = rule.get("color") if rule.get("color") in TONES else "green"
+            users = data.get("users") if isinstance(data.get("users"), dict) else {}
+            result = {}
+            for key, item in users.items():
+                if not isinstance(item, dict) or not str(key).isdigit():
+                    continue
+                balance, spent = str(item.get("balance", "")), str(item.get("spent", ""))
+                result[int(key)] = {"tone": tone, "label": f"余额 ${balance} 低于今日已消耗 ${spent}", "balance": balance, "spent": spent}
+            return result
+
+    def row_states(self, *, scope="", user_ids=None, now=None):
+        """Everything that can tint a user's row: mail marks and the balance flag, one entry per user.
+
+        ``tone`` is the one colour to paint (the balance flag is live state and outranks a past mail);
+        ``has_mail`` says whether the clear-marks action has anything to clear.
+        """
+        with self._lock:
+            summaries = self.mail_summaries(scope=scope, user_ids=user_ids)
+            wanted = None if user_ids is None else {uid for uid in user_ids if type(uid) is int}
+            flags = {uid: flag for uid, flag in self.balance_flags(scope=scope, now=now).items() if wanted is None or uid in wanted}
+            result = {}
+            for uid, summary in summaries.items():
+                result[uid] = {**summary, "has_mail": True, "source": "mail" if summary["tone"] else ""}
+            for uid, flag in flags.items():
+                entry = result.setdefault(uid, {
+                    "user_id": uid, "tone": None, "tone_label": "", "tone_at": "", "reminded": False,
+                    "idle_reminder": None, "reminder_test": None, "manual": None,
+                    "last_at": "", "last_kind": "", "count": 0, "has_mail": False, "source": ""})
+                entry.update(tone=flag["tone"], tone_label=flag["label"], tone_at="", source="balance")
             return result
 
     def close(self):

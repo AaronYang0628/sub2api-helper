@@ -1757,6 +1757,22 @@ class AppTests(unittest.TestCase):
         marks = self.client.get("/_helper/api/admin/reminder-marks", headers=self.auth).json()["marks"]
         self.assertEqual(list(marks), ["7"])
 
+        # Console mail composed from a template tints the row; free-form does not.
+        template = self.client.post("/_helper/api/admin/email-templates", headers=self.auth,
+                                    json={"name": "续费", "subject": "s", "body": "b", "color": "green"}).json()
+        self.assertEqual(template["color"], "green")
+        self.assertEqual(self.client.post("/_helper/api/admin/email-templates", headers=self.auth,
+                                          json={"name": "n", "subject": "s", "body": "b"}).json()["color"], "gray")
+        self.assertEqual(self.client.post("/_helper/api/admin/email-templates", headers=self.auth,
+                                          json={"name": "n", "subject": "s", "body": "b", "color": "#fff"}).status_code, 422)
+        self.assertEqual([t["color"] for t in self.client.get("/_helper/api/admin/email-templates", headers=self.auth).json()][:1], ["green"])
+        # User 8 only has manual mail, so a template tint is the only thing that can colour it.
+        self.assertIsNone(self.client.get("/_helper/api/admin/mail-summaries", headers=self.auth).json()["summaries"]["8"]["tone"])
+        sent = self.client.post("/_helper/api/admin/users/8/email", headers=self.auth, json={"subject": "s", "body": "b", "template_id": str(template["id"])})
+        self.assertEqual(sent.status_code, 200, sent.text)
+        tinted = self.client.get("/_helper/api/admin/mail-summaries", headers=self.auth).json()["summaries"]["8"]
+        self.assertEqual((tinted["tone"], tinted["tone_label"]), ("green", "已发模板邮件「续费」"))
+
         # Clearing returns one user's row to normal without touching the others or the history.
         clear = "/_helper/api/admin/users/7/mail-marks/clear"
         self.assertEqual(self.client.post(clear).status_code, 401)

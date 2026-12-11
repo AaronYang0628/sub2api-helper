@@ -12,10 +12,15 @@ Values a legacy rule already applied upstream are not touched either way.
 
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
+import asyncio
 import hashlib
 from zoneinfo import ZoneInfo
 
 from .engine import parse_time
+from .store import BALANCE_RULE_TYPE
+from .upstream import USER_BREAKDOWN_LIMIT
+
+BALANCE_REFRESH_SECONDS = 300
 
 
 def _now(value=None):
@@ -35,6 +40,22 @@ def _number(value, *, minimum=Decimal("0"), positive=False):
     if not number.is_finite() or number < minimum or (positive and number <= 0):
         raise ValueError("Invalid numeric value")
     return number
+
+
+def _money(value):
+    """A wallet balance as Decimal, None when upstream did not send a plain finite number."""
+    if isinstance(value, bool) or not isinstance(value, (int, float, str)):
+        return None
+    try:
+        number = Decimal(str(value))
+    except InvalidOperation:
+        return None
+    return number if number.is_finite() else None
+
+
+def _plain(number):
+    text = format(Decimal(number).quantize(Decimal("0.000001")).normalize(), "f")
+    return text if "." not in text else text.rstrip("0").rstrip(".")
 
 
 def _id(value):
@@ -85,7 +106,9 @@ class AutomationEngine:
         for rule in self.store.list("automations"):
             # Legacy rows of retired types (subscription_multiplier) stay inert:
             # they are neither executed nor deactivated, whatever their flags.
-            if rule.get("type") != "monthly_rewards":
+            if rule.get("type") not in ("monthly_rewards", BALANCE_RULE_TYPE):
+                continue
+            if rule["type"] == BALANCE_RULE_TYPE and not self._balance_due(rule, now):
                 continue
             try:
                 result = await self.run(rule, now)
@@ -103,15 +126,85 @@ class AutomationEngine:
         now = _now(now)
         if rule.get("type") == "monthly_rewards":
             return await self._reward_plan(rule, now)
+        if rule.get("type") == BALANCE_RULE_TYPE:
+            flagged, truncated = await self._balance_flags(rule, now)
+            return {"type": BALANCE_RULE_TYPE, "rule_id": rule.get("id"), "actions": flagged, "skipped": [], "errors": [],
+                    "truncated": truncated}
         raise ValueError("Unsupported automation type")
+
+    def _site(self):
+        return str(getattr(self.upstream, "base_url", "") or "").strip().rstrip("/")
+
+    def _balance_due(self, rule, now):
+        if not rule.get("enabled"):
+            return False
+        last = parse_time(rule.get("last_run_at"))
+        return last is None or (now - last).total_seconds() >= BALANCE_REFRESH_SECONDS
+
+    async def _balance_flags(self, rule, now):
+        """Ordinary active users whose wallet balance is below what the wallet paid out today.
+
+        Today's total usage (any billing type) is only an upper bound found in one request; a user it does
+        not exceed cannot qualify. The survivors are confirmed against balance-billed usage alone, because
+        subscription usage never touches the balance and must not make a zero-balance subscriber look short.
+        """
+        zone = rule.get("timezone") or "Asia/Shanghai"
+        day = now.astimezone(ZoneInfo(zone)).date().isoformat()
+        wallets = {}
+        for user in await self.upstream.list_users():
+            uid = user.get("id") if isinstance(user, dict) else None
+            balance = _money(user.get("balance")) if isinstance(user, dict) else None
+            if type(uid) is int and user.get("role") == "user" and user.get("status") == "active" and balance is not None:
+                wallets[uid] = (user, balance)
+        rows = await self.upstream.user_breakdown(day, day, zone)
+        truncated = len(rows) >= USER_BREAKDOWN_LIMIT
+        seen, candidates = set(), []
+        for row in rows:
+            uid = row["user_id"]
+            if uid in seen:
+                raise ValueError("Daily usage contains duplicate users")
+            seen.add(uid)
+            if uid in wallets and Decimal(str(row["actual_cost"])) > wallets[uid][1]:
+                candidates.append(uid)
+        if not candidates:
+            return [], truncated
+        gate = asyncio.Semaphore(4)
+
+        async def spend(uid, billing_type):
+            async with gate:
+                return await self.upstream.day_spend(uid, day, zone, billing_type=billing_type)
+
+        # A filter an upstream silently ignores would return the same total three times; refuse to act on that.
+        probe = candidates[0]
+        total, by_balance, by_subscription = await asyncio.gather(spend(probe, None), spend(probe, 0), spend(probe, 1))
+        if total > 0 and by_balance == by_subscription == total:
+            raise ValueError("Upstream ignored the billing type filter")
+        spent_all = await asyncio.gather(*(spend(uid, 0) for uid in candidates))
+        flagged = []
+        for uid, paid in zip(candidates, spent_all):
+            balance = wallets[uid][1]
+            if paid > 0 and Decimal(str(paid)) > balance:
+                flagged.append({"user_id": uid, "email": str(wallets[uid][0].get("email") or ""),
+                                "balance": _plain(balance), "spent": _plain(Decimal(str(paid)))})
+        return flagged, truncated
+
+    async def _run_balance(self, rule, now):
+        flagged, truncated = await self._balance_flags(rule, now)
+        self.store.set_setting("user_flags", {
+            "rule_id": rule["id"], "site": self._site(), "computed_at": now.isoformat(), "truncated": truncated,
+            "users": {str(item["user_id"]): {"balance": item["balance"], "spent": item["spent"]} for item in flagged}})
+        return {"type": BALANCE_RULE_TYPE, "rule_id": rule["id"], "actions": flagged, "skipped": [], "errors": [],
+                "executed": len(flagged), "truncated": truncated}
 
     async def run(self, rule, now=None, manual=False):
         now = _now(now)
-        if rule.get("type") != "monthly_rewards":
+        if rule.get("type") not in ("monthly_rewards", BALANCE_RULE_TYPE):
             raise ValueError("Unsupported automation type")
         if not rule.get("enabled", False):
             return {"type": rule.get("type"), "rule_id": rule.get("id"), "actions": [], "errors": [], "executed": 0, "skipped": [{"reason": "Rule is disabled"}]}
         _id(rule.get("id"))
+        if rule["type"] == BALANCE_RULE_TYPE:
+            return await self._run_balance(rule, now)
         _, _, _, boundary = settlement_period(now, rule.get("timezone", "Asia/Shanghai"))
         activated = parse_time(rule.get("enabled_at"))
         if not manual and (rule.get("mode", "automatic") != "automatic" or activated is None or activated > boundary):
