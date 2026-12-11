@@ -182,6 +182,7 @@
       { id: 1, color: 'green', name: '账户续费提醒', subject: '账户额度与续费提醒', body: '您好 {username}，您的邮箱 {email} 关联账户最近使用时间为 {last_used_at}，如需调整套餐请及时联系管理员。' },
     ],
     user_mails: new Map([
+      [102, { reminded: false, kind: '', idle_reminder: null, reminder_test: null, at: null, count: 0, tone: 'green', tone_label: '余额低于今日消耗：余额 $0.80，今日已消耗 $2.35', tone_at: null, source: 'balance', has_mail: false }],
       [103, { reminded: true, kind: 'idle_reminder', idle_reminder: { at: '2026-11-16T09:00:00+08:00', rule_name: '30 天未活跃提醒' }, reminder_test: null, at: '2026-11-16T09:00:00+08:00', count: 1, tone: 'yellow', tone_label: '已发闲置提醒（30 天未活跃提醒）', tone_at: '2026-11-16T09:00:00+08:00', source: 'mail', has_mail: true }],
     ]),
     // Which Helper pages are on, and for whom: both are placed in the visitor's own menu.

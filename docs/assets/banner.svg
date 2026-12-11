@@ -1,0 +1,51 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 360" role="img" aria-labelledby="t d">
+  <title id="t">sub2api Helper</title>
+  <desc id="d">A sidecar for sub2api: scheduling, mail, automation and feature pages, without touching the main site.</desc>
+  <style>
+    :root { --bg1:#f2fbf8; --bg2:#e3f6f1; --ink:#0b1f1b; --sub:#43615b; --accent:#0f9f87; --chip:#ffffff; --chipline:#cdeae3; --grid:#0f9f8714; }
+    @media (prefers-color-scheme: dark) {
+      :root { --bg1:#0b1614; --bg2:#10241f; --ink:#eafaf6; --sub:#9bc2b9; --accent:#2dd4b4; --chip:#12302a; --chipline:#1f4a41; --grid:#2dd4b412; }
+    }
+    text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Noto Sans CJK SC", "Microsoft YaHei", sans-serif; }
+    .title { font-size: 66px; font-weight: 800; fill: var(--ink); letter-spacing: -1px; }
+    .title b { fill: var(--accent); }
+    .tag { font-size: 25px; fill: var(--sub); }
+    .chip { fill: var(--chip); stroke: var(--chipline); }
+    .chipt { font-size: 17px; font-weight: 600; fill: var(--ink); }
+  </style>
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="var(--bg1)"/><stop offset="1" stop-color="var(--bg2)"/>
+    </linearGradient>
+    <pattern id="dots" width="24" height="24" patternUnits="userSpaceOnUse"><circle cx="2" cy="2" r="1.4" fill="var(--accent)" opacity=".35"/></pattern>
+    <radialGradient id="glow" cx=".5" cy=".5" r=".5"><stop offset="0" stop-color="var(--accent)" stop-opacity=".28"/><stop offset="1" stop-color="var(--accent)" stop-opacity="0"/></radialGradient>
+  </defs>
+  <rect width="1200" height="360" rx="28" fill="url(#bg)"/>
+  <rect width="1200" height="360" rx="28" fill="url(#dots)" opacity=".5"/>
+  <circle cx="990" cy="170" r="210" fill="url(#glow)"/>
+  <!-- flask -->
+  <g transform="translate(858 38) scale(.98)">
+    <g stroke="#0b0b0f" stroke-linecap="round" fill="none">
+      <path d="M92 178 L80 236" stroke-width="30"/><path d="M124 182 L117 214" stroke-width="26"/><path d="M190 178 L201 236" stroke-width="30"/>
+      <path d="M188 62 L266 76" stroke-width="60"/>
+    </g>
+    <circle cx="143" cy="122" r="84" fill="#0b0b0f"/>
+    <path d="M188 62 L266 76" stroke="#f7f8f6" stroke-width="38" stroke-linecap="round" fill="none"/>
+    <circle cx="143" cy="122" r="68" fill="#f7f8f6"/>
+    <clipPath id="bowl"><circle cx="143" cy="122" r="68"/></clipPath>
+    <g clip-path="url(#bowl)"><rect x="60" y="114" width="170" height="90" fill="#10d3b0"/></g>
+    <path d="M96 84 Q104 66 124 60" stroke="#fff" stroke-width="7" stroke-linecap="round" fill="none"/>
+    <circle cx="86" cy="104" r="3" fill="#fff"/><circle cx="118" cy="144" r="4.5" fill="#6ee9d2"/><circle cx="126" cy="128" r="3" fill="#6ee9d2"/><circle cx="104" cy="152" r="6" fill="#4adfc3"/>
+    <g stroke="#c49a6c" stroke-linecap="round" fill="none"><path d="M91 176 L206 176" stroke-width="7"/><path d="M94 179 L84 232" stroke-width="7"/><path d="M124 180 L118 210" stroke-width="7"/><path d="M188 179 L198 232" stroke-width="7"/></g>
+  </g>
+  <text x="72" y="140" class="title">sub2api <tspan class="title" fill="var(--accent)" style="fill:var(--accent)">Helper</tspan></text>
+  <text x="72" y="190" class="tag">不碰主站，给 sub2api 补上定时、邮件与运营面板。</text>
+  <text x="72" y="224" class="tag" style="font-size:19px">A zero-touch sidecar for sub2api — schedules, mail, rewards and insight pages.</text>
+  <g>
+    <rect class="chip" x="72" y="262" width="132" height="40" rx="20"/><text class="chipt" x="138" y="288" text-anchor="middle">账号定时</text>
+    <rect class="chip" x="216" y="262" width="132" height="40" rx="20"/><text class="chipt" x="282" y="288" text-anchor="middle">邮件提醒</text>
+    <rect class="chip" x="360" y="262" width="132" height="40" rx="20"/><text class="chipt" x="426" y="288" text-anchor="middle">月度奖励</text>
+    <rect class="chip" x="504" y="262" width="132" height="40" rx="20"/><text class="chipt" x="570" y="288" text-anchor="middle">价格对比</text>
+    <rect class="chip" x="648" y="262" width="132" height="40" rx="20"/><text class="chipt" x="714" y="288" text-anchor="middle">运营流水</text>
+  </g>
+</svg>

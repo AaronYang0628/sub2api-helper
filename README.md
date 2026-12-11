@@ -1,140 +1,194 @@
-# sub2api Helper
+<div align="center">
 
-为 [Wei-Shaw/sub2api](https://github.com/Wei-Shaw/sub2api)（LLM API 网关）提供的边车服务：不修改官方主站，把账号定时、闲置提醒、月度奖励等自动化规则，以及画廊、模型价格统计、用户用量排名、可用模型、运营流水等功能页接进原站界面。Helper 的页面、资源和 API 统一挂载在 `/_helper/`。
+<img src="docs/assets/banner.svg" alt="sub2api Helper：不碰主站，给 sub2api 补上定时、邮件与运营面板" width="100%">
 
-[交互演示](https://aaronyang0628.github.io/sub2api-helper/) · [Docker 部署](docs/deployment.md) · [镜像与版本](https://github.com/AaronYang0628/sub2api-helper/releases) · [兼容性](docs/upstream-compatibility.md)
+<br>
 
-![账号列表中的定时按钮和 Pages 示例数据](site/preview.png)
+**sub2api 的边车：主站一行不改，它停机你也无感。**<br>
+*A zero-touch sidecar for [sub2api](https://github.com/Wei-Shaw/sub2api) — schedules, mail, rewards and insight pages that live inside the original UI.*
 
-Pages 用不同颜色标出新增的定时和邮件按钮，方便在示例列表中找到它们；实际部署沿用 sub2api 原生按钮的配色。演示操作使用内存中的示例数据，刷新即可重置。[演示说明](docs/pages.md)
+<br>
 
-## 特点
+[![CI](https://img.shields.io/github/actions/workflow/status/AaronYang0628/sub2api-helper/ci.yaml?branch=main&label=CI&logo=github)](https://github.com/AaronYang0628/sub2api-helper/actions/workflows/ci.yaml)
+[![Release](https://img.shields.io/github/v/release/AaronYang0628/sub2api-helper?label=release&color=0f9f87)](https://github.com/AaronYang0628/sub2api-helper/releases)
+[![GHCR](https://img.shields.io/badge/ghcr.io-sub2api--helper-2088ff?logo=docker&logoColor=white)](https://github.com/AaronYang0628/sub2api-helper/pkgs/container/sub2api-helper)
+[![Python](https://img.shields.io/badge/python-3.12-3776ab?logo=python&logoColor=white)](requirements.txt)
+[![FastAPI](https://img.shields.io/badge/FastAPI-sidecar-009688?logo=fastapi&logoColor=white)](https://fastapi.tiangolo.com/)
+[![Demo](https://img.shields.io/badge/demo-live-10d3b0)](https://aaronyang0628.github.io/sub2api-helper/)
+[![Last commit](https://img.shields.io/github/last-commit/AaronYang0628/sub2api-helper)](https://github.com/AaronYang0628/sub2api-helper/commits/main)
+[![Stars](https://img.shields.io/github/stars/AaronYang0628/sub2api-helper?style=flat&logo=github)](https://github.com/AaronYang0628/sub2api-helper/stargazers)
 
-- **不改官方主站。** Helper 与 sub2api 并列运行，不替换官方镜像，也不改主站源码；原站没有 Helper 也能照常使用。
-- **不代理 API 和模型调用。** 入口只把 `/_helper/` 交给 Helper，原站的登录、管理 API、模型网关、SSE、WebSocket 和静态文件全部直达 sub2api。
-- **Helper 停机不影响原站。** 停止 Helper 后，原站的页面、API 和模型调用照常，只是 Helper 的功能页打不开、后台规则暂停；已经写入 sub2api 的调度状态、已发的邮件和余额不会被撤销。开启页内增强后，首次加载页面可能多等一次入口超时，见下文。
-- **管理 Key 不下发给用户。** 管理 Key 只在 Helper 服务端使用并加密保存。功能页使用访客自己的 sub2api 登录态，页内按钮使用浏览器里已登录的身份；模型调用使用所选分组已有的普通 API Key，由服务端解析，浏览器只收到 Key 的名称与 ID。
+<br>
 
-## 页内增强：列表行按钮与接入指南
+[✨ 核心特性](#-核心特性) • [🧩 架构](#-它是怎么接进去的) • [📸 界面导览](#-界面导览) • [🚀 部署](#-docker-部署) • [🧪 开发](#-本地开发与验证) • [📚 文档](#-文档索引) • [🔒 安全](#-安全与数据边界)
 
-Helper 的功能通过两条路径出现在原站界面里。**侧栏功能页**走 sub2api 的自定义菜单，不需要网页注入，见下一节。**列表行按钮和「使用密钥」弹窗里的接入指南**属于可选试点，要在页面里注入脚本，必须同时开启两个开关，缺一不可。
+[**👉 在线演示（无需部署，直接点）**](https://aaronyang0628.github.io/sub2api-helper/)
 
-| 开关 | 位置 |
-| --- | --- |
-| `HELPER_NATIVE_UI=true` | Helper 的环境变量 |
-| `set $helper_injection_enabled 1;` | 入口 Nginx，样例见 [deploy/nginx/sub2api-helper.conf](deploy/nginx/sub2api-helper.conf) |
+</div>
 
-两者默认均关闭，只开其中一个不会出现按钮和弹窗指南。开启步骤见[部署文档第 4 节](docs/deployment.md#4-可选-beta网页注入)。
+<br>
 
-开启后，原站多出四处变化：
+<p align="center">
+  <img src="docs/assets/users.png" alt="sub2api 用户管理页：Helper 加进来的邮件按钮，已发提醒的用户行标黄，余额不足的标绿" width="92%">
+</p>
+<p align="center"><sub>
+  真实前端代码跑在示例数据上，<a href="https://aaronyang0628.github.io/sub2api-helper/">你也可以自己点</a>。图中的编号标注见下文「界面导览」。
+</sub></p>
 
-- **账号行「定时」**（`/admin/accounts`）：在操作列为单个账号设置运行时段（例如 `23:00 → 次日 09:00`），或套用「规则」页已启用的时段规则，或恢复全天运行。有启用的计划时，「定时」按钮亮起；账号名旁有原站同步按钮时，其后还会出现闹钟，悬停可查看时段。这不代表账号当前处于开启时段。
-- **用户行「邮件」**（`/admin/users`）：在操作列给该用户发送一封纯文本邮件，可选用内置模板或在「规则」页保存的模板。
-- **分组行「编辑接入指南」**（`/admin/groups`）：在原生「编辑」按钮旁多出一个入口，用来编辑该分组的接入指南。
-- **原「使用密钥」弹窗**（`/keys`）：用户点原来的「使用密钥」，弹窗里看到本组的接入教程，按客户端和系统分好，可以切换和复制。每个分组可选**追加到原生示例**（官方示例保留，指南作为其中一个标签页）或**替换原生示例**（只显示指南里的客户端）。
+运营 [sub2api](https://github.com/Wei-Shaw/sub2api) 久了，总会想要一些主站没有的东西：夜里自动停掉某些账号、给不活跃的用户发封提醒、月底给用量前三名发奖励、算清楚“在你这儿用到底比官方价省多少”。
 
-编写接入指南不需要写 Markdown：从客户端模板起稿（内置 Claude Code、Codex CLI、Gemini CLI、OpenCode，也可自定义），填写该组实际支持的模型 ID 和接入地址，再按系统（如 macOS / Linux、Windows CMD、PowerShell）修改终端命令或配置文件；编辑时可预览密钥持有者看到的内容。代码里的 `[[BASE_URL]]` 和 `[[MODEL]]` 会换成填写的地址和模型，`YOUR_API_KEY` 保持原样，由用户在本机替换，不要在共享指南里保存真实密钥。
+改主站意味着从此要自己维护一个分叉。**Helper 走另一条路：并列运行，把这些功能长进原站的界面里。** 官方升级，它跟着跟版，而不是反过来。
 
-指南只保存在 Helper 的数据卷，不写入官方主站。用户查看时，Helper 只接受密钥 ID，用本人的登录态向 sub2api 核实该密钥的归属和当前分组；不读取弹窗里的密钥或代码块，显示和复制都不会执行模板中的命令。分组没有配置指南、鉴权失败或不能确认弹窗结构时，保留官方界面；撤下指南后恢复官方内容。
+---
 
-**请求路径。** 开启后，只有页面导航的 HTML 文档请求会多经过一次 Helper：入口把接受 HTML 的 GET 导航请求转给 Helper，Helper 确认是 sub2api 的页面外壳后，才注入 `/_helper/native.css` 和 `/_helper/native.js`；除 `/_helper/` 和上述文档请求外，原站流量仍直达 sub2api。Helper 不可用时入口回到原站页面，首次加载可能多等一个连接超时（样例为 1 秒）或读取超时（样例为 10 秒）。
+## ✨ 核心特性
 
-**前提。** 行按钮、接入指南和功能页都要求 sub2api 的会话绑定（`session_binding_enabled`）处于关闭状态。每次操作都用浏览器里的登录态向上游重新验证身份；上游启用了会话绑定或读不到该设置时，Helper 停止这些页内操作，也不代为修改该设置，可改用 `/_helper/setup` 独立管理台。
+- 🧪 **不改主站**：与 sub2api 并列运行，不替换官方镜像、不改源码。
+- 🔌 **不进数据通路**：入口只把 `/_helper/` 交给 Helper，登录、管理 API、模型网关、SSE、WebSocket 全部直达原站。
+- 🛟 **停机无感**：Helper 挂了，原站照常服务；只是它的功能页打不开、后台规则暂停，已写入的状态不会被撤销。
+- ⏰ **账号定时**：跨午夜运行窗口，在账号行里直接设置；状态一致不重复写入，冲突计划一律按“不参与调度”处理。
+- ✉️ **闲置提醒与邮件**：N 天没用量就发信，可选随后禁用；模板、预览、测试邮件齐全。结果不确定的邮件标记待核对，**绝不自动重发**。
+- 🎁 **月度奖励**：按规则时区结算上个自然月，前三名发放余额。名单与金额先冻结再入账，**绝不重放**。
+- 🏷️ **用户行标色**：发过提醒标黄，余额低于今日消耗标绿，模板邮件按模板颜色。颜色只由服务端给出，浏览器不能自己指定。
+- 💸 **价格对比**：同样的用量，本站折算价对比官方标准价，给出预计节省；缺基准、缺价时宁可不下结论。
+- 🎨 **智商检测画廊**：同一道题让多个模型生成 HTML / SVG / 图片作品并排展示，在空 `sandbox` iframe 里渲染。
+- 🏆 **用量排名**：沿用上游用量表并追加预计奖励；普通用户看到去标识化榜单，管理员行与其他行完全一样。
+- 🧭 **可用模型**：每个分组能用哪些模型，一键复制模型名与思考档位；不碰上游「可用渠道」。
+- 📒 **运营流水**：人民币现金收支，订单同步、支付宝微信账单导入、定期记账；对外只读且白名单化，不含付款人。
+- 📖 **接入指南**：按分组、客户端、系统写接入教程，用户在原生「使用密钥」弹窗里直接看到。
+- 🔐 **Key 不外泄**：管理 Key 只在服务端加密保存；模型调用只用分组已有的普通 Key，浏览器只拿到名称和 ID。
 
-**Kubernetes。** Ingress 直接把请求转给 sub2api 时，增加一条 `/_helper` 前缀路由即可使用功能页。页内增强可把少数明确的页面入口交给后置 Nginx 分流，保留原有 API、模型路径及 `/` 的直连后端，见[部署文档](docs/deployment.md#入口分流)。
+## 🧩 它是怎么接进去的
 
-**关闭与限制。** 把 Nginx 的 `$helper_injection_enabled` 改回 `0` 并重载即可关闭，已打开的页面完整刷新后按钮消失；后台规则继续运行，已发送的邮件和已发放的余额都会保留。按钮只加在能确认行 ID 的行上（桌面端 `tr[data-row-id]`；窄屏卡片需在列设置中显示 ID）。上游调整表格或弹窗结构后，按钮和指南会暂时不显示，需要重新适配，排查步骤见 [native-list-troubleshooting.md](docs/native-list-troubleshooting.md)。
+```mermaid
+flowchart LR
+    B["浏览器 / API 客户端"] --> N{"入口 Nginx"}
+    N -- "/_helper/*" --> H["Helper<br/>FastAPI + SQLite"]
+    N -- "其余一切，直达" --> S["sub2api"]
+    H -- "管理 Key<br/>（服务端加密保存）" --> S
+    H -. "同步自定义菜单<br/>可选：页内注入按钮" .-> S
+```
 
-## 功能页：侧栏自定义菜单
+功能页通过 sub2api 自带的**自定义菜单**嵌进侧栏，样式直接复用上游；列表行里的按钮和「使用密钥」弹窗里的接入指南是**可选**的页内增强，要在入口和 Helper 两端同时打开开关才生效。默认部署里，Helper 一个字节的原站流量都不碰。
 
-管理员在 `/_helper/setup` 的「功能与菜单」里启用并同步后，功能页作为自定义菜单出现在 sub2api 侧栏，样式沿用 sub2api。每个功能页默认不上线，显示位置可独立选**用户端**或**管理员端**；上游的位置是单值，用户端项目同时出现在管理员的「我的账户」区。管理员端的页面只出现在管理员侧栏，普通用户即使知道地址也拿不到数据。菜单同步只管理 Helper 自己的菜单项，保留其他菜单及其在 sub2api 中的顺序。
+## 📸 界面导览
 
-| 菜单 | 默认显示位置 | 回答的问题 |
-| --- | --- | --- |
-| 智商检测 | 用户端 | 参测模型生成了什么作品 |
-| 模型价格统计 | 用户端 | 同样的用量，本站比按官方价使用省多少 |
-| 用户用量排名 | 用户端 | 本月谁用得最多，预计奖励多少 |
-| 可用模型 | 用户端 | 每个分组能用哪些模型 |
-| 站点收支公开 | 管理员端 | 实际收了多少钱、付了多少钱 |
+> 下面每张图都是演示站的真实页面，编号标注对应图下方的说明。
 
-**智商检测（作品画廊）**。管理员选定分组和普通 API Key 后，可从网关清单选择模型。保存配置前可点「测试生成」预览一次：会消耗额度，但不进入公开画廊。新建或修改调用设置后，需通过测试才可开启周期生成或加入同题对比；升级不会自动停掉未改动的既有配置。思考强度显示本次请求的英文值，`default` 表示不发送档位参数，不代表上游采用了某一档。「最大输出 Token」按模型配置；新建留空时不传上限，由网关决定，已有配置升级保留原来的 `8192`。定时默认关闭，默认间隔 30 分钟。「同题对比」让选中的多条配置收到相同提示词，各用本配置的模型和 Key 生成同一轮作品。上线后，用户在总览里看到自己有权访问的分组结果，每条模型配置一行，点开作品可查看生成时的模型、思考强度、提示词与耗时。生成会消耗所选分组 Key 的额度；HTML 和 SVG 作品在禁止脚本及外部资源请求的预览框中展示。[作品画廊示例](https://aaronyang0628.github.io/sub2api-helper/gallery.html)（离线示例数据）
+### 1. 账号定时：在原站列表里直接设
 
-**模型价格统计**。回答「同样的用量，在本站比直接按官方价使用预计省多少钱？」。使用前在「排名与奖励 → 定价设置」填写**每元对应的站内额度**和**每美元对应的人民币金额**，两项没有默认值。**本站折算价**是站内扣费按每元额度折成的人民币；**官方标准价**是同一批用量按官方单价（美元/百万 Token）计得的总额，再按汇率折成人民币。普通用户只看到本人在所选分组和期间的余额用量，不显示其他用户的用量或上游账号成本；管理员可查看全站启用的公开按量分组。只比较公开、非专属按量分组里按余额扣费的记录，订阅或混合分组不作对比。缺基准、缺价或用量不完整时不下结论；结果是当前基准下的估算，不是个人实付，也不表示站点盈亏。
+在账号行点「定时」，设一个跨午夜的运行窗口（例如 `23:00 → 次日 09:00`）。Helper 约每 30 秒核对一次，只在状态不一致时写入，不碰账号状态和凭据。
 
-**用户用量排名**。榜单窗口是规则时区的本自然月，沿用 sub2api 的用量表（请求数、各类 Token、费用），末列追加「预计奖励」。名次和奖励始终取自接口，页内排序只改变显示顺序。普通用户看到掩码后的邮箱或用户名，只有本人有标记，响应不含用户 ID 和完整地址；管理员看到完整邮箱。管理员默认与普通用户同榜、按相同名次获奖，可用「管理员参与排名」关闭，已冻结的结算不受影响。用量统计至月末 23:59:59，月结后自动发放；规则设为审核模式时在审核后发放。
+<p align="center"><img src="docs/assets/accounts.png" alt="账号管理页：定时按钮、闹钟标识、调度状态" width="92%"></p>
 
-**可用模型**。清单来自网关的 `/v1/models`，即该分组客户端实际看到的模型。用户可以搜索获准分组中的模型，复制单个或整组模型名，点思考档位复制 `low`、`high` 等英文参数值。此页不调用上游原生「可用渠道」，不展示本站倍率、渠道或支付信息。参考价优先取经 SHA-256 校验的公开价格库（可用 `HELPER_PRICE_CATALOG_URL` 指定，留空则不读取公开库），没有公开价时才显示「管理员补录 · 参考价」并标注来源；两种价格都不是本站售价。每个要展示的分组都需要一个启用的管理员普通 API Key，订阅分组还需要管理员账号自己持有有效订阅，否则该分组对用户显示「暂时无法读取」，管理员能看到原因。
+### 2. 用户维护：一眼看出谁需要关照
 
-**站点收支公开（运营流水）**。按付款日登记人民币或美元的实际收支，统一折合人民币；支持同步已确认的充值订单、导入支付宝和微信交易账单，以及为固定月费、年费设定时记账。开放到用户端后，登录用户可查看分类汇总、金额和已识别的支付方式及图标；不显示付款人、订单号、凭证或私有备注。年度收支和净现金流是已记账收入减支出，没有扣除用户尚未使用的充值余额，不是利润。定时记账只是在 Helper 登记，不代表支付平台确认扣款。
+在用户行直接发邮件，并按状态给整行上色：黄色是收到过闲置提醒，绿色是钱包余额已低于今日消耗，模板邮件按你给模板选的颜色。闲置提醒、月度奖励、余额标色都是**先预览、后启用**，新建默认关闭。
 
-价格统计比较的是用量的折算价，运营流水记录的是实际现金；模型价差、兑换额度和赠送余额都不计入流水。
+<p align="center"><img src="docs/assets/users.png" alt="用户管理页：邮件按钮与行标色" width="92%"></p>
 
-## 自动化
+### 3. 价格对比：到底省了多少
 
-四类规则在 `/_helper/setup` 的「规则」页配置，由 Helper 的后台任务执行：
+管理员填一次折算基准（每元额度、每美元人民币），之后用户在「模型价格统计」里看到同样用量在本站和按官方价的差距。只比较公开、非专属的按量分组里按余额扣费的记录，订阅或混合口径不下结论。
 
-- **账号时段**。按运行时段切换上游账号的「参与调度」状态，状态一致时不写入，不碰账号状态和凭据。跨午夜窗口按开始日计算，例如周五 23:00 到周六 09:00 属于周五。Helper 约每 30 秒核对一次，重启后按当前时间恢复；相互冲突的计划按不参与调度处理。在账号行显式保存「全天运行」会开启参与调度，并移除该账号由行按钮创建的计划。
-- **闲置提醒**。例如超过 30 天没有模型用量时发信，可选随后禁用。规则只处理最后使用时间明确的启用普通用户。发信前和禁用前都会重新读取上游用户状态；邮件结果不确定时标记人工核对，不自动重发。「用户维护 → 测试提醒」和规则行的「测试邮件」可向指定用户发送一封按规则渲染的真实邮件，它不计入自动提醒的发送记录，也不触发禁用。
-- **月度奖励**。按规则时区结算上个完整自然月，按实际费用从高到低排名，为前三名发放余额奖励；支持自动结算或管理员确认发放。首次发放前冻结名单与金额，到账结果不确定时保留待核对记录，不重复入账。
-- **用户行标色**。已发闲置提醒、测试提醒的用户行标黄；管理员用模板发的手动邮件按模板的「标注颜色」上色（默认灰色，自定义内容的邮件不上色）；「清除提醒标记」可去掉邮件标色，但不影响自动提醒的幂等记录。
-- **余额低于今日消耗标色**。可选规则：普通用户钱包余额小于今日已消耗的余额扣费额度时，用户列表标注所选颜色（默认绿色），约每 5 分钟刷新。只做标注，不发信、不改余额；订阅用量不计入。
+<p align="center"><img src="docs/assets/pricing.png" alt="模型价格统计页：折算基准、预计节省、逐模型对比" width="92%"></p>
 
-新增规则默认停用，启用前可预览命中的对象和动作，执行后在「执行记录」查看结果。邮件默认跟随 sub2api 后台的 SMTP 设置；需要账号登录的 SMTP，由管理员在「运行与系统 → 邮件服务」再填一次密码，只有 sub2api 未配置 SMTP 时才整组回退到 Helper 的环境变量。接口细节和边界见[上游兼容性](docs/upstream-compatibility.md)。
+### 4. 智商检测画廊：让模型自己出作品
 
-## Docker 部署
+选定分组、模型和该组已有的普通 Key，Helper 定时（默认 30 分钟）或手动让它们用**同一道题**生成作品，并排展示。生成会消耗 Key 的额度，所以新配置要先「测试生成」通过才能开启周期任务。
 
-下列命令从当前源码构建镜像。版本号以 [helper/VERSION](helper/VERSION) 为准，与上游 sub2api 的正式 Release 同号。创建 `.env` 后，把 `SUB2API_URL` 指向 Helper 容器能访问的原服务地址，并把 `SUB2API_PUBLIC_URL` 与 `HELPER_PUBLIC_URL` 设置为原有公网 HTTPS 地址。
+<p align="center"><img src="docs/assets/gallery.png" alt="智商检测画廊：每个模型一行，作品并排缩略图" width="92%"></p>
+
+每一项的行为边界都写得很细，见 **[功能详解](docs/features.md)**。
+
+## 🧱 工程上的小执念
+
+- **宁可不做，也不做错。** 凡是会动钱、动账号状态的路径（奖励入账、邮件发送、禁用用户），都是“先写意图、再执行、结果不确定就停下等人确认”，没有任何自动重试能让同一笔钱发两次。
+- **离线可测。** 近千个单元测试加六套浏览器回归，全部离线跑：假上游、无真实 Key、无付费模型调用。
+- **紧跟上游。** 每小时检查 sub2api 的正式 Release，自动开同步 PR，核对接口指纹与样式哈希；版本号与上游同号，不自己另起一套。
+- **不信任任何输入。** 输入模型一律 `extra="forbid"`；对外错误不回显原始输入、上游地址或凭据；模型输出过白名单净化再渲染。
+- **演示即产品。** [在线演示站](https://aaronyang0628.github.io/sub2api-helper/)用的是生产前端代码，只把后端换成了内存示例数据。
+
+## 🐳 Docker 部署
+
+三步上线。版本号以 [helper/VERSION](helper/VERSION) 为准，与上游 sub2api 的正式 Release 同号。
+
+| 方式 | 命令 | 适合 |
+| :-- | :-- | :-- |
+| 源码构建 | `docker compose up -d --build` | 想看着源码跑 |
+| 发布镜像 | `docker pull ghcr.io/aaronyang0628/sub2api-helper:0.2.27` | 直接上生产 |
+| 逐提交镜像 | `ghcr.io/aaronyang0628/sub2api-helper:sha-<提交 SHA>` | 尝鲜尚未发版的改动（amd64） |
 
 ```sh
 cp .env.example .env
-# 设置上述地址后再运行这一步
+# 把 SUB2API_URL 指向 Helper 容器能访问的 sub2api 地址，
+# 并把 SUB2API_PUBLIC_URL / HELPER_PUBLIC_URL 设为原有的公网 HTTPS 地址
 docker compose up -d --build
 ```
 
-1. **接入入口**：只把 `/_helper/` 转给 Helper，原站的网页、管理 API、模型网关和流式转发保持原样。Compose 默认监听宿主机回环地址的 `18080`；Nginx 样例见 [deploy/nginx/sub2api-helper.conf](deploy/nginx/sub2api-helper.conf)。
+1. **接入入口**：只把 `/_helper/` 转给 Helper，其余保持原样。Nginx 样例见 [deploy/nginx/sub2api-helper.conf](deploy/nginx/sub2api-helper.conf)，Compose 默认监听宿主机回环的 `18080`。
 2. **绑定管理 Key**：打开原公网域名下的 `/_helper/setup`，绑定管理员 API Key。
-3. **上线功能页**：到「功能与菜单」确认浏览器访问地址，再同步菜单。已有部署也可用这一步修正旧地址和补齐图标。
-4. **（可选）页内增强**：设置 `HELPER_NATIVE_UI=true` 并启用入口的网页注入，见上文。
+3. **上线功能页**：「功能与菜单」里确认访问地址，同步菜单，每个页面可单独选**用户端**或**管理员端**。
+4. **（可选）页内增强**：设置 `HELPER_NATIVE_UI=true` 并在入口开启网页注入，行按钮和接入指南就出现在原站里。
 
-不想自行构建时可以使用发布镜像：`ghcr.io/aaronyang0628/sub2api-helper` 带 `v<版本>` 与 `<版本>` 两个标签，只包含该版本发布时的内容；每次推送 `main` 另会发布 `sha-<提交 SHA>` 逐提交镜像（amd64），用于尚未随版本发布的改动。[镜像构建记录](https://github.com/AaronYang0628/sub2api-helper/actions/workflows/ci.yaml)
+发布镜像带 `v<版本>` 与 `<版本>` 两个标签。默认接入与回切、SMTP、备份升级与 Kubernetes 生产上线见[部署文档](docs/deployment.md)。
 
-默认接入与回切、SMTP、备份和升级步骤见[部署文档](docs/deployment.md)；生产上线（Kubernetes `extraDeploy`、Helper 故障影响与验收顺序）见该文档第 6 节。
+> **注意**：SQLite 与后台任务只支持单实例、单 worker。数据都在 `/data`（`helper.db` 与加密主密钥 `.key`），备份时整卷复制，`.key` 丢失无法恢复。
 
-**版本与发布。** 每小时检查 sub2api 的正式 Release，每个新版本都创建同步 PR 并核对接口与界面变化；PR 合并并通过 CI 后发布同版本的镜像和 GitHub Release。流程见[自动跟版与发布](docs/releases.md)，审阅基线见 [upstream-baseline.json](docs/upstream-baseline.json)。
-
-### 本地开发与验证
+## 🧪 本地开发与验证
 
 ```sh
 python3 -m venv .venv
 .venv/bin/pip install -r requirements.txt
-.venv/bin/python -m unittest discover -s tests -v
-node site/build.mjs
+.venv/bin/python -m unittest discover -s tests -v   # 全部离线
+node site/build.mjs                                   # 构建演示站
 python3 -m http.server 8090 --directory _site
 ```
 
-修改共享样式后使用 `npm --prefix ui ci && npm --prefix ui run build` 重新生成 CSS。原生行按钮的浏览器回归见 [测试说明](tests/native_ui/README.md)。构建镜像后可运行 `python3 tests/container_smoke.py sub2api-helper:0.2.27` 验证容器流程。上游样式与图标的许可见 [第三方声明](THIRD_PARTY_NOTICES.md)。
+改了共享样式后用 `npm --prefix ui ci && npm --prefix ui run build` 重新生成 CSS。浏览器回归见[测试说明](tests/native_ui/README.md)；构建镜像后可运行 `python3 tests/container_smoke.py sub2api-helper:0.2.27` 验证容器流程。
 
-## 安全与数据边界
-
-- **凭据保存**。管理 Key 与 SMTP 密码分别加密保存在数据卷，主密钥是数据库旁的 `.key` 文件（权限 `0600`），丢失后无法恢复。管理台以会话 token 操作，会话只存在于内存。管理 Key 不放进 Nginx 请求头、网页链接或仓库。
-- **身份验证**。功能页用访客自己的 sub2api 登录态换取会话，页内按钮用浏览器里已登录的身份，每次请求都向上游重新验证；管理 Key 不会附加到用户请求或模型网关请求上。
-- **模型调用**。画廊生成和可用模型页都使用分组已有的普通 API Key，由服务端解析；这类鉴权可能刷新 Key 的最后使用时间，Helper 不承诺对上游零写入。
-- **对外错误**。错误响应不回显原始输入、上游地址、响应体或凭据。画廊生成失败时，普通用户只看到固定提示；脱敏后的错误摘要、HTTP 状态和 Request ID 只写入生成日志，经管理接口提供给管理员。
-- **作品渲染**。模型输出经白名单净化后，在空 `sandbox` iframe 和严格 CSP 中展示，不插入应用页面。
-- **公开数据**。用户榜单对普通用户掩码；运营流水的门户接口始终只读，不返回管理端的来源、私有备注、凭证和订单关联。
-- **数据与运行**。所有数据保存在 `/data`（`helper.db` 与 `.key`），容器以 UID `10001` 运行。SQLite 与后台任务只支持一个实例、一个 worker。备份时复制整个数据卷并保护 `.env`。
-- **日志**。菜单链接带有用户的 JWT，Nginx 样例不记录 `/_helper/` 带 query 的访问日志，Helper 容器自身关闭 access log。
-
-## 文档索引
+## 📚 文档索引
 
 | 文档 | 内容 |
 | --- | --- |
-| [部署文档](docs/deployment.md) | 构建与配置、默认入口、网页注入、回切、SMTP、备份与升级、Kubernetes 生产上线、定价基准与记账核对 |
-| [Nginx 样例](deploy/nginx/sub2api-helper.conf) | 把 `/_helper/` 分流给 Helper 的完整配置，含可选的网页注入开关 |
+| [功能详解](docs/features.md) | 每个功能页、自动化规则与安全边界的完整说明 |
+| [部署文档](docs/deployment.md) | 构建与配置、默认入口、网页注入、回切、SMTP、备份与升级、Kubernetes 上线 |
+| [Nginx 样例](deploy/nginx/sub2api-helper.conf) | 把 `/_helper/` 分流给 Helper 的完整配置，含可选的注入开关 |
 | [.env.example](.env.example) | 环境变量与默认值 |
-| [上游兼容性](docs/upstream-compatibility.md) | 使用的 sub2api 接口、必须保留的行为与限制、版本基线 |
+| [上游兼容性](docs/upstream-compatibility.md) | 使用的 sub2api 接口、必须保留的行为与版本基线 |
 | [自动跟版与发布](docs/releases.md) | 同步上游 Release 与发布镜像的流程 |
-| [界面演示](docs/pages.md) | GitHub Pages 演示站的说明 |
+| [界面演示](docs/pages.md) | GitHub Pages 演示站说明 |
 | [排障：没有「邮件」按钮](docs/native-list-troubleshooting.md) | 页内按钮不出现时的对照检查 |
-| [原生行按钮回归](tests/native_ui/README.md) | 浏览器回归的运行方式 |
-| [第三方声明](THIRD_PARTY_NOTICES.md) | 上游样式与图标、内置价格目录的许可 |
+
+## 🔒 安全与数据边界
+
+- **凭据**：管理 Key 与 SMTP 密码分别加密保存在数据卷，主密钥是数据库旁的 `.key`（权限 `0600`）。管理 Key 不放进 Nginx 请求头、网页链接或仓库，也不会附加到用户或模型网关请求上。
+- **身份**：功能页用访客自己的 sub2api 登录态换会话，页内按钮每次请求都向上游重新验证；上游启用了会话绑定时，页内操作自动停用。
+- **模型调用**：只用分组已有的普通 API Key，由服务端解析；这类鉴权可能刷新 Key 的最后使用时间，Helper 不承诺对上游零写入。
+- **公开数据**：榜单对普通用户掩码；运营流水的门户接口始终只读，不返回付款人、订单号、凭证或私有备注。
+- **日志**：菜单链接带有用户的 JWT，Nginx 样例不记录 `/_helper/` 带 query 的访问日志，Helper 容器自身关闭 access log。
+
+更完整的说明见[功能详解 · 安全与数据边界](docs/features.md#安全与数据边界)。
+
+## 📄 许可与致谢
+
+站点界面样式与部分图标源自上游 [Wei-Shaw/sub2api](https://github.com/Wei-Shaw/sub2api)（LGPL-3.0-or-later），内置价格目录来自 [model-price-repo](https://github.com/Wei-Shaw/model-price-repo)（MIT）。完整声明见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)，许可文本在 [LICENSES/](LICENSES/)。
+
+## ⭐ Star History
+
+<a href="https://star-history.com/#AaronYang0628/sub2api-helper&Date">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/svg?repos=AaronYang0628/sub2api-helper&type=Date&theme=dark">
+    <img alt="Star History Chart" src="https://api.star-history.com/svg?repos=AaronYang0628/sub2api-helper&type=Date">
+  </picture>
+</a>
+
+<div align="center">
+
+<br>
+
+<img src="docs/assets/logo.svg" alt="" width="64">
+
+**如果它帮你省下了半夜起来改账号开关的时间，点个 ⭐ 就是最好的反馈。**
+
+</div>
