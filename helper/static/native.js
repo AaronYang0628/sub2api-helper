@@ -3,6 +3,7 @@
  * Upstream portions are LGPL-3.0; see THIRD_PARTY_NOTICES.md and LICENSES/.
  * This bridge never reads refresh credentials or changes native login state.
  * A group's guide is folded into the official Use Key dialog; see useKeyModal().
+ * An account run by one enabled plan is marked in its own row; see reconcilePlans().
  */
 'use strict';
 (() => {
@@ -31,6 +32,7 @@
   const state = { key: '', phase: 'idle', status: {}, error: '', scheduled: false, dialog: null, generation: 0, observedToken: undefined, useKey: null };
   const paths = {
     clock: 'M12 6v6h4.5m4.5 0a9 9 0 11-18 0 9 9 0 0118 0z',
+    alarm: 'M12 9v4l2.5 1.5M7 19l-2 2m12-2 2 2M3 7l4-4m14 4-4-4M20 13a8 8 0 1 1-16 0 8 8 0 0 1 16 0z',
     mail: 'M21.75 6.75v10.5a2.25 2.25 0 01-2.25 2.25h-15a2.25 2.25 0 01-2.25-2.25V6.75m19.5 0A2.25 2.25 0 0019.5 4.5h-15a2.25 2.25 0 00-2.25 2.25m19.5 0v.243a2.25 2.25 0 01-1.07 1.916l-7.5 4.615a2.25 2.25 0 01-2.36 0L3.32 8.91a2.25 2.25 0 01-1.07-1.916V6.75',
     book: 'M12 5.5c-3-2-6-2-9-1v14c3-1 6-1 9 1 3-2 6-2 9-1v-14c-3-1-6-1-9 1Zm0 0v14',
     x: 'M6 18L18 6M6 6l12 12',
@@ -71,10 +73,14 @@
   function validID(value) { return typeof value === 'string' && /^[1-9][0-9]*$/.test(value) && Number.isSafeInteger(Number(value)) ? value : null; }
   function visible(node) { return node.isConnected && node.getClientRects().length > 0 && !node.closest('[hidden], [aria-hidden="true"]'); }
   function errorMessage(error) { return error?.message || '助手请求未完成，请稍后重试。'; }
-  async function request(path, method = 'GET', body) {
+  async function request(path, method = 'GET', body, signal) {
     const credential = token(), kind = currentKind();
     if (!credential) throw new Error('请先登录 sub2api。');
     const controller = new AbortController(), timer = setTimeout(() => controller.abort(), 15000);
+    // A caller may abandon a read it no longer waits for; an answer that still comes back changes nothing.
+    const abandon = () => controller.abort();
+    signal?.addEventListener('abort', abandon);
+    if (signal?.aborted) controller.abort();
     try {
       const response = await fetch(API + path, { method, credentials: 'omit', redirect: 'error', signal: controller.signal,
         headers: { Authorization: `Bearer ${credential}`, 'X-Admin-UI-Request': '1', ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}) },
@@ -83,7 +89,7 @@
       if (!response.ok) {
         let detail = typeof data?.detail === 'string' ? data.detail : data?.detail?.message || '助手拒绝了此操作。';
         if (response.status === 429) { const retry = response.headers.get('Retry-After'); detail = /^\d+$/.test(retry || '') ? `操作过于频繁，请 ${retry} 秒后重试。` : '操作过于频繁，请稍后再试。'; }
-        if ((kind === 'accounts' || kind === 'users') && currentKind() === kind && token() === credential && (response.status === 401 || response.status === 403)) { state.phase = 'error'; state.error = detail; scheduleScan(); }
+        if ((kind === 'accounts' || kind === 'users') && !signal?.aborted && currentKind() === kind && token() === credential && (response.status === 401 || response.status === 403)) { state.phase = 'error'; state.error = detail; scheduleScan(); }
         throw new Error(detail);
       }
       return data;
@@ -91,7 +97,7 @@
       if (error.name === 'AbortError') throw new Error('助手请求超时，请检查服务后重试。');
       if (error instanceof TypeError) throw new Error('无法连接助手服务，请检查代理与网络。');
       throw error;
-    } finally { clearTimeout(timer); }
+    } finally { clearTimeout(timer); signal?.removeEventListener('abort', abandon); }
   }
   function revokeNativeSession(credential) {
     // Logout remains entirely upstream-owned. This separate request only
@@ -126,6 +132,7 @@
     dialog.append(element('div', { class: 'modal-header' }, heading, close), body, footer);
     dialog.addEventListener('cancel', () => closeDialog());
     document.body.append(dialog); state.dialog = dialog; dialog.showModal();
+    tipHide();
     return { dialog, body, footer, heading, current: () => state.dialog === dialog && generation === state.generation };
   }
   function formatWeekdays(weekdays) {
@@ -147,6 +154,8 @@
   }
   async function accountDialog(id) {
     const view = openDialog('账号定时调度');
+    // The row is read again after a save under the identity that opened this dialog, and no other.
+    const key = state.key, saved = () => { if (state.key === key) recheckPlan(id); };
     try {
       const data = await request(`/accounts/${id}/schedule`);
       if (!view.current()) return;
@@ -227,7 +236,7 @@
             view.footer.replaceChildren(button('关闭', closeDialog));
           } catch (error) {
             if (view.current()) { feedback.textContent = errorMessage(error); feedback.hidden = false; removeButton.disabled = false; }
-          }
+          } finally { saved(); }
         }, 'btn btn-secondary btn-sm');
         sharedCard = element('div', { class: 'helper-native-shared', 'data-helper-shared-schedule': String(shared.id) },
           element('div', { class: 'helper-native-shared-title' }, `当前所属规则：${shared.name}`),
@@ -282,7 +291,7 @@
           view.body.replaceChildren(message('设置已保存。原生列表的调度状态将在下次刷新时同步。', 'success'));
           view.footer.replaceChildren(button('关闭', closeDialog));
         } catch (error) { if (view.current()) { feedback.textContent = errorMessage(error); feedback.hidden = false; } }
-        finally { submit.disabled = readOnly || (useRule.checked && !enabledSchedules.length); }
+        finally { submit.disabled = readOnly || (useRule.checked && !enabledSchedules.length); saved(); }
       });
       view.body.replaceChildren(form);
       view.footer.replaceChildren(button('取消', closeDialog), submit);
@@ -290,6 +299,7 @@
   }
   async function userDialog(id) {
     const view = openDialog('发送邮件');
+    const key = state.key, saved = () => { if (state.key === key) recheckUserMail(id); };
     try {
       const user = await request(`/users/${id}`);
       if (!view.current()) return;
@@ -332,7 +342,7 @@
         element('div', { class: 'helper-native-recipient' }, element('strong', {}, user.email), element('span', {}, `用户 #${id}${user.username ? ` · ${user.username}` : ''}`)),
         message('仅向当前选中的用户发信，不批量发送、不自动修改用户状态。'),
         !state.status.mail_configured ? message('邮件服务尚未就绪：请在 Helper 管理台「运行与系统 → 邮件服务」确认 sub2api 的 SMTP 设置并填写 SMTP 密码' + (state.status.mail_problem_text ? `。${state.status.mail_problem_text}` : ''), 'warning') : null,
-        field('邮件模板', template, '可在 Helper 管理台（/_helper/setup）的「规则」页新增或编辑可复用模板。'),
+        field('邮件模板', template, '选择模板发信后，这个用户的行会标成该模板设置的颜色；自定义邮件不标色。模板与颜色可在 Helper 管理台（/_helper/setup）的「规则」页新增或编辑。'),
         field('主题', subject),
         field('正文', body, '以纯文本邮件发送。'),
         previewBox,
@@ -340,13 +350,15 @@
       form.addEventListener('submit', async event => {
         event.preventDefault(); if (!state.status.mail_configured) return;
         submit.disabled = true; feedback.hidden = true;
+        let sent = false;
         try {
-          await request(`/users/${id}/email`, 'POST', { subject: subject.value, body: body.value });
+          await request(`/users/${id}/email`, 'POST', { subject: subject.value, body: body.value, ...(template.value === 'custom' ? {} : { template_id: template.value }) });
+          sent = true;
           if (!view.current()) return;
           view.body.replaceChildren(message(`邮件已发送给用户 #${id}。`, 'success'));
           view.footer.replaceChildren(button('关闭', closeDialog));
         } catch (error) { if (view.current()) { feedback.textContent = errorMessage(error); feedback.hidden = false; } }
-        finally { submit.disabled = !state.status.mail_configured; }
+        finally { submit.disabled = !state.status.mail_configured; if (sent) saved(); }
       });
       view.body.replaceChildren(form); view.footer.replaceChildren(button('取消', closeDialog), submit);
     } catch (error) { if (view.current()) { view.body.replaceChildren(message(errorMessage(error), 'error')); view.footer.replaceChildren(button('关闭', closeDialog)); } }
@@ -464,6 +476,354 @@
     if (!hint) { hint = element('p', { class: 'helper-native-message px-4 py-3', 'data-helper-native-mobile-hint': 'true', role: 'status' }, text); container.prepend(hint); }
     else if (hint.textContent !== text) hint.textContent = text;
     for (const old of previous) if (old !== hint) old.remove();
+  }
+  // ---- Account schedule marks -------------------------------------------------------------------
+  // An account run by one valid, enabled plan, its own window or a shared rule, is marked in its row:
+  // the 定时 action takes the enabled colors, and a clock follows the site's own sync button by the
+  // name. native_api.py decides what counts, from the plans it keeps: a plan exists, whether or not
+  // its window is open now. One read covers the rows shown; nothing is written from here.
+  const SYNC_LABELS = ['同步并保存上游分组名称与备注', 'Sync and save upstream group name and notes'];
+  const ALARM = 'helper-native-plan-alarm', PLAN = 'helper-native-plan', TIP = 'helper-native-plan-tip';
+  // items holds the account IDs of one identity on the account list, each with the summary text of its
+  // one enabled plan or with null for "answered: none". failed holds the IDs of a read that did not
+  // come back. recheck names accounts saved from their row, to be read again whatever the save
+  // answered. ticket numbers the reads: only the newest one may change anything, and a read left
+  // behind is abandoned as well.
+  const plans = { key: '', items: new Map(), failed: new Set(), recheck: new Set(), ticket: 0, pending: false, asked: null, controller: null };
+  const planNames = new WeakMap();
+  const tip = { node: null, text: '', pointer: false, focus: false, timer: 0 };
+  let tipBox = null;
+  function planText(item) {
+    // Only what every saved plan was validated with: a value missing here is no summary at all.
+    const clock = value => typeof value === 'string' && /^(?:[01]\d|2[0-3]):[0-5]\d$/.test(value);
+    const days = item && item.weekdays;
+    if (!item || (item.mode !== 'window' && item.mode !== 'rule') || !clock(item.start) || !clock(item.end)
+        || typeof item.timezone !== 'string' || !item.timezone.trim() || !Array.isArray(days) || !days.length
+        || days.some(n => !Number.isInteger(n) || n < 0 || n > 6)) return null;
+    const name = typeof item.name === 'string' ? item.name.trim() : '';
+    return `${item.mode === 'rule' ? '共享规则' : '独立计划'}${name ? `：${name}` : ''} · ${formatScheduleWindow(item.start, item.end, item.timezone, days)}`;
+  }
+  function syncAnchor(row) {
+    // The site gives its own button the same words as title and aria-label, in either language.
+    // Only that is looked for: no column number, no build attribute, no icon shape.
+    const found = [...row.querySelectorAll('button[title][aria-label]')]
+      .filter(b => !b.hasAttribute('data-helper-native-action') && SYNC_LABELS.includes(b.title) && b.getAttribute('aria-label') === b.title && visible(b));
+    return found.length === 1 ? found[0] : null;
+  }
+  function rowPlanID(node) {
+    // The ID the mark's row shows now, corroborated like a guide row should DataTable have fallen back to an index.
+    const row = node.closest('tr[data-row-id], [data-helper-native-card]');
+    return row ? guideRowID(row, currentRowID(node)) : null;
+  }
+  function markPlan(node, text, label) {
+    // The name says it to assistive technology and the title to a pointer; the note repeats the same
+    // text where a keyboard reaches it, and holds the title's place while it is shown.
+    const name = `${label} · ${text}`;
+    if (node.dataset.helperPlan !== text) {
+      if (tip.node === node) tipHide();
+      node.dataset.helperPlan = text; planNames.set(node, name);
+      node.setAttribute('title', name); node.setAttribute('aria-label', name);
+    }
+    node.classList.add(PLAN);
+  }
+  function unmarkPlan(node) {
+    if (!node.classList.contains(PLAN)) return;
+    if (tip.node === node) tipHide();
+    node.classList.remove(PLAN); delete node.dataset.helperPlan; planNames.delete(node);
+    node.setAttribute('title', actions.accounts[1]); node.setAttribute('aria-label', actions.accounts[1]);
+  }
+  function openPlan(event) {
+    event.preventDefault(); event.stopPropagation(); tipHide();
+    if (currentKind() !== 'accounts' || state.phase !== 'ready' || !token() || token() !== state.observedToken) return;
+    // As for the 定时 action: a reused row is opened by the ID it shows now.
+    const id = currentRowID(event.currentTarget);
+    if (id) accountDialog(id);
+  }
+  function reconcilePlans(usable) {
+    if (tip.node) tipFollow();
+    const live = new Map(usable), anchors = new Map();
+    const anchorOf = info => { if (!anchors.has(info)) anchors.set(info, syncAnchor(info.row)); return anchors.get(info); };
+    // Every mark drawn is checked against the row it sits in now: a row reused for another account
+    // keeps nothing of the one before it.
+    for (const node of document.querySelectorAll('[data-helper-plan], [data-helper-native-action="accounts"]')) {
+      const id = rowPlanID(node), info = id ? live.get(id) : null, text = info ? plans.items.get(id) || null : null;
+      if (!node.classList.contains(ALARM)) { if (text) markPlan(node, text, '账号定时设置（已启用）'); else unmarkPlan(node); continue; }
+      const anchor = info ? anchorOf(info) : null;
+      if (!anchor || !text) { if (tip.node === node) tipHide(); node.remove(); continue; }
+      if (node.previousElementSibling !== anchor) anchor.after(node);
+      markPlan(node, text, '定时已启用');
+    }
+    for (const [id, info] of live) {
+      const text = plans.items.get(id); if (!text) continue;
+      // Where the site has no sync button of its own in the row, nothing is placed: the action alone is colored.
+      const anchor = anchorOf(info);
+      if (!anchor || anchor.nextElementSibling?.classList.contains(ALARM)) continue;
+      const alarm = element('button', { type: 'button', class: ALARM }, icon('alarm'));
+      alarm.addEventListener('click', openPlan);
+      anchor.after(alarm);
+      markPlan(alarm, text, '定时已启用');
+    }
+  }
+  function plansFor(key) {
+    // Another identity, another page, or actions not ready: nothing is kept of what was before.
+    if (plans.key === key) return;
+    plans.key = key; plans.items.clear(); plans.failed.clear(); plans.recheck.clear();
+    plans.ticket++; plans.pending = false; plans.asked = null; plans.controller?.abort(); plans.controller = null; tipHide();
+  }
+  function recheckPlan(id) {
+    // After any answer to a save the row is read again, and the write is never repeated here. Until
+    // that read answers the row shows no mark: whether the plan was kept is exactly what it finds out.
+    plans.items.delete(id); plans.failed.delete(id); plans.recheck.add(id); scheduleScan();
+  }
+  function loadPlans(usable, key) {
+    const wanted = new Set(usable.map(([id]) => id));
+    // When an account leaves the list, discard both cached and pending data for it.
+    for (const group of [plans.items, plans.failed, plans.recheck, plans.asked]) {
+      for (const id of group?.keys() || []) if (!wanted.has(id)) group.delete(id);
+    }
+    const missing = [...wanted].filter(id => plans.recheck.has(id) || (!plans.items.has(id) && !plans.failed.has(id)));
+    if (!missing.length || plans.pending) return; // Coalesce page changes behind the outstanding read.
+    const ids = missing.slice(0, 100), credential = token(), ticket = ++plans.ticket, asked = new Set(ids);
+    for (const id of ids) plans.recheck.delete(id);
+    plans.pending = true;
+    plans.asked = asked;
+    plans.controller = new AbortController();
+    // An answer counts only while it is still the newest read of the same identity on the same page.
+    const live = () => plans.ticket === ticket && state.key === key && currentKind() === 'accounts' && token() === credential;
+    request(`/accounts/schedule-summaries?${ids.map(id => `account_id=${id}`).join('&')}`, 'GET', undefined, plans.controller.signal)
+      .then(data => {
+        if (!live()) return;
+        // Answered is answered, with a plan or without: an account the read left out is known to have none.
+        for (const id of asked) if (!plans.recheck.has(id)) plans.items.set(id, null);
+        for (const item of Array.isArray(data?.items) ? data.items : []) {
+          const id = item && String(item.account_id);
+          if (!asked.has(id) || plans.recheck.has(id)) continue; // an account saved while this read was out is read again
+          const text = planText(item);
+          if (text) plans.items.set(id, text);
+        }
+      })
+      .catch(() => { if (live()) for (const id of asked) if (!plans.recheck.has(id)) plans.failed.add(id); })
+      .finally(() => {
+        if (plans.ticket === ticket) {
+          plans.pending = false; plans.asked = null; plans.controller = null; scheduleScan();
+        }
+      });
+  }
+  function tipRestore(node) { const name = planNames.get(node); if (name) node.setAttribute('title', name); }
+  function tipShow(node) {
+    if (!planNames.get(node)) return;
+    clearTimeout(tip.timer);
+    if (tip.node !== node) { if (tip.node) tipRestore(tip.node); tip.node = node; node.removeAttribute('title'); }
+    const text = node.dataset.helperPlan;
+    if (tip.text !== text) {
+      tip.text = text;
+      if (!tipBox) { tipBox = element('div', { class: TIP, role: 'tooltip' }); document.body.append(tipBox); }
+      tipBox.replaceChildren(element('span', { class: 'helper-native-plan-tip-title' }, '定时已启用'), element('span', {}, text),
+        element('span', { class: 'helper-native-plan-tip-note' }, '有有效的定时计划，不代表此刻正在调度。'));
+    }
+    tipBox.classList.add('is-shown');
+    placeTip();
+  }
+  function tipHide() {
+    clearTimeout(tip.timer);
+    tip.pointer = false; tip.focus = false; tip.text = '';
+    const node = tip.node; tip.node = null;
+    if (tipBox) { tipBox.classList.remove('is-shown'); tipBox.replaceChildren(); }
+    if (node) tipRestore(node);
+  }
+  function placeTip() {
+    const node = tip.node; if (!node || !tipBox) return;
+    const rect = node.getBoundingClientRect(), box = tipBox.getBoundingClientRect();
+    const width = document.documentElement.clientWidth, height = document.documentElement.clientHeight, gap = 6, edge = 8;
+    if (rect.bottom < 0 || rect.top > height) { tipHide(); return; } // scrolled out of the window with its control
+    // Under the control, which leaves the buttons of its own row free; over it near the bottom of the window.
+    const top = rect.bottom + gap + box.height > height - edge ? rect.top - gap - box.height : rect.bottom + gap;
+    tipBox.style.top = `${Math.round(Math.max(edge, top))}px`;
+    tipBox.style.left = `${Math.round(Math.max(edge, Math.min(rect.left, width - box.width - edge)))}px`;
+  }
+  function tipFollow() { if (tip.node) { if (visible(tip.node)) placeTip(); else tipHide(); } }
+  const planControl = target => target instanceof Element ? target.closest('[data-helper-plan]') : null;
+  function tipOver(event) {
+    const control = planControl(event.target);
+    // A pointer has no hover to speak of on a touch screen: a tap opens the same dialog as the 定时 action.
+    if (control) { if (event.pointerType !== 'touch') { clearTimeout(tip.timer); tip.pointer = true; tipShow(control); } return; }
+    if (tip.node && event.target.closest(`.${TIP}`)) clearTimeout(tip.timer);
+  }
+  function tipOut(event) {
+    if (!tip.node || planControl(event.relatedTarget) || event.relatedTarget?.closest?.(`.${TIP}`)) return;
+    // The note stays reachable: the pointer may cross the gap between the control and the note.
+    clearTimeout(tip.timer);
+    tip.timer = setTimeout(() => { tip.pointer = false; if (!tip.focus) tipHide(); }, 120);
+  }
+  function tipFocus(event) {
+    const control = planControl(event.target);
+    if (control && control.matches(':focus-visible')) { tip.focus = true; tipShow(control); }
+  }
+  function tipBlur(event) {
+    if (!planControl(event.target)) return;
+    tip.focus = false;
+    if (!tip.pointer) tipHide();
+  }
+  function tipEscape(event) {
+    if (event.key !== 'Escape' || !tip.node) return;
+    tipHide(); // The note goes; the focus stays where it is
+  }
+  // ---- User mail highlights ---------------------------------------------------------------------
+  // The server decides each row's tint (idle and test reminders are yellow, a mail sent from a template takes
+  // the template's colour, the balance rule paints its own) and sends only a tone name; the colours live in
+  // native.css. A row with no tone stays plain and only its 邮件 button gets a hover hint.
+  const TONES = ['gray', 'yellow', 'green', 'red', 'blue'];
+  const TONE = 'helper-native-tone', TONE_BTN = 'helper-native-tone-btn';
+  const toneClasses = [TONE, ...TONES.map(name => `${TONE}-${name}`)];
+  const userMails = { key: '', items: new Map(), failed: new Set(), recheck: new Set(), ticket: 0, pending: false, asked: null, controller: null };
+  function userRowID(row, id) {
+    if (!id) return null;
+    // Desktop /admin/users renders plain String(id) in the ID column; accept both plain and #id.
+    if (!row.matches('tr[data-index]') || row.dataset.index !== id) return id;
+    const headers = [...(row.closest('table')?.tHead?.rows[0]?.cells || [])];
+    const column = headers.findIndex(h => h.textContent.trim() === 'ID');
+    const cell = column >= 0 ? row.cells[column]?.textContent.trim() : '';
+    return cell === id || cell === `#${id}` ? id : null;
+  }
+  function rowUserID(node) {
+    const row = node.closest('tr[data-row-id], [data-helper-native-card]');
+    return row ? userRowID(row, currentRowID(node)) : null;
+  }
+  function formatMailTime(value) {
+    if (typeof value !== 'string' || !value.trim()) return '';
+    const date = new Date(value);
+    if (Number.isNaN(date.getTime())) return '';
+    try {
+      const parts = new Intl.DateTimeFormat('zh-CN', { year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hour12: false }).formatToParts(date);
+      const get = type => parts.find(p => p.type === type)?.value || '';
+      return `${get('year')}/${get('month')}/${get('day')} ${get('hour')}:${get('minute')}`;
+    } catch (_) { return value; }
+  }
+  function userMailSummary(item) {
+    if (!item || typeof item !== 'object') return null;
+    const tone = TONES.includes(item.tone) ? item.tone : null;
+    const count = Number.isInteger(item.count) && item.count > 0 ? item.count : 0;
+    // The clear action is only for marks the mail history created; a row tinted by the balance rule alone has none.
+    const hasMail = item.has_mail === true || count > 0;
+    if (!tone && !hasMail) return null;
+    if (tone) {
+      const label = typeof item.tone_label === 'string' && item.tone_label.trim() ? item.tone_label.trim() : '已标记';
+      const at = item.source === 'balance' ? '' : formatMailTime(item.tone_at);
+      return { tone, hasMail, title: `${label}${at ? ` · ${at}` : ''}` };
+    }
+    const at = formatMailTime(item.at);
+    return { tone: null, hasMail, title: `最近发信${at ? ` · ${at}` : ''}` };
+  }
+  function reconcileUserMails(usable) {
+    const live = new Map(usable);
+    const untint = node => { node.classList.remove(...toneClasses); node.removeAttribute('data-helper-tone'); };
+    for (const node of document.querySelectorAll(`.${TONE}, [data-helper-tone]`)) {
+      const id = rowUserID(node), info = id ? live.get(id) : null, summary = info && info.row === node ? userMails.items.get(id) : null;
+      if (!summary?.tone || node.getAttribute('data-helper-tone') !== summary.tone) untint(node);
+    }
+    for (const btn of document.querySelectorAll(`.${TONE_BTN}, [data-helper-native-action="users"]`)) {
+      const id = rowUserID(btn), info = id ? live.get(id) : null, summary = info && info.group === btn.parentElement ? userMails.items.get(id) : null;
+      if (!summary) {
+        btn.classList.remove(TONE_BTN);
+        if (btn.getAttribute('title') !== actions.users[1]) btn.setAttribute('title', actions.users[1]);
+        if (btn.getAttribute('aria-label') !== actions.users[1]) btn.setAttribute('aria-label', actions.users[1]);
+      } else if (summary.tone) {
+        btn.classList.add(TONE_BTN);
+        // The aria-label overrides the visible text, so it must keep the action name
+        // (same pattern as markPlan) or screen readers lose what the button does.
+        const accessible = `${actions.users[1]} · ${summary.title}`;
+        if (btn.getAttribute('title') !== summary.title) btn.setAttribute('title', summary.title);
+        if (btn.getAttribute('aria-label') !== accessible) btn.setAttribute('aria-label', accessible);
+      } else {
+        btn.classList.remove(TONE_BTN);
+        if (btn.getAttribute('title') !== summary.title) btn.setAttribute('title', summary.title);
+        if (btn.getAttribute('aria-label') !== actions.users[1]) btn.setAttribute('aria-label', actions.users[1]);
+      }
+    }
+    for (const [id, info] of live) {
+      const summary = userMails.items.get(id);
+      if (!summary?.tone) continue;
+      if (info.row.getAttribute('data-helper-tone') === summary.tone && info.row.classList.contains(TONE)) continue;
+      info.row.classList.remove(...toneClasses);
+      info.row.classList.add(TONE, `${TONE}-${summary.tone}`);
+      info.row.setAttribute('data-helper-tone', summary.tone);
+    }
+  }
+  function userMailsFor(key) {
+    if (userMails.key === key) return;
+    userMails.key = key; userMails.items.clear(); userMails.failed.clear(); userMails.recheck.clear();
+    userMails.ticket++; userMails.pending = false; userMails.asked = null; userMails.controller?.abort(); userMails.controller = null;
+  }
+  function recheckUserMail(id) {
+    userMails.items.delete(id); userMails.failed.delete(id); userMails.recheck.add(id); scheduleScan();
+  }
+  function loadUserMails(usable, key) {
+    const wanted = new Set(usable.map(([id]) => id));
+    for (const group of [userMails.items, userMails.failed, userMails.recheck, userMails.asked]) {
+      for (const id of group?.keys() || []) if (!wanted.has(id)) group.delete(id);
+    }
+    const missing = [...wanted].filter(id => userMails.recheck.has(id) || (!userMails.items.has(id) && !userMails.failed.has(id)));
+    if (!missing.length || userMails.pending) return;
+    const ids = missing.slice(0, 100), credential = token(), ticket = ++userMails.ticket, asked = new Set(ids);
+    for (const id of ids) userMails.recheck.delete(id);
+    userMails.pending = true;
+    userMails.asked = asked;
+    userMails.controller = new AbortController();
+    const live = () => userMails.ticket === ticket && state.key === key && currentKind() === 'users' && token() === credential;
+    request(`/users/mail-summaries?${ids.map(id => `user_id=${id}`).join('&')}`, 'GET', undefined, userMails.controller.signal)
+      .then(data => {
+        if (!live()) return;
+        for (const id of asked) if (!userMails.recheck.has(id)) userMails.items.set(id, null);
+        for (const item of Array.isArray(data?.items) ? data.items : []) {
+          const id = item && String(item.user_id);
+          if (!asked.has(id) || userMails.recheck.has(id)) continue;
+          const summary = userMailSummary(item);
+          if (summary) userMails.items.set(id, summary);
+        }
+      })
+      .catch(() => { if (live()) for (const id of asked) if (!userMails.recheck.has(id)) userMails.failed.add(id); })
+      .finally(() => {
+        if (userMails.ticket === ticket) {
+          userMails.pending = false; userMails.asked = null; userMails.controller = null; scheduleScan();
+        }
+      });
+  }
+  // ---- 清除提醒标记 inside the official row 更多 menu ----------------------------------------------
+  // The menu is teleported to <body>, so a click on a row's 更多 button is remembered and the menu that
+  // opens next is matched by structure (a py-1 list that ends with the red 删除 item). No match, nothing added.
+  const MENU_ITEM = 'flex w-full items-center gap-2 px-4 py-2 text-sm text-gray-700 hover:bg-gray-100 dark:text-gray-300 dark:hover:bg-dark-700';
+  const moreMenu = { id: null, at: 0 };
+  function observeMoreMenu(event) {
+    const control = event.target instanceof Element ? event.target.closest('button') : null;
+    if (!control || control.hasAttribute('data-helper-native-action') || currentKind() !== 'users' || !/^(更多|More)$/.test(control.textContent.trim())) return;
+    const id = rowUserID(control);
+    if (id) { moreMenu.id = id; moreMenu.at = Date.now(); }
+  }
+  function scanMoreMenu() {
+    const ready = currentKind() === 'users' && state.phase === 'ready';
+    for (const list of document.querySelectorAll('body div.py-1')) {
+      if (list.closest(TABLE) || list.querySelector(':scope > [data-helper-native-menu]')) continue;
+      const items = [...list.querySelectorAll(':scope > button')], remove = items[items.length - 1];
+      if (!ready || items.length < 3 || !remove || !/text-red-/.test(remove.className) || !moreMenu.id || Date.now() - moreMenu.at > 60000) continue;
+      const id = moreMenu.id, summary = userMails.items.get(id);
+      if (!summary?.hasMail) continue; // Nothing to clear: a plain or balance-tinted row gets the plain menu.
+      const divider = remove.previousElementSibling;
+      const label = '清除提醒标记', title = '清除此用户的邮件标记，行恢复正常显示；发信记录保留';
+      const item = element('button', { type: 'button', class: MENU_ITEM, 'data-helper-native-menu': 'clear-marks', title }, icon('x'), label);
+      item.addEventListener('click', async event => {
+        event.preventDefault(); event.stopPropagation();
+        if (item.disabled || currentKind() !== 'users' || !token() || token() !== state.observedToken) return;
+        item.disabled = true; item.textContent = '正在清除…';
+        const key = state.key;
+        try {
+          await request(`/users/${id}/mail-marks/clear`, 'POST', {});
+          if (state.key === key) recheckUserMail(id);
+          item.remove();
+          document.body.click(); // The official menu closes on an outside click.
+        } catch (error) { item.disabled = false; item.textContent = label; item.title = errorMessage(error); item.classList.add('text-red-600'); }
+      });
+      list.insertBefore(item, divider && divider.tagName === 'DIV' ? divider : remove);
+    }
   }
   // ---- A group's guide inside the official Use Key dialog ---------------------------------------
   // state.useKey follows one click on the official Use Key button:
@@ -652,7 +1012,11 @@
       if (!kind || !groups.has(node.parentElement) || node.dataset.helperNativeAction !== kind || state.phase !== 'ready') node.remove();
     }
     scanUseKey(availableRows);
-    if (!kind) { state.key = ''; state.phase = 'idle'; document.querySelector('[data-helper-native-unavailable]')?.remove(); updateMobileHint(null, []); return; }
+    if (!kind) {
+      plansFor(''); reconcilePlans([]);
+      userMailsFor(''); reconcileUserMails([]);
+      state.key = ''; state.phase = 'idle'; document.querySelector('[data-helper-native-unavailable]')?.remove(); updateMobileHint(null, []); return;
+    }
     if (state.key !== key) {
       state.key = key; state.phase = credential ? 'loading' : 'error'; state.error = '请先登录 sub2api。';
       // Guide routes authorize the clicked row themselves; opening either list needs no Helper data.
@@ -667,16 +1031,39 @@
       if (!document.querySelector('[data-helper-native-unavailable]')) availableRows[0].group.append(element('button', { type: 'button', class: 'helper-native-unavailable', 'data-helper-native-unavailable': 'true', title: state.error, 'aria-label': '重试连接助手', onclick: event => { event.preventDefault(); event.stopPropagation(); event.currentTarget.disabled = true; state.key = ''; state.phase = 'idle'; scheduleScan(); } }, '助手暂不可用 · 重试'));
     }
     updateMobileHint(kind, availableRows);
+    // The marks are as ready as the actions, and only on the account list.
+    const ready = kind === 'accounts' && state.phase === 'ready';
+    plansFor(ready ? key : '');
+    const usable = ready ? availableRows.map(info => [guideRowID(info.row, info.id), info]).filter(([id]) => id) : [];
+    reconcilePlans(usable);
+    if (ready) loadPlans(usable, key);
+    // Reminded-user row highlights follow the same lifecycle on /admin/users.
+    const usersReady = kind === 'users' && state.phase === 'ready';
+    userMailsFor(usersReady ? key : '');
+    const usableUsers = usersReady ? availableRows.map(info => [userRowID(info.row, info.id), info]).filter(([id]) => id) : [];
+    reconcileUserMails(usableUsers);
+    if (usersReady) loadUserMails(usableUsers, key);
+    scanMoreMenu();
   }
   function scheduleScan() { if (!state.scheduled) { state.scheduled = true; requestAnimationFrame(scan); } }
   const observer = new MutationObserver(scheduleScan);
   observer.observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ['data-row-id', 'hidden', 'aria-hidden'] });
   document.addEventListener('click', observeUseKey, true);
+  document.addEventListener('click', observeMoreMenu, true);
+  // The note on an account plan mark: shown to a pointer that rests on it and to a keyboard that focuses it.
+  for (const [name, handler] of [['pointerover', tipOver], ['pointerout', tipOut], ['focusin', tipFocus], ['focusout', tipBlur], ['keydown', tipEscape]]) document.addEventListener(name, handler);
+  document.addEventListener('scroll', tipFollow, true);
+  function onNavigation() {
+    // Invalidate immediately, even if the router returns to accounts before the next frame.
+    if (plans.key && currentKind() !== 'accounts') { plansFor(''); reconcilePlans([]); }
+    if (userMails.key && currentKind() !== 'users') { userMailsFor(''); reconcileUserMails([]); }
+    closeDialog(); checkIdentity(); scheduleScan();
+  }
   for (const name of ['pushState', 'replaceState']) {
     const original = history[name];
-    history[name] = function (...args) { const result = original.apply(this, args); closeDialog(); checkIdentity(); scheduleScan(); return result; };
+    history[name] = function (...args) { const result = original.apply(this, args); onNavigation(); return result; };
   }
-  window.addEventListener('popstate', () => { closeDialog(); checkIdentity(); scheduleScan(); });
+  window.addEventListener('popstate', onNavigation);
   window.addEventListener('resize', scheduleScan);
   window.addEventListener('storage', event => { if (event.key === 'auth_token' || event.key === null) { closeDialog(); checkIdentity(); scheduleScan(); } });
   window.addEventListener('pagehide', checkIdentity);

@@ -28,6 +28,8 @@ MAX_ERROR_BYTES = 16 * 1024
 ERROR_BODY_TIMEOUT = 5
 MAX_PROMPT_BYTES = 32_000
 GENERATION_TIMEOUT = 240
+LEGACY_OUTPUT_TOKENS = 8192
+MAX_OUTPUT_TOKENS = 393216
 # ``none`` is retired: a new request never sends it. A stored ``none`` is used as ``default``
 # (the effort field is omitted) by helper.gallery before the request is built.
 REASONING_EFFORTS = frozenset({"default", "minimal", "low", "medium", "high", "xhigh", "max"})
@@ -873,6 +875,10 @@ def _artwork_title(fragment):
     return parser.title or parser.heading
 
 
+def valid_output_budget(value):
+    return value is None or (type(value) is int and 1 <= value <= MAX_OUTPUT_TOKENS)
+
+
 async def generate_artwork(config, request, client=None):
     """Generate one artwork. No retries, redirects, tools, or external fetches.
 
@@ -900,18 +906,27 @@ async def generate_artwork(config, request, client=None):
         timeout = getattr(config, "gallery_timeout_seconds", GENERATION_TIMEOUT)
     if type(timeout) is not int or not 30 <= timeout <= 900:
         raise GenerationFailure("request_invalid", "config=timeout")
+    # Older callers without the new setting retain their effective cap. Current
+    # callers pass None explicitly for the gateway default.
+    budget = getattr(request, "max_output_tokens", LEGACY_OUTPUT_TOKENS)
+    if not valid_output_budget(budget):
+        raise GenerationFailure("request_invalid", "config=budget")
     own = client is None
     client = client or httpx.AsyncClient(timeout=timeout, follow_redirects=False)
     started, response = time.monotonic(), None
     body = {"model": model, "stream": False}
     if api_format == "chat":
         path = "/v1/chat/completions"
-        body.update(messages=[{"role": "user", "content": prompt}], max_tokens=8192)
+        body.update(messages=[{"role": "user", "content": prompt}])
+        if budget is not None:
+            body["max_tokens"] = budget
         if effort != "default":
             body["reasoning_effort"] = effort
     else:
         path = "/v1/responses"
-        body.update(input=prompt, max_output_tokens=8192)
+        body.update(input=prompt)
+        if budget is not None:
+            body["max_output_tokens"] = budget
         if effort != "default":
             body["reasoning"] = {"effort": effort}
     try:

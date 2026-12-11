@@ -15,7 +15,8 @@ import httpx
 
 from helper.app import MENU_ICONS, MODULE_NAMES, create_app
 from helper.config import Config
-from helper.model_catalog import ModelCatalog, model_profile, reasoning_levels
+from helper.model_catalog import (ModelCatalog, model_profile, official_missing_fields,
+                                  prune_custom_with_official, reasoning_levels)
 from helper.pricing_catalog import CustomPrices, PriceCatalog
 from helper.schemas import ModuleVisibility, Modules
 from helper.store import Store
@@ -478,10 +479,12 @@ class CatalogUpstream(FakeUpstream):
                          {"id": 4, "name": "空分组", "platform": "openai", "status": "active", "i18n": {"zh": {"name": "空分组（中文）"}}},
                          {"id": 5, "name": "Grok 分组", "platform": "grok", "status": "active", "i18n": {"zh-CN": {"name": ""}}},
                          {"id": 6, "name": "无 Key 分组", "platform": "anthropic", "status": "active"},
-                         {"id": 7, "name": "停用分组", "platform": "openai", "status": "inactive"}]
+                         {"id": 7, "name": "停用分组", "platform": "openai", "status": "inactive"},
+                         {"id": 8, "name": "订阅分组", "platform": "openai", "status": "active"}]
         for group in self.directory:
             group.update(subscription_type="standard", is_exclusive=False)
-        self.allowed = {"user-jwt": [3, 4], "other-user-jwt": [5]}
+        self.directory[-1]["subscription_type"] = "subscription"
+        self.allowed = {"user-jwt": [3, 4, 8], "other-user-jwt": [5]}
         self.group_language = None
 
     async def list_groups(self):
@@ -548,6 +551,11 @@ class CatalogApiTests(unittest.TestCase):
         return response.json()
 
     def test_pricing_models_unites_usage_listings_and_saved_names_without_public_prices(self):
+        # The subscription group carries a key whose listing must never be read or offered:
+        # supplements only render for pay-as-you-go lineups.
+        key_eight = "group-eight-key-server-only"
+        self.upstream.fake.keys.append({"key": key_eight, "id": 81, "group_id": 8})
+        self.upstream.fake.answers[key_eight] = [{"name": "subscription-only-model"}]
         self.upstream.models = AsyncMock(return_value={'models': [{'model': name} for name in
             ('used-only', 'grok-4.7', 'existing', 'deepseek-chat', 'provider/GPT-5.2-20260101')]})
         self.prices.models['unknown-custom-model'] = {'mode': 'chat'}  # metadata alone isn't a price
@@ -560,10 +568,20 @@ class CatalogApiTests(unittest.TestCase):
         self.assertEqual((date.fromisoformat(end) - date.fromisoformat(start)).days, 365)
         self.assertFalse(self.upstream.models.await_args.kwargs)  # no group and no user credential
         self.assertEqual(sorted(self.upstream.fake.reads), sorted([KEY_THREE, KEY_FOUR, KEY_FIVE]))
+        self.assertNotIn(key_eight, self.upstream.fake.reads, "the subscription group's key is never read")
+        self.assertNotIn('subscription-only-model', [item['name'] for item in body['models']],
+                         "a subscription group's lineup is not offered for supplementation")
+        all_missing = ['price', 'context_tokens', 'max_output_tokens', 'input_modalities', 'output_modalities', 'reasoning']
         self.assertEqual(body['models'], [
-            {'name': 'Existing', 'used': True, 'priced': True}, {'name': 'grok-4.7', 'used': True, 'priced': False},
-            {'name': 'saved-only', 'used': False, 'priced': True}, {'name': 'unknown-custom-model', 'used': False, 'priced': False},
-            {'name': 'used-only', 'used': True, 'priced': False}])
+            {'name': 'deepseek-chat', 'used': True, 'priced': False, 'missing': all_missing[1:]},
+            {'name': 'Existing', 'used': True, 'priced': True, 'missing': all_missing},
+            {'name': 'grok-4.7', 'used': True, 'priced': False, 'missing': all_missing},
+            {'name': 'legacy-flagship', 'used': False, 'priced': True, 'missing': []},
+            {'name': 'o3', 'used': False, 'priced': False, 'missing': ['max_output_tokens', 'input_modalities', 'output_modalities']},
+            {'name': 'saved-only', 'used': False, 'priced': True, 'missing': all_missing},
+            {'name': 'unknown-custom-model', 'used': False, 'priced': False, 'missing': all_missing},
+            {'name': 'used-only', 'used': True, 'priced': False, 'missing': all_missing},
+        ])
         self.assertIs(body['incomplete'], True)
         self.assertIn('管理员模型 Key', ' '.join(body['notes']))  # active group six has no key
 
@@ -573,7 +591,11 @@ class CatalogApiTests(unittest.TestCase):
         body = self.pricing_models()
         self.assertIs(body['incomplete'], False)
         self.assertEqual(body['notes'], [])
-        self.assertEqual(body['models'], [{'name': 'grok-4.7', 'used': False, 'priced': False}])
+        all_missing = ['price', 'context_tokens', 'max_output_tokens', 'input_modalities', 'output_modalities', 'reasoning']
+        self.assertEqual(body['models'], [
+            {'name': 'grok-4.7', 'used': False, 'priced': False, 'missing': all_missing},
+            {'name': 'o3', 'used': False, 'priced': False, 'missing': ['max_output_tokens', 'input_modalities', 'output_modalities']},
+        ])
 
     def test_pricing_models_reports_timeouts_and_keeps_stale_names_with_the_note(self):
         self.upstream.directory = self.upstream.directory[:1]
@@ -605,7 +627,10 @@ class CatalogApiTests(unittest.TestCase):
         with unittest.mock.patch.object(self.upstream, 'list_groups', side_effect=UpstreamError('groups unavailable')):
             body = self.pricing_models()
             self.assertIs(body['incomplete'], True)
-            self.assertEqual(body['models'], [{'name': 'gpt-sample', 'used': True, 'priced': False}])
+            self.assertEqual(body['models'], [{
+                'name': 'gpt-sample', 'used': True, 'priced': False,
+                'missing': ['price', 'context_tokens', 'max_output_tokens', 'input_modalities', 'output_modalities', 'reasoning'],
+            }])
         self.upstream.directory = [dict(group(n), status='active') for n in range(1, 502)]
         body = self.pricing_models()
         self.assertIs(body['incomplete'], True)
@@ -624,7 +649,7 @@ class CatalogApiTests(unittest.TestCase):
         self.assertEqual(self.client.put('/_helper/api/admin/pricing-settings', headers=self.auth, json=payload).status_code, 200)
         body = self.pricing_models()
         self.assertEqual(body['coverage'], 'unavailable')
-        self.assertEqual(body['models'], [{'name': 'not-in-the-list', 'used': False, 'priced': True}])
+        self.assertEqual(body['models'], [{'name': 'not-in-the-list', 'used': False, 'priced': True, 'missing': []}])
         self.upstream.models.assert_not_awaited()
         self.upstream.list_groups.assert_not_awaited()
         self.assertEqual(self.upstream.fake.key_reads, 0)
@@ -639,8 +664,10 @@ class CatalogApiTests(unittest.TestCase):
         text, body = self.read()
         self.assertEqual([(item["id"], item["name"], item["platform"], item["status"]) for item in body["groups"]],
                          [(3, "OpenAI 主力", "openai", "ok"), (4, "空分组", "openai", "empty")])
-        for hidden in ("未授权分组", "Grok 分组", "无 Key 分组", "停用分组"):
+        for hidden in ("未授权分组", "Grok 分组", "无 Key 分组", "停用分组", "订阅分组"):
             self.assertNotIn(hidden, text)
+        self.assertNotIn(8, [item["id"] for item in body["groups"]],
+                         "a subscription group is never listed even when the visitor may use it")
         self.assertEqual(sorted(self.upstream.fake.reads), [KEY_FOUR, KEY_THREE])
         other = self.read("other-user-jwt")[1]
         self.assertEqual([item["name"] for item in other["groups"]], ["Grok 分组"])
@@ -651,6 +678,8 @@ class CatalogApiTests(unittest.TestCase):
         text, body = self.read("admin-jwt")
         self.assertEqual([(item["id"], item["status"]) for item in body["groups"]], [(3, "ok"), (4, "empty"), (5, "ok"), (6, "unavailable")])
         self.assertNotIn(7, [item["id"] for item in body["groups"]], "an inactive group is not listed")
+        self.assertNotIn(8, [item["id"] for item in body["groups"]], "administrators see no subscription group either")
+        self.assertNotIn("订阅分组", text)
         for forbidden in ("server-only", "not public", "rate_multiplier", "actual", "multiplier", "upstream-key", "helper-admin-token", "cost_per_token"):
             self.assertNotIn(forbidden, text)
 
@@ -984,6 +1013,202 @@ class CatalogApiTests(unittest.TestCase):
             with self.subTest(body=body):
                 self.assertEqual(self.client.put("/_helper/api/admin/modules", json=body, headers=self.auth).status_code, 422)
         self.assertEqual(self.upstream.writes, [])
+
+    def test_custom_capabilities_fill_missing_facts_respect_priority_and_work_with_prices_hidden(self):
+        # Unit level: official & gateway always win per field; custom only fills gaps.
+        custom = CustomPrices({
+            "o3": {
+                "context_tokens": 999999,  # official 200000 wins
+                "max_output_tokens": 32768,  # missing officially -> filled
+                "input_modalities": ["text", "image"],  # missing officially -> filled
+                "output_modalities": ["text"],
+                "reasoning_efforts": ["max"],  # official ["low", "medium", "high"] wins
+            },
+            "grok-4.7": {
+                "context_tokens": 131072,
+                "max_output_tokens": 16384,
+                "input_modalities": ["text", "image"],
+                "output_modalities": ["text"],
+                "reasoning_efforts": ["minimal", "max"],
+            },
+            "claude-opus-4-5": {
+                "reasoning_efforts": ["low", "medium", "high"],
+            },
+            "no-think": {
+                "supports_reasoning": False,
+                "context_tokens": 64000,
+            },
+            "deepseek-chat": {
+                "reasoning_efforts": ["medium", "high"],
+            },
+        })
+        o3 = model_profile(CATALOG["o3"], {"name": "o3"}, include_price=True, custom=custom)
+        self.assertEqual(o3["context_tokens"], 200000)
+        self.assertEqual(o3["max_output_tokens"], 32768)
+        self.assertEqual(o3["input_modalities"], ["text", "image"])
+        self.assertEqual(o3["output_modalities"], ["text"])
+        self.assertEqual(o3["reasoning"], {"supported": True, "efforts": ["low", "medium", "high"], "default": None})
+        self.assertEqual(o3["price_source"], "catalog")
+
+        # Gateway efforts beat custom efforts on grok-4.7 while custom still fills missing context/modalities.
+        grok = model_profile(None, LISTINGS[KEY_FIVE][0], include_price=True, custom=custom)
+        self.assertEqual(grok["reasoning"], {"supported": True, "efforts": ["low", "medium", "high", "xhigh"], "default": "high"})
+        self.assertEqual(grok["context_tokens"], 131072)
+        self.assertIsNone(grok["price"])
+        self.assertIsNone(grok["price_source"], "capability-only custom row never produces a custom price")
+
+        # Official supports_reasoning=True without concrete efforts lets custom reasoning_efforts show.
+        claude = model_profile(CATALOG["claude-opus-4-5"], {"name": "claude-opus-4-5"}, include_price=False, custom=custom)
+        self.assertEqual(claude["reasoning"], {"supported": True, "efforts": ["low", "medium", "high"], "default": None})
+
+        # Official entry with NO reasoning fields lets custom fill reasoning, whereas explicit False wins.
+        ds = model_profile(CATALOG["deepseek-chat"], {"name": "deepseek-chat"}, include_price=False, custom=custom)
+        self.assertEqual(ds["reasoning"], {"supported": True, "efforts": ["medium", "high"], "default": None})
+        explicit_false = model_profile({"supports_reasoning": False}, {"name": "deepseek-chat"}, include_price=False, custom=custom)
+        self.assertEqual(explicit_false["reasoning"], {"supported": False, "efforts": [], "default": None})
+        no_think = model_profile(None, {"name": "no-think"}, include_price=False, custom=custom)
+        self.assertEqual(no_think["reasoning"], {"supported": False, "efforts": [], "default": None})
+
+        # Portal /catalog with catalog_prices=False omits price/price_source while still showing custom capabilities.
+        self.store.set_setting("modules", {**self.modules, "catalog_prices": False})
+        self.assertEqual(self.client.put("/_helper/api/admin/pricing-settings", headers=self.auth, json={
+            "model_prices": {
+                "grok-4.7": {"context_tokens": 131072, "max_output_tokens": 16384,
+                             "input_modalities": ["text", "image"], "output_modalities": ["text"],
+                             "reasoning_efforts": ["low", "high"]},
+            },
+        }).status_code, 200)
+        text, body = self.read()
+        self.assertNotIn('"price"', text)
+        self.assertNotIn("price_source", text)
+        grok_row = next(m for m in body["groups"][0]["models"] if m["name"] == "grok-4.7")
+        self.assertEqual(grok_row["context_tokens"], 131072)
+        self.assertEqual(grok_row["max_output_tokens"], 16384)
+        self.assertEqual(grok_row["input_modalities"], ["text", "image"])
+        self.assertEqual(grok_row["reasoning"], {"supported": True, "efforts": ["low", "high"], "default": None})
+
+    def test_sync_model_endpoint_handles_full_partial_unchanged_and_failed_refresh(self):
+        put_path = "/_helper/api/admin/pricing-settings"
+        sync_path = "/_helper/api/admin/pricing-settings/sync-model"
+        saved = self.client.put(put_path, headers=self.auth, json={
+            "model_prices": {
+                "GPT-5.2": {"input": "9", "context_tokens": 1000, "max_output_tokens": 500,
+                            "input_modalities": ["text"], "output_modalities": ["text"], "reasoning_efforts": ["high"]},
+                "o3": {"input": "9", "context_tokens": 1000, "max_output_tokens": 32768,
+                       "input_modalities": ["text", "image"], "reasoning_efforts": ["high"]},
+                "claude-opus-4-5": {"supports_reasoning": True, "reasoning_efforts": ["low", "high"]},
+                "grok-4.7": {"context_tokens": 131072},
+            },
+        })
+        self.assertEqual(saved.status_code, 200, saved.text)
+        etag = saved.headers["etag"]
+
+        # Failed refresh returns 502 and leaves custom entries untouched.
+        self.prices.refresh = AsyncMock(return_value=False)
+        failed = self.client.post(sync_path, headers=self.auth, json={"model": "GPT-5.2"})
+        self.assertEqual(failed.status_code, 502)
+        self.assertIn("GPT-5.2", self.client.get(put_path, headers=self.auth).json()["model_prices"])
+
+        # Auth and input validation
+        self.prices.refresh = AsyncMock(return_value=True)
+        self.assertEqual(self.client.post(sync_path, headers=self.portal(), json={"model": "GPT-5.2"}).status_code, 401)
+        for bad in ({"model": ""}, {"model": "   "}, {"model": "bad\n"}, {"model": "a" * 201}, {"model": "x", "extra": 1}):
+            self.assertEqual(self.client.post(sync_path, headers=self.auth, json=bad).status_code, 422)
+        self.assertEqual(self.client.post(sync_path, headers=self.auth, json={"model": "missing-model"}).status_code, 404)
+        self.assertEqual(self.client.post(sync_path, headers=self.auth | {"If-Match": '"stale"'}, json={"model": "GPT-5.2"}).status_code, 412)
+
+        # Full sync (case-insensitive lookup) removes GPT-5.2 completely and rotates ETag.
+        full = self.client.post(sync_path, headers=self.auth | {"If-Match": etag}, json={"model": "gpt-5.2"})
+        self.assertEqual(full.status_code, 200, full.text)
+        body = full.json()
+        self.assertEqual(body["status"], "removed")
+        self.assertEqual(body["model"], "GPT-5.2")
+        self.assertEqual(body["synced_fields"], ["price", "context_tokens", "max_output_tokens", "input_modalities", "output_modalities", "reasoning"])
+        self.assertEqual(body["remaining_fields"], [])
+        self.assertNotIn("GPT-5.2", body["settings"]["model_prices"])
+        self.assertNotEqual(full.headers["etag"], etag)
+        self.assertEqual(self.store.audits()[0]["action"], "pricing.sync_model")
+
+        # Partial sync on o3 prunes price, context_tokens, reasoning and keeps max_output_tokens + input_modalities.
+        partial = self.client.post(sync_path, headers=self.auth | {"If-Match": full.headers["etag"]}, json={"model": "o3"})
+        self.assertEqual(partial.status_code, 200, partial.text)
+        pbody = partial.json()
+        self.assertEqual(pbody["status"], "updated")
+        self.assertEqual(pbody["synced_fields"], ["price", "context_tokens", "reasoning"])
+        self.assertEqual(pbody["remaining_fields"], ["max_output_tokens", "input_modalities"])
+        self.assertEqual(pbody["settings"]["model_prices"]["o3"], {
+            "input": None, "output": None, "cache_read": None, "cache_write": None,
+            "max_output_tokens": 32768, "input_modalities": ["text", "image"],
+        })
+
+        # Official supports_reasoning=True without concrete efforts prunes supports_reasoning but preserves reasoning_efforts.
+        claude_sync = self.client.post(sync_path, headers=self.auth, json={"model": "claude-opus-4-5"})
+        self.assertEqual(claude_sync.status_code, 200, claude_sync.text)
+        self.assertEqual(claude_sync.json()["status"], "updated")
+        self.assertEqual(claude_sync.json()["synced_fields"], ["reasoning"])
+        self.assertEqual(claude_sync.json()["remaining_fields"], ["reasoning"])
+        self.assertEqual(claude_sync.json()["settings"]["model_prices"]["claude-opus-4-5"]["reasoning_efforts"], ["low", "high"])
+        self.assertNotIn("supports_reasoning", claude_sync.json()["settings"]["model_prices"]["claude-opus-4-5"])
+        # Re-syncing claude-opus-4-5 is unchanged because concrete reasoning_efforts are preserved.
+        claude_again = self.client.post(sync_path, headers=self.auth, json={"model": "claude-opus-4-5"})
+        self.assertEqual(claude_again.json()["status"], "unchanged")
+
+        # Unchanged sync on grok-4.7 does not rewrite settings or change ETag.
+        etag_before = self.client.get(put_path, headers=self.auth).headers["etag"]
+        audits_before = len(self.store.audits())
+        unchanged = self.client.post(sync_path, headers=self.auth, json={"model": "grok-4.7"})
+        self.assertEqual(unchanged.status_code, 200)
+        self.assertEqual(unchanged.json()["status"], "unchanged")
+        self.assertEqual(unchanged.json()["synced_fields"], [])
+        self.assertEqual(unchanged.json()["remaining_fields"], ["context_tokens"])
+        self.assertEqual(unchanged.headers["etag"], etag_before)
+        self.assertEqual(len(self.store.audits()), audits_before)
+
+        # Verify official_missing_fields & prune_custom_with_official directly when official explicitly sets supports_reasoning=False.
+        self.prices.models["strict-non-reasoner"] = {"supports_reasoning": False}
+        pruned, synced, remaining = prune_custom_with_official(
+            {"reasoning_efforts": ["high"], "supports_reasoning": True}, self.prices, "strict-non-reasoner"
+        )
+        self.assertEqual((pruned, synced, remaining), (None, ["reasoning"], []))
+        self.assertNotIn("reasoning", official_missing_fields(self.prices, "strict-non-reasoner"))
+
+        # supports_reasoning=True alone states no levels: reasoning is a fillable gap,
+        # and the model must appear in the 补录 dropdown candidates.
+        self.prices.models["bare-reasoner"] = {
+            "supports_reasoning": True, "input_cost_per_token": 1e-6, "output_cost_per_token": 2e-6,
+            "max_input_tokens": 200000, "max_output_tokens": 64000,
+            "supported_modalities": ["text"], "supported_output_modalities": ["text"],
+        }
+        self.assertIn("reasoning", official_missing_fields(self.prices, "bare-reasoner"))
+        bare_filled = model_profile(self.prices.models["bare-reasoner"], {"name": "bare-reasoner"},
+                                    include_price=False, custom=CustomPrices({"bare-reasoner": {"reasoning_efforts": ["low", "high"]}}))
+        self.assertEqual(bare_filled["reasoning"], {"supported": True, "efforts": ["low", "high"], "default": None},
+                         "silent officials still let supplemented efforts publish")
+        pruned, synced, remaining = prune_custom_with_official(
+            {"reasoning_efforts": ["low", "high"], "supports_reasoning": True}, self.prices, "bare-reasoner")
+        self.assertEqual((pruned, synced, remaining), ({"reasoning_efforts": ["low", "high"]}, ["reasoning"], ["reasoning"]),
+                         "sync prunes supports_reasoning but keeps concrete supplemented efforts")
+
+        # An explicit official list of only "none" is decisive: supplemented efforts neither
+        # publish nor survive a sync, and the dropdown no longer offers the model for reasoning.
+        self.prices.models["none-only-reasoner"] = {
+            "supports_reasoning": True, "reasoning_effort_levels": ["none"],
+            "input_cost_per_token": 1e-6, "output_cost_per_token": 2e-6,
+            "max_input_tokens": 200000, "max_output_tokens": 64000,
+            "supported_modalities": ["text"], "supported_output_modalities": ["text"],
+        }
+        self.assertNotIn("reasoning", official_missing_fields(self.prices, "none-only-reasoner"))
+        none_filled = model_profile(self.prices.models["none-only-reasoner"], {"name": "none-only-reasoner"},
+                                    include_price=False, custom=CustomPrices({"none-only-reasoner": {"reasoning_efforts": ["high"]}}))
+        self.assertEqual(none_filled["reasoning"], {"supported": True, "efforts": None, "default": None},
+                         "an explicit only-none list must not be overridden by supplemented efforts")
+        pruned, synced, remaining = prune_custom_with_official(
+            {"reasoning_efforts": ["high"], "supports_reasoning": True}, self.prices, "none-only-reasoner")
+        self.assertEqual((pruned, synced, remaining), (None, ["reasoning"], []),
+                         "sync prunes supplemented efforts that contradict an explicit official list")
+
+        # An explicit list wins even without supports_reasoning or any effort flag.
+        self.assertEqual(reasoning_levels({"reasoning_effort_levels": ["high"]}), ["high"])
 
 
 if __name__ == "__main__":

@@ -70,7 +70,8 @@ def _readme_sections(text: str):
     for line in text.splitlines(keepends=True):
         heading = re.match(r"^##[ \t]+(.+?)[ \t]*\r?\n?$", line)
         if heading:
-            section = heading[1]
+            # Headings may carry a leading emoji; match on the words after it.
+            section = re.sub(r"^[^\w]+", "", heading[1])
         yield line, section in README_CURRENT_SECTIONS
 
 

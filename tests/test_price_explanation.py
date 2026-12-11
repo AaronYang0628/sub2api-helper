@@ -106,3 +106,22 @@ class RowExplanationTests(unittest.TestCase):
         self.assertEqual(Decimal(self.compare(basis=basis).summary()['break_even_credits_per_usd']), expected)
         self.assertEqual(self.compare(basis={'credits_per_cny': '10', 'cny_per_usd': '6.7'}).summary()['break_even_credits_per_usd'], '67')
         self.assertNotIn('break_even_credits_per_usd', self.compare(basis={'credits_per_cny': '10'}).summary())
+
+    def test_capability_only_custom_entry_never_acts_as_custom_price_reference(self):
+        stat = self.stat | {'model': 'meta-only-model'}
+        prices = {'meta-only-model': {'input': None, 'output': None, 'cache_read': None, 'cache_write': None,
+                                      'context_tokens': 256000, 'input_modalities': ['text', 'image']}}
+        for audience in ('user', 'admin', 'console'):
+            with self.subTest(audience=audience):
+                comp = self.compare(prices=prices)
+                if audience == 'console':
+                    row, = console_analytics({'models': [stat]}, True, comp)['models']
+                elif audience == 'admin':
+                    rows, _ = admin_models([stat], self.catalog, True, comp)
+                    row, = rows
+                else:
+                    row = model_row(stat, self.catalog, comp)
+                self.assertIsNone(row['price_source'])
+                self.assertEqual(row['comparison']['status'], 'unpriced')
+                self.assertIsNone(row['calculation']['reference_model'])
+                self.assertIsNone(comp.summary()['custom'])

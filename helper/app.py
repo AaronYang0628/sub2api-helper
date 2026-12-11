@@ -16,6 +16,7 @@ from pathlib import Path
 import secrets
 import time
 from types import SimpleNamespace
+from typing import Literal
 from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
 
@@ -36,15 +37,17 @@ from .operations import CashbookError
 from .engine import Engine, eligible_user, reminder_mail
 from .gallery import Gallery, GalleryError
 from .gallery_api import install_gallery_api
-from .gallery_generation import GenerationFailure, generate_artwork
+from .gallery_generation import LEGACY_OUTPUT_TOKENS, GenerationFailure, generate_artwork
 from .key_guides import install_key_guide_api
 from .mailer import MailConfigurationError, Mailer, PROBLEM_TEXT, SEND_FAILED
-from .model_catalog import MAX_GROUPS, ModelCatalog, model_profile
+from .model_catalog import (MAX_GROUPS, ModelCatalog, catalog_entry, effort_options, model_profile,
+                            official_missing_fields, prune_custom_with_official)
 from .native_proxy import NativeProxy, is_document_request
 from .native_api import install_native_api
 from .operations_api import install_operations_api
 from .pricing_catalog import CustomPrices, PriceCatalog, PriceComparison, admin_models, console_analytics, model_row
-from .schemas import Automation, Benchmark, BenchmarkSelection, Connection, Email, EmailTemplate, Modules, PriceBasis, PricingSettings, ReminderTest, Rule, Schedule, Session, SmtpPassword, Toggle, UserStatus
+from .email_templates import resolve_template, template_color
+from .schemas import AUTOMATION_FIELDS, Automation, Benchmark, BenchmarkSelection, Connection, Email, EmailTemplate, ModelSyncRequest, Modules, PriceBasis, PricingSettings, ReminderTest, Rule, Schedule, Session, SmtpPassword, Toggle, UserStatus
 from .store import Store
 from .upstream import Upstream, UpstreamError, USER_BREAKDOWN_LIMIT, localized_group_name, safe_locale
 
@@ -54,7 +57,7 @@ MODULE_NAMES = {"benchmark": "智商检测", "pricing": "模型价格统计", "r
                 "operations": "站点收支公开"}
 ACCOUNT_FIELDS = {"id", "name", "platform", "type", "status", "schedulable", "group_ids"}
 USER_FIELDS = {"id", "username", "email", "role", "status", "last_used_at", "last_active_at", "created_at"}
-HELPER_API_ROOTS = {"status", "connection", "accounts", "schedules", "users", "rules", "reminder-marks", "email-templates", "modules", "audit", "groups",
+HELPER_API_ROOTS = {"status", "connection", "accounts", "schedules", "users", "rules", "reminder-marks", "mail-history", "mail-summaries", "email-templates", "modules", "audit", "groups",
                     "automations", "settlements", "analytics", "benchmark", "gallery", "portal", "compatibility", "menu-settings", "smtp-settings", "pricing-settings", "pricing-models", "price-comparison", "operations"}
 ADMIN_SESSION_COOKIE = "helper_admin_session"
 ADMIN_SESSION_TTL = 7 * 24 * 3600
@@ -183,7 +186,9 @@ def create_app(config=None, upstream=None, store=None, mailer=None, background=T
     model_catalog = model_catalog or ModelCatalog(upstream)
     if mailer is None:
         mailer = Mailer(config, upstream, vault)
-    engine = Engine(store, upstream, mailer)
+    if config.sub2api_url:
+        store.bind_mail_scope(config.sub2api_url)
+    engine = Engine(store, upstream, mailer, site=lambda: config.sub2api_url)
     native_proxy = native_proxy or NativeProxy(lambda: config.sub2api_url,
                                               public_url_provider=lambda: config.sub2api_public_url or config.public_url)
     sessions = {}
@@ -194,19 +199,31 @@ def create_app(config=None, upstream=None, store=None, mailer=None, background=T
     benchmark_slots = asyncio.Semaphore(2)
     benchmark_users = set()
 
+    binding_generation = [0]  # bumped by every rebind; a read that began under an older one is dropped
+
     async def generate_gallery_work(job):
+        # The key is read from, and the paid request is then sent to, one binding of this helper.
+        # Both are fixed before the first await: the request keeps the captured config whatever a
+        # rebind does meanwhile, and none is sent when the binding changed while the key was read.
+        # The count also sees a binding changed and changed back; the pair is the request's destination.
+        bound, generation = config, binding_generation[0]
         try:
             api_key = await upstream.benchmark_key(job["key_id"], job["group_id"])
+            if (generation != binding_generation[0]
+                    or (bound.sub2api_url, bound.sub2api_admin_key) != (config.sub2api_url, config.sub2api_admin_key)):
+                raise GenerationFailure("key_lookup", "lookup binding changed")
         except UpstreamError as exc:
             status = exc.status if type(exc.status) is int else 0
             raise GenerationFailure("key_lookup", f"lookup status={status}") from None
         selection = SimpleNamespace(model=job["model"], api_format=job["api_format"],
                                     prompt=job["prompt"], api_key=api_key,
                                     reasoning_effort=job.get("reasoning_effort", "default"),
-                                    timeout_seconds=job.get("timeout_seconds"))
-        return await generate_artwork(config, selection)
+                                    timeout_seconds=job.get("timeout_seconds"),
+                                    max_output_tokens=job.get("max_output_tokens", LEGACY_OUTPUT_TOKENS))
+        return await generate_artwork(bound, selection)
 
-    gallery = Gallery(store, generate_gallery_work)
+    # Configurations belong to the bound instance; the callback is read again because a rebind replaces config.
+    gallery = Gallery(store, generate_gallery_work, site=lambda: config.sub2api_url)
 
     @asynccontextmanager
     async def lifespan(app):
@@ -794,6 +811,7 @@ def create_app(config=None, upstream=None, store=None, mailer=None, background=T
                 if not newconfig.public_url:
                     newconfig = replace(newconfig, public_url=_default_public_origin(newconfig))
                 vault.write(value.url, value.admin_key)
+                store.bind_mail_scope(value.url)
                 if discovered:
                     store.set_setting("public_url", newconfig.public_url)
                 if config.sub2api_admin_key != value.admin_key:
@@ -804,6 +822,9 @@ def create_app(config=None, upstream=None, store=None, mailer=None, background=T
                 upstream.admin_key = value.admin_key
                 # Listings belong to the previous instance and administrator; never reuse them.
                 model_catalog.clear()
+                # Counted even when the same address and key are entered again: a read held
+                # across A, B and back to A still holds a key read from B.
+                binding_generation[0] += 1
                 engine.invalidate_mail_status()
                 config = newconfig
                 now_wall = _wall_time()
@@ -904,11 +925,23 @@ def create_app(config=None, upstream=None, store=None, mailer=None, background=T
         if not mail["configured"]:
             raise HTTPException(409, mail["problem_text"])
         user = await upstream.get_user(user_id)
+        recipient = user.get("email", "")
         try:
-            await mailer.send(user.get("email", ""), value.subject, value.body)
+            await mailer.send(recipient, value.subject, value.body)
         except Exception:
             store.audit("user.email", str(user_id), status="error", detail="SMTP 发送失败，请检查配置；响应中不包含凭据")
             raise HTTPException(502, SEND_FAILED) from None
+        tone, tone_label = resolve_template(store, value.template_id)
+        store.record_mail(
+            scope=config.sub2api_url,
+            kind="manual_console",
+            user_id=user_id,
+            recipient=str(recipient or ""),
+            username=str(user.get("username") or ""),
+            subject=value.subject,
+            tone=tone,
+            tone_label=tone_label,
+        )
         store.audit("user.email", str(user_id))
         return {"ok": True}
 
@@ -980,14 +1013,47 @@ def create_app(config=None, upstream=None, store=None, mailer=None, background=T
             store.audit("rule.test_email", user_id, "error", SEND_FAILED)
             raise HTTPException(502, SEND_FAILED) from None
         at = datetime.now(timezone.utc).isoformat()
-        store.ledger_set(f"reminder-test:user:{user_id}", {"rule_id": value.rule_id, "rule_name": rule["name"], "at": at})
+        store.record_mail(
+            scope=config.sub2api_url,
+            kind="reminder_test",
+            user_id=user_id,
+            recipient=recipient,
+            username=str(user.get("username") or ""),
+            rule_id=value.rule_id,
+            rule_name=str(rule["name"]),
+            subject=subject,
+            at=at,
+        )
         store.audit("rule.test_email", user_id, detail=f"rule={value.rule_id}")
         return {"ok": True, "at": at}
 
     @admin_api.get("/reminder-marks", dependencies=[Depends(admin)])
     async def reminder_marks():
-        return {"marks": {key.removeprefix("reminder-test:user:"): value
-                          for key, value in store.ledger_list("reminder-test:user:").items()}}
+        return {"marks": store.reminder_test_marks(scope=config.sub2api_url)}
+
+    @admin_api.get("/mail-history", dependencies=[Depends(admin)])
+    async def mail_history(
+        page: int = Query(default=1, ge=1, le=100000),
+        page_size: int = Query(default=20, ge=1, le=100),
+        max_id: int | None = Query(default=None, ge=1, le=2**63 - 1),
+        kind: Literal["all", "idle_reminder", "reminder_test", "manual"] = Query(default="all"),
+        user_id: int | None = Query(default=None, ge=1, le=2**53 - 1),
+    ):
+        return store.mail_history_page(
+            scope=config.sub2api_url, page=page, page_size=page_size,
+            max_id=max_id, kind=kind, user_id=user_id,
+        )
+
+    @admin_api.get("/mail-summaries", dependencies=[Depends(admin)])
+    async def mail_summaries():
+        return {"summaries": {str(uid): item for uid, item in store.row_states(scope=config.sub2api_url).items()}}
+
+    @admin_api.post("/users/{user_id}/mail-marks/clear", dependencies=[Depends(admin)])
+    async def clear_mail_marks(request: Request, user_id: int = ApiPath(gt=0, le=2**53 - 1)):
+        limit(request, "mail.marks_clear", 60)
+        result = store.clear_mail_marks(scope=config.sub2api_url, user_id=user_id)
+        store.audit("mail.marks_clear", str(user_id), detail=f"reminded={result['reminded']} count={result['count']}")
+        return {"ok": True, **result}
 
     @admin_api.post("/users/{user_id}/status", dependencies=[Depends(admin)])
     async def user_status(value: UserStatus, user_id: int = ApiPath(gt=0)):
@@ -1039,7 +1105,8 @@ def create_app(config=None, upstream=None, store=None, mailer=None, background=T
 
     @admin_api.get("/email-templates", dependencies=[Depends(admin)])
     async def email_templates():
-        return store.list("email_templates")
+        # A template saved before colours existed reads as the default gray.
+        return [{**item, "color": template_color(item.get("color"))} for item in store.list("email_templates")]
 
     @admin_api.post("/email-templates", dependencies=[Depends(admin)])
     async def email_template_create(value: EmailTemplate):
@@ -1088,6 +1155,51 @@ def create_app(config=None, upstream=None, store=None, mailer=None, background=T
                 raise HTTPException(exc.status, exc.detail) from None
             response.headers["ETag"] = costs.etag(settings)
             return settings
+
+    @admin_api.post("/pricing-settings/sync-model", dependencies=[Depends(admin)])
+    async def sync_pricing_model(value: ModelSyncRequest, request: Request,
+                                 if_match: str | None = Header(default=None, alias="If-Match")):
+        limit(request, "pricing.sync", 20)
+        refreshed = await price_catalog.refresh()
+        if not refreshed:
+            raise HTTPException(502, "官方模型库刷新失败，未能获取最新官方信息，已保留当前补录")
+        async with mutations:
+            settings = pricing_settings()
+            current_etag = costs.etag(settings)
+            if if_match is not None and if_match.strip() != current_etag:
+                raise HTTPException(412, "定价设置已被其他管理员修改，请重新打开页面后重试")
+            model_prices = settings.get("model_prices") or {}
+            target_key = value.model if value.model in model_prices else next(
+                (key for key in model_prices if key.lower() == value.model.lower()), None)
+            if target_key is None:
+                raise HTTPException(404, "未找到该模型的补录记录")
+            pruned, synced_fields, remaining_fields = prune_custom_with_official(
+                model_prices[target_key], price_catalog, target_key)
+            if not synced_fields:
+                return JSONResponse(
+                    {"status": "unchanged", "model": target_key, "synced_fields": [],
+                     "remaining_fields": remaining_fields, "settings": settings},
+                    headers={"ETag": current_etag},
+                )
+            updated_prices = dict(model_prices)
+            if pruned is None:
+                updated_prices.pop(target_key, None)
+                sync_status = "removed"
+            else:
+                updated_prices[target_key] = pruned
+                sync_status = "updated"
+            updated_doc = {**settings, "model_prices": updated_prices}
+            try:
+                saved = costs.save(PricingSettings.model_validate(updated_doc), if_match)
+            except CashbookError as exc:
+                raise HTTPException(exc.status, exc.detail) from None
+            store.audit("pricing.sync_model", target_key,
+                        detail=f"status={sync_status}, synced={','.join(synced_fields)}")
+            return JSONResponse(
+                {"status": sync_status, "model": target_key, "synced_fields": synced_fields,
+                 "remaining_fields": remaining_fields, "settings": saved},
+                headers={"ETag": costs.etag(saved)},
+            )
 
     @admin_api.get("/operations/cost-items", dependencies=[Depends(admin)])
     async def operation_cost_items(response: Response):
@@ -1231,19 +1343,14 @@ def create_app(config=None, upstream=None, store=None, mailer=None, background=T
             return merged.model_dump()
 
     @admin_api.get("/audit", dependencies=[Depends(admin)])
-    async def audit():
-        return store.audits(200)
-
-    @admin_api.get("/groups", dependencies=[Depends(admin)])
-    async def groups():
-        fields = {"id", "name", "status", "subscription_type", "rate_multiplier", "daily_limit_usd", "weekly_limit_usd", "monthly_limit_usd"}
-        return [{k: v for k, v in item.items() if k in fields} for item in await upstream.list_groups()]
+    async def audit(page: int | None = Query(default=None, ge=1, le=100000),
+                    page_size: int | None = Query(default=None, ge=1, le=100),
+                    max_id: int | None = Query(default=None, ge=1, le=2**63 - 1)):
+        if page is None and page_size is None and max_id is None:
+            return store.audits(200)
+        return store.audits_page(page=page or 1, page_size=page_size or 20, max_id=max_id)
 
     async def check_automation(value, exclude=None):
-        if value.type == "subscription_multiplier":
-            group = await upstream.get_group(value.group_id)
-            if not isinstance(group, dict) or group.get("status") != "active" or group.get("subscription_type") != "subscription":
-                raise HTTPException(422, "请选择启用中的订阅分组")
         if not value.enabled:
             return
         for rule in store.list("automations"):
@@ -1251,26 +1358,30 @@ def create_app(config=None, upstream=None, store=None, mailer=None, background=T
                 continue
             if rule["type"] == value.type == "monthly_rewards":
                 raise HTTPException(409, "一个实例同一时间只能启用一个月度奖励计划，避免重复结算")
-            if rule["type"] == value.type == "subscription_multiplier" and rule.get("group_id") == value.group_id:
-                raise HTTPException(409, "该分组已有启用的倍率规则，请先停用它，避免多个规则覆盖同一倍率")
+            if rule["type"] == value.type == "balance_below_usage":
+                raise HTTPException(409, "一个实例同一时间只能启用一个余额标色规则，避免同一用户出现两种颜色")
 
     def automation_data(value, old=None):
-        data = value.model_dump(mode="json")
+        data = value.model_dump(mode="json", include=set(AUTOMATION_FIELDS[value.type]))
         monthly_changed = bool(old and value.type == "monthly_rewards" and any(
             old.get(field) != data.get(field) for field in ("timezone", "mode", "rewards")))
         if value.enabled and (not (old or {}).get("enabled") or monthly_changed):
             data["enabled_at"] = datetime.now(timezone.utc).isoformat()
         return data
 
-    async def cleanup_automation(rule):
-        if rule["type"] == "subscription_multiplier":
-            report = await engine.automation.deactivate(rule)
-            if report.get("errors"):
-                raise HTTPException(409, {"message": "部分倍率尚未安全恢复，请查看执行记录并处理后重试", "report": report})
+    def existing_automation(item_id):
+        # Legacy rows of the retired multiplier type stay in the database for the
+        # audit trail but are unreachable: the engine no longer knows how to run
+        # or deactivate them, so every management operation answers as missing.
+        rule = existing("automations", item_id)
+        if rule.get("type") not in AUTOMATION_FIELDS:
+            raise HTTPException(404, "记录不存在")
+        return rule
 
     @admin_api.get("/automations", dependencies=[Depends(admin)])
     async def automation_list():
-        return store.list("automations")
+        # Hide inert legacy rows of retired types; nothing can act on them.
+        return [rule for rule in store.list("automations") if rule.get("type") in AUTOMATION_FIELDS]
 
     @admin_api.get("/settlements", dependencies=[Depends(admin)])
     async def settlement_history():
@@ -1298,14 +1409,10 @@ def create_app(config=None, upstream=None, store=None, mailer=None, background=T
     @admin_api.put("/automations/{item_id}", dependencies=[Depends(admin)])
     async def automation_update(item_id: str, value: Automation):
         async with mutations:
-            old = existing("automations", item_id)
+            old = existing_automation(item_id)
             if old["type"] != value.type:
                 raise HTTPException(409, "规则类型不能更改，请新建规则")
             await check_automation(value, item_id)
-            changed = any(old.get(field) != value.model_dump(mode="json").get(field)
-                          for field in ("enabled", "group_id", "scope", "multiplier", "remaining_fraction_gt", "quota_period", "expires_within_days", "restore_on_exit"))
-            if changed:
-                await cleanup_automation(old)
             result = store.update("automations", item_id, automation_data(value, old))
             store.audit("automation.update", item_id, detail=value.name)
             return result
@@ -1313,8 +1420,7 @@ def create_app(config=None, upstream=None, store=None, mailer=None, background=T
     @admin_api.delete("/automations/{item_id}", dependencies=[Depends(admin)])
     async def automation_delete(item_id: str):
         async with mutations:
-            old = existing("automations", item_id)
-            await cleanup_automation(old)
+            existing_automation(item_id)
             store.delete("automations", item_id)
             store.audit("automation.delete", item_id)
             return {"ok": True}
@@ -1323,13 +1429,13 @@ def create_app(config=None, upstream=None, store=None, mailer=None, background=T
     async def automation_preview(item_id: str, request: Request):
         limit(request, "automation.preview", 10)
         async with mutations:
-            return await engine.automation.preview(existing("automations", item_id))
+            return await engine.automation.preview(existing_automation(item_id))
 
     @admin_api.post("/automations/{item_id}/run", dependencies=[Depends(admin)])
     async def automation_run(item_id: str, request: Request):
         limit(request, "automation.run", 5)
         async with mutations:
-            rule = existing("automations", item_id)
+            rule = existing_automation(item_id)
             if not rule.get("enabled"):
                 raise HTTPException(409, "请先启用规则；停用规则仅支持预览")
             result = await engine.automation.run(rule, manual=True)
@@ -1399,7 +1505,10 @@ def create_app(config=None, upstream=None, store=None, mailer=None, background=T
 
             try:
                 groups = await upstream.list_groups()
-                active = [group for group in groups if group.get("status") == "active"]
+                # Supplements matter only where they render: the catalog and the price
+                # comparison never list a subscription group, so its lineup is not read here.
+                active = [group for group in groups
+                          if group.get("status") == "active" and group.get("subscription_type") != "subscription"]
                 if len(groups) > MAX_GROUPS:
                     notes.append(f"分组数量超过 {MAX_GROUPS}，本次最多读取 {MAX_GROUPS} 个启用分组")
                 listings = await model_catalog.listings(active[:MAX_GROUPS]) if active else {}
@@ -1413,14 +1522,21 @@ def create_app(config=None, upstream=None, store=None, mailer=None, background=T
             except (UpstreamError, TimeoutError):
                 notes.append("暂时无法读取分组模型清单")
 
-        return {"models": [{"name": names[key], "used": key in used, "priced": key in priced} for key in sorted(names)
-                           if not available or price_catalog.lookup(names[key]) is None],
+        items = []
+        for key in sorted(names):
+            missing = official_missing_fields(price_catalog, names[key]) if available else []
+            if not available or missing or key in priced:
+                items.append({"name": names[key], "used": key in used, "priced": key in priced, "missing": missing})
+        return {"models": items,
                 "incomplete": not available or bool(notes), "coverage": "ok" if available else "unavailable",
                 "notes": list(dict.fromkeys(notes)), "days": days}
 
     @admin_api.get("/analytics/ranking", dependencies=[Depends(admin)])
     async def ranking(start_date: str | None = None, end_date: str | None = None):
-        return await upstream.ranking(*dates(start_date, end_date))
+        start, end = dates(start_date, end_date)
+        data = await upstream.ranking(start, end)
+        return {**(data if isinstance(data, dict) else {"ranking": data}),
+                "start_date": start, "end_date": end, "timezone": config.timezone}
 
     async def do_benchmark(value, identity, group_id=None):
         if identity in benchmark_users or benchmark_slots.locked():
@@ -1635,15 +1751,17 @@ def create_app(config=None, upstream=None, store=None, mailer=None, background=T
     async def portal_catalog(identity=Depends(portal), x_locale: str | None = Header(default=None, alias="X-Locale")):
         flags = module_access("catalog", identity)
         is_admin = identity["profile"].get("role") == "admin"
-        # Authorise first, then read: only the visitor's own active groups are listed or refreshed.
+        # Authorise first, then read: only the visitor's own active pay-as-you-go groups are
+        # listed or refreshed — a subscription group's lineup is fixed by the plan, so the
+        # page does not publish it at all, for members or administrators.
         groups = [{key: row.get(key) for key in ("id", "name", "platform")} for row in await named_groups(identity, x_locale)
-                  if row.get("status") == "active"]
+                  if row.get("status") == "active" and row.get("subscription_type") != "subscription"]
         listings = await model_catalog.listings(groups)
         has_catalog = await price_catalog.ensure()
         include_price = flags["catalog_prices"]
-        # The administrator's entered prices stand in where the public catalog carries none, labelled
-        # by price_source. Only those four unit prices leave, never the settings document itself.
-        custom = CustomPrices(pricing_settings()["model_prices"]) if include_price else None
+        # The administrator's entered prices and capabilities stand in where the public catalog
+        # carries none; reference prices stay omitted when catalog_prices is switched off.
+        custom = CustomPrices(pricing_settings()["model_prices"])
 
         def catalog_group(group):
             listing = listings[group["id"]]
@@ -1736,6 +1854,37 @@ def create_app(config=None, upstream=None, store=None, mailer=None, background=T
 
     install_native_api(app, store, upstream, mailer, engine, lambda: config, native_admin, limit)
     install_key_guide_api(app, store, upstream, lambda: config.sub2api_url, native_admin, native_user, limit)
+
+    rebinded = "上游连接已变更，请刷新后重试"
+
+    @admin_api.get("/gallery/groups/{group_id}/models", dependencies=[Depends(admin)])
+    async def gallery_group_models(request: Request, group_id: int = ApiPath(gt=0, lt=2**63),
+                                   key_id: int = Query(gt=0, lt=2**63)):
+        """Models a gallery configuration may use with one ordinary key in one group, with the
+        thinking levels it may choose. Reading the list is a gateway request made with that key
+        alone: it is not an inference request and books no usage."""
+        limit(request, "gallery.models", 30)
+        generation = binding_generation[0]
+        try:
+            # One deadline for the whole read: resolving the key is itself several management reads.
+            async with asyncio.timeout(model_catalog.timeout):
+                # Resolved again on every request: this administrator's active key, bound to exactly
+                # this group. No other key or group is tried and nothing is remembered between requests.
+                key = await upstream.benchmark_key(key_id, group_id)
+                if generation != binding_generation[0]:
+                    raise HTTPException(409, rebinded)
+                # Awaited in this task, not in one of its own: the request is built from the binding
+                # just checked, before the event loop can run a rebind in between.
+                models = await upstream.list_models(key)
+        except TimeoutError:
+            raise HTTPException(504, "读取模型清单超时，请稍后重试") from None
+        if generation != binding_generation[0]:
+            # Read under the previous binding: dropped, never mixed into what the new one offers.
+            raise HTTPException(409, rebinded)
+        # Only what the app already holds of the public catalog: a cold one never holds up the names.
+        return {"models": [{"name": model["name"], **effort_options(catalog_entry(price_catalog, model["name"]), model)}
+                           for model in models]}
+
     install_gallery_api(admin_api, portal_api, gallery, upstream, lambda: config, admin, portal, module_access, limit, named_groups)
     book = install_operations_api(admin_api, portal_api, store, upstream, lambda: config, admin, portal, module_access, limit)
     costs = CostSettings(store, book, lambda: config.sub2api_url, price_basis)

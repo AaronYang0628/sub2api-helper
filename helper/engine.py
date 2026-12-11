@@ -96,18 +96,24 @@ def reminder_mail(rule, user):
 
 
 class Engine:
-    def __init__(self, store, upstream, mailer, interval=30):
+    def __init__(self, store, upstream, mailer, interval=30, *, site=None):
         from .automation import AutomationEngine
         self.store = store
         self.upstream = upstream
         self.mailer = mailer
         self.automation = AutomationEngine(store, upstream)
         self.interval = interval
+        self._site = site
         self.costs = None  # injected by the app; the local cost phase needs no Upstream
         self._rule_mail_cache = None
         self._stop = asyncio.Event()
         self._tick_lock = asyncio.Lock()
         self.status = {"running": False, "last_tick_at": None, "last_error": None}
+
+    def _mail_scope(self):
+        if self._site is not None:
+            return self._site() or ""
+        return getattr(self.upstream, "base_url", "") or getattr(self.upstream, "url", "") or ""
 
     async def mail_status(self):
         try:
@@ -300,9 +306,10 @@ class Engine:
             recipient = fresh.get("email", "")
             if not recipient:
                 raise ValueError("User has no email address")
+            subject, body = reminder_mail(rule, fresh)
             self.store.ledger_set(key, {"status": "sending", "at": now.isoformat()})
             try:
-                await self.mailer.send(recipient, *reminder_mail(rule, fresh))
+                await self.mailer.send(recipient, subject, body)
             except Exception as exc:
                 retryable = getattr(exc, "retryable", False)
                 self.store.ledger_set(key, {
@@ -312,8 +319,20 @@ class Engine:
                     **({"reason": "configuration"} if isinstance(exc, MailNotSent) else {}),
                 })
                 raise
-            state = {"status": "sent", "email_sent": True, "at": now.isoformat()}
+            sent_at = now.isoformat()
+            state = {"status": "sent", "email_sent": True, "at": sent_at}
             self.store.ledger_set(key, state)
+            self.store.record_mail(
+                scope=self._mail_scope(),
+                kind="idle_reminder",
+                user_id=user_id,
+                recipient=recipient,
+                username=str(fresh.get("username") or ""),
+                rule_id=rule.get("id"),
+                rule_name=str(rule.get("name") or ""),
+                subject=subject,
+                at=sent_at,
+            )
             self.store.audit("rule.email", user_id, "ok", f"rule={rule['id']}")
         if rule.get("disable_after_email", False):
             # Sending may take time. Re-read immediately before the destructive step.

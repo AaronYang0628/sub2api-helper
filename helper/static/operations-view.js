@@ -10,6 +10,7 @@
   const SVG_NS = 'http://www.w3.org/2000/svg';
   const PERIOD = /^(\d{4})(?:-(0[1-9]|1[0-2]))?$/;
   const MONEY = /^\d{1,15}\.\d{2}$/;
+  const SIGNED_MONEY = /^-?\d{1,15}\.\d{2}$/;
   const PAGE_SIZES = [10, 20, 50, 100];
   const DEFAULT_PAGE_SIZE = 20;
   const NODE_WIDTH = 10;
@@ -48,6 +49,12 @@
     if (!MONEY.test(value)) return null;
     const [yuan, cents] = value.split('.');
     return BigInt(yuan) * 100n + BigInt(cents);
+  }
+  function toSignedFen(value) {
+    if (typeof value !== 'string' || !SIGNED_MONEY.test(value)) return null;
+    const negative = value.startsWith('-');
+    const fen = toFen(negative ? value.slice(1) : value);
+    return fen === null ? null : negative ? -fen : fen;
   }
   // Grouped yuan with exactly two decimals, from integer fen.
   function yuan(fen) {
@@ -174,8 +181,10 @@
   }
 
   // Everything the diagram and the legend need, in integer fen. Invalid amounts never become zero:
-  // they mark the data as not drawable and are reported instead.
-  function buildModel(data) {
+  // they mark the data as not drawable and are reported instead. The discounted `actual` figures are
+  // management-only annotations: `detail` is the same gate the ledger rows use, and nothing here ever
+  // changes nominal totals or a ribbon's thickness.
+  function buildModel(data, detail) {
     const labels = new Map(Object.entries(data.category_labels || {}));
     const labelOf = key => CATEGORIES.get(key)?.label || labels.get(key) || '待选分类';
     const coloured = { income: [], expense: [] }, neutral = { income: [], expense: [] };
@@ -189,7 +198,7 @@
         if (amount === null) { problems.push(`${key || SIDE_LABELS[side]}的金额无法识别`); continue; }
         if (amount <= 0n) continue;
         const meta = CATEGORIES.get(key);
-        const flow = { kind: 'category', side, key, label: labelOf(key), amount };
+        const flow = { kind: 'category', side, key, label: labelOf(key), amount, actualAmount: detail && side === 'expense' ? toFen(row.actual_amount) : null };
         if (meta?.side === side && meta.slot) coloured[side].push({ ...flow, slot: meta.slot });
         else neutral[side].push(flow);
       }
@@ -201,19 +210,34 @@
       if (kept.length + rest.length <= MAX_CATEGORY_FLOWS) return [...kept, ...rest];
       const cutoff = MAX_CATEGORY_FLOWS - kept.length - 1;
       const members = rest.slice(cutoff);
-      return [...kept, ...rest.slice(0, cutoff), { kind: 'group', side, members, label: `更多分类（${members.length}）`, amount: sum(members) }];
+      // A grouped row can only state one actual figure, and only when every member carries its own.
+      const actualAmount = detail && side === 'expense' && members.every(member => member.actualAmount !== null)
+        ? members.reduce((total, member) => total + member.actualAmount, 0n) : null;
+      return [...kept, ...rest.slice(0, cutoff), { kind: 'group', side, members, label: `更多分类（${members.length}）`, amount: sum(members), actualAmount }];
     }
     const left = flowsFor('income'), right = flowsFor('expense');
     const incomeTotal = sum(left), expenseTotal = sum(right), balance = incomeTotal - expenseTotal;
+    // The actual-expense total is complete only when every expense category carries its figure.
+    const expenseFlows = right.filter(flow => flow.kind !== 'balance');
+    const localActualTotal = detail && expenseFlows.length > 0 && expenseFlows.every(flow => flow.actualAmount !== null)
+      ? expenseFlows.reduce((total, flow) => total + flow.actualAmount, 0n) : null;
     if (balance < 0n) left.push({ kind: 'balance', side: 'income', label: '资金缺口', amount: -balance });
     if (balance > 0n) right.push({ kind: 'balance', side: 'expense', label: '盈余', amount: balance });
-    const server = { income: toFen(data.summary?.income), expense: toFen(data.summary?.expense), net: toFen(data.summary?.net) };
+    const server = { income: toFen(data.summary?.income), expense: toFen(data.summary?.expense), net: toSignedFen(data.summary?.net) };
+    const serverActualExpense = detail ? toFen(data.summary?.actual_expense) : null;
+    const serverActualNet = detail ? toSignedFen(data.summary?.actual_net) : null;
     const summary = server.income === null || server.expense === null || server.net === null ? { income: incomeTotal, expense: expenseTotal, net: balance } : server;
+    summary.actualExpense = serverActualExpense !== null ? serverActualExpense : localActualTotal;
+    summary.actualNet = serverActualNet !== null ? serverActualNet : (summary.actualExpense !== null ? summary.income - summary.actualExpense : null);
     const mismatch = server.net !== null && (server.income !== incomeTotal || server.expense !== expenseTotal);
+    const diagramActualExpense = localActualTotal !== null ? localActualTotal : (!mismatch || expenseFlows.length === 0 ? serverActualExpense : null);
+    const actualBalance = detail && diagramActualExpense !== null ? incomeTotal - diagramActualExpense : null;
     return {
       // The cash that passed through the pool: the larger side, which the balancing flow tops up.
       through: incomeTotal > expenseTotal ? incomeTotal : expenseTotal,
       left, right, incomeTotal, expenseTotal, balance, summary, mismatch, problems, labelOf,
+      actualExpenseTotal: summary.actualExpense,
+      actualBalance,
       drawable: !problems.length && (incomeTotal > 0n || expenseTotal > 0n),
       colourOf(side, key) {
         const slot = column(side).find(flow => flow.key === key)?.slot;
@@ -274,7 +298,11 @@
     let destroyed = false, chart = null, sequence = 0, pending = null, busy = false;
     const now = new Date();
     const state = { period: validPeriod(period) || monthKey(now, timezone), page: 1, pageSize: DEFAULT_PAGE_SIZE, timezone: timezone || '', result: null };
-    const root = el('section', { class: 'helper-ops', 'aria-label': publicPage ? '站点收支公开' : '运营流水' });
+    // The embedded page (`publicPage`) shows the public ledger to everyone, administrators included.
+    // The private columns belong to the management console alone, and no field of a response switches
+    // them on. A public ledger also right-aligns its amount heading (operations-view.css).
+    const detail = admin && !publicPage;
+    const root = el('section', { class: detail ? 'helper-ops' : 'helper-ops is-public', 'aria-label': publicPage ? '站点收支公开' : '运营流水' });
     const phones = window.matchMedia('(max-width: 639px)');
     const toolbar = el('div', { class: 'ov-toolbar' });
     const description = publicPage ? el('header', { class: 'ov-intro' },
@@ -298,6 +326,42 @@
     function setFeedback(message) {
       feedback.textContent = message;
       feedback.hidden = !message;
+    }
+    // The actual (discounted) expense annotation, strictly management-only: the public page never
+    // renders it even if a response carries the figure. A zero is real data, not a missing value.
+    function actualHint(fen) {
+      if (!detail || typeof fen !== 'bigint') return null;
+      return el('span', { class: 'ov-actual', title: `实际支出：${money(fen)}` }, `（${money(fen)}）`);
+    }
+    function actualBalanceText(nominalNet, actualNet, { signedMode = false } = {}) {
+      if (!detail || typeof actualNet !== 'bigint') return null;
+      if (signedMode) {
+        if (nominalNet < 0n && actualNet > 0n) return { text: `（折后结余 ${signed(actualNet)}）`, title: `折后实际净现金流：${signed(actualNet)}` };
+        if (nominalNet > 0n && actualNet < 0n) return { text: `（折后缺口 ${signed(actualNet)}）`, title: `折后实际净现金流：${signed(actualNet)}` };
+        if (nominalNet !== 0n && actualNet === 0n) return { text: '（折后持平 ¥0.00）', title: '折后实际净现金流：¥0.00' };
+        return { text: `（${signed(actualNet)}）`, title: `折后实际净现金流：${signed(actualNet)}` };
+      }
+      if (nominalNet < 0n) {
+        if (actualNet < 0n) return { text: `（${money(-actualNet)}）`, title: `折后实际资金缺口：${money(-actualNet)}` };
+        if (actualNet === 0n) return { text: '（折后持平）', title: '折后实际收支平衡：¥0.00' };
+        return { text: `（折后结余 ${money(actualNet)}）`, title: `折后实际结余：${money(actualNet)}` };
+      }
+      if (nominalNet > 0n) {
+        if (actualNet > 0n) return { text: `（${money(actualNet)}）`, title: `折后实际结余：${money(actualNet)}` };
+        if (actualNet === 0n) return { text: '（折后持平）', title: '折后实际收支平衡：¥0.00' };
+        return { text: `（折后缺口 ${money(-actualNet)}）`, title: `折后实际资金缺口：${money(-actualNet)}` };
+      }
+      if (actualNet === 0n) return { text: '（¥0.00）', title: '折后实际收支平衡：¥0.00' };
+      if (actualNet > 0n) return { text: `（折后结余 ${money(actualNet)}）`, title: `折后实际结余：${money(actualNet)}` };
+      return { text: `（折后缺口 ${money(-actualNet)}）`, title: `折后实际资金缺口：${money(-actualNet)}` };
+    }
+    function actualBalanceHint(nominalNet, actualNet) {
+      const pair = actualBalanceText(nominalNet, actualNet);
+      return pair ? el('span', { class: 'ov-actual', title: pair.title }, pair.text) : null;
+    }
+    function actualNetHint(nominalNet, actualNet) {
+      const pair = actualBalanceText(nominalNet, actualNet, { signedMode: true });
+      return pair ? el('span', { class: 'ov-actual', title: pair.title }, pair.text) : null;
     }
     // A failed load clears the period's content: stale figures under a newly chosen period would mislead.
     function showError(failure) {
@@ -353,13 +417,10 @@
       const total = Number.isSafeInteger(data.total) && data.total >= 0 ? data.total : data.items.length;
       const pages = Math.max(1, Math.ceil(total / state.pageSize));
       if (state.page > pages) { state.page = pages; return load(); }
-      const model = buildModel(data);
+      const model = buildModel(data, detail);
       state.result = data;
       const sync = data.sync && typeof data.sync === 'object' ? data.sync : {};
       const review = Number.isSafeInteger(sync.review_count) && sync.review_count > 0 ? sync.review_count : 0;
-      // An administrator's management response carries the unresolved orders and the sync's fixed
-      // error text; the embedded module only ever receives the public projection, even for an administrator.
-      const detail = admin && (Array.isArray(data.unresolved) || typeof sync.error_text === 'string' || data.items.some(item => item && typeof item === 'object' && ('id' in item || 'source' in item)));
       toolbar.replaceChildren(...periodControls(), el('div', { class: 'ov-actions' }, shortcuts(review)));
       basis.replaceChildren(basisLine(sync, review, model, detail));
       drawFlow(model);
@@ -427,30 +488,33 @@
       const year = Number(state.period.slice(0, 4));
       const section = el('section', { class: 'ov-annual', 'aria-label': `${year} 年度收支` }, el('h3', { class: 'ov-heading' }, `${year} 年度收支`));
       const income = toFen(summary?.income), expense = toFen(summary?.expense);
+      const actualExpense = detail ? toFen(summary?.actual_expense) : null;
       if (summary?.year !== year || !Number.isSafeInteger(summary.count) || summary.count < 0 || income === null || expense === null) {
         section.append(el('p', { class: 'ov-muted' }, '全年汇总暂不可用')); return section;
       }
       if (!summary.count) { section.append(el('p', { class: 'ov-muted' }, '本年度暂无已记账流水')); return section; }
       const net = income - expense;
-      section.append(el('dl', { class: 'ov-year-values' }, statTile('已记账收入', income, 'income'), statTile('已记账支出', expense, 'expense'),
-        statTile(net > 0n ? '已记账结余' : net < 0n ? '资金缺口' : '收支平衡', net < 0n ? -net : net, net < 0n ? 'deficit' : '')),
+      const serverActualNet = detail ? toSignedFen(summary?.actual_net) : null;
+      const actualNet = serverActualNet !== null ? serverActualNet : (actualExpense !== null ? income - actualExpense : null);
+      section.append(el('dl', { class: 'ov-year-values' }, statTile('已记账收入', income, 'income'), statTile('已记账支出', expense, 'expense', money, actualHint(actualExpense)),
+        statTile(net > 0n ? '已记账结余' : net < 0n ? '资金缺口' : '收支平衡', net < 0n ? -net : net, net < 0n ? 'deficit' : '', money, actualBalanceHint(net, actualNet))),
         el('p', { class: 'ov-muted' }, '年度差额是已记账收入减支出，未扣除用户尚未使用的充值余额，不代表利润或可支配资金。'));
       return section;
     }
-    function statTile(label, amount, tone, format = money) {
+    function statTile(label, amount, tone, format = money, extra = null) {
       return el('div', { class: 'ov-stat' }, el('dt', { class: 'ov-stat-label' }, label),
-        el('dd', { class: `ov-stat-value${amount && tone ? ` ov-${tone}` : ''}` }, format(amount)));
+        el('dd', { class: `ov-stat-value${amount && tone ? ` ov-${tone}` : ''}` }, format(amount), extra));
     }
     function stats(model) {
-      const { income, expense, net } = model.summary;
-      return el('dl', { class: 'ov-stats' }, statTile('收入', income, 'income'), statTile('支出', expense, 'expense'),
-        statTile('净现金流', net, net < 0n ? 'deficit' : '', signed));
+      const { income, expense, net, actualExpense, actualNet } = model.summary;
+      return el('dl', { class: 'ov-stats' }, statTile('收入', income, 'income'), statTile('支出', expense, 'expense', money, actualHint(actualExpense)),
+        statTile('净现金流', net, net < 0n ? 'deficit' : '', signed, actualNetHint(net, actualNet)));
     }
     // Without trustworthy numbers the figure is not drawn: the recorded net is stated and the gap named.
     function fallback(model) {
       const empty = !model.problems.length && !model.left.length && !model.right.length;
       return el('div', { class: 'ov-fallback', role: 'status' },
-        el('p', { class: 'ov-fallback-net' }, empty ? '该期间暂无收支记录' : `已记账净现金流 ${signed(model.summary.net)}`),
+        el('p', { class: 'ov-fallback-net' }, empty ? '该期间暂无收支记录' : ['已记账净现金流 ', signed(model.summary.net), actualNetHint(model.summary.net, model.summary.actualNet)]),
         empty ? null : el('p', { class: 'ov-muted' }, '数据待核对，暂不绘制现金流图', model.problems.length ? `：${model.problems.join('、')}` : ''));
     }
     // A balancing amount on the left is a deficit, never an income category.
@@ -462,10 +526,11 @@
         el('tbody', {}, column.map(flow => {
           const name = el('span', { class: 'ov-breakdown-name' }, flow.label);
           if (flow.members) return el('tr', {}, el('td', { colspan: '2' }, el('details', { class: 'ov-more' },
-            el('summary', {}, name, el('span', { class: 'ov-num ov-strong' }, money(flow.amount))),
-            el('dl', {}, flow.members.map(member => el('div', {}, el('dt', {}, member.label), el('dd', { class: 'ov-num' }, money(member.amount))))))));
+            el('summary', {}, name, el('span', { class: 'ov-num ov-strong' }, money(flow.amount), actualHint(flow.actualAmount))),
+            el('dl', {}, flow.members.map(member => el('div', {}, el('dt', {}, member.label), el('dd', { class: 'ov-num' }, money(member.amount), actualHint(member.actualAmount))))))));
+          const hint = flow.kind === 'balance' ? actualBalanceHint(model.balance, model.actualBalance) : actualHint(flow.actualAmount);
           return el('tr', {}, el('td', {}, el('span', { class: `ov-swatch ${colourClass(flow)}`, 'aria-hidden': 'true' }), name),
-            el('td', { class: isDeficit(flow) ? 'ov-num ov-deficit' : 'ov-num ov-strong' }, money(flow.amount)));
+            el('td', { class: isDeficit(flow) ? 'ov-num ov-deficit' : 'ov-num ov-strong' }, money(flow.amount), hint));
         })));
       const balance = model.balance !== 0n;
       return el('div', { class: 'ov-legend' },
@@ -492,12 +557,35 @@
       const left = stack(model.left, H), right = stack(model.right, H);
       const amountOf = flow => `¥${yuan(flow.amount)}`;
       const amountWeight = flow => isDeficit(flow) ? 700 : 400;
-      const labelWidth = flow => twoLine
+      // The actual-expense and actual-balance suffixes are measured and drawn in a smaller, lighter
+      // step than the amount. Base widths (without suffixes) take priority on both sides so optional
+      // annotations never squeeze nominal amounts or leave dead space when a suffix cannot fit.
+      const actualTextOf = flow => {
+        if (!detail) return '';
+        if (flow.kind === 'balance') return actualBalanceText(model.balance, model.actualBalance)?.text || '';
+        return flow.side === 'expense' && typeof flow.actualAmount === 'bigint' ? `（${money(flow.actualAmount)}）` : '';
+      };
+      const baseWidth = flow => twoLine
         ? Math.max(measure(flow.label, 500), measure(amountOf(flow), amountWeight(flow)))
         : measure(`${flow.label} `, 500) + measure(amountOf(flow), amountWeight(flow));
-      const leftWant = Math.max(0, ...left.map(segment => labelWidth(segment.flow)));
-      const rightWant = Math.max(0, ...right.map(segment => labelWidth(segment.flow)));
+      const fullWidth = flow => twoLine
+        ? Math.max(measure(flow.label, 500), measure(amountOf(flow), amountWeight(flow)) + measure(actualTextOf(flow), 400, 10.5))
+        : measure(`${flow.label} `, 500) + measure(amountOf(flow), amountWeight(flow)) + measure(actualTextOf(flow), 400, 10.5);
+      const leftBase = Math.max(0, ...left.map(segment => baseWidth(segment.flow)));
+      const leftFull = Math.max(0, ...left.map(segment => fullWidth(segment.flow)));
+      const rightBase = Math.max(0, ...right.map(segment => baseWidth(segment.flow)));
+      const rightFull = Math.max(0, ...right.map(segment => fullWidth(segment.flow)));
       const room = W - 2 * pad - 3 * NODE_WIDTH - 2 * minSpan - 2 * labelGap;
+      let leftWant = leftFull, rightWant = rightFull;
+      if (leftFull + rightFull > room) {
+        if (leftBase + rightBase > room) {
+          leftWant = leftBase;
+          rightWant = rightBase;
+        } else {
+          leftWant = Math.max(leftBase, ...left.map(segment => fullWidth(segment.flow)).filter(w => w <= room - rightBase));
+          rightWant = Math.max(rightBase, ...right.map(segment => fullWidth(segment.flow)).filter(w => w <= room - leftWant));
+        }
+      }
       const scale = leftWant + rightWant > room ? room / (leftWant + rightWant) : 1;
       // A few pixels of slack: a label measured on canvas must not be shortened by a rounding difference.
       const leftMax = Math.floor(leftWant * scale) + 3, rightMax = Math.floor(rightWant * scale) + 3;
@@ -552,16 +640,34 @@
         return svg('rect', { class: `ov-node ${colourClass(segment.flow)}`, x, y: top + segment.y0, width: NODE_WIDTH, height: Math.max(1, segment.y1 - segment.y0), rx: 2 });
       }
       function labelText(segment, x, anchor, max) {
-        const flow = segment.flow, weight = amountWeight(flow), shownAmount = truncate(amountOf(flow), max, measure, weight);
+        const flow = segment.flow, weight = amountWeight(flow);
+        const suffix = actualTextOf(flow);
+        const suffixWidth = suffix ? measure(suffix, 400, 10.5) : 0;
+        const ellipsisW = measure('…', 500);
+        // The nominal amount keeps its width first: it truncates against the whole label box, and the
+        // suffix joins only when the remainder really holds it. The full pair always stays in the
+        // tooltip and the legend, so a narrow label never trades amount digits for the annotation.
+        const shownAmount = truncate(amountOf(flow), max, measure, weight);
+        const amountW = measure(shownAmount, weight);
         const amountClass = isDeficit(flow) ? 'ov-chart-deficit' : 'ov-text-2';
-        if (twoLine) return [
-          svg('text', { class: 'ov-text', x, y: segment.labelY - 6, 'text-anchor': anchor }, truncate(flow.label, max, measure, 500)),
-          svg('text', { class: amountClass, x, y: segment.labelY + 12, 'text-anchor': anchor }, shownAmount),
-        ];
-        // One line: the exact amount is kept and the name gives way when both do not fit.
-        const name = truncate(flow.label, max - measure(shownAmount, weight) - measure(' ', 500), measure, 500);
+        if (twoLine) {
+          const shownSuffix = suffix && amountW + suffixWidth <= max ? svg('tspan', { class: 'ov-svg-actual' }, suffix) : null;
+          const name = max >= ellipsisW ? truncate(flow.label, max, measure, 500) : '';
+          return [
+            svg('text', { class: 'ov-text', x, y: segment.labelY - 6, 'text-anchor': anchor }, name),
+            svg('text', { class: amountClass, x, y: segment.labelY + 12, 'text-anchor': anchor }, shownAmount, shownSuffix),
+          ];
+        }
+        // One line: keep the nominal amount and category name before adding the optional suffix;
+        // if even an ellipsis does not fit alongside the amount, drop the name instead of overflowing.
+        const spaceW = measure(' ', 500);
+        const minName = Math.min(measure(flow.label, 500), measure('汉…', 500));
+        const shownSuffix = suffix && max - amountW - suffixWidth - spaceW >= minName ? svg('tspan', { class: 'ov-svg-actual' }, suffix) : null;
+        const nameBudget = max - amountW - (shownSuffix ? suffixWidth : 0) - spaceW;
+        const name = nameBudget >= ellipsisW ? truncate(flow.label, nameBudget, measure, 500) : '';
         const line = svg('text', { class: 'ov-text', x, y: segment.labelY + 4, 'text-anchor': anchor });
-        line.append(document.createTextNode(`${name} `), svg('tspan', { class: amountClass }, shownAmount));
+        // Node.append stringifies null as the text "null": the suffix joins only when it is an element.
+        line.append(document.createTextNode(name ? `${name} ` : ''), svg('tspan', { class: amountClass }, shownAmount), ...(shownSuffix ? [shownSuffix] : []));
         return [line];
       }
       // The hit area is the ribbon plus a margin around it, and it is the keyboard target. Hover and
@@ -593,8 +699,13 @@
         tooltip.removeAttribute('hidden');
       }
       function tipLines(segment) {
-        const flow = segment.flow, value = money(flow.amount), side = SIDE_LABELS[flow.side];
-        if (flow.kind === 'pool') return [value, '期间现金池', `收入 ${money(model.incomeTotal)} · 支出 ${money(model.expenseTotal)}`];
+        const flow = segment.flow, side = SIDE_LABELS[flow.side];
+        const actual = actualTextOf(flow);
+        const value = money(flow.amount) + actual;
+        if (flow.kind === 'pool') {
+          const poolActual = detail && model.actualExpenseTotal !== null ? `（${money(model.actualExpenseTotal)}）` : '';
+          return [value, '期间现金池', `收入 ${money(model.incomeTotal)} · 支出 ${money(model.expenseTotal)}${poolActual}`];
+        }
         if (flow.kind === 'balance') return [value, `${flow.label} · ${flow.side === 'income' ? '支出超过收入' : '收入超过支出'}的差额`, '不计入收入或支出'];
         const share = percent(flow.amount, flow.side === 'income' ? model.incomeTotal : model.expenseTotal);
         return [value, `${flow.label} · ${side}`, share ? `占期间${side} ${share}` : ''];
@@ -603,7 +714,8 @@
 
     function drawList(data, model, total, detail) {
       const items = data.items.filter(item => item && typeof item === 'object');
-      const columns = ['日期', '分类', '金额', '用户', ...(detail ? ['来源', '支付方式', '备注', '凭证', '操作'] : [])];
+      // Who paid is management's column. The public ledger has the payment instead, by its canonical mark.
+      const columns = ['日期', '分类', '金额', ...(detail ? ['用户', '来源', '支付方式', '备注', '凭证', '操作'] : ['支付方式'])];
       const head = el('thead', {}, el('tr', {}, columns.map(label => el('th', { scope: 'col', class: label === '金额' ? 'ov-num' : undefined }, label))));
       const rows = el('tbody');
       if (!items.length) rows.append(el('tr', {}, el('td', { colspan: String(columns.length), class: 'ov-table-state' }, '该期间暂无收支记录')));
@@ -623,6 +735,13 @@
       if (phones.matches) return ['美元原额', dollars || '未提供'];
       return [dollars ? `美元原额 ${dollars}` : '美元原额未提供'];
     }
+    // The public payment cell. Both parts come from the marks payment-icons.js knows: the id selects
+    // a preset and the preset's own label is printed. Nothing else of the response reaches this cell,
+    // so an id that is not known gets a dash (never the card mark) and no wording is ever echoed.
+    function publicPayment(item) {
+      const method = typeof paymentMethod === 'function' ? paymentMethod(item.payment_icon) : null;
+      return el('td', { class: 'ov-payment' }, method ? el('span', { class: 'ov-payment-badge' }, paymentIcon(method.id), method.label) : '—');
+    }
     function listRow(item, model, detail) {
       const amount = toFen(item.amount), key = text(item.category);
       const colour = model.colourOf(text(item.direction), key);
@@ -635,6 +754,13 @@
           helperSubscriptionPlatform(item.subscription_platform, item.subscription_platform_label)) : null;
       // A voided record is listed by the management response for its trace; it is outside every total.
       const voided = item.voided === true;
+      const actualAmount = detail && item.direction === 'expense' ? toFen(item.actual_amount) : null;
+      // A USD expense with an actual figure pairs the original dollars with the discounted ones.
+      // Without a recorded discount the pair falls back to the original amount, mirroring the CNY
+      // annotation that repeats the nominal figure.
+      const discountedOriginal = detail && item.direction === 'expense' && item.currency === 'USD' && actualAmount !== null
+        ? (typeof item.discounted_original_amount === 'string' && MONEY.test(item.discounted_original_amount) ? item.discounted_original_amount : text(item.original_amount))
+        : null;
       const cells = [
         el('td', {}, text(item.date) || '—'),
         el('td', { class: 'ov-category' }, el('span', { class: `ov-dot ${colour}`, 'aria-hidden': 'true' }), model.labelOf(key), platform,
@@ -642,14 +768,17 @@
         el('td', { class: 'ov-num ov-strong' }, amount === null ? text(item.amount) || '—' : el('span', {
           class: !voided && amount > 0n && ['income', 'expense'].includes(item.direction) ? `ov-${item.direction}` : undefined,
           title: item.direction === 'income' ? '收入' : item.direction === 'expense' ? '支出' : undefined,
-        }, money(amount)), amount === null ? el('span', { class: 'pill gray ov-pill' }, '待核对') : null,
+        }, money(amount)), actualAmount !== null ? actualHint(actualAmount) : null, amount === null ? el('span', { class: 'pill gray ov-pill' }, '待核对') : null,
           // Management keeps its own original-currency line; the public list adds the subscription's
           // dollars under the same CNY amount. Neither line enters a total.
-          detail && item.currency === 'USD' ? el('span', { class: 'secondary', title: `记账汇率：${text(item.cny_per_usd)} 元/美元` }, `US$${text(item.original_amount)}`) : null,
+          detail && item.currency === 'USD' ? el('span', { class: 'secondary', title: `记账汇率：${text(item.cny_per_usd)} 元/美元` },
+            discountedOriginal !== null ? `US$${text(item.original_amount)}（US$${discountedOriginal}）` : `US$${text(item.original_amount)}`) : null,
           !detail && subscription ? usdCaption(item.original_usd_amount).map(line => el('span', { class: 'secondary font-normal' }, line)) : null),
-        el('td', { class: 'ov-person' }, text(item.person) || '—'),
       ];
-      // Private columns appear only for a management response, whatever else the page carries.
+      // Who paid is a column of the management console alone. The public ledger names the payment
+      // instead, by the mark and the label the server chose from its allowlist: never the saved
+      // wording (`payment_method`), and never a name.
+      cells.push(detail ? el('td', { class: 'ov-person' }, text(item.person) || '—') : publicPayment(item));
       if (detail) {
         // The brand mark comes from payment-icons.js when the host page loads it; the label is the saved text.
         const source = text(item.source), identified = !voided && item.id !== undefined && item.id !== null && item.id !== '';

@@ -153,6 +153,11 @@ class VersionTests(unittest.TestCase):
         (self.root / "ui/package-lock.json").write_text(json.dumps(lock))
         self.assertTrue(any("ui/package-lock.json" in error for error in version.check_versions(self.root)))
 
+    def test_live_readme_sections_may_carry_a_leading_emoji(self):
+        text = "## \U0001F433 Docker 部署\n\nsub2api-helper:1.0.0\n\n## \U0001F9EA 本地开发与验证\n\nsub2api-helper:1.0.0\n\n## \U0001F4DC Historical\n\nsub2api-helper:0.1.0\n"
+        self.assertEqual(version._readme_versions(text), ["1.0.0", "1.0.0"])
+        self.assertIn("Historical\n\nsub2api-helper:0.1.0", version._readme_with_version(text, "2.0.0"))
+
     def test_historical_versions_do_not_trigger_current_consistency_failure(self):
         path = self.root / "README.md"
         path.write_text(path.read_text() + "\nOld unrelated version: sub2api-helper:9.9.9\n")

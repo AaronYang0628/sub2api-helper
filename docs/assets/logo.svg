@@ -1,0 +1,38 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 272" role="img" aria-labelledby="t">
+  <title id="t">sub2api Helper</title>
+  <defs>
+    <clipPath id="bowl"><circle cx="143" cy="122" r="68"/></clipPath>
+  </defs>
+  <!-- stand legs: ink behind, wood in front -->
+  <g stroke="#0b0b0f" stroke-linecap="round" fill="none">
+    <path d="M92 178 L80 236" stroke-width="30"/>
+    <path d="M124 182 L117 214" stroke-width="26"/>
+    <path d="M190 178 L201 236" stroke-width="30"/>
+  </g>
+  <!-- ink outline of neck + bowl -->
+  <g stroke="#0b0b0f" stroke-linecap="round" fill="none">
+    <path d="M188 62 L266 76" stroke-width="60"/>
+  </g>
+  <circle cx="143" cy="122" r="84" fill="#0b0b0f"/>
+  <!-- glass -->
+  <path d="M188 62 L266 76" stroke="#f7f8f6" stroke-width="38" stroke-linecap="round" fill="none"/>
+  <circle cx="143" cy="122" r="68" fill="#f7f8f6"/>
+  <!-- liquid -->
+  <g clip-path="url(#bowl)">
+    <rect x="60" y="114" width="170" height="90" fill="#10d3b0"/>
+    <ellipse cx="143" cy="114" rx="68" ry="3" fill="#10d3b0"/>
+  </g>
+  <!-- glints -->
+  <path d="M96 84 Q104 66 124 60" stroke="#fff" stroke-width="7" stroke-linecap="round" fill="none" opacity=".95"/>
+  <circle cx="86" cy="104" r="3" fill="#fff"/>
+  <circle cx="118" cy="144" r="4.5" fill="#6ee9d2"/>
+  <circle cx="126" cy="128" r="3" fill="#6ee9d2"/>
+  <circle cx="104" cy="152" r="6" fill="#4adfc3"/>
+  <!-- stand -->
+  <g stroke="#c49a6c" stroke-linecap="round" fill="none">
+    <path d="M91 176 L206 176" stroke-width="7"/>
+    <path d="M94 179 L84 232" stroke-width="7"/>
+    <path d="M124 180 L118 210" stroke-width="7"/>
+    <path d="M188 179 L198 232" stroke-width="7"/>
+  </g>
+</svg>

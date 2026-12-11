@@ -42,6 +42,27 @@ const { chromium } = requireDependency(process.env.HELPER_PLAYWRIGHT_PATH || 'pl
     failWrite(code) { writeFailure = code; },
   };
   const observed = new Map([[1, false], [2, true], [33, false]]);
+  const userMailsMap = new Map([
+    [7, { user_id: 7, reminded: true, kind: 'idle_reminder', idle_reminder: { rule_id: 1, rule_name: '30 天未活跃提醒', at: '2026-11-02T08:00:00Z' }, reminder_test: null, at: '2026-11-02T08:00:00Z', count: 1, tone: 'yellow', tone_label: '已发闲置提醒（30 天未活跃提醒）', tone_at: '2026-11-02T08:00:00Z', source: 'mail', has_mail: true }],
+    [8, { user_id: 8, reminded: false, kind: 'manual_native', idle_reminder: null, reminder_test: null, at: '2026-11-02T09:30:00Z', count: 1, tone: null, tone_label: '', tone_at: '', source: '', has_mail: true }],
+  ]);
+  let userMailFail = 0, clearMarksFail = false;
+  // What native_api.py derives a row's summary from: the same plans as the detail endpoint below.
+  const planSummary = id => {
+    const value = schedules.get(id);
+    if (value?.mode === 'rule' && value?.schedule_id === 10) return { account_id: id, mode: 'rule', name: '夜间共享规则', start: '23:00', end: '09:00', timezone: 'America/New_York', weekdays: [0, 1, 2, 3, 4, 5, 6] };
+    if (value?.mode === 'window') return { account_id: id, mode: 'window', name: value.name || `账号 #${id} 定时调度`, start: value.start, end: value.end, timezone: value.timezone, weekdays: value.weekdays };
+    return null;
+  };
+  const summaryApi = {
+    hold: false, parked: [], // held reads answer when release() says so: the test chooses the order
+    release() { for (const reply of summaryApi.parked.splice(0)) reply(); },
+    fail: 0,                 // the next read answers this status, once
+    shape: null,             // the next read answers this in place of account 1's summary
+    extra: null,             // the next read also answers this item, whatever was asked
+    persistThenFail: false,  // the next save is kept, and still answers 502
+    refuseSave: false,        // the next save is refused and not kept
+  };
   const server = http.createServer(async (request, response) => {
     try {
       const url = new URL(request.url, 'http://localhost');
@@ -71,13 +92,28 @@ const { chromium } = requireDependency(process.env.HELPER_PLAYWRIGHT_PATH || 'pl
           return send(request.method === 'PUT' ? status : 200, status !== 200 ? { detail: '模拟保存失败' } : served(guides.get(id)));
         }
         if (url.pathname.endsWith('/status')) { if (statusFailure) { statusFailure = false; return send(503, { detail: '模拟暂时不可用' }); } return send(200, { timezone: 'America/New_York', mail_configured: !mailProblem, mail_problem_text: mailProblem }); }
+        if (url.pathname === '/_helper/api/accounts/schedule-summaries') {
+          const ids = url.searchParams.getAll('account_id');
+          const answer = () => {
+            const status = summaryApi.fail, shape = summaryApi.shape, extra = summaryApi.extra; summaryApi.fail = 0; summaryApi.shape = null; summaryApi.extra = null;
+            if (status) return send(status, { detail: '模拟摘要读取失败' });
+            return send(200, { items: [...ids.map(id => planSummary(Number(id))).filter(Boolean).map(item => item.account_id === 1 && shape ? shape : item), ...(extra ? [extra] : [])] });
+          };
+          if (summaryApi.hold) { summaryApi.parked.push(answer); return; }
+          return answer();
+        }
         const sharedRule ={ id: 10, name: '夜间共享规则', start: '23:00', end: '09:00', timezone: 'America/New_York', weekdays: [0, 1, 2, 3, 4, 5, 6], enabled: true, account_count: 1, in_window_now: true };
         let match = url.pathname.match(/\/accounts\/(\d+)\/schedule$/);
         if (match) {
           const id = Number(match[1]);
           const existing = schedules.get(id);
           if (request.method === 'PUT') {
+            if (summaryApi.persistThenFail) {
+              summaryApi.persistThenFail = false; schedules.set(id, body); observed.set(id, true);
+              return send(502, { detail: '定时计划已保存，但即时调度状态未确认；请刷新检查执行结果' });
+            }
             if (id === 2) return send(409, { detail: '其他计划正在管理' });
+            if (summaryApi.refuseSave) { summaryApi.refuseSave = false; return send(409, { detail: '其他计划正在管理' }); }
             if (body?.mode === 'all_day' && body?.remove_from_schedule_id === 10) {
               schedules.delete(id); observed.set(id, true);
             } else {
@@ -103,10 +139,34 @@ const { chromium } = requireDependency(process.env.HELPER_PLAYWRIGHT_PATH || 'pl
             weekdays: value?.weekdays || [0, 1, 2, 3, 4, 5, 6]
           });
         }
+        if (url.pathname === '/_helper/api/users/mail-summaries') {
+          const ids = url.searchParams.getAll('user_id');
+          assert(ids.length >= 1 && ids.length <= 100 && ids.every(v => /^[1-9]\d*$/.test(v)), 'user_id params are valid positive integers');
+          if (userMailFail) { const status = userMailFail; userMailFail = 0; return send(status, { detail: '模拟用户邮件摘要读取失败' }); }
+          const items = [...new Set(ids)].map(id => userMailsMap.get(Number(id))).filter(Boolean);
+          return send(200, { items });
+        }
+        match = url.pathname.match(/^\/_helper\/api\/users\/(\d+)\/mail-marks\/clear$/);
+        if (match) {
+          assert.equal(request.method, 'POST', 'clearing marks is a POST');
+          assert.match(request.headers.authorization || '', /^Bearer /, 'clearing marks carries the administrator session');
+          if (clearMarksFail) { clearMarksFail = false; return send(500, { detail: '模拟清除失败' }); }
+          const id = Number(match[1]), before = userMailsMap.get(id);
+          userMailsMap.delete(id);
+          return send(200, { ok: true, cleared: Boolean(before), reminded: Boolean(before?.reminded), count: before?.count || 0 });
+        }
         match = url.pathname.match(/\/users\/(\d+)(\/email)?$/);
         if (match) {
           const id = Number(match[1]);
-          if (match[2]) { if (emailRateLimit) { emailRateLimit = false; return send(429, { detail: 'rate limit' }, { 'Retry-After': '60' }); } return send(200, { ok: true }); }
+          if (match[2]) {
+            if (emailRateLimit) { emailRateLimit = false; return send(429, { detail: 'rate limit' }, { 'Retry-After': '60' }); }
+            const prev = userMailsMap.get(id);
+            const templated = body.template_id === 'builtin:maintenance' ? { tone: 'gray', tone_label: '已发模板邮件「服务维护通知」', tone_at: '2026-11-03T10:00:00Z', source: 'mail' } : {};
+            userMailsMap.set(id, prev
+              ? { ...prev, count: (prev.count || 0) + 1, ...templated }
+              : { user_id: id, reminded: false, kind: 'manual_native', idle_reminder: null, reminder_test: null, at: '2026-11-03T10:00:00Z', count: 1, tone: null, tone_label: '', tone_at: '', source: '', has_mail: true, ...templated });
+            return send(200, { ok: true });
+          }
           return send(200, {
             id: id === 9 ? 999 : id,
             username: '<img src=x onerror=alert(1)>',
@@ -211,7 +271,8 @@ const { chromium } = requireDependency(process.env.HELPER_PLAYWRIGHT_PATH || 'pl
     await page.evaluate(() => fixture.recycle(33));
     await page.locator('tr[data-row-id="33"] [data-helper-native-action]').click();
     await dialog.getByRole('heading', { name: '账号定时 · 循环复用后的账号' }).waitFor();
-    assert.equal(calls[countBefore].path, '/_helper/api/accounts/33/schedule', 'reused row reads current ID at click');
+    // The reused row also asks for the summary of the ID it shows now; only the click reads the detail.
+    assert.equal(calls.slice(countBefore).find(c => c.method === 'GET' && /\/accounts\/\d+\/schedule$/.test(c.path))?.path, '/_helper/api/accounts/33/schedule', 'reused row reads current ID at click');
     await dialog.locator('[name="mode"][value="rule"]').check();
     await dialog.locator('[data-helper-rule-preview]').waitFor();
     assert((await dialog.locator('[data-helper-rule-preview]').textContent()).includes('夜间共享规则'));
@@ -241,8 +302,10 @@ const { chromium } = requireDependency(process.env.HELPER_PLAYWRIGHT_PATH || 'pl
     assert((await dialog.locator('[data-helper-email-preview]').textContent()).includes('fresh7@example.invalid'), 'custom template renders placeholders into live preview');
     assert.equal(await dialog.locator('img').count(), 0, 'template preview keeps untrusted username text-only');
     await dialog.locator('[name="template"]').selectOption('builtin:maintenance');
+    const yellow7 = { ...userMailsMap.get(7) }; // This send only checks the request; the mock would re-tint the row gray.
     await dialog.getByRole('button', { name: '发送邮件', exact: true }).click(); await dialog.getByText('邮件已发送给用户 #7。', { exact: true }).waitFor();
-    const sent = calls.filter(c => c.path.endsWith('/email')); assert.equal(sent.length, 1); assert.equal(sent[0].path, '/_helper/api/users/7/email'); assert.deepEqual(Object.keys(sent[0].body).sort(), ['body', 'subject']); await close();
+    userMailsMap.set(7, yellow7);
+    const sent = calls.filter(c => c.path.endsWith('/email')); assert.equal(sent.length, 1); assert.equal(sent[0].path, '/_helper/api/users/7/email'); assert.deepEqual(Object.keys(sent[0].body).sort(), ['body', 'subject', 'template_id']); assert.equal(sent[0].body.template_id, 'builtin:maintenance'); await close();
     emailRateLimit = true;
     await page.locator('tr[data-row-id="8"] [data-helper-native-action]').click(); await dialog.getByText('fresh8@example.invalid', { exact: true }).waitFor();
     await dialog.locator('[name="template"]').selectOption('builtin:inactive'); await dialog.getByRole('button', { name: '发送邮件', exact: true }).click();
@@ -319,9 +382,133 @@ const { chromium } = requireDependency(process.env.HELPER_PLAYWRIGHT_PATH || 'pl
     assert.deepEqual(await page.evaluate(probe), { ...plain, injected: true, started: true, mailButton: true }, 'new injected document renders actions on direct navigation');
     // Group key guides: what the administrator edits for a group and what a member sees in the official Use Key dialog.
     const guideChecks = await require('./guide.cjs')({ page, origin, directory, calls, api: guideApi });
+    // Account plan marks: the clock by the account name, the enabled 定时 action, and their reads.
+    const planChecks = await require('./plans.cjs')({ page, directory, calls, api: summaryApi, schedules, dialog });
+    // User mail highlights on /admin/users: yellow tint for confirmed idle/test reminders, plain row for manual-only mail.
+    const frames = () => page.evaluate(() => new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done))));
+    const mailSummaryCalls = from => calls.slice(from).filter(c => c.path.startsWith('/_helper/api/users/mail-summaries'));
+    const usersStart = calls.length;
+    await page.evaluate(() => fixture.route('users'));
+    await page.locator('tr[data-row-id="7"].helper-native-tone').waitFor();
+    await frames();
+    assert.deepEqual(mailSummaryCalls(usersStart).map(c => c.path), ['/_helper/api/users/mail-summaries?user_id=7&user_id=8'], 'users mail summaries batch visible user IDs');
+    const row7 = page.locator('tr[data-row-id="7"]'), row8 = page.locator('tr[data-row-id="8"]');
+    assert.equal(await row7.getAttribute('data-helper-tone'), 'yellow');
+    assert.deepEqual(await row7.locator('td').evaluateAll(cells => [...new Set(cells.map(c => getComputedStyle(c).backgroundColor))]), ['rgb(255, 251, 235)'], 'light mode reminded user row is yellow');
+    const row7Btn = row7.locator('[data-helper-native-action="users"]');
+    assert.equal(await row7Btn.evaluate(node => node.classList.contains('helper-native-tone-btn')), true);
+    assert.match(await row7Btn.getAttribute('title'), /^已发闲置提醒（30 天未活跃提醒） · \d{4}\/\d{2}\/\d{2} \d{2}:\d{2}$/);
+    assert.match(await row7Btn.getAttribute('aria-label'), /^给此用户发送邮件 · 已发闲置提醒（30 天未活跃提醒）/, 'reminded row keeps the action name in the accessible label');
+    assert.equal(await row8.evaluate(node => node.classList.contains('helper-native-tone') || node.hasAttribute('data-helper-tone')), false, 'manual-only user row is not highlighted yellow');
+    const row8Btn = row8.locator('[data-helper-native-action="users"]');
+    assert.equal(await row8Btn.evaluate(node => node.classList.contains('helper-native-tone-btn')), false);
+    assert.match(await row8Btn.getAttribute('title'), /^最近发信 · \d{4}\/\d{2}\/\d{2} \d{2}:\d{2}$/);
+    // Dark mode tint matches ui/adapters.css #2b2726 -> rgb(43, 39, 38).
+    await page.evaluate(() => document.documentElement.classList.add('dark'));
+    assert.deepEqual(await row7.locator('td').evaluateAll(cells => [...new Set(cells.map(c => getComputedStyle(c).backgroundColor))]), ['rgb(43, 39, 38)'], 'dark mode reminded user row matches console dark amber tint');
+    await page.evaluate(() => document.documentElement.classList.remove('dark'));
+    // Desktop /admin/users renders plain String(id) without #; corroborate when data-index === id.
+    userMailsMap.set(1, { user_id: 1, reminded: true, kind: 'reminder_test', idle_reminder: null, reminder_test: { rule_id: 2, rule_name: '测试规则', at: '2026-11-02T10:00:00Z' }, at: '2026-11-02T10:00:00Z', count: 1, tone: 'yellow', tone_label: '已发测试提醒（测试规则）', tone_at: '2026-11-02T10:00:00Z', source: 'mail', has_mail: true });
+    await page.evaluate(() => fixture.rows([8, 1]));
+    await page.locator('tr[data-row-id="1"].helper-native-tone').waitFor();
+    assert.match(await page.locator('tr[data-row-id="1"] [data-helper-native-action="users"]').getAttribute('title'), /^已发测试提醒（测试规则） · /);
+    // Recycled row immediately clears stale yellow highlight.
+    await page.evaluate(() => fixture.rows([7, 8]));
+    await page.locator('tr[data-row-id="7"].helper-native-tone').waitFor();
+    await page.evaluate(() => fixture.recycle(99));
+    await frames(); await frames();
+    assert.equal(await page.locator('tr[data-row-id="99"]').evaluate(node => node.classList.contains('helper-native-tone') || node.hasAttribute('data-helper-tone')), false, 'recycled row clears stale reminded class and attribute');
+    assert.equal(await page.locator('tr[data-row-id="99"] [data-helper-native-action="users"]').evaluate(node => node.classList.contains('helper-native-tone-btn')), false);
+    // Mobile card view highlights reminded user card cleanly.
+    await page.evaluate(() => fixture.rows([7, 8]));
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.locator('[data-helper-native-card="true"].helper-native-tone').waitFor();
+    assert.equal(await page.locator('[data-helper-native-card="true"].helper-native-tone').count(), 1, 'only the reminded mobile card is highlighted');
+    assert.equal(await page.locator('[data-helper-native-card="true"].helper-native-tone').evaluate(node => getComputedStyle(node).backgroundColor), 'rgb(255, 251, 235)');
+    await page.setViewportSize({ width: 1440, height: 1100 });
+    await page.locator('tr[data-row-id="7"].helper-native-tone').waitFor();
+    // Sending manual email triggers recheck of /users/mail-summaries for that user.
+    const beforeSendMail = calls.length;
+    await row8Btn.click();
+    await dialog.getByText('fresh8@example.invalid', { exact: true }).waitFor();
+    await dialog.locator('[name="template"]').selectOption('builtin:maintenance');
+    const recheckPromise = page.waitForResponse(res => new URL(res.url()).pathname === '/_helper/api/users/mail-summaries' && new URL(res.url()).search === '?user_id=8');
+    await dialog.getByRole('button', { name: '发送邮件', exact: true }).click();
+    await dialog.getByText('邮件已发送给用户 #8。', { exact: true }).waitFor();
+    assert.equal((await recheckPromise).status(), 200, 'sending email rechecks user mail summary');
+    assert(mailSummaryCalls(beforeSendMail).some(c => c.path === '/_helper/api/users/mail-summaries?user_id=8'));
+    assert.equal(calls.slice(beforeSendMail).find(c => c.method === 'POST' && c.path === '/_helper/api/users/8/email').body.template_id, 'builtin:maintenance', 'a template mail names its template, never a colour');
+    await close();
+    // The template's colour (gray here) now tints the row, in both themes, and the 邮件 button follows it.
+    await page.locator('tr[data-row-id="8"].helper-native-tone-gray').waitFor();
+    assert.deepEqual(await row8.locator('td').evaluateAll(cells => [...new Set(cells.map(c => getComputedStyle(c).backgroundColor))]), ['rgb(243, 244, 246)'], 'template tone paints the row');
+    assert.match(await row8Btn.getAttribute('title'), /^已发模板邮件「服务维护通知」 · \d{4}\/\d{2}\/\d{2} \d{2}:\d{2}$/);
+    // A free-form mail (no template) adds to the count and leaves that tint as it was.
+    await row8Btn.click();
+    await dialog.getByText('fresh8@example.invalid', { exact: true }).waitFor();
+    await dialog.locator('[name="subject"]').fill('自定义主题'); await dialog.locator('[name="body"]').fill('自定义正文');
+    await dialog.getByRole('button', { name: '发送邮件', exact: true }).click();
+    await dialog.getByText('邮件已发送给用户 #8。', { exact: true }).waitFor();
+    assert.equal(Object.hasOwn(calls.filter(c => c.method === 'POST' && c.path === '/_helper/api/users/8/email').at(-1).body, 'template_id'), false, 'a custom mail sends no template id');
+    await close();
+    await page.locator('tr[data-row-id="8"].helper-native-tone-gray').waitFor();
+    // 清除提醒标记 lives in the official row 更多 menu and returns a marked row to normal.
+    const clearItem = page.locator('[data-helper-native-menu="clear-marks"]');
+    await page.locator('tr[data-row-id="7"]').getByRole('button', { name: '更多', exact: true }).click();
+    await clearItem.waitFor();
+    assert.equal(await clearItem.count(), 1, 'one clear item per opened menu');
+    assert.deepEqual(await page.locator('.action-menu-content .py-1 > *').evaluateAll(nodes => nodes.map(n => n.dataset.helperNativeMenu || n.textContent.trim() || 'divider')),
+      ['API密钥', '分组', 'divider', '充值', '退款', '平台限额', '充值记录', 'clear-marks', 'divider', '删除'], 'the item sits with the other actions, above the divider and the red 删除');
+    assert.equal(await clearItem.evaluate(node => node.className), 'flex w-full items-center gap-2 px-4 py-2 text-sm text-gray-700 hover:bg-gray-100 dark:text-gray-300 dark:hover:bg-dark-700', 'same classes as the official items');
+    // A failed clear keeps the row yellow, says why and stays usable.
+    clearMarksFail = true;
+    await clearItem.click();
+    await page.waitForFunction(() => /模拟清除失败/.test(document.querySelector('[data-helper-native-menu="clear-marks"]')?.title || ''));
+    assert.equal(await clearItem.isDisabled(), false, 'a failed clear can be retried');
+    assert.equal(await page.locator('tr[data-row-id="7"]').getAttribute('data-helper-tone'), 'yellow', 'a failed clear leaves the row yellow');
+    const clearStart = calls.length;
+    await clearItem.click();
+    await page.waitForFunction(() => !document.querySelector('.action-menu-content'));
+    await page.waitForFunction(() => !document.querySelector('tr[data-row-id="7"].helper-native-tone'));
+    assert.deepEqual(calls.slice(clearStart).filter(c => c.path.includes('mail-marks')).map(c => [c.method, c.path]), [['POST', '/_helper/api/users/7/mail-marks/clear']]);
+    assert.equal(await page.locator('tr[data-row-id="7"]').getAttribute('data-helper-tone'), null, 'the row is plain after clearing');
+    assert.equal(await row7.locator('[data-helper-native-action="users"]').evaluate(node => node.classList.contains('helper-native-tone-btn')), false);
+    // A user with nothing recorded gets the plain official menu; a menu not opened from a row gets nothing.
+    await page.locator('tr[data-row-id="7"]').getByRole('button', { name: '更多', exact: true }).click();
+    await page.locator('.action-menu-content').waitFor(); await frames();
+    assert.equal(await clearItem.count(), 0, 'no marks, no clear item');
+    await page.mouse.click(5, 5);
+    userMailsMap.set(7, { user_id: 7, reminded: true, kind: 'idle_reminder', idle_reminder: { rule_id: 3, rule_name: '30 天未活跃提醒', at: '2026-11-01T10:00:00Z' }, reminder_test: null, at: '2026-11-01T10:00:00Z', count: 1, tone: 'yellow', tone_label: '已发闲置提醒（30 天未活跃提醒）', tone_at: '2026-11-01T10:00:00Z', source: 'mail', has_mail: true });
+    // The balance rule tints a row with no mail behind it: its own colour, a title without a time, and nothing to clear.
+    userMailsMap.set(21, { user_id: 21, reminded: false, kind: '', idle_reminder: null, reminder_test: null, at: '', count: 0, tone: 'red', tone_label: '余额 $1 低于今日已消耗 $3', tone_at: '', source: 'balance', has_mail: false });
+    await page.evaluate(() => fixture.rows([21, 7]));
+    await page.locator('tr[data-row-id="21"].helper-native-tone-red').waitFor();
+    assert.deepEqual(await page.locator('tr[data-row-id="21"] td').evaluateAll(cells => [...new Set(cells.map(c => getComputedStyle(c).backgroundColor))]), ['rgb(254, 242, 242)'], 'balance tone paints the row');
+    assert.equal(await page.locator('tr[data-row-id="21"] [data-helper-native-action="users"]').getAttribute('title'), '余额 $1 低于今日已消耗 $3');
+    await page.locator('tr[data-row-id="21"]').getByRole('button', { name: '更多', exact: true }).click();
+    await page.locator('.action-menu-content').waitFor(); await frames();
+    assert.equal(await clearItem.count(), 0, 'a row tinted only by the balance rule has no mail marks to clear');
+    await page.mouse.click(5, 5);
+    userMailsMap.delete(21);
+    await page.evaluate(() => fixture.rows([7, 8]));
+    // Restore the fixture record for the identity scenario below, which reloads every summary.
+    // Identity change clears stale reminded highlight immediately when the new identity has none.
+    const saved7 = userMailsMap.get(7), saved8 = userMailsMap.get(8);
+    userMailsMap.delete(7); userMailsMap.delete(8);
+    await page.evaluate(() => fixture.identity('fixture-admin-two'));
+    await frames(); await frames();
+    assert.equal(await page.locator('.helper-native-tone, [data-helper-tone]').count(), 0, 'identity switch clears stale reminded highlights');
+    userMailsMap.set(7, saved7); userMailsMap.set(8, saved8);
+    await page.evaluate(() => fixture.identity('fixture-admin-jwt'));
+    await page.locator('tr[data-row-id="7"].helper-native-tone').waitFor();
+    // Navigating away from /admin/users clears all reminded classes/attributes.
+    await page.evaluate(() => fixture.route('accounts'));
+    await frames();
+    assert.equal(await page.locator('.helper-native-tone, [data-helper-tone]').count(), 0, 'leaving /admin/users clears reminded highlights');
+    userMailsMap.delete(1);
     assert.deepEqual(browserDialogs, [], 'native flows use explicit modal buttons, no browser confirm');
     assert.equal(await page.evaluate(() => window.fetch === window.fixtureOriginalFetch && XMLHttpRequest.prototype.open === window.fixtureOriginalXHROpen && XMLHttpRequest.prototype.send === window.fixtureOriginalXHRSend), true, 'navigation/logout must keep native fetch/XHR unchanged');
     assert.deepEqual(errors, []);
-    console.log(JSON.stringify({ passed: true, screenshots: directory, apiCalls: calls.length, checks: ['unmanaged read makes zero writes', 'explicit all-day/window saves', 'foreign plan read-only', 'virtual row current-ID lookup', 'observer dedupe/no polling', 'SPA route changes', 'fresh selected user only', 'untrusted labels text-only', '429 no retry', 'dialogs have no console launcher or extra session', 'identity change closes dialog and revokes session', 'explicit best-effort session revoke', 'no business fetch/XHR interception', 'regular user denied', 'mobile visible ID only', 'transient failure explicit retry', 'dark/mobile modal bounds', 'no browser confirm', ...guideChecks] }, null, 2));
+    console.log(JSON.stringify({ passed: true, screenshots: directory, apiCalls: calls.length, checks: ['unmanaged read makes zero writes', 'explicit all-day/window saves', 'foreign plan read-only', 'virtual row current-ID lookup', 'observer dedupe/no polling', 'SPA route changes', 'fresh selected user only', 'untrusted labels text-only', '429 no retry', 'dialogs have no console launcher or extra session', 'identity change closes dialog and revokes session', 'explicit best-effort session revoke', 'no business fetch/XHR interception', 'regular user denied', 'mobile visible ID only', 'transient failure explicit retry', 'dark/mobile modal bounds', 'no browser confirm', ...guideChecks, ...planChecks, 'native /admin/users yellow highlight (light/dark/mobile/recycle/identity/recheck)'] }, null, 2));
   } finally { await browser.close(); await new Promise(resolve => server.close(resolve)); }
 })().catch(error => { console.error(error); process.exitCode = 1; });

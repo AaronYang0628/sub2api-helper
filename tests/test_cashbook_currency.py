@@ -110,6 +110,104 @@ class CashbookCurrencyTests(unittest.IsolatedAsyncioTestCase):
             await self.book.update(manual['id'], change(manual, '改金额', amount='6', currency='USD'))
         self.assertEqual(len(await self.book.history(manual['id'])), 1)
 
+    async def test_discounted_usd_expense_freezes_with_its_booking_and_never_reprices(self):
+        self.rate('7.20')
+        entry = await self.book.create(expense('20.00', currency='USD', discounted_amount='15.00'), 'discounted')
+        self.assertEqual((entry['amount'], entry['actual_amount'], entry['original_amount'], entry['discounted_original_amount'], entry['cny_per_usd']),
+                         ('144.00', '108.00', '20.00', '15.00', '7.20'))
+        view = await self.book.view('2026-12')
+        self.assertEqual(view['summary'], {'income': '0.00', 'expense': '144.00', 'net': '-144.00', 'actual_expense': '108.00', 'actual_net': '-108.00'})
+        self.assertEqual(view['annual_summary'], {'year': 2026, 'income': '0.00', 'expense': '144.00', 'net': '-144.00', 'count': 1, 'actual_expense': '108.00', 'actual_net': '-108.00'})
+        self.assertEqual(view['categories']['expense'], [{'category': 'subscription', 'amount': '144.00', 'actual_amount': '108.00'}])
+        # A new or cleared rate never reprices what the book already froze, on read or on edit.
+        for basis in ('8.00', None):
+            if basis is None:
+                self.store.delete_setting('price_basis')
+            else:
+                self.rate(basis)
+            reread = (await self.book.view('2026-12'))['items'][0]
+            self.assertEqual((reread['amount'], reread['actual_amount'], reread['original_amount'], reread['discounted_original_amount'], reread['cny_per_usd']),
+                             ('144.00', '108.00', '20.00', '15.00', '7.20'), basis)
+            # A non-monetary edit by a client without the discount field keeps both frozen amounts.
+            edited = await self.book.update(entry['id'], change(reread, '补备注', note='已对账'))
+            self.assertEqual((edited['amount'], edited['actual_amount'], edited['discounted_original_amount'], edited['cny_per_usd']),
+                             ('144.00', '108.00', '15.00', '7.20'), basis)
+            entry = edited
+        # Editing only the discount still converts at the frozen rate, not today's missing or moved one.
+        revised = await self.book.update(entry['id'], change(entry, '改折扣', discounted_amount='10.00', note='已对账'))
+        self.assertEqual((revised['amount'], revised['actual_amount'], revised['original_amount'], revised['discounted_original_amount'], revised['cny_per_usd']),
+                         ('144.00', '72.00', '20.00', '10.00', '7.20'))
+        self.assertEqual((await self.book.view('2026-12'))['summary']['actual_expense'], '72.00')
+        # Echoing the unchanged discount is a no-op that keeps the stored booking exactly.
+        echoed = await self.book.update(revised['id'], change(revised, '回声', discounted_amount='10.00', payment_method='银行'))
+        self.assertEqual((echoed['actual_amount'], echoed['discounted_original_amount'], echoed['cny_per_usd']), ('72.00', '10.00', '7.20'))
+
+    async def test_a_usd_discount_without_a_valid_rate_or_beyond_the_book_is_refused(self):
+        for rate in (None, 'garbled', '0', '-1'):
+            self.rate(rate)
+            with self.subTest(rate=rate), self.assertRaisesRegex(CashbookError, '汇率'):
+                await self.book.create(expense('1', currency='USD', discounted_amount='0.50'), 'key')
+        self.store.delete_setting('price_basis')
+        with self.assertRaisesRegex(CashbookError, '汇率'):
+            await self.book.create(expense('1', currency='USD', discounted_amount='0.50'), 'key')
+        self.rate('7.20')
+        with self.assertRaisesRegex(CashbookError, '实际支出'):
+            await self.book.create(expense('100000000', currency='USD', discounted_amount='200000000'), 'key')
+        self.assertEqual((await self.book.view('2026'))['total'], 0)
+        self.assertFalse(self.store.audits())
+
+    async def test_an_invalid_stored_rate_refuses_reconversion_without_changing_anything(self):
+        self.rate('7.20')
+        entry = await self.book.create(expense('20.00', currency='USD', discounted_amount='15.00'), 'discounted')
+        for broken in ('0', '-1', 'nonsense'):
+            with self.store._db as db:
+                db.execute('UPDATE cashbook_entries SET cny_per_usd=? WHERE id=?', (broken, entry['id']))
+            before = self.store._db.execute('SELECT amount, revision FROM cashbook_entries WHERE id=?', (entry['id'],)).fetchone()
+            with self.subTest(broken=broken), self.assertRaises(CashbookError) as refused:
+                await self.book.update(entry['id'], change(entry, '改折扣', discounted_amount='10.00', note='force reconversion'))
+            self.assertEqual(refused.exception.status, 422)
+            after = self.store._db.execute('SELECT amount, revision, discounted_amount FROM cashbook_entries WHERE id=?', (entry['id'],)).fetchone()
+            # nothing moved: neither a zero-dollar conversion nor today's rate replaced the booking
+            self.assertEqual((after['amount'], after['revision'], after['discounted_amount']), (before['amount'], before['revision'], 10800))
+            # merely echoing the stored discount still needs no conversion and stays untouched
+            echo = await self.book.update(entry['id'], change(entry, '补备注', discounted_amount='15.00', note='no reconversion'))
+            self.assertEqual((echo['actual_amount'], echo['revision']), ('108.00', 2))
+            with self.store._db as db:
+                db.execute('UPDATE cashbook_entries SET revision=1, cny_per_usd=? WHERE id=?', (broken, entry['id']))
+
+    async def test_an_explicit_zero_discount_is_stored_as_zero_and_never_read_as_missing(self):
+        self.rate('7.20')
+        free = await self.book.create(expense('20.00', currency='USD', discounted_amount='0.00'), 'free')
+        self.assertEqual((free['amount'], free['discounted_original_amount'], free['actual_amount']), ('144.00', '0.00', '0.00'))
+        row = self.store._db.execute('SELECT discounted_original_amount, discounted_amount FROM cashbook_entries WHERE id=?', (free['id'],)).fetchone()
+        self.assertEqual((row['discounted_original_amount'], row['discounted_amount']), (0, 0))  # exactly zero, never NULL
+        view = await self.book.view('2026-12')
+        self.assertEqual((view['summary']['expense'], view['summary']['actual_expense'], view['summary']['actual_net']), ('144.00', '0.00', '0.00'))
+        self.assertEqual(view['categories']['expense'][0]['actual_amount'], '0.00')
+        # Zero survives an edit that keeps it, and it still differs from a missing discount.
+        kept = await self.book.update(free['id'], change(free, '补备注', note='赠券全额抵扣'))
+        self.assertEqual((kept['discounted_original_amount'], kept['actual_amount']), ('0.00', '0.00'))
+
+    async def test_a_pre_discount_database_gains_columns_and_legacy_rows_read_as_full_amount(self):
+        store = Store(':memory:')
+        self.addCleanup(store._db.close)
+        with store._db as db:
+            db.execute('''CREATE TABLE cashbook_entries (id INTEGER PRIMARY KEY AUTOINCREMENT, scope TEXT, date TEXT,
+                          direction TEXT, category TEXT, amount INTEGER, person_raw TEXT, payment_icon TEXT, payment_method TEXT,
+                          note TEXT, reference TEXT, source TEXT, order_id INTEGER, state TEXT, revision INTEGER,
+                          request_key TEXT, fingerprint TEXT, created_at TEXT, updated_at TEXT)''')
+            db.execute('''INSERT INTO cashbook_entries VALUES (7,?,'2026-12-01','expense','subscription',14400,NULL,'','','','',
+                          'manual',NULL,'valid',1,NULL,NULL,'then','then')''', (SITE,))
+        book, _ = make(store=store)
+        columns = {row['name'] for row in store._db.execute('PRAGMA table_info(cashbook_entries)')}
+        self.assertIn('discounted_original_amount', columns)
+        self.assertIn('discounted_amount', columns)
+        item = (await book.view('2026-12'))['items'][0]
+        self.assertEqual((item['amount'], item['actual_amount'], item['discounted_original_amount']), ('144.00', '144.00', None))
+        view = await book.view('2026-12')
+        self.assertEqual((view['summary']['actual_expense'], view['annual_summary']['actual_expense']), ('144.00', '144.00'))
+        self.assertEqual(view['categories']['expense'][0]['actual_amount'], '144.00')
+
     async def test_old_database_migrates_in_place_and_replays_preupgrade_fingerprint(self):
         store = Store(':memory:')
         self.addCleanup(store._db.close)

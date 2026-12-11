@@ -3,13 +3,38 @@
 # Matches Helper image sha-dd24eaa. Names/namespace follow the 72602 cluster
 # (namespace `application`, Services `sub2api` and `sub2api-helper`); adjust to yours.
 #
-# Rollout order (every step is reversible):
-#   1. Helper: set HELPER_NATIVE_UI=true (Helper restarts once; /_helper/ unavailable for seconds).
-#   2. Apply this file. Nothing sends traffic to `sub2api-web` yet.
-#   3. Verify through a NEW host or a port-forward (docs/deployment.md, section on K8s Ingress).
-#   4. Switch the backend of the existing `sub2api-token` Ingress from `sub2api:8080` to
-#      `sub2api-web:80`. Keep its host, TLS secret, cert-manager issuer and annotations.
-#   Rollback: point that Ingress back to `sub2api:8080`. Injection disappears at once.
+# This nginx is a side door for HTML page loads, never a site-wide proxy. The existing
+# Ingress keeps its catch-all `/` on `sub2api:8080`: API and model traffic must not pass
+# through this pod (with sub2api's SERVER_TRUSTED_PROXIES unset it takes the client address
+# from the TCP peer, not from a copied X-Forwarded-For). The nginx answers 404 outside
+# the listed pages, so a host whose `/` points here fails loudly. If any host's `/` points
+# at `sub2api-web` today, move it back to `sub2api:8080` BEFORE rolling this ConfigMap.
+#
+# Rollout order (docs/deployment.md, section 6, "入口分流"). Verification is read-only:
+#   1. Apply this file. Nothing sends traffic to `sub2api-web` yet.
+#      `kubectl -n application exec deploy/sub2api-web -- nginx -t` must pass.
+#   2. Helper: set HELPER_NATIVE_UI=true and recreate the Pod. That is a maintenance window
+#      for the shared Helper: with 1 replica and Recreate the old Pod exits before the new
+#      one starts, and `/_helper/`, the menu pages and the background rules stay down until
+#      the new Pod is Ready (depends on image pull and startup; no fixed number of seconds).
+#      The original site is not affected.
+#   3. Pre-check through the pod. A new host would need its own TLS and is not the
+#      production path:
+#        kubectl -n application port-forward deploy/sub2api-web 18080:8080
+#        curl -sS -H 'Accept: text/html' http://127.0.0.1:18080/admin/accounts | grep -c '_helper/native.js'
+#      Expect 1. GETs only: the Helper shares its data volume with production, so rules,
+#      test mail, generation or cashbook entries saved "for a test" are production writes.
+#      Do not scale it to 0, or run a second Helper on that volume, to watch failure
+#      handling; that belongs in a separate environment.
+#   4. Add five paths to the existing Ingress of that host, each `pathType: Exact` with
+#      backend `sub2api-web:80`: /login, /keys, /admin/accounts, /admin/users,
+#      /admin/groups. Leave its `/`, `/_helper`, host, TLS secret, cert-manager issuer
+#      and annotations untouched. Trailing-slash forms and every other page stay on
+#      sub2api without the buttons. First confirm (nginx -T in the controller) that no
+#      Ingress of that host uses use-regex or rewrite-target: both turn every path into a
+#      case-insensitive prefix regex, and `/keys/` would then reach this pod and get 404.
+#   Rollback: delete those five paths. Page loads after that are no longer injected;
+#   already open SPA tabs keep the script until they are fully reloaded.
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -20,16 +45,31 @@ data:
     # Helper in-page enhancement for a site whose public HTTPS is terminated by a
     # Kubernetes Ingress controller (ingress-nginx). Mount this file as
     # /etc/nginx/conf.d/default.conf of a plain nginx pod that sits BEHIND the
-    # Ingress and in FRONT of sub2api:
+    # Ingress and is addressed by a few Exact SPA paths only (rollout order and
+    # the Ingress entries: deploy/k8s/sub2api-web.example.yaml):
     #
-    #   browser --HTTPS--> Ingress (TLS, cert-manager, existing annotations)
-    #           --HTTP---> this nginx :8080 --> sub2api (everything except HTML documents)
-    #                                       \-> Helper (/_helper/ and HTML document GETs)
+    #   browser --HTTPS--> Ingress --+--> sub2api   catch-all `/`, unchanged: API, model
+    #                                  |                gateway, SSE, WebSocket, assets and
+    #                                  |                every page not listed below
+    #                                  +--> Helper      /_helper, unchanged
+    #                                  +--> this nginx -> Helper     HTML document GETs of the
+    #                                                      |        listed pages, injected
+    #                                                      \-> sub2api the rest on those pages,
+    #                                                                 and when Helper fails
     #
-    # Matches Helper image sha-dd24eaa (maps are the same as sub2api-helper.conf,
-    # which was audited against upstream v0.2.24; re-check new GET routes of a newer
-    # upstream, see docs/upstream-compatibility.md). Change ONLY the two origins and
-    # the resolver if your service names differ. The Ingress keeps the public host,
+    # NEVER point the Ingress catch-all `/` or an API/gateway prefix at this pod.
+    # While sub2api's SERVER_TRUSTED_PROXIES is unset it trusts no proxy: the client
+    # address comes from the TCP peer, not from the X-Forwarded-For copied below.
+    # API or model traffic routed here would change the address sub2api sees from
+    # the Ingress to this pod. This pod therefore answers 404 for every path except
+    # the listed pages (and /_helper/): a misrouted host fails loudly instead of
+    # quietly becoming a site-wide proxy.
+    #
+    # Matches Helper image sha-dd24eaa (document checks are the same as
+    # sub2api-helper.conf, which was audited against upstream v0.2.24; the page
+    # list mirrors the routes native.js enhances, re-check it for a newer upstream,
+    # see docs/upstream-compatibility.md). Change ONLY the two origins and the
+    # resolver if your service names differ. The Ingress keeps the public host,
     # certificate and its own timeout/body-size annotations.
 
     map $http_upgrade $helper_connection_upgrade {
@@ -74,14 +114,32 @@ data:
         ~*\.(?:css|js|mjs|map|json|webmanifest|ico|png|jpe?g|gif|webp|svg|avif|woff2?|ttf|otf|txt|xml|pdf|zip|gz|mp4|webm|mp3|wav)$ 0;
     }
 
+    # Pages this pod may serve: the four list pages native.js enhances plus /login,
+    # where an admin session usually starts. This mirrors the Exact paths of the
+    # Ingress and nothing more: a trailing slash, another case or anything below a
+    # page is not an Exact match, so it is refused like every other path (header).
+    map $uri $helper_listed_page {
+        default 0;
+        ~^/(?:login|keys|admin/(?:accounts|users|groups))$ 1;
+    }
+
     map "$helper_injection_enabled:$request_method:$helper_document_accept:$helper_document_route:$helper_document_destination:$helper_document_no_upgrade:$helper_document_no_websocket_key" $helper_document_target {
         default @sub2api_original;
         "1:GET:1:1:1:1:1" @helper_document;
     }
 
-    # This hop must be transparent: sub2api should see what it sees today when the
-    # Ingress talks to it directly. Pass the Ingress's forwarding headers through
-    # unchanged (never append this pod's address) and fall back only when absent.
+    # Refuse what the Ingress should never send here (see header): only listed
+    # pages inherit the document decision above.
+    map "$helper_listed_page:$helper_document_target" $helper_page_target {
+        default @helper_refused;
+        "1:@sub2api_original" @sub2api_original;
+        "1:@helper_document" @helper_document;
+    }
+
+    # Pass the Ingress's forwarding headers through unchanged (never append this
+    # pod's address). This is NOT transparency: while SERVER_TRUSTED_PROXIES is
+    # unset, sub2api does not use them and sees this pod as the peer. Acceptable
+    # for the page loads that reach sub2api from here, not for API or model traffic.
     map $http_x_forwarded_proto $helper_forwarded_proto {
         default $http_x_forwarded_proto;
         '' $scheme;
@@ -97,7 +155,8 @@ data:
 
     # Opt-in route evidence: which origin served which path. $uri has no query
     # string, so a JWT in an embedded link is never logged. Enable temporarily with
-    # the access_log line in server{} below, then count lines by $upstream_addr.
+    # the access_log line in server{} below: only the listed pages may appear; any
+    # other path, or status 404 from this pod, means the Ingress routing is wrong.
     log_format helper_route '$time_iso8601 $request_method $uri $status upstream=$upstream_addr upstream_status=$upstream_status rt=$request_time urt=$upstream_response_time';
 
     # Variable proxy_pass needs a resolver. Use your cluster DNS Service IP
@@ -122,8 +181,9 @@ data:
 
         set $sub2api_origin http://sub2api.application.svc.cluster.local:8080;
         set $helper_origin http://sub2api-helper.application.svc.cluster.local:8080;
-        # 1 = send HTML document GETs to Helper first. Requires HELPER_NATIVE_UI=true.
-        # 0 = pure pass-through to sub2api; /_helper/ keeps working.
+        # 1 = send HTML document GETs of the listed pages to Helper first. Requires
+        # HELPER_NATIVE_UI=true. 0 = those pages are proxied to sub2api without
+        # Helper; /_helper/ keeps working.
         set $helper_injection_enabled 1;
 
         # The Ingress already limits bodies (10m on sub2api-token); keep the same.
@@ -154,7 +214,14 @@ data:
 
         location / {
             root /var/empty/helper-ingress-no-files;
-            try_files /__helper_dispatch_no_file__ $helper_document_target;
+            try_files /__helper_dispatch_no_file__ $helper_page_target;
+        }
+
+        # What API and model clients get if the Ingress ever routes `/` here: an
+        # obvious 404, not a silent change of their client address.
+        location @helper_refused {
+            default_type text/plain;
+            return 404 "sub2api-web serves the listed SPA pages only; the Ingress must send this path to sub2api.\n";
         }
 
         location @sub2api_original {

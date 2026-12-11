@@ -27,6 +27,17 @@ class Clock:
         self.now += timedelta(**kwargs)
 
 
+def record_fixture_pass(gallery, group_id, cfg):
+    """Seed the proof a successful test generation leaves for exactly one setup.
+
+    These cases exercise what happens after qualification; the gate has its own tests. The row
+    is keyed by the backend's own hash and read back by the real gate, which is never patched.
+    """
+    with gallery._lock, gallery._db:
+        gallery._db.execute("INSERT OR REPLACE INTO gallery_test_passes(setup,tested_at) VALUES (?,?)",
+                            (gallery._test_setup(group_id, cfg), gallery._now().isoformat()))
+
+
 class GalleryTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.store = Store(":memory:")
@@ -46,26 +57,48 @@ class GalleryTests(unittest.IsolatedAsyncioTestCase):
         await self.gallery.close()
         self.store.close()
 
+    def draft(self, **data):
+        """What an administrator saves for one group in these cases."""
+        return {"name": "示例分组", "model": "example-model", "key_id": 7, **data}
+
     def configure(self, group_id=1, **data):
-        data = {"name": "示例分组", "model": "example-model", "key_id": 7, **data}
-        if group_id in self.fixture_configs:
-            return self.gallery.configure(self.fixture_configs[group_id], data)
+        """Create, or save, a configuration that already qualified for the setup it stores."""
+        data = self.draft(**data)
+        config_id = self.fixture_configs.get(group_id)
+        if config_id is not None:
+            return self.qualified_save(config_id, **data)
+        record_fixture_pass(self.gallery, group_id, self.gallery._config(group_id, data))
         view = self.gallery.create(group_id, data)
         self.fixture_configs[group_id] = view["group"]["config_id"]
         return view
+
+    def qualified_save(self, config_id, **data):
+        """Save ``data`` on a stored configuration whose resulting setup already qualified."""
+        row = self.gallery._job(config_id)
+        record_fixture_pass(self.gallery, row["group_id"],
+                            self.gallery._config(row["group_id"], data, json.loads(row["config"])))
+        return self.gallery.configure(config_id, data)
 
     async def complete(self, group_id=1):
         pending = await self.gallery.start(group_id)
         await asyncio.gather(*list(self.gallery._tasks.values()))
         return self.gallery.work(group_id, pending["id"])
 
+    def saved_by_older_release(self, config_id, effort):
+        """Store a configuration the way a database written by an older release holds it.
+
+        That database has no ``requires_test`` column: the migration adds it as 0, so an
+        existing configuration is never asked to qualify for the schedule it already kept.
+        """
+        with self.store._lock, self.store._db:
+            row = self.store._db.execute("SELECT config FROM gallery_jobs WHERE config_id=?", (config_id,)).fetchone()
+            self.store._db.execute("UPDATE gallery_jobs SET config=?,requires_test=0 WHERE config_id=?",
+                                   (json.dumps(json.loads(row[0]) | {"reasoning_effort": effort}), config_id))
+
     def legacy_none(self, *config_ids):
         """Store a retired ``none`` effort the way a database written by an older release holds it."""
-        with self.store._lock, self.store._db:
-            for config_id in config_ids:
-                row = self.store._db.execute("SELECT config FROM gallery_jobs WHERE config_id=?", (config_id,)).fetchone()
-                self.store._db.execute("UPDATE gallery_jobs SET config=? WHERE config_id=?",
-                                       (json.dumps(json.loads(row[0]) | {"reasoning_effort": "none"}), config_id))
+        for config_id in config_ids:
+            self.saved_by_older_release(config_id, "none")
 
     def stored_effort(self, config_id):
         return json.loads(self.store._db.execute("SELECT config FROM gallery_jobs WHERE config_id=?", (config_id,)).fetchone()[0])["reasoning_effort"]
@@ -88,8 +121,9 @@ class GalleryTests(unittest.IsolatedAsyncioTestCase):
     async def test_timeout_persists_defaults_and_freezes_at_start_for_each_group(self):
         self.assertIsNone(self.configure()["group"]["timeout_seconds"])
         for invalid in (True, "600", 600.5, 29, 901, [], {}):
+            # Straight to the backend: a refused save must not stop in the fixture's own check.
             with self.subTest(invalid=invalid), self.assertRaises(GalleryError):
-                self.configure(timeout_seconds=invalid)
+                self.gallery.configure(1, self.draft(timeout_seconds=invalid))
         self.configure(timeout_seconds=600)
         self.configure(name="renamed")
         self.assertEqual(self.gallery.view(1)["group"]["timeout_seconds"], 600)
@@ -459,7 +493,7 @@ class GalleryTests(unittest.IsolatedAsyncioTestCase):
             self.configure(name="Zed")
             self.configure(2, name="Alpha")
             with self.assertRaises(GalleryError):
-                self.configure(3)
+                self.gallery.create(3, self.draft())
             self.configure(1, name="Beta")
         await self.complete()
         groups = self.gallery.groups()
@@ -517,7 +551,11 @@ class GalleryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(missing.exception.status, 404)
 
     async def test_same_group_comparison_deletion_checks_frozen_round_and_cascades(self):
-        ids = [self.gallery.create(40, {"model": "M", "key_id": key})["group"]["config_id"] for key in (5, 6, 7)]
+        ids = []
+        for key in (5, 6, 7):  # Each configuration qualified before joining the round.
+            data = {"model": "M", "key_id": key}
+            record_fixture_pass(self.gallery, 40, self.gallery._config(40, data))
+            ids.append(self.gallery.create(40, data)["group"]["config_id"])
         first, second, third = ids
 
         def blocked(cid):
@@ -686,7 +724,9 @@ class GalleryTests(unittest.IsolatedAsyncioTestCase):
             path = str(Path(directory) / "gallery.db")
             store = Store(path)
             original = Gallery(store, self.generate, clock=self.clock)
-            original.create(1, {"model": "m", "key_id": 1, "enabled": True, "interval_minutes": 5})
+            data = {"model": "m", "key_id": 1, "enabled": True, "interval_minutes": 5}
+            record_fixture_pass(original, 1, original._config(1, data))
+            original.create(1, data)
             pending = await original.start(1)
             task = original._tasks[1]
             task.cancel()  # Simulate shutdown before worker entry, without graceful close.
@@ -737,7 +777,8 @@ class GalleryTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_latest_twelve_include_errors_and_running_with_bounded_previews(self):
         self.configure()
-        for _ in range(13):
+        for index in range(13):
+            self.configure(model=f"model-{index // 5}")
             await self.complete()
         with patch("helper.gallery.MAX_PREVIEW_BYTES", len(self.result["content"].encode()) * 2):
             view = self.gallery.view(1)
@@ -749,6 +790,139 @@ class GalleryTests(unittest.IsolatedAsyncioTestCase):
         pending = await self.gallery.start(1)
         self.assertEqual([item["status"] for item in self.gallery.view(1)["works"][:2]], ["running", "failed"])
         self.assertEqual(self.gallery.view(1)["works"][0]["id"], pending["id"])
+
+    async def test_per_model_cap_keeps_five_newest_successes_across_configs_and_triggers(self):
+        c1 = self.configure(1, name="Solo-A", model="shared-model", key_id=7)["group"]["config_id"]
+        c2 = self.configure(2, name="Scheduled-B", model="shared-model", key_id=8, enabled=True, interval_minutes=5)["group"]["config_id"]
+        c3 = self.configure(3, name="Compare-C", model="shared-model", key_id=9)["group"]["config_id"]
+        c4 = self.configure(4, name="Compare-D", model="shared-model", key_id=10)["group"]["config_id"]
+        other = self.configure(5, name="Other-E", model="other-model", key_id=11)["group"]["config_id"]
+        self.gallery.configure_comparison({"config_ids": [c3, c4], "prompt": "同题测试"})
+        # 1-2: comparison round generates works for c3 and c4.
+        await self.gallery.start_comparison()
+        await self.settle()
+        round_items = self.gallery.comparison()["round"]["items"]
+        work_ids = [item["work"]["id"] for item in round_items]
+        pruned_config, pruned_work = round_items[0]["config_id"], round_items[0]["work"]["id"]
+        # 3-4: manual runs on c1.
+        for _ in range(2):
+            self.clock.advance(minutes=1)
+            work_ids.append((await self.complete(c1))["id"])
+        # 5: scheduled run on c2 via tick().
+        self.store.set_setting("modules", {"benchmark": True})
+        self.clock.advance(minutes=5)
+        await self.gallery.tick()
+        await self.settle()
+        work_ids.append(self.gallery.view(c2)["works"][0]["id"])
+        # 6: one more manual run on c1 pushes total successes for shared-model to 6 -> oldest (round item 0) is pruned.
+        self.clock.advance(minutes=1)
+        work_ids.append((await self.complete(c1))["id"])
+        kept_ids = [row[0] for row in self.store._db.execute(
+            "SELECT id FROM gallery_runs WHERE model='shared-model' AND status='success' ORDER BY id").fetchall()]
+        self.assertEqual(kept_ids, work_ids[1:])
+        self.assertEqual(len(kept_ids), 5)
+        # The pruned comparison-round work returns 404 and leaves no dead work or work_id reference.
+        with self.assertRaises(GalleryError) as missing:
+            self.gallery.work(pruned_config, pruned_work)
+        self.assertEqual(missing.exception.status, 404)
+        comp_items = self.gallery.comparison()["round"]["items"]
+        self.assertEqual([item["status"] for item in comp_items], ["success", "success"])
+        self.assertNotIn("work", comp_items[0])
+        self.assertEqual(comp_items[1]["work"]["id"], work_ids[1])
+        stored_items = json.loads(self.store._db.execute("SELECT items FROM gallery_rounds").fetchone()[0])
+        self.assertNotIn("work_id", stored_items[0])
+        self.assertEqual(stored_items[1]["work_id"], work_ids[1])
+        feed_work_ids = {item["work"]["id"] for item in self.gallery.feed()["items"] if "work" in item}
+        feed_history_ids = {w["id"] for item in self.gallery.feed()["items"] for w in item["history"]}
+        self.assertNotIn(pruned_work, feed_work_ids | feed_history_ids)
+        self.assertNotIn(pruned_config, {item["config_id"] for item in self.gallery.feed()["items"]})
+        # All 5 remaining works still load cleanly.
+        for row in self.store._db.execute("SELECT config_id,id FROM gallery_runs WHERE model='shared-model' AND status='success'").fetchall():
+            self.assertEqual(self.gallery.work(row["config_id"], row["id"])["status"], "success")
+        # 24-hour counts still reflect all 6 successes even after pruning.
+        self.assertEqual(sum(self.gallery.view(cid)["stats"]["success_24h"] for cid in (c1, c2, c3, c4)), 6)
+        # 6 failed runs for shared-model must not evict any of the 5 successful works.
+        async def fail(job):
+            raise RuntimeError("boom")
+
+        self.gallery.generate = fail
+        for _ in range(6):
+            self.clock.advance(minutes=1)
+            await self.complete(c1)
+        still_kept = [row[0] for row in self.store._db.execute(
+            "SELECT id FROM gallery_runs WHERE model='shared-model' AND status='success' ORDER BY id").fetchall()]
+        self.assertEqual(still_kept, kept_ids)
+        self.assertEqual(self.store._db.execute("SELECT COUNT(*) FROM gallery_runs WHERE model='shared-model' AND status='failed'").fetchone()[0], 6)
+        # A second model retains its own 5 newest works independently (10 total successes).
+        self.gallery.generate = self.generate
+        other_ids = []
+        for _ in range(6):
+            self.clock.advance(minutes=1)
+            other_ids.append((await self.complete(other))["id"])
+        self.assertEqual([row[0] for row in self.store._db.execute(
+            "SELECT id FROM gallery_runs WHERE model='other-model' AND status='success' ORDER BY id").fetchall()], other_ids[1:])
+        self.assertEqual([row[0] for row in self.store._db.execute(
+            "SELECT id FROM gallery_runs WHERE model='shared-model' AND status='success' ORDER BY id").fetchall()], kept_ids)
+        self.assertEqual(self.store._db.execute("SELECT COUNT(*) FROM gallery_runs WHERE status='success'").fetchone()[0], 10)
+
+    async def test_comparison_round_with_six_same_model_configs_prunes_oldest_without_stale_ref(self):
+        cids = [self.configure(gid, name=f"M-{gid}", model="same-round-model", key_id=gid)["group"]["config_id"] for gid in range(1, 7)]
+        self.gallery.configure_comparison({"config_ids": cids, "prompt": "六路同模型对比"})
+        await self.gallery.start_comparison()
+        await self.settle()
+        current = self.gallery.comparison()["round"]
+        self.assertEqual(current["status"], "success")
+        self.assertEqual([item["status"] for item in current["items"]], ["success"] * 6)
+        self.assertNotIn("work", current["items"][0])
+        stored_items = json.loads(self.store._db.execute("SELECT items FROM gallery_rounds").fetchone()[0])
+        self.assertNotIn("work_id", stored_items[0])
+        kept = [item["work"]["id"] for item in current["items"][1:]]
+        self.assertEqual(len(kept), 5)
+        for item in current["items"][1:]:
+            self.assertEqual(self.gallery.work(item["config_id"], item["work"]["id"])["status"], "success")
+        self.assertEqual([row[0] for row in self.store._db.execute(
+            "SELECT id FROM gallery_runs WHERE model='same-round-model' AND status='success' ORDER BY id").fetchall()], kept)
+        feed_configs = [item["config_id"] for item in self.gallery.feed()["items"]]
+        self.assertEqual(set(feed_configs), set(cids[1:]))
+
+    async def test_startup_prunes_existing_database_above_five_successes_per_model(self):
+        c1 = self.configure(1, name="Legacy-1", model="legacy-model", key_id=1)["group"]["config_id"]
+        c2 = self.configure(2, name="Legacy-2", model="legacy-model", key_id=2)["group"]["config_id"]
+        await self.gallery.close()
+        with self.store._lock, self.store._db:
+            inserted = []
+            for idx in range(8):
+                cid = c1 if idx % 2 == 0 else c2
+                cur = self.store._db.execute(
+                    "INSERT INTO gallery_runs(config_id,group_id,round_id,title,model,reasoning_effort,prompt,created_at,finished_at,status,kind,content,storage_bytes) "
+                    "VALUES (?,?,?,?,'legacy-model','default','p',?,?,'success','html','<p>ok</p>',10)",
+                    (cid, cid, 9 if idx < 2 else None, f"w{idx}", self.clock.now.isoformat(), self.clock.now.isoformat()),
+                )
+                inserted.append(cur.lastrowid)
+            for idx in range(3):
+                self.store._db.execute(
+                    "INSERT INTO gallery_runs(config_id,group_id,title,model,reasoning_effort,prompt,created_at,finished_at,status,error,storage_bytes) "
+                    "VALUES (?,?,'err','legacy-model','default','p',?,?,'failed','err',1)",
+                    (c1, c1, self.clock.now.isoformat(), self.clock.now.isoformat()),
+                )
+            round_items = [
+                {"config_id": c1, "group_id": c1, "name": "Legacy-1", "model": "legacy-model", "reasoning_effort": "default", "status": "success", "work_id": inserted[0]},
+                {"config_id": c2, "group_id": c2, "name": "Legacy-2", "model": "legacy-model", "reasoning_effort": "default", "status": "success", "work_id": inserted[1]},
+            ]
+            self.store._db.execute(
+                "INSERT INTO gallery_rounds(id,prompt,items,status,created_at,finished_at) VALUES (9,'p',?,'success',?,?)",
+                (json.dumps(round_items), self.clock.now.isoformat(), self.clock.now.isoformat()),
+            )
+        self.gallery = Gallery(self.store, self.generate, clock=self.clock)
+        kept = [row[0] for row in self.store._db.execute(
+            "SELECT id FROM gallery_runs WHERE model='legacy-model' AND status='success' ORDER BY id").fetchall()]
+        self.assertEqual(kept, inserted[-5:])
+        self.assertEqual(self.store._db.execute("SELECT COUNT(*) FROM gallery_runs WHERE model='legacy-model' AND status='failed'").fetchone()[0], 3)
+        for item in self.gallery.comparison()["round"]["items"]:
+            self.assertEqual(item["status"], "success")
+            self.assertNotIn("work", item)
+        for item in json.loads(self.store._db.execute("SELECT items FROM gallery_rounds WHERE id=9").fetchone()[0]):
+            self.assertNotIn("work_id", item)
 
     async def test_comparison_config_defaults_validation_and_member_timer_suppression(self):
         self.assertEqual(self.gallery.comparison(), {"config": None, "round": None})
@@ -772,8 +946,8 @@ class GalleryTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(member.exception.status, 409)
 
     async def test_same_round_uses_shared_prompt_and_frozen_model_key_per_group(self):
-        self.configure(key_id=11, model="anthropic", reasoning_effort="low")
-        self.configure(2, key_id=22, model="kimi", api_format="responses", reasoning_effort="high")
+        self.configure(key_id=11, model="anthropic", reasoning_effort="low", max_output_tokens=16384)
+        self.configure(2, key_id=22, model="kimi", api_format="responses", reasoning_effort="high", max_output_tokens=None)
         self.gallery.configure_comparison({"config_ids": [1, 2], "prompt": "生成相同的海洋世界"})
         entered, release = asyncio.Event(), asyncio.Event()
 
@@ -789,7 +963,7 @@ class GalleryTests(unittest.IsolatedAsyncioTestCase):
         round_id = initial["round"]["id"]
         self.assertEqual([item["status"] for item in initial["round"]["items"]], ["queued", "queued"])
         await entered.wait()
-        self.configure(2, key_id=99, model="changed", api_format="chat", reasoning_effort="minimal")
+        self.configure(2, key_id=99, model="changed", api_format="chat", reasoning_effort="minimal", max_output_tokens=32768)
         self.gallery.configure_comparison({"prompt": "下一轮的题目"})
         release.set()
         await asyncio.gather(*list(self.gallery._tasks.values()))
@@ -798,6 +972,7 @@ class GalleryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(current["round"]["prompt"], "生成相同的海洋世界")
         self.assertEqual([(job["model"], job["key_id"], job["api_format"]) for job in self.calls], [("anthropic", 11, "chat"), ("kimi", 22, "responses")])
         self.assertEqual([job["reasoning_effort"] for job in self.calls], ["low", "high"])
+        self.assertEqual([job["max_output_tokens"] for job in self.calls], [16384, None])
         self.assertEqual({job["prompt"] for job in self.calls}, {"生成相同的海洋世界"})
         for item in current["round"]["items"]:
             work = self.gallery.work(item["config_id"], item["work"]["id"])
@@ -810,8 +985,9 @@ class GalleryTests(unittest.IsolatedAsyncioTestCase):
     async def test_effort_validation_and_work_snapshot_survive_group_edit(self):
         # ``none`` is retired: it is no longer accepted for a new or edited configuration.
         for invalid in (None, True, [], "", "HIGH", "ultra", "none"):
+            # Straight to the backend: a refused save must not stop in the fixture's own check.
             with self.assertRaises(GalleryError):
-                self.configure(reasoning_effort=invalid)
+                self.gallery.create(1, self.draft(reasoning_effort=invalid))
         self.configure(reasoning_effort="xhigh")
         work = await self.complete()
         self.configure(reasoning_effort="minimal")
@@ -858,9 +1034,10 @@ class GalleryTests(unittest.IsolatedAsyncioTestCase):
 
         self.gallery.generate = generate
         try:
-            # Both protocols omit the effort field for the converted default.
+            # Both protocols omit the effort field for the converted default. Another interface
+            # is a changed setup, previewed successfully before its timer runs again.
             for api_format in ("chat", "responses"):
-                self.gallery.configure(legacy, {"api_format": api_format})
+                self.qualified_save(legacy, api_format=api_format)
                 work = await self.complete(legacy)
                 self.assertEqual((work["status"], work["reasoning_effort"]), ("success", "default"))
                 path, body = sent[-1]
@@ -871,8 +1048,10 @@ class GalleryTests(unittest.IsolatedAsyncioTestCase):
             self.gallery.configure(legacy, {"enabled": True, "interval_minutes": 5})
             self.store.set_setting("modules", {"benchmark": True})
             self.clock.advance(minutes=5)
+            before = len(self.calls)
             await self.gallery.tick()
             await self.settle()
+            self.assertEqual(len(self.calls), before + 1, "the converted config keeps its schedule")
             self.assertEqual(self.calls[-1]["reasoning_effort"], "default")
             self.gallery.configure(legacy, {"enabled": False})
             self.configure(2, api_format="responses")
@@ -900,7 +1079,9 @@ class GalleryTests(unittest.IsolatedAsyncioTestCase):
         legacy = self.gallery.create(80, base | {"name": "legacy", "reasoning_effort": "minimal", "interval_minutes": 7})["group"]["config_id"]
         sibling = self.gallery.create(80, base | {"name": "sibling", "reasoning_effort": "default", "interval_minutes": 5})["group"]["config_id"]
         self.assertEqual([group["conflicts"] for group in self.gallery.groups()], [[], []])
+        # A pair only an older release could have saved: ``none`` beside ``default`` on one setup.
         self.legacy_none(legacy)
+        self.saved_by_older_release(sibling, "default")
         for config_id, others in ((legacy, [sibling]), (sibling, [])):
             self.assertEqual(self.gallery.view(config_id)["group"]["conflicts"], others)
             self.assertEqual(next(group for group in self.gallery.groups() if group["config_id"] == config_id)["conflicts"], others)
@@ -975,8 +1156,8 @@ class GalleryTests(unittest.IsolatedAsyncioTestCase):
                 operation()
             self.assertEqual(duplicate.exception.status, 409)
         self.assertEqual(len(self.gallery.groups()), 2)
-        # Choosing another level restores the config and the round.
-        self.gallery.configure(legacy, {"reasoning_effort": "low"})
+        # Choosing another level, previewed successfully beforehand, restores the config and the round.
+        self.qualified_save(legacy, reasoning_effort="low")
         self.assertEqual((self.gallery.view(legacy)["group"]["conflicts"], self.stored_effort(legacy)), ([], "low"))
         await self.gallery.start_comparison()
         await self.settle()
@@ -1061,7 +1242,7 @@ class GalleryTests(unittest.IsolatedAsyncioTestCase):
                     # The request is unchanged: the configured level, the same output limit, no retry.
                     body = sent[-1]
                     self.assertEqual(body["reasoning_effort"], "high")
-                    self.assertEqual(body["max_tokens"], 8192)
+                    self.assertNotIn("max_tokens", body, "new configurations defer to the gateway unless a budget is set")
                     self.assertEqual((body["model"], body["stream"]), ("glm-5.4", False))
                     self.assertEqual(len(self.calls), before + 1)
             # No automatic retry: the scheduler does not start it again before its own interval.
@@ -1408,8 +1589,10 @@ class GalleryTests(unittest.IsolatedAsyncioTestCase):
                 return self.result
 
             gallery = Gallery(store, generate, clock=self.clock)
-            for group_id in (1, 2):
-                gallery.create(group_id, {"model": "m", "key_id": group_id})
+            for group_id in (1, 2):  # Each configuration qualified before joining the round.
+                data = {"model": "m", "key_id": group_id}
+                record_fixture_pass(gallery, group_id, gallery._config(group_id, data))
+                gallery.create(group_id, data)
             gallery.configure_comparison({"config_ids": [1, 2]})
             await gallery.start_comparison()
             await asyncio.gather(*list(gallery._tasks.values()))
@@ -1470,7 +1653,7 @@ class GalleryTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_latest_comparison_round_is_kept_as_a_unit_during_retention(self):
         for group_id in (1, 2, 3):
-            self.configure(group_id)
+            self.configure(group_id, model=f"model-{group_id}")
         self.result = {"kind": "text", "content": "x" * 150}
         previous = await self.complete(3)
         self.gallery.configure_comparison({"config_ids": [1, 2], "prompt": "p"})
@@ -1601,8 +1784,8 @@ class GalleryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([w["id"] for w in done_by_group[1]["history"]], [previous["id"]])
 
     async def test_feed_is_bounded_to_four_history_per_group_and_one_global_preview_budget(self):
-        self.configure()
-        self.configure(2)
+        self.configure(model="model-1")
+        self.configure(2, model="model-2")
         for group_id in (1, 2):
             for _ in range(14):
                 self.clock.advance(seconds=1)
@@ -1710,7 +1893,10 @@ class GalleryMigrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((old["config_id"], old["group_id"], old["content"], old["round_id"], old["diagnostic"], old["reasoning_effort"]),
                          (12, 12, "work", None, None, "default"))
         self.assertEqual([row["name"] for row in self.db.execute('PRAGMA table_info(gallery_stats)') if row["pk"]], ["config_id", "bucket"])
-        sibling = gallery.create(12, self.cfg | {"key_id": 9})["group"]["config_id"]
+        # A configuration added after the migration qualifies before its timer is switched on.
+        data = self.cfg | {"key_id": 9}
+        record_fixture_pass(gallery, 12, gallery._config(12, data))
+        sibling = gallery.create(12, data)["group"]["config_id"]
         self.assertGreater(sibling, 27)
         pending = await gallery.start(sibling)
         await asyncio.gather(*gallery._tasks.values())

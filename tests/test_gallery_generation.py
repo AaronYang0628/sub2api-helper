@@ -263,6 +263,37 @@ class GenerationTests(unittest.IsolatedAsyncioTestCase):
         result = await self.run_with(handler)
         self.assertEqual(result["content"], '<div style="color:gold">海</div>')
 
+    async def test_output_budget_uses_protocol_field_or_is_omitted(self):
+        for api_format, field, path in (("chat", "max_tokens", "/v1/chat/completions"),
+                                        ("responses", "max_output_tokens", "/v1/responses")):
+            for budget in (None, 1, 16384, 393216):
+                with self.subTest(api_format=api_format, budget=budget):
+                    self.request.api_format = api_format
+                    self.request.max_output_tokens = budget
+                    calls = []
+
+                    def handler(request):
+                        calls.append(request)
+                        body = json.loads(request.content)
+                        self.assertEqual(request.url.path, path)
+                        actual = {k: v for k, v in body.items() if k in {"max_tokens", "max_output_tokens"}}
+                        self.assertEqual(actual, {} if budget is None else {field: budget})
+                        if api_format == "chat":
+                            return httpx.Response(200, json={"choices": [{"message": {"content": ""}, "finish_reason": "length"}]})
+                        return httpx.Response(200, json={"output": [], "status": "incomplete", "incomplete_details": {"reason": "max_output_tokens"}})
+
+                    with self.assertRaises(GenerationFailure) as raised:
+                        await self.run_with(handler)
+                    self.assertEqual(raised.exception.code, "output_truncated")
+                    self.assertEqual(len(calls), 1)
+
+    async def test_invalid_explicit_output_budget_never_sends_a_request(self):
+        for budget in (0, -1, 393217, True, "8192", 8192.0):
+            with self.subTest(budget=budget), self.assertRaises(GenerationFailure) as raised:
+                self.request.max_output_tokens = budget
+                await self.run_with(lambda _: self.fail("Invalid output budget reached the gateway"))
+            self.assertEqual(raised.exception.detail, "config=budget")
+
     async def test_missing_and_default_effort_preserve_original_request_shape(self):
         for api_format in ("chat", "responses"):
             for explicit_default in (False, True):

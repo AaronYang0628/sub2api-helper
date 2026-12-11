@@ -195,6 +195,54 @@ class SnapshotTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(path.read_bytes(), previous)
         self.assertIsNotNone(item.lookup('new'), 'verified data is still usable in RAM')
 
+    async def test_refresh_bypasses_ttl_and_backoff_and_keeps_trusted_data_on_failure(self):
+        item = self.instance()
+        self.assertTrue(await item.ensure())
+        self.assertEqual(len(self.calls), 2)
+        # Warm cache within TTL: ensure() does not fetch, refresh() forces live fetch.
+        self.body, self.digest = body_and_digest({'fresh-model': {'input_cost_per_token': 2e-6}})
+        self.assertTrue(await item.refresh())
+        self.assertEqual(len(self.calls), 4)
+        self.assertEqual(item.lookup('fresh-model')['input'], 2.0)
+        # Failure returns False and preserves previous verified models.
+        self.broken = True
+        self.assertFalse(await item.refresh())
+        self.assertEqual(item.lookup('fresh-model')['input'], 2.0)
+        # Even during retry_at backoff, refresh() bypasses backoff and succeeds once upstream recovers.
+        self.broken = False
+        self.body, self.digest = body_and_digest({'recovered-model': {'input_cost_per_token': 3e-6}})
+        self.assertTrue(await item.refresh())
+        self.assertEqual(item.lookup('recovered-model')['input'], 3.0)
+        # Disabled or closed catalog returns False.
+        self.assertFalse(await self.instance('').refresh())
+        await item.close()
+        self.assertFalse(await item.refresh())
+
+    async def test_forced_refresh_joins_then_retries_after_an_inherited_failure(self):
+        # Orchestration-level contract: refresh() may join a flight started before the call,
+        # but when that flight fails it starts one fetch of its own instead of inheriting
+        # the failure — and only one, reporting False when the retry also fails.
+        item = self.instance()
+        self.assertTrue(await item.ensure())
+        for retry_succeeds in (True, False):
+            with self.subTest(retry_succeeds=retry_succeeds):
+                started, gate = [], asyncio.Event()
+                async def fake():
+                    started.append(len(started))
+                    if len(started) == 1:
+                        await gate.wait()
+                        return False  # the flight that predates refresh() fails
+                    return retry_succeeds
+                with patch.object(item, '_refresh', side_effect=fake):
+                    item._flight = asyncio.create_task(item._refresh())
+                    await asyncio.sleep(0)  # the pre-existing flight is now in progress
+                    pending = asyncio.create_task(item.refresh())
+                    gate.set()
+                    self.assertEqual(await pending, retry_succeeds)
+                    self.assertEqual(started, [0, 1], 'exactly one retry of its own, never the inherited failure alone')
+                await item._flight
+        self.assertIsNotNone(item.lookup('gpt-sample'), 'trusted data survives the failures')
+
 
 class BundledCatalogTests(unittest.IsolatedAsyncioTestCase):
     async def test_default_offline_seed_is_immediate_then_replaced_by_verified_live_cache(self):
@@ -585,6 +633,26 @@ class ComparisonTests(unittest.TestCase):
         for scope in ("subscription", "mixed"):
             body = console_analytics({"models": [stats[0]]}, True, comparison(self.catalog, scope=scope))
             self.assertEqual((body["models"][0]["comparison"]["status"], body["comparison"]["scope"], body["comparison"]["official"]), ("scope", scope, None))
+
+    def test_custom_prices_ignore_capability_only_entries_and_fall_back_to_priced_base(self):
+        custom = CustomPrices({
+            "cap-only": {"input": None, "output": None, "cache_read": None, "cache_write": None, "context_tokens": 128000},
+            "base-2026-01-01": {"context_tokens": 200000, "input_modalities": ["text", "image"]},
+            "base": {"input": "2.0", "output": "4.0"},
+        })
+        self.assertEqual(custom.entry_for("cap-only")["context_tokens"], 128000)
+        self.assertEqual(custom.match_price("cap-only"), (None, None))
+        self.assertIsNone(custom.lookup("cap-only"))
+        self.assertEqual(custom.match_entry("base-2026-01-01")[0], "base-2026-01-01")
+        self.assertEqual(custom.match_price("base-2026-01-01"), ("base", {"input": "2.0", "output": "4.0"}))
+        # Capability-only entries must never enter PriceComparison as source="custom".
+        rows, summary = self.compare(
+            [usage("cap-only", 10, input_tokens=1_000_000)],
+            model_prices={"cap-only": {"context_tokens": 128000, "reasoning_efforts": ["high"]}},
+        )
+        self.assertEqual((rows[0]["source"], rows[0]["status"]), (None, "unpriced"))
+        self.assertIsNone(summary["custom"])
+        self.assertEqual(summary["excluded"], 1)
 
 
 if __name__ == "__main__":

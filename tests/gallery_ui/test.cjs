@@ -450,7 +450,7 @@ uvicorn.Server(uvicorn.Config(app, host='127.0.0.1', log_level='error', access_l
     const headline = firstWork.locator('.helper-gallery-model'), effort = firstWork.locator('.helper-gallery-effort');
     assert.equal((await headline.textContent()).trim(), 'fixture-html', 'model heading carries the model name only');
     assert.equal(await headline.evaluate(node => getComputedStyle(node).fontWeight), '600', 'model heading stays the emphasised element');
-    assert.equal((await effort.textContent()).trim(), '思考强度：高');
+    assert.equal((await effort.textContent()).trim(), '思考强度：high');
     const effortStyle = await effort.evaluate(node => ({ weight: getComputedStyle(node).fontWeight, size: getComputedStyle(node).fontSize, colour: getComputedStyle(node).color }));
     assert.equal(effortStyle.weight, '400', 'effort is not bold');
     assert.equal(effortStyle.size, '12px', 'effort uses the meta line size, below the 15px model heading');
@@ -482,7 +482,9 @@ uvicorn.Server(uvicorn.Config(app, host='127.0.0.1', log_level='error', access_l
     assert.equal(await page.evaluate(() => window.PWNED), undefined); assert.equal(leaks, 0, 'model scripts/images cannot contact parent or network');
     const moonFrame = await page.locator('.helper-gallery-work[data-config-id="2"] iframe').first().elementHandle().then(handle => handle.contentFrame()); await moonFrame.locator('#moon').waitFor({ state: 'attached' }); assert.equal(await moonFrame.locator('#moon').evaluate(node => getComputedStyle(node).fill), 'rgb(254, 243, 199)');
     await page.getByRole('button', { name: '查看作品：月夜纸船 1', exact: true }).click();
-    await page.getByRole('dialog', { name: '作品详情', exact: true }).waitFor();
+    const workDialog = page.getByRole('dialog', { name: '作品详情', exact: true });
+    await workDialog.waitFor();
+    assert.equal(await workDialog.getByText('测试生成', { exact: true }).count(), 0, 'ordinary users get no test action');
     await page.getByText('生成提示词', { exact: true }).waitFor();
     assert.equal(await page.locator('.helper-gallery-switcher button').count(), 4, 'detail modal exposes latest plus history switcher');
     assert.equal(await page.locator('.helper-gallery-dialog .helper-gallery-prompt').textContent(), sharedPrompt);
@@ -1035,7 +1037,8 @@ uvicorn.Server(uvicorn.Config(app, host='127.0.0.1', log_level='error', access_l
     assert.match(await text(models.locator('.fv-cat-toolbar')), /^3 个分组 · 4 个模型 · 更新于 \d{2}:\d{2}$/);
     const rows = models.locator('.fv-cat-row'), row = rows.nth(0);
     const cells = async locator => locator.locator('td').evaluateAll(nodes => nodes.map(node => node.textContent.replace(/\s+/g, ' ').trim()));
-    assert.deepEqual(await cells(row), ['gpt-5.2', '文本 图片 → 文本', 'lowmediumhighxhigh默认', '400.0K / 128.0K', '输入 $1.25 · 输出 $10缓存读 $0.125']);
+    assert.deepEqual(await cells(row), ['gpt-5.2', '文本 图片 → 文本', 'lowmediumhighxhigh', '400.0K / 128.0K', '输入 $1.25 · 输出 $10缓存读 $0.125']);
+    assert.equal(await row.locator('.fv-cat-reasoning .fv-muted').count(), 0, 'no trailing 默认 label beside effort pills');
     // `none` is never published, whichever source states it, and the remaining levels are buttons in the catalog's order.
     assert.equal((await text(models.locator('.fv-cat'))).includes('none'), false, 'the off level is not a level the page offers');
     assert.deepEqual(await row.locator('.fv-cat-effort').evaluateAll(nodes => nodes.map(node => [node.tagName, node.textContent, node.classList.contains('is-default')])),
@@ -1137,6 +1140,29 @@ uvicorn.Server(uvicorn.Config(app, host='127.0.0.1', log_level='error', access_l
     assert.deepEqual(await rows.nth(0).locator('td').allTextContents(), ['gpt-5.2', '—'], 'a model without an entered price is unknown while the catalog is down, not absent');
     assert.equal((await text(models.locator('.fv-cat'))).includes('未收录'), false);
     assert.match(await text(models.locator('.fv-cat-foot')), /公开模型库暂不可用，暂无法展示模型能力与公开参考价。 标「管理员补录」的参考价为管理员补录，未核验为官方价，不是本站售价。$/);
+    // During the same outage, administrator-supplemented capabilities keep their columns,
+    // each marked as supplemented rather than the public catalog's word.
+    const outageSupplemented = catalogOutage();
+    outageSupplemented.groups[0].models[0] = { ...outageSupplemented.groups[0].models[0],
+      input_modalities: ['text', 'image'], output_modalities: ['text'], context_tokens: 131072, max_output_tokens: 16384,
+      reasoning: { supported: true, efforts: ['low', 'high'], default: null },
+      provenance: { input_modalities: true, output_modalities: true, context_tokens: true, max_output_tokens: true, efforts: true } };
+    outageSupplemented.groups[0].models.splice(1);
+    await openCatalog(outageSupplemented);
+    assert.deepEqual(await models.locator('.fv-cat-table th').evaluateAll(nodes => nodes.map(node => node.textContent.trim())),
+      ['模型', '输入 → 输出', '思考强度', '上下文 / 最大输出'], 'supplemented capabilities keep their columns during a catalog outage');
+    assert.deepEqual(await rows.first().locator('td').allTextContents(),
+      ['gpt-5.2', '文本 图片 → 文本', 'lowhigh（补录）', '131.1K / 16.4K'], 'supplemented facts render with the supplement mark');
+    assert.equal(await rows.first().locator('.fv-cat-supplement').getAttribute('title'), '档位为管理员补录，非公开模型库数据');
+    assert.match(await text(models.locator('.fv-cat-foot')), /公开模型库暂不可用：模型能力仅展示管理员补录的信息（未核验）/, 'the outage footnote attributes the capabilities honestly');
+    assert((await text(models.locator('.fv-cat-foot'))).includes('暂无法展示模型能力') === false, 'the blanket unavailability note is gone when supplements render');
+    // The same supplemented model with the catalog online keeps the per-cell marks and the
+    // footnote names the supplement provenance — which it must not do without any supplement.
+    await openCatalog({ ...outageSupplemented, catalog: true });
+    assert.match(await text(models.locator('.fv-cat-foot')), /标「补录」的为管理员补录，仅供参考/, 'online footnote names the supplement provenance only when one renders');
+    assert.equal(await rows.first().locator('.fv-cat-supplement').count(), 1);
+    await openCatalog(catalogContract());
+    assert((await text(models.locator('.fv-cat-foot'))).includes('标「补录」') === false, 'no supplement mark in the footnote when nothing is supplemented');
     const stale = catalogContract(); stale.groups[0] = { ...stale.groups[0], stale: true, note: '读取模型清单超时，请稍后重试' };
     await openCatalog(stale);
     assert.equal(await text(models.locator('.fv-cat-stale')), '暂时无法更新，以下为上次读取的清单：读取模型清单超时，请稍后重试', 'a stale listing says so, and why to an administrator');
@@ -1173,7 +1199,7 @@ uvicorn.Server(uvicorn.Config(app, host='127.0.0.1', log_level='error', access_l
       assert.notEqual(await loopback.getAttribute('data-config-id'), await peer.getAttribute('data-config-id'));
       assert.equal(await loopback.locator('.helper-gallery-thumb-mini').count(), 1);
       assert.equal(await peer.locator('.helper-gallery-thumb-mini').count(), 2);
-      assert.equal((await loopback.locator('.helper-gallery-effort').textContent()).trim(), '思考强度：高');
+      assert.equal((await loopback.locator('.helper-gallery-effort').textContent()).trim(), '思考强度：high');
       assert.equal(await menu().locator('#feature-main h1,.page-head').count(), 0);
       assert.equal(await menu().locator('.helper-gallery-stat').count(), 0);
       assert.equal(await menu().getByText('禁止泄露分组', { exact: true }).count(), 0);

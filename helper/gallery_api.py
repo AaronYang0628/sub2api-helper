@@ -7,6 +7,7 @@ from fastapi import Depends, Header, HTTPException, Path, Query, Request
 from pydantic import Field, field_validator
 
 from .gallery import GalleryError
+from .gallery_generation import MAX_OUTPUT_TOKENS
 from .schemas import Input
 from .upstream import UpstreamError
 
@@ -22,11 +23,23 @@ class GalleryJob(Input):
     reasoning_effort: Literal["default", "minimal", "low", "medium", "high", "xhigh", "max"] = "default"
     interval_minutes: int = Field(default=30, ge=5, le=1440)
     timeout_seconds: int | None = Field(default=None, strict=True, ge=30, le=900)
+    max_output_tokens: int | None = Field(default=None, strict=True, ge=1, le=MAX_OUTPUT_TOKENS)
     enabled: bool = False
 
 
 class GalleryJobCreate(GalleryJob):
     group_id: int = Field(gt=0, lt=2**63)
+
+
+class GalleryTest(Input):
+    group_id: int = Field(gt=0, lt=2**63, strict=True)
+    key_id: int = Field(gt=0, lt=2**63, strict=True)
+    model: str = Field(min_length=1, max_length=150)
+    api_format: Literal["chat", "responses"] = "chat"
+    reasoning_effort: Literal["default", "minimal", "low", "medium", "high", "xhigh", "max"] = "default"
+    timeout_seconds: int | None = Field(default=None, strict=True, ge=30, le=900)
+    max_output_tokens: int | None = Field(default=None, strict=True, ge=1, le=MAX_OUTPUT_TOKENS)
+    prompt: str | None = Field(default=None, min_length=1, max_length=8000)
 
 
 class GalleryComparison(Input):
@@ -155,7 +168,16 @@ def install_gallery_api(admin_api, portal_api, gallery, upstream, config_provide
     @admin_api.get("/gallery", dependencies=[Depends(admin)])
     async def list_gallery_jobs():
         return {"groups": gallery.groups(), "timezone": config_provider().timezone,
-                "default_timeout_seconds": config_provider().gallery_timeout_seconds}
+                "testing": gallery.testing, "default_timeout_seconds": config_provider().gallery_timeout_seconds}
+
+    @admin_api.post("/gallery/test", status_code=202, dependencies=[Depends(admin)])
+    async def test_generation(value: GalleryTest, request: Request):
+        limit(request, "gallery.run", 5)
+        return await gallery.start_test(value.group_id, value.model_dump(exclude={"group_id", "prompt"}), value.prompt)
+
+    @admin_api.get("/gallery/test/{test_id}", dependencies=[Depends(admin)])
+    async def test_generation_result(test_id: str = Path(pattern=r"^[a-f0-9]{32}$")):
+        return gallery.test_result(test_id)
 
     @admin_api.get("/gallery/logs", dependencies=[Depends(admin)])
     async def gallery_logs(config_id: int | None = Query(None, gt=0, lt=2**63), failures: bool = True,
@@ -243,9 +265,10 @@ def install_gallery_api(admin_api, portal_api, gallery, upstream, config_provide
         group_id = gallery.group_id_for(config_id)
         await upstream.benchmark_key(value.key_id, group_id)
         data = value.model_dump(exclude={"prompt"})
-        # Older clients omit this field; only explicit null resets an override.
-        if "timeout_seconds" not in value.model_fields_set:
-            data.pop("timeout_seconds")
+        # Older clients omit these fields; only explicit null resets an override.
+        for field in ("timeout_seconds", "max_output_tokens"):
+            if field not in value.model_fields_set:
+                data.pop(field)
         return gallery.configure(config_id, data)
 
     @admin_api.delete("/gallery/configs/{config_id}", dependencies=[Depends(admin)])

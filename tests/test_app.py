@@ -44,6 +44,7 @@ class FakeUpstream:
         self.model_groups = []
         self.group_language = None
         self.breakdown_calls = []
+        self.ranking_calls = []
         self.writes = []
         self.menu_write_applies = True
         self.menu_error = None
@@ -123,6 +124,10 @@ class FakeUpstream:
     async def user_breakdown(self, start_date, end_date, timezone=None):
         self.breakdown_calls.append((start_date, end_date, timezone))
         return deepcopy(self.usage)
+
+    async def ranking(self, start_date, end_date, limit=50):
+        self.ranking_calls.append((start_date, end_date, limit))
+        return {"ranking": [{"user_id": 8, "email": "bob@example.test", "actual_cost": 2.5}]}
 
 
 class FakeMailer:
@@ -217,15 +222,83 @@ class AppTests(unittest.TestCase):
         body = self.client.get(portal, headers=user).json()
         self.assertEqual(masked, body)
         self.assertEqual(body['summary'], {'income': '300.00', 'expense': '500.00', 'net': '-200.00'})
-        base_fields = {'date', 'direction', 'category', 'amount', 'person'}
+        base_fields = {'date', 'direction', 'category', 'amount'}  # the public ledger names no one
         for row in body['items']:
             self.assertEqual(set(row), base_fields | ({'subscription_platform', 'subscription_platform_label'} if row['category'] == 'subscription' else set()))
         self.assertEqual(body['annual_summary'], {'year': 2026, **body['summary'], 'count': 2})
-        for private in ('Alice', 'private-note', 'private-slip', 'unresolved'):
+        for private in ('Alice', 'A***', 'person', 'private-note', 'private-slip', 'unresolved'):
             self.assertNotIn(private, str(body))
         self.assertEqual({row['reference'] for row in self.client.get(root + '?period=2026-11', headers=self.auth).json()['items']}, {'private-slip'})
         self.enable_modules()
         self.assertEqual(self.client.get(portal, headers=user).status_code, 404)
+
+    def test_audit_without_query_params_is_still_a_bare_list_of_the_newest_200(self):
+        self.store._db.execute("DELETE FROM audit")
+        self.store._db.commit()
+        for index in range(203):
+            self.store.audit("fixture.action", f"target-{index}")
+        response = self.client.get("/_helper/api/admin/audit", headers=self.auth)
+        self.assertEqual(response.status_code, 200, response.text)
+        body = response.json()
+        self.assertIsInstance(body, list)
+        self.assertEqual(len(body), 200)
+        ids = [row["id"] for row in body]
+        self.assertEqual(ids, sorted(ids, reverse=True))
+        self.assertEqual(ids[0], max(ids))  # the newest entries; the oldest three are not in the list
+        self.assertEqual(body[0]["target"], "target-202")
+        self.assertNotIn("target-0", str([row["target"] for row in body]))
+
+    def test_audit_pagination_covers_every_row_once_in_order(self):
+        self.store._db.execute("DELETE FROM audit")
+        self.store._db.commit()
+        for index in range(203):
+            self.store.audit("fixture.action", f"target-{index}")
+        first = self.client.get("/_helper/api/admin/audit?page=1&page_size=10", headers=self.auth)
+        self.assertEqual(first.status_code, 200, first.text)
+        body = first.json()
+        self.assertEqual((body["page"], body["page_size"], body["total"], len(body["items"])), (1, 10, 203, 10))
+        self.assertEqual([row["id"] for row in body["items"]], sorted((row["id"] for row in body["items"]), reverse=True))
+        seen, sizes = [], []
+        for page in range(1, 22):
+            chunk = self.client.get(f"/_helper/api/admin/audit?page={page}&page_size=10", headers=self.auth).json()
+            self.assertEqual((chunk["page"], chunk["page_size"], chunk["total"]), (page, 10, 203))
+            seen.extend(row["id"] for row in chunk["items"])
+            sizes.append(len(chunk["items"]))
+        self.assertEqual((len(seen), len(set(seen)), sizes), (203, 203, [10] * 20 + [3]))
+        self.assertEqual(seen, sorted(seen, reverse=True))  # no overlap and no gap across the whole range
+        beyond = self.client.get("/_helper/api/admin/audit?page=99&page_size=10", headers=self.auth).json()
+        self.assertEqual((beyond["items"], beyond["total"]), ([], 203))
+        # one parameter alone takes the default for the other
+        sized = self.client.get("/_helper/api/admin/audit?page_size=10", headers=self.auth).json()
+        self.assertEqual((sized["page"], sized["page_size"]), (1, 10))
+        paged = self.client.get("/_helper/api/admin/audit?page=2", headers=self.auth).json()
+        self.assertEqual((paged["page"], paged["page_size"], len(paged["items"])), (2, 20, 20))
+        # anchoring subsequent pages with max_id avoids duplicating rows when new entries arrive mid-traversal
+        head_id = body["max_id"]
+        self.assertEqual(head_id, body["items"][0]["id"])
+        self.store.audit("fixture.concurrent", "new-1")
+        self.store.audit("fixture.concurrent", "new-2")
+        page2 = self.client.get(f"/_helper/api/admin/audit?page=2&page_size=10&max_id={head_id}", headers=self.auth).json()
+        self.assertEqual((page2["total"], page2["max_id"]), (203, head_id))
+        page1_ids = [row["id"] for row in body["items"]]
+        page2_ids = [row["id"] for row in page2["items"]]
+        self.assertFalse(set(page1_ids) & set(page2_ids))
+        self.assertEqual(page2_ids[0], page1_ids[-1] - 1)
+        # empty audit table reports total=0 and max_id=None
+        self.store._db.execute("DELETE FROM audit")
+        self.store._db.commit()
+        empty_page = self.client.get("/_helper/api/admin/audit?page=1&page_size=10", headers=self.auth).json()
+        self.assertEqual(empty_page, {"items": [], "page": 1, "page_size": 10, "total": 0, "max_id": None})
+
+    def test_audit_pagination_rejects_invalid_params_without_echoing_input(self):
+        self.store.audit("fixture.action", "target-0")
+        # Pydantic errors carry an `input` member echoing the raw value; the sanitized response must not.
+        for query, raw in (("page=0", "0"), ("page=-98765", "-98765"), ("page_size=0", "0"), ("page_size=101", "101"), ("max_id=0", "0"), ("max_id=-42", "-42")):
+            with self.subTest(query=query):
+                response = self.client.get(f"/_helper/api/admin/audit?{query}", headers=self.auth)
+                self.assertEqual(response.status_code, 422, response.text)
+                self.assertNotIn('"input"', response.text)
+                self.assertNotIn(raw, response.text)
 
     def test_health_is_public_and_has_no_configuration(self):
         response = self.client.get("/_helper/healthz")
@@ -401,15 +474,15 @@ class AppTests(unittest.TestCase):
             preview = self.preview_reminder(rule, 99).json()
             self.assertFalse(preview["idle"])
             self.assertFalse(preview["rule_enabled"])
-            # An empty rule ledger afterwards would not detect an accidental read (or a read of all keys).
+            # Test sends record scoped mail rows only; they never touch the ledger at all
+            # (legacy reminder-test:user:* rows are pre-upgrade leftovers merged read-side).
             with (patch.object(self.store, 'ledger_get', wraps=self.store.ledger_get) as get,
                   patch.object(self.store, 'ledger_list', wraps=self.store.ledger_list) as scan,
                   patch.object(self.store, 'ledger_set', wraps=self.store.ledger_set) as put):
                 sent = self.send_reminder(preview, 99)
                 get.assert_not_called()
                 scan.assert_not_called()
-                put.assert_called_once()
-                self.assertEqual(put.call_args.args[0], 'reminder-test:user:99')
+                put.assert_not_called()
             self.assertEqual(sent.status_code, 200, sent.text)
             at = sent.json()["at"]
             self.assertEqual(sent.json(), {"ok": True, "at": at})
@@ -1131,6 +1204,11 @@ class AppTests(unittest.TestCase):
                 self.assertNotIn('private_field', response.text)
                 self.assertNotIn('bad-number', response.text)
                 self.assertEqual(response.json()['detail'][0]['loc'], ['body', 'model_prices', '...', suffix])
+        # A malformed paid_at date must not echo the submitted string through the isoformat error.
+        response = self.client.put(path, json={'cost_items': [{'name': 'x', 'period': 'month', 'amount': '1', 'paid_at': 'INVALID_MARKER_VALUE'}]}, headers=self.auth)
+        self.assertEqual(response.status_code, 422)
+        self.assertNotIn('INVALID_MARKER_VALUE', response.text)
+        self.assertEqual(response.json()['detail'][0]['loc'], ['body', 'cost_items', 0, 'paid_at'])
         self.assertFalse(self.store.audits())
 
     def test_price_comparison_basis_is_an_independent_admin_setting(self):
@@ -1603,6 +1681,218 @@ class AppTests(unittest.TestCase):
         self.assertEqual(len(summary["graded"]), 2)
         self.assertEqual((summary["graded"][0]["passed"], summary["graded"][1]["passed"]), (2, 4))
 
+    def test_admin_ranking_includes_date_range_and_timezone_for_default_and_explicit_window(self):
+        default_resp = self.client.get("/_helper/api/admin/analytics/ranking", headers=self.auth)
+        self.assertEqual(default_resp.status_code, 200, default_resp.text)
+        body = default_resp.json()
+        self.assertEqual(body["timezone"], self.config.timezone)
+        start, end = date.fromisoformat(body["start_date"]), date.fromisoformat(body["end_date"])
+        self.assertEqual((end - start).days, 29)
+        self.assertEqual(self.upstream.ranking_calls[-1][:2], (body["start_date"], body["end_date"]))
+        self.assertEqual(body["ranking"], [{"user_id": 8, "email": "bob@example.test", "actual_cost": 2.5}])
+
+        explicit = self.client.get("/_helper/api/admin/analytics/ranking?start_date=2026-11-01&end_date=2026-11-30", headers=self.auth)
+        self.assertEqual(explicit.status_code, 200, explicit.text)
+        ebody = explicit.json()
+        self.assertEqual((ebody["start_date"], ebody["end_date"], ebody["timezone"]),
+                         ("2026-11-01", "2026-11-30", self.config.timezone))
+        self.assertEqual(self.upstream.ranking_calls[-1][:2], ("2026-11-01", "2026-11-30"))
+
+    def test_admin_mail_history_pagination_filters_summaries_and_site_isolation(self):
+        # Preview and failed sends never record mail history.
+        rule = self.reminder_rule(enabled=True, disable_after_email=False)
+        preview = self.preview_reminder(rule, 7).json()
+        self.assertEqual(self.client.get("/_helper/api/admin/mail-history", headers=self.auth).json(), {
+            "items": [], "page": 1, "page_size": 20, "total": 0, "max_id": None,
+        })
+        self.mailer.error = RuntimeError("smtp down")
+        self.assertEqual(self.client.post("/_helper/api/admin/users/7/email", headers=self.auth,
+                                          json={"subject": "失败", "body": "不应记录"}).status_code, 502)
+        self.assertEqual(self.send_reminder(preview, 7).status_code, 502)
+        self.assertEqual(self.client.get("/_helper/api/admin/mail-history", headers=self.auth).json()["total"], 0)
+        self.mailer.error = None
+
+        # Send manual console, reminder test, and scheduled idle reminder.
+        self.assertEqual(self.client.post("/_helper/api/admin/users/7/email", headers=self.auth,
+                                          json={"subject": "手工邮件", "body": "私密正文1"}).status_code, 200)
+        self.assertEqual(self.send_reminder(preview, 7).status_code, 200)
+        self.client.portal.call(self.app.state.engine.tick, datetime(2026, 12, 1, tzinfo=timezone.utc))
+        self.assertEqual(self.client.post("/_helper/api/admin/users/8/email", headers=self.auth,
+                                          json={"subject": "给Bob", "body": "私密正文2"}).status_code, 200)
+
+        # Page 1 snapshot stays stable when another mail arrives before reading page 2.
+        p1 = self.client.get("/_helper/api/admin/mail-history?page=1&page_size=2", headers=self.auth)
+        self.assertEqual(p1.status_code, 200, p1.text)
+        d1 = p1.json()
+        self.assertEqual((d1["total"], len(d1["items"])), (4, 2))
+        self.assertNotIn("私密正文", p1.text)
+        self.assertTrue(all("body" not in item for item in d1["items"]))
+
+        self.assertEqual(self.client.post("/_helper/api/admin/users/8/email", headers=self.auth,
+                                          json={"subject": "追加邮件", "body": "私密正文3"}).status_code, 200)
+        p2 = self.client.get(f"/_helper/api/admin/mail-history?page=2&page_size=2&max_id={d1['max_id']}", headers=self.auth)
+        d2 = p2.json()
+        self.assertEqual((d2["total"], len(d2["items"]), d2["max_id"]), (4, 2, d1["max_id"]))
+        self.assertEqual(len({item["id"] for item in d1["items"] + d2["items"]}), 4)
+
+        # Kind & user_id filters
+        manual = self.client.get("/_helper/api/admin/mail-history?kind=manual", headers=self.auth).json()
+        self.assertEqual(manual["total"], 3)
+        self.assertTrue(all(item["kind"] in ("manual_console", "manual_native") for item in manual["items"]))
+        idle = self.client.get("/_helper/api/admin/mail-history?kind=idle_reminder", headers=self.auth).json()
+        self.assertEqual([item["user_id"] for item in idle["items"]], [7])
+        test_only = self.client.get("/_helper/api/admin/mail-history?kind=reminder_test&user_id=7", headers=self.auth).json()
+        self.assertEqual(test_only["total"], 1)
+
+        # Admin summaries and legacy reminder-marks backward compatibility
+        summaries = self.client.get("/_helper/api/admin/mail-summaries", headers=self.auth).json()["summaries"]
+        self.assertEqual(sorted(summaries), ["7", "8"])
+        self.assertTrue(summaries["7"]["reminded"])
+        self.assertEqual(summaries["7"]["count"], 3)
+        self.assertIsNotNone(summaries["7"]["idle_reminder"])
+        self.assertIsNotNone(summaries["7"]["reminder_test"])
+        self.assertEqual(summaries["7"]["manual"]["kind"], "manual_console")
+        self.assertFalse(summaries["8"]["reminded"])
+        self.assertEqual(summaries["8"]["count"], 2)
+        marks = self.client.get("/_helper/api/admin/reminder-marks", headers=self.auth).json()["marks"]
+        self.assertEqual(list(marks), ["7"])
+
+        # Console mail composed from a template tints the row; free-form does not.
+        template = self.client.post("/_helper/api/admin/email-templates", headers=self.auth,
+                                    json={"name": "续费", "subject": "s", "body": "b", "color": "green"}).json()
+        self.assertEqual(template["color"], "green")
+        self.assertEqual(self.client.post("/_helper/api/admin/email-templates", headers=self.auth,
+                                          json={"name": "n", "subject": "s", "body": "b"}).json()["color"], "gray")
+        self.assertEqual(self.client.post("/_helper/api/admin/email-templates", headers=self.auth,
+                                          json={"name": "n", "subject": "s", "body": "b", "color": "#fff"}).status_code, 422)
+        self.assertEqual([t["color"] for t in self.client.get("/_helper/api/admin/email-templates", headers=self.auth).json()][:1], ["green"])
+        # User 8 only has manual mail, so a template tint is the only thing that can colour it.
+        self.assertIsNone(self.client.get("/_helper/api/admin/mail-summaries", headers=self.auth).json()["summaries"]["8"]["tone"])
+        sent = self.client.post("/_helper/api/admin/users/8/email", headers=self.auth, json={"subject": "s", "body": "b", "template_id": str(template["id"])})
+        self.assertEqual(sent.status_code, 200, sent.text)
+        tinted = self.client.get("/_helper/api/admin/mail-summaries", headers=self.auth).json()["summaries"]["8"]
+        self.assertEqual((tinted["tone"], tinted["tone_label"]), ("green", "已发模板邮件「续费」"))
+
+        # Clearing returns one user's row to normal without touching the others or the history.
+        clear = "/_helper/api/admin/users/7/mail-marks/clear"
+        self.assertEqual(self.client.post(clear).status_code, 401)
+        cleared = self.client.post(clear, headers=self.auth)
+        self.assertEqual(cleared.status_code, 200, cleared.text)
+        self.assertTrue(cleared.json()["reminded"])
+        after = self.client.get("/_helper/api/admin/mail-summaries", headers=self.auth).json()["summaries"]
+        self.assertEqual(sorted(after), ["8"])
+        self.assertEqual(self.client.get("/_helper/api/admin/reminder-marks", headers=self.auth).json()["marks"], {})
+        self.assertGreaterEqual(self.client.get("/_helper/api/admin/mail-history?user_id=7", headers=self.auth).json()["total"], 3)
+        self.assertEqual(self.client.post("/_helper/api/admin/users/0/mail-marks/clear", headers=self.auth).status_code, 422)
+
+        # Auth & validation
+        for path in ("/_helper/api/admin/mail-history", "/_helper/api/admin/mail-summaries"):
+            self.assertEqual(self.client.get(path, headers=self.portal()).status_code, 401)
+        for query in ("kind=bogus", "page=0", "page_size=101", "user_id=0", "max_id=0"):
+            self.assertEqual(self.client.get("/_helper/api/admin/mail-history?" + query, headers=self.auth).status_code, 422)
+
+        # Site-scope isolation: opening a persisted DB for a different upstream URL sees neither Site A's history nor legacy ledger marks.
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = tmp + "/helper.db"
+            site_a_app = create_app(
+                replace(self.config, db_path=db_path, sub2api_url="https://site-a.example.test"),
+                upstream=self.upstream, mailer=self.mailer, background=False,
+            )
+            with TestClient(site_a_app) as client_a:
+                client_a.app.state.store.ledger_set(
+                    "reminder-test:user:7",
+                    {"rule_id": 1, "rule_name": "旧规则", "at": "2026-10-01T00:00:00+00:00"},
+                )
+                self.assertEqual(client_a.post("/_helper/api/admin/users/7/email", headers=self.auth,
+                                               json={"subject": "SiteA", "body": "body"}).status_code, 200)
+                self.assertEqual(client_a.get("/_helper/api/admin/mail-history", headers=self.auth).json()["total"], 1)
+                self.assertIn("7", client_a.get("/_helper/api/admin/mail-summaries", headers=self.auth).json()["summaries"])
+                # Site A is the home scope, so the legacy ledger row still surfaces through reminder-marks.
+                self.assertEqual(client_a.get("/_helper/api/admin/reminder-marks", headers=self.auth).json()["marks"],
+                                 {"7": {"rule_id": 1, "rule_name": "旧规则", "at": "2026-10-01T00:00:00+00:00"}})
+            site_b_app = create_app(
+                replace(self.config, db_path=db_path, sub2api_url="https://site-b.example.test"),
+                upstream=self.upstream, mailer=self.mailer, background=False,
+            )
+            with TestClient(site_b_app) as client_b:
+                self.assertEqual(client_b.get("/_helper/api/admin/mail-history", headers=self.auth).json()["total"], 0)
+                self.assertEqual(client_b.get("/_helper/api/admin/mail-summaries", headers=self.auth).json(), {"summaries": {}})
+                # The legacy ledger row must not leak into a rebound site's marks either.
+                self.assertEqual(client_b.get("/_helper/api/admin/reminder-marks", headers=self.auth).json(), {"marks": {}})
+
+    def test_model_price_extended_capabilities_validation_and_cost_round_trip(self):
+        path = "/_helper/api/admin/pricing-settings"
+        payload = {
+            "cost_items": [{"name": "rent", "period": "month", "amount": "10.00"}],
+            "model_prices": {
+                "cap-only": {
+                    "context_tokens": "128000",
+                    "max_output_tokens": 16384,
+                    "input_modalities": ["image", "text", "image"],
+                    "output_modalities": ["text"],
+                    "reasoning_efforts": ["high", "low", "high"],
+                },
+                "non-reasoner": {"supports_reasoning": False},
+                "mixed": {"input": "1.25", "context_tokens": 200000, "supports_reasoning": True},
+            },
+        }
+        saved = self.client.put(path, headers=self.auth, json=payload)
+        self.assertEqual(saved.status_code, 200, saved.text)
+        body = saved.json()
+        self.assertEqual(body["model_prices"]["cap-only"], {
+            "input": None, "output": None, "cache_read": None, "cache_write": None,
+            "context_tokens": 128000, "max_output_tokens": 16384,
+            "input_modalities": ["text", "image"], "output_modalities": ["text"],
+            "reasoning_efforts": ["low", "high"],
+        })
+        self.assertEqual(body["model_prices"]["non-reasoner"], {
+            "input": None, "output": None, "cache_read": None, "cache_write": None,
+            "supports_reasoning": False,
+        })
+        # Round-trip through GET and PUT preserves everything identically.
+        fetched = self.client.get(path, headers=self.auth).json()
+        self.assertEqual(fetched, body)
+        self.assertEqual(self.client.put(path, headers=self.auth, json=fetched).json(), body)
+
+        # Editing a cost item via CostSettings.save (cost_items.py:315) round-trips extended model_prices intact.
+        self.assertEqual(self.client.put("/_helper/api/admin/price-comparison", headers=self.auth,
+                                         json={"credits_per_cny": "10", "cny_per_usd": "7.2"}).status_code, 200)
+        listed = self.client.get("/_helper/api/admin/operations/cost-items", headers=self.auth)
+        cost_id = listed.json()["items"][0]["cost_id"]
+        category_id = next(c["id"] for c in listed.json()["categories"] if c["id"] not in ("subscription", "other_expense"))
+        edited = self.client.put(
+            f"/_helper/api/admin/operations/cost-items/{cost_id}",
+            headers=self.auth | {"If-Match": listed.headers["etag"]},
+            json={"currency": "CNY", "original_amount": "50.00", "category": category_id},
+        )
+        self.assertEqual(edited.status_code, 200, edited.text)
+        self.assertEqual(self.client.get(path, headers=self.auth).json()["model_prices"], body["model_prices"])
+
+        # Invalid capability combinations and error text check
+        empty = self.client.put(path, headers=self.auth, json={"model_prices": {"m": {}}})
+        self.assertEqual(empty.status_code, 422)
+        self.assertIn("至少填写一种单价或模型信息", empty.text)
+        for bad in (
+            {"input_modalities": []},
+            {"reasoning_efforts": []},
+            {"reasoning_efforts": ["none"]},
+            {"reasoning_efforts": ["high"], "supports_reasoning": False},
+            {"context_tokens": True},
+            {"context_tokens": False},
+            {"context_tokens": 0},
+            {"context_tokens": -1},
+            {"context_tokens": 100_000_001},
+            {"context_tokens": 128000.5},
+            {"context_tokens": "1e5"},
+            {"max_output_tokens": "0"},
+            {"input_modalities": ["hologram"]},
+            {"output_modalities": "text"},
+            {"supports_reasoning": "true"},
+            {"supports_reasoning": 1},
+        ):
+            with self.subTest(bad=bad):
+                self.assertEqual(self.client.put(path, headers=self.auth, json={"model_prices": {"m": bad}}).status_code, 422)
+
 
 class SchedulerConcurrencyTests(unittest.IsolatedAsyncioTestCase):
     async def test_reminder_test_and_tick_are_independent_in_either_send_order(self):
@@ -1625,6 +1915,10 @@ class SchedulerConcurrencyTests(unittest.IsolatedAsyncioTestCase):
             await release[index].wait()
 
         mailer.send = blocked_send
+
+        def test_mail_rows():
+            return [row for row in store.mail_history_page(scope=config.sub2api_url)["items"] if row["kind"] == "reminder_test"]
+
         async with app.router.lifespan_context(app), httpx.AsyncClient(transport=httpx.ASGITransport(app=app),
                 base_url="http://helper.test", headers={"Authorization": "Bearer " + config.admin_token}) as client:
             path = "/_helper/api/admin/users/7/reminder-"
@@ -1639,11 +1933,11 @@ class SchedulerConcurrencyTests(unittest.IsolatedAsyncioTestCase):
                     active[other] = tasks.create_task(calls[other]())
                     await asyncio.wait_for(entered[1].wait(), 2)
                     self.assertEqual(upstream.writes, [])
-                    self.assertEqual(store.ledger_list("reminder-test:"), {})
+                    self.assertEqual(store.mail_history_page(scope=config.sub2api_url)["total"], 0)
                     self.assertEqual([s["status"] for s in store.ledger_list("rule:").values()], ["sending"])
                     release[0].set()
                     await asyncio.wait_for(active[first], 2)
-                    self.assertEqual(bool(store.ledger_list("reminder-test:")), first == "test")
+                    self.assertEqual(bool(test_mail_rows()), first == "test")
                     self.assertEqual(bool(upstream.writes), first == "tick")
                 finally:
                     for gate in release:
@@ -1652,7 +1946,9 @@ class SchedulerConcurrencyTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(mailer.sent, [(preview["recipient"], preview["subject"], preview["body"])] * 2)
             self.assertEqual(upstream.writes, [("user", 7, "disabled")])
             self.assertEqual([s["status"] for s in store.ledger_list("rule:").values()], ["done"])
-            self.assertEqual(list(store.ledger_list("reminder-test:")), ["reminder-test:user:7"])
+            # Test sends never touch the ledger; the scoped mail records carry the mark.
+            self.assertEqual(store.ledger_list("reminder-test:"), {})
+            self.assertIn("7", store.reminder_test_marks(scope=config.sub2api_url))
 
     async def test_schedule_edit_waits_for_an_inflight_reconciliation(self):
         """A stop action cannot race a stale tick into writing after it completes."""

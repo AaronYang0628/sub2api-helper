@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## 项目概述
 
-sub2api-helper 是为 [Wei-Shaw/sub2api](https://github.com/Wei-Shaw/sub2api)（LLM API 网关）提供的 FastAPI 边车服务：账号定时调度（跨午夜时间窗切换 `schedulable`）、用户邮件维护、自动化规则（闲置提醒、订阅倍率、月度余额奖励）、同步到 sub2api 自定义菜单的功能页（智商检测画廊、模型用量与费用统计、用户用量排名、可用模型、运营流水），以及可选的原生列表行按钮试点。Helper 的页面、资源与 API 全部挂载在 `/_helper/`。版本号（helper/VERSION）与上游正式 Release 保持一致，不独立递增。
+sub2api-helper 是为 [Wei-Shaw/sub2api](https://github.com/Wei-Shaw/sub2api)（LLM API 网关）提供的 FastAPI 边车服务：账号定时调度（跨午夜时间窗切换 `schedulable`）、用户邮件维护、自动化规则（闲置提醒、月度余额奖励）、同步到 sub2api 自定义菜单的功能页（智商检测画廊、模型用量与费用统计、用户用量排名、可用模型、运营流水），以及可选的原生列表行按钮试点。Helper 的页面、资源与 API 全部挂载在 `/_helper/`。版本号（helper/VERSION）与上游正式 Release 保持一致，不独立递增。
 
 ## 常用命令
 
@@ -52,7 +52,8 @@ python3 tests/ingress_smoke.py sub2api-helper:test
 调度与三类自动化规则：
 - **账号时段（`_schedules`）**：仅按 `in_window()` 比对并切换上游账号 `schedulable`（一致则跳过写入，不碰账号 `status` 或凭据；跨午夜窗口归属开始日，如周五 23:00–周六 09:00 属周五）；冲突计划 fail-closed，显式保存“全天运行”会开启调度并清理该账号由行按钮创建的计划。
 - **闲置提醒（`_rules`）**：通过 `store.ledger` 追踪状态，仅处理 `status=active`、`role=user` 且 `last_used_at` 明确的用户；SMTP 结果不确定（如 `DATA` 之后连接中断）记为待人工核对，绝不自动重发或禁用；发信前与可选禁用前均重新回读上游用户状态。发信前按「sub2api 的 SMTP 设置 + Helper 加密保存的密码」实时解析配置：主机、端口、账号、发件人、TLS 每次从上游读取，只有密码由管理员在 Helper 管理台「运行与系统 → 邮件服务」填写一次，加密保存并与主机和账号绑定；上游设置读取失败视为未配置，不回退环境变量；上游未配置（或旧版上游没有这些字段）时才整体回退到 Helper 环境变量；始终校验证书并要求 TLS（`smtp_use_tls=true` 且 465 端口走隐式 TLS，其余强制 STARTTLS）。解析失败属于确定未发送：规则级预检不写用户台账，发信时失败记为 `mail_failed` 并退避 15 分钟，绝不进入待核对。管理台「用户维护」的「测试提醒」与规则行的「测试邮件」打开同一对话框：按已保存的规则（与引擎同一个 `reminder_mail`）渲染并可发送一封真实邮件；`reminder-preview` 只预览，`reminder-test` 发送时校验预览令牌。两者都不读写 `rule:` 台账、不改用户状态，成功后只在 `reminder-test:` 前缀记一条标记供用户行标黄。
-- **订阅倍率与月度奖励（`AutomationEngine`）**：同样依赖 `store.ledger` 保证幂等与所有权。`subscription_multiplier` 对临期且剩余额度高于阈值的订阅应用个人或分组默认倍率，条件失效后仅当当前值仍由本规则写入时才恢复基线；`monthly_rewards` 按规则时区结算上个完整自然月，逐用户汇总 `/api/v1/admin/usage/stats` 的 `actual_cost` 排名前三（候选是启用中的普通用户，`Modules.ranking_admins` 开启时——默认——还包括启用中的管理员，管理员同等发奖；该开关的取值随名单一起冻结进快照，发奖前按冻结时的取值复查，中途关闭不影响已冻结的结算；倍率规则始终只面向普通用户），首次调用 `add_balance`（带 `Idempotency-Key`）前在 `ledger` 冻结名单、金额与备注（年月、名次、奖励金额）快照，结果不确定时保留待核对记录，绝不重放入账。
+- **行标色与余额标色**：用户行颜色只由服务端给出色调名（gray/yellow/green/red/blue），样式表持有颜色，浏览器不能指定。闲置提醒与测试提醒恒为黄；手动邮件由 `template_id` 经 `email_templates.resolve_template` 取模板颜色（内置「长期未使用提醒」黄、「服务维护通知」灰，自定义模板默认灰），自定义内容不上色也不擦除原有颜色（`mail_user_tones` 表，随清除标记一并删除）。`balance_below_usage` 规则（同时只允许一条启用，仅普通启用用户，只标注不写上游）每约 5 分钟用 `user_breakdown` 当日总额作上界、`usage/stats?billing_type=0` 确认余额扣费，结果存 `settings["user_flags"]`；读取时要求规则启用、同站点、不超过 15 分钟，颜色取自当前规则；余额标记优先于邮件色。`billing_type` 过滤未经上游源码核实，由三路比较探测兜底（忽略过滤则 fail closed）。
+- **月度奖励（`AutomationEngine`）**：依赖 `store.ledger` 保证幂等。`monthly_rewards` 按规则时区结算上个完整自然月，逐用户汇总 `/api/v1/admin/usage/stats` 的 `actual_cost` 排名前三（候选是启用中的普通用户，`Modules.ranking_admins` 开启时——默认——还包括启用中的管理员，管理员同等发奖；该开关的取值随名单一起冻结进快照，发奖前按冻结时的取值复查，中途关闭不影响已冻结的结算），首次调用 `add_balance`（带 `Idempotency-Key`）前在 `ledger` 冻结名单、金额与备注（年月、名次、奖励金额）快照，结果不确定时保留待核对记录，绝不重放入账。已移除的「订阅到期倍率调整」规则类型：存量行保留在数据库中但完全惰性——调度器跳过、列表隐藏、所有操作返回 404，引擎不再执行或恢复它写入过的倍率，需要管理员在 sub2api 人工核对历史倍率。
 
 三种鉴权路径，session 均为内存态：
 - 管理端 `/_helper/api/admin/*`：`HELPER_ADMIN_TOKEN` 或绑定后的管理 Key 换取会话 token。
@@ -67,7 +68,7 @@ python3 tests/ingress_smoke.py sub2api-helper:test
 
 ### 运营流水（人民币现金，不是用量或利润估算）
 
-`operations` 默认关闭、显示位置默认管理员端；Helper 管理台可以在未发布菜单时记账。`operations_api.py` 的门户接口始终只读，即使访客是管理员也返回同一白名单：日期、方向、分类、人民币金额、脱敏名称；官方订阅可额外显示白名单内的公开平台；只有「官方订阅」支出原币为 USD 且该笔保存了有效美元分时，才返回 `original_usd_amount`（两位小数字符串），不从人民币或当前汇率反推，不公开管理端的原币字段或汇率。该字段不参与人民币合计。定期分录另向门户加 `planned: true`，展示「按计划登记，未核实扣款」；不传管理端的来源、私有备注、凭证、订单关联或变更历史。`operations.py` 复用 Store 的 SQLite 连接与锁，用独立的 `cashbook_*` 表按绑定的上游实例保存整数分；幂等新增，带版本及原因更正/作废，原值和新值同事务留存。手工流水接受 CNY/USD 原币金额，美元按记账时的汇率折算人民币分并保留快照；兑换额度或未付款预算不进入现金流水。`cost_items.py` 在同一个事务里保存成本和已付款支出，用稳定 ID 关联；日成本必须有付款日期，旧额度成本须先确认真实原币与日期。`bill_import.py` 只提供管理台预览/确认，点单助手导出按已完成商品行的单价 × 数量合计为订单实收；重复交易、跨来源疑似重复和未完成状态不能自动累加，不将原文件或交易对手资料存入账本。
+`operations` 默认关闭、显示位置默认管理员端；Helper 管理台可以在未发布菜单时记账。`operations_api.py` 的门户接口始终只读，即使访客是管理员也返回同一白名单：日期、方向、分类、人民币金额、白名单内的支付方式与本地图标；不返回付款人（包括掩码）或支付方式自由文本。官方订阅可额外显示白名单内的公开平台；只有「官方订阅」支出原币为 USD 且该笔保存了有效美元分时，才返回 `original_usd_amount`（两位小数字符串），不从人民币或当前汇率反推，不公开管理端的原币字段或汇率。该字段不参与人民币合计。定期分录另向门户加 `planned: true`，展示「按计划登记，未核实扣款」；不传管理端的来源、私有备注、凭证、订单关联或变更历史。`operations.py` 复用 Store 的 SQLite 连接与锁，用独立的 `cashbook_*` 表按绑定的上游实例保存整数分；幂等新增，带版本及原因更正/作废，原值和新值同事务留存。手工流水接受 CNY/USD 原币金额，美元按记账时的汇率折算人民币分并保留快照；兑换额度或未付款预算不进入现金流水。`cost_items.py` 在同一个事务里保存成本和已付款支出，用稳定 ID 关联；日成本必须有付款日期，旧额度成本须先确认真实原币与日期。`bill_import.py` 只提供管理台预览/确认，点单助手导出按已完成商品行的单价 × 数量合计为订单实收；重复交易、跨来源疑似重复和未完成状态不能自动累加，不将原文件或交易对手资料存入账本。
 
 成本项只在运营流水管理。月费、年费都可显式开启定期记账；年费选择月日、按年份认领，一年内改日、作废或重启不得重记，2 月 29 日在平年取 2 月 28 日，年费不按月分摊。按站点时区从下一个记账日开始，一次性付款与每期定期支出不能共用一个流水键。引擎重复 tick、重启或一期被作废均不能重复记账；修改未来月费不得改写以前分录。记账不代表支付平台确认扣款。分类使用预设或站点内自定义的公开类名，不能将成本名称或私有备注用作门户分类。
 
@@ -89,6 +90,8 @@ python3 tests/ingress_smoke.py sub2api-helper:test
 
 native_proxy.py 只代理“SPA 文档导航 GET”：`is_document_request` 要求 GET、Accept 含 text/html 或 xhtml、Sec-Fetch-Dest 为 document/iframe（或缺失）、且路径不属于 API/网关/静态资源根（NON_DOCUMENT_ROOTS）。非文档流量根本不会到达 Helper——nginx 直接送 sub2api；已进入文档路径的请求若返回内容不是可识别的 SPA shell（含 `id="app"` 挂载点与 `/assets/` 模块脚本），原样返回、不做注入。确认是 shell 后才复用上游 CSP nonce 注入 `/_helper/native.css` 与 `/_helper/native.js`；只有试点文档路径上的 404/502/503/504 由 nginx `error_page` 回退原站。nginx 的路由排除 map 与 native_proxy 的排除清单需同步维护（对照上游 gateway.go，见 docs/upstream-compatibility.md）。`HELPER_LEGACY_ROUTES=true` 仅用于旧独立域名迁移，临时暴露旧 `/api/*` 与 `/features/*` 别名。原生「定时」「邮件」面板只包含自身操作，不再内嵌管理台；`/_helper/console` 路由保留但没有界面入口（仅测试夹具使用）。
 
+账号列表的定时标识只表示存在有效、已启用的计划，与当前 `schedulable` 无关。`GET /_helper/api/accounts/schedule-summaries` 每次验证管理员身份，只按批查询当前可访问账号的窄摘要，无写入、无逐行上游请求。闹钟紧跟能唯一确认的原站同步按钮；没有锚点时仅强调「定时」按钮。
+
 分组接入指南不改官方主站：管理员在 `/admin/groups` 分组行按客户端、系统、命令或文件块编辑，用户在 `/keys` 原「使用密钥」弹窗的教程区域查看。按分组补充或替换，未配置、鉴权失败或弹窗不匹配时保留官方内容；不读取弹窗里的密钥或代码块。查看时只接受密钥 ID，每次用本人 JWT 验证归属和当前分组；不能直接凭浏览器传来的组 ID 读取指南，也不能为此放宽管理员接口。正文不要写入日志，不执行其中的命令或 HTML。
 
 ### 上游契约与安全边界（`helper/upstream.py`、`helper/schemas.py`）
@@ -99,6 +102,7 @@ Upstream 集中适配 sub2api 的管理与用户 API（含分页读取与菜单�
 
 - `benchmark.py`：固定 5 题文字题的确定性冒烟（“固定题自检”），走 `/v1/chat/completions` 或 `/v1/responses`。
 - `gallery.py`：模型配置（分组 + 模型 + 该分组的管理员普通 Key + 接口格式 + 思考强度 + 间隔，默认 30 分钟；没有单独的创作提示词）持久化在 SQLite 中，同一分组可保存多条配置，以 `config_id` 标识并各自保留作品与统计；`group_id` 不可变，决定可用 Key 与门户访问权限，权限判断绝不使用 `config_id`。新配置不接受 `none`；旧配置的 `none` 等效 `default`，后续请求不传思考强度，历史值保持不变。若转换后与同组已有配置冲突，先在管理台调整后再生成，不能重复发付费请求。重启把进行中任务标记为中断、过期时段直接跳过不补跑（避免付费重试）。“同题对比”（`gallery_comparison`）让多个配置收到完全相同的提示词、各自用本配置的模型与 Key 生成同一轮（round）作品；全局同时只允许一个生成任务。单独生成（手动或定时）沿用「同题对比」已保存的统一提示词，未保存过同题设置时用 `DEFAULT_PROMPT`；实际提示词随作品存入 `gallery_runs.prompt`。
+- 「测试生成」复用画廊生成器与全局单任务槽，只由管理员显式触发，不自动重试。最近一次预览只留在进程内，不计入作品、轮次和画廊统计；SQLite 仅保存匹配当前站点、分组、普通 Key ID、模型、接口、档位、超时和输出预算的通过标记。旧配置与旧通过标记沿用当时固定的 8192；新配置留空时不传输出上限，Chat 的显式值发为 `max_tokens`，Responses 发为 `max_output_tokens`。只有可预览作品才通过，纯文字不算。未变更的旧配置保留原计划；新建或更改调用配置后，先测试再进入同题对比或周期生成。修改提示词不会改写旧作品，测试通过也不保证换题后的结果。档位显示的是请求原值，不是供应商实际采用的值。
 - `gallery_generation.py`：模型输出经白名单净化（允许的 HTML/SVG 标签、CSS 属性与函数、本地引用），产物只有 html/text/image 三种；前端在空 `sandbox` iframe + 严格 CSP（`ARTWORK_CSP`）中渲染，绝不插入应用 DOM。
 - 生成日志：管理台「智商检测」页的「生成日志」面板读取 `GET /_helper/api/admin/gallery/logs`（仅元数据，不含提示词、作品与预览；`failures` 过滤先于条数上限，`before_id` 向前翻页），每条含公开错误文案、HTTP 状态、上游错误类型/代码、脱敏摘要与 Request ID，供管理员复制后转交开发人员。
 - 数据都在 `/data`（`helper.db` 与 `.key`），容器以 UID 10001 运行。

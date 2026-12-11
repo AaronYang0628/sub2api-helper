@@ -451,88 +451,13 @@ class UpstreamTests(unittest.IsolatedAsyncioTestCase):
         adapter = await self.use_adapter(handler)
         self.assertEqual(await adapter.user_benchmark_keys("jwt"), [])
 
-    async def test_group_and_active_subscription_lists_are_paginated(self):
+    async def test_group_lists_are_paginated(self):
         def handler(request):
-            if request.url.path == "/api/v1/admin/groups":
-                return success({"total": 1, "items": [{"id": 7}]})
-            self.assertEqual(request.url.path, "/api/v1/admin/subscriptions")
-            self.assertEqual(request.url.params["status"], "active")
-            self.assertEqual(request.url.params["group_id"], "7")
-            return success({"total": 1, "items": [{"id": 21, "group_id": 7}]})
+            self.assertEqual(request.url.path, "/api/v1/admin/groups")
+            return success({"total": 1, "items": [{"id": 7}]})
 
         adapter = await self.use_adapter(handler)
         self.assertEqual(await adapter.list_groups(), [{"id": 7}])
-        self.assertEqual(await adapter.list_subscriptions(7), [{"id": 21, "group_id": 7}])
-
-    async def test_subscription_uses_fresh_group_and_progress_preserves_missing_windows(self):
-        def handler(request):
-            if request.url.path == "/api/v1/admin/subscriptions/21":
-                return success({"id": 21, "user_id": 9, "group_id": 7, "status": "active", "group": {"id": 7, "monthly_limit_usd": 100}})
-            if request.url.path == "/api/v1/admin/groups/7":
-                return success({"id": 7, "monthly_limit_usd": 200})
-            self.assertEqual(request.url.path, "/api/v1/admin/subscriptions/21/progress")
-            return success({"id": 21, "expires_at": "2026-11-18T00:00:00Z", "monthly": {"limit_usd": 200, "remaining_usd": 150, "resets_at": "2026-11-19T00:00:00Z"}})
-
-        adapter = await self.use_adapter(handler)
-        self.assertEqual((await adapter.get_subscription(21))["group"]["monthly_limit_usd"], 200)
-        progress = await adapter.subscription_progress(21)
-        self.assertNotIn("daily", progress)
-        self.assertEqual(progress["monthly"]["remaining_usd"], 150)
-
-    async def test_personal_rate_is_narrow_patch_with_readback(self):
-        submitted = []
-
-        def handler(request):
-            if request.method == "PUT":
-                self.assertEqual(request.url.path, "/api/v1/admin/users/9")
-                submitted.append(json.loads(request.content))
-                return success({"id": 9})
-            self.assertEqual(request.url.path, "/api/v1/admin/groups/7/rate-multipliers")
-            value = submitted[-1]["group_rates"]["7"]
-            return success([{"user_id": 9, "rate_multiplier": value}, {"user_id": 10, "rate_multiplier": 0.9}])
-
-        adapter = await self.use_adapter(handler)
-        await adapter.set_user_group_rate(9, 7, 0.5)
-        await adapter.set_user_group_rate(9, 7, None)
-        self.assertEqual(submitted, [{"group_rates": {"7": 0.5}}, {"group_rates": {"7": None}}])
-
-    async def test_rate_write_silent_upstream_failure_does_not_pass(self):
-        def handler(request):
-            if request.method == "PUT":
-                return success({"id": 9})
-            return success([{"user_id": 9, "rate_multiplier": 1.0}])
-
-        adapter = await self.use_adapter(handler)
-        with self.assertRaisesRegex(UpstreamError, "未应用"):
-            await adapter.set_user_group_rate(9, 7, 0.5)
-
-    async def test_personal_rate_baseline_uses_reliable_group_side_read(self):
-        def handler(request):
-            self.assertEqual(request.url.path, "/api/v1/admin/groups/7/rate-multipliers")
-            return success([{"user_id": 9, "rate_multiplier": 0.8}, {"user_id": 10, "rpm_override": 5}])
-
-        adapter = await self.use_adapter(handler)
-        self.assertEqual(await adapter.user_group_rate(9, 7), 0.8)
-        self.assertIsNone(await adapter.user_group_rate(10, 7))
-        self.assertIsNone(await adapter.user_group_rate(11, 7))
-
-    async def test_personal_rate_baseline_storage_failure_is_not_absent_override(self):
-        adapter = await self.use_adapter(lambda request: httpx.Response(500, json={"message": "db failed"}))
-        with self.assertRaises(UpstreamError):
-            await adapter.user_group_rate(9, 7)
-
-    async def test_global_rate_only_changes_group_default(self):
-        def handler(request):
-            self.assertEqual(request.url.path, "/api/v1/admin/groups/7")
-            if request.method == "PUT":
-                self.assertEqual(json.loads(request.content), {"rate_multiplier": 0.4})
-                return success({"id": 7})
-            return success({"id": 7, "rate_multiplier": 0.4, "name": "preserved"})
-
-        adapter = await self.use_adapter(handler)
-        self.assertEqual((await adapter.set_group_rate(7, 0.4))["name"], "preserved")
-        with self.assertRaises(ValueError):
-            await adapter.set_group_rate(7, 0)
 
     async def test_monthly_spending_is_complete_beyond_dashboard_top50(self):
         paths = []

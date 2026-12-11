@@ -144,22 +144,25 @@ asyncio.run(test())
         assert subscription['subscription_platform'] == 'openai' and subscription['subscription_platform_label'] == 'OpenAI'
         assert not any(s in json.dumps(december) for s in ('private-subscription-account', 'private-voucher', 'private-contract-title'))
         request('/_helper/api/admin/modules', 'PUT', saved)
-        # The catalog lists the groups this user may use, read through the administrator's ordinary keys.
+        # The catalog lists the pay-as-you-go groups this user may use, read through the
+        # administrator's ordinary keys. The subscription group is never published, not even
+        # when the visitor may use it.
         catalog = request("/_helper/api/portal/catalog", headers=headers)
-        assert [group["id"] for group in catalog["groups"]] == [3, 4] and all(group["status"] == "ok" for group in catalog["groups"])
-        assert [model["name"] for model in catalog["groups"][0]["models"]] == ["fixture-model"], "listing keeps gateway order without duplicates"
+        assert [group["id"] for group in catalog["groups"]] == [4] and all(group["status"] == "ok" for group in catalog["groups"])
+        assert "订阅分组" not in json.dumps(catalog) and 3 not in [group["id"] for group in catalog["groups"]], "no subscription lineup is published"
+        assert [model["name"] for model in catalog["groups"][0]["models"]] == ["fixture-other-model"]
         assert catalog['groups'][0]['models'][0]['price_source'] == 'catalog', 'catalog view should use the verified fixture price'
-        assert catalog["groups"][1]["models"][0]["reasoning"] == {"supported": True, "efforts": ["low", "high"], "default": "high"}
+        assert catalog["groups"][0]["models"][0]["reasoning"] == {"supported": True, "efforts": ["low", "high"], "default": "high"}
         assert "fixture-model-key" not in json.dumps(catalog) and "fixture-other-model-key" not in json.dumps(catalog)
         assert "note" not in json.dumps(catalog), "why a listing is missing is administrator detail"
         # Group titles are the group's own name in the viewer's interface language, as in sub2api itself.
         english = request("/_helper/api/portal/catalog", headers={**headers, "X-Locale": "en"})
-        assert [group["name"] for group in english["groups"]] == ["Subscription group", "Second group"], "a user's names are localised by sub2api"
+        assert [group["name"] for group in english["groups"]] == ["Second group"], "a user's names are localised by sub2api"
         assert "fixture-model-key" not in json.dumps(english)
         administrator = {"Authorization": "", "X-Portal-Session": request("/_helper/api/portal/session", "POST", {"token": "fixture-admin-jwt"})["session"], "X-Locale": "zh-CN"}
         localized = request("/_helper/api/portal/catalog", headers=administrator)["groups"]
-        assert [group["name"] for group in localized] == ["订阅分组（中文）"] and "i18n" not in json.dumps(localized), "an administrator's names come from the translation table"
-        assert request("/_helper/api/portal/catalog", headers={**administrator, "X-Locale": "zh-CN,zh;q=0.9"})["groups"][0]["name"] == "订阅分组", "only one plain language tag is honoured"
+        assert [group["name"] for group in localized] == ["第二分组（中文）"] and "i18n" not in json.dumps(localized), "an administrator's names come from the translation table"
+        assert request("/_helper/api/portal/catalog", headers={**administrator, "X-Locale": "zh-CN,zh;q=0.9"})["groups"][0]["name"] == "第二分组", "only one plain language tag is honoured"
         request("/_helper/api/admin/modules", "PUT", {**saved, "catalog_prices": False, "visibility": {"ranking": "admin"}})
         assert '"price"' not in json.dumps(request("/_helper/api/portal/catalog", headers=headers)), "hidden reference prices leave the response"
         try:
@@ -195,7 +198,33 @@ asyncio.run(test())
         second_job = {**gallery_job, "name": "第二分组作品", "model": "fixture-other-model", "key_id": 9, "group_id": 4}
         second_id = request("/_helper/api/admin/gallery/configs", "POST", second_job)["group"]["config_id"]
         shared_prompt = "画廊验证：同一份提示词，用 SVG 画湖畔。"
-        comparison = request("/_helper/api/admin/gallery/comparison", "PUT", {"config_ids": [first_id, second_id], "prompt": shared_prompt})
+        comparison_path = "/_helper/api/admin/gallery/comparison"
+        comparison_job = {"config_ids": [first_id, second_id], "prompt": shared_prompt}
+        try:
+            request(comparison_path, "PUT", comparison_job)
+            raise AssertionError("An untested configuration joined a comparison")
+        except urllib.error.HTTPError as exc:
+            with exc:
+                assert exc.code == 409 and "测试生成" in json.load(exc)["detail"]
+
+        # Qualify the exact settings via the same private preview API as the console;
+        # both calls go to the local mock upstream, not a real model.
+        test_path = "/_helper/api/admin/gallery/test"
+        for gid, config_id, job, previous_total in ((3, first_id, gallery_job, 1), (4, second_id, second_job, 0)):
+            selection = {field: job[field] for field in ("model", "key_id", "api_format")}
+            trial = request(test_path, "POST", {**selection, "group_id": gid, "prompt": shared_prompt})
+            assert trial["status"] == "running"
+            for _ in range(50):
+                preview = request(f"{test_path}/{trial['id']}")
+                if preview["status"] != "running":
+                    break
+                time.sleep(.1)
+            assert preview["status"] == "success" and preview["qualified"] is True, preview["status"]
+            assert preview["kind"] == "html" and "<svg" in preview["content"] and "<script" not in preview["content"]
+            assert preview["prompt"] == shared_prompt and "fixture-model-key" not in json.dumps(preview)
+            assert request(f"/_helper/api/portal/gallery/configs/{config_id}", headers=headers)["stats"]["total"] == previous_total
+
+        comparison = request(comparison_path, "PUT", comparison_job)
         assert comparison["config"]["enabled"] is False
         round_id = request("/_helper/api/admin/gallery/comparison/run", "POST", {})["round"]["id"]
         for _ in range(50):
@@ -225,22 +254,19 @@ asyncio.run(test())
             raise AssertionError('Subscription group was accepted for pricing')
         except urllib.error.HTTPError as exc:
             assert exc.code == 403
-        assert request("/_helper/api/admin/groups")[0]["id"] == 3
-        rate_rule = request("/_helper/api/admin/automations", "POST", {"name": "到期倍率测试", "type": "subscription_multiplier",
-                            "enabled": True, "group_id": 3, "expires_within_days": 2,
-                            "remaining_fraction_gt": .5, "multiplier": .5, "quota_period": "month"})
-        plan = request(f"/_helper/api/admin/automations/{rate_rule['id']}/preview", "POST")
-        assert plan["matched_users"] == 1 and not plan["errors"]
-        result = request(f"/_helper/api/admin/automations/{rate_rule['id']}/run", "POST")
-        assert not result["errors"]
+        # The near-expiry multiplier type was retired: creating one must fail.
+        try:
+            request("/_helper/api/admin/automations", "POST", {"name": "到期倍率测试", "type": "subscription_multiplier",
+                        "enabled": True, "group_id": 3, "expires_within_days": 2,
+                        "remaining_fraction_gt": .5, "multiplier": .5, "quota_period": "month"})
+            raise AssertionError("The retired multiplier rule type was accepted")
+        except urllib.error.HTTPError as exc:
+            assert exc.code == 422
 
         def raw_get(path):
             code = "import json,urllib.request; r=urllib.request.Request('http://upstream:8000' + " + repr(path) + ",headers={'x-api-key':'fixture-admin-key'}); print(urllib.request.urlopen(r).read().decode())"
             return json.loads(docker("exec", app, "python", "-c", code))["data"]
 
-        assert raw_get("/api/v1/admin/groups/3/rate-multipliers")[0]["rate_multiplier"] == .5
-        request(f"/_helper/api/admin/automations/{rate_rule['id']}", "DELETE")
-        assert raw_get("/api/v1/admin/groups/3/rate-multipliers") == [], "Rate baseline not restored on deletion"
         rewards = {"name": "月度奖励测试", "type": "monthly_rewards", "enabled": True, "mode": "approval",
                    "rewards": [{"rank": 1, "amount": 30}, {"rank": 2, "amount": 20}, {"rank": 3, "amount": 10}]}
         reward_rule = request("/_helper/api/admin/automations", "POST", rewards)
@@ -290,10 +316,12 @@ asyncio.run(test())
         opaque = request("/_helper/api/session", "POST", {})["session"]
         assert request("/_helper/api/admin/status", headers={"Authorization": "Bearer " + opaque})["version"] == expected_version
         assert "fixture-admin-jwt" not in docker("logs", native), "Native JWT leaked to access log"
-        print("Container smoke passed: auth, restart schedule, menu sync, private stats, model keys, chat/responses, subscription multiplier restoration, monthly top3 awards and duplicate prevention across rule recreation.")
+        print("Container smoke passed: auth, restart schedule, menu sync, private stats, model keys, chat/responses, monthly top3 awards and duplicate prevention across rule recreation.")
     except Exception:
         for name in (app, mock, native):
-            print(name, docker("logs", name))
+            logs = subprocess.run(["docker", "logs", name], capture_output=True, text=True)
+            if logs.returncode == 0:
+                print(name, logs.stdout, logs.stderr)
         raise
     finally:
         for container in (app, mock, native):

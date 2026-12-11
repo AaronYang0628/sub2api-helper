@@ -400,6 +400,192 @@ class EngineTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(self.store.get("rules", rule["id"])["last_error"])
         self.assertIsNone(self.engine.status["last_error"])
 
+    async def test_idle_reminder_records_mail_history_only_on_success_and_isolates_scopes(self):
+        rule = self.rule(name="30天闲置", subject="提醒 {username}", body="秘密正文不应落库")
+        # Configuration failure, retryable SMTP error, and ambiguous error must never record mail history.
+        for error in (MailNotSent("settings_unavailable"), MailDeliveryError(retryable=True), MailDeliveryError(retryable=False)):
+            store = Store(":memory:")
+            upstream, mailer = Upstream(), Mailer()
+            mailer.error = error
+            r = store.create("rules", {"name": "30天闲置", "days": 30, "enabled": True, "subject": "提醒", "body": "秘密正文", "disable_after_email": False})
+            eng = Engine(store, upstream, mailer, site=lambda: "https://site-a.test")
+            await eng.tick(NOW)
+            self.assertEqual(store.mail_history_page(scope="https://site-a.test")["total"], 0)
+            self.assertEqual(store.mail_summaries(scope="https://site-a.test"), {})
+            store.close()
+
+        # Successful send records durable history without body and updates user mark.
+        eng = Engine(self.store, self.upstream, self.mailer, site=lambda: "https://site-a.test/")
+        await eng.tick(NOW)
+        page = self.store.mail_history_page(scope="https://site-a.test")
+        self.assertEqual(page["total"], 1)
+        row = page["items"][0]
+        self.assertEqual(row["kind"], "idle_reminder")
+        self.assertEqual(row["user_id"], 7)
+        self.assertEqual(row["recipient"], "user@example.test")
+        self.assertEqual(row["username"], "user")
+        self.assertEqual(row["rule_id"], rule["id"])
+        self.assertEqual(row["rule_name"], "30天闲置")
+        self.assertEqual(row["subject"], "提醒 user")
+        self.assertNotIn("body", row)
+        self.assertNotIn("秘密正文不应落库", str(row))
+        cols = {r["name"] for r in self.store._db.execute("PRAGMA table_info(mail_history)").fetchall()}
+        self.assertNotIn("body", cols)
+
+        # Home site sees summary; another site scope is isolated.
+        summaries_a = self.store.mail_summaries(scope="https://site-a.test")
+        self.assertIn(7, summaries_a)
+        self.assertTrue(summaries_a[7]["reminded"])
+        self.assertEqual(summaries_a[7]["idle_reminder"]["rule_name"], "30天闲置")
+        self.assertEqual(summaries_a[7]["count"], 1)
+        self.assertEqual(self.store.mail_summaries(scope="https://site-b.test"), {})
+        self.assertEqual(self.store.mail_history_page(scope="https://site-b.test")["total"], 0)
+
+    async def test_mail_summaries_backfill_only_confirmed_legacy_ledger_on_home_site_and_survive_pruning(self):
+        store = Store(":memory:")
+        try:
+            rule = store.create("rules", {"name": "历史规则", "days": 30, "enabled": True})
+            store.ledger_set(f"rule:{rule['id']}:user:11:usage:aaa", {"status": "done", "email_sent": True, "at": "2026-10-01T00:00:00+00:00"})
+            store.ledger_set(f"rule:{rule['id']}:user:12:usage:bbb", {"status": "sending", "at": "2026-10-02T00:00:00+00:00"})
+            store.ledger_set(f"rule:{rule['id']}:user:13:usage:ccc", {"status": "mail_failed", "at": "2026-10-03T00:00:00+00:00"})
+            store.ledger_set(f"rule:{rule['id']}:user:14:usage:ddd", {"status": "needs_review", "at": "2026-10-04T00:00:00+00:00"})
+            store.ledger_set("reminder-test:user:15", {"rule_id": rule["id"], "rule_name": "测试规则", "at": "2026-10-05T00:00:00+00:00"})
+            home = store.mail_summaries(scope="https://home.test")
+            self.assertEqual(sorted(home), [11, 15])
+            self.assertEqual(home[11]["idle_reminder"], {"rule_id": rule["id"], "rule_name": "历史规则", "at": "2026-10-01T00:00:00+00:00"})
+            self.assertTrue(home[11]["reminded"])
+            self.assertEqual(home[15]["reminder_test"], {"rule_id": rule["id"], "rule_name": "测试规则", "at": "2026-10-05T00:00:00+00:00"})
+            self.assertTrue(home[15]["reminded"])
+            # Legacy entries never leak to a different upstream site.
+            self.assertEqual(store.mail_summaries(scope="https://other.test"), {})
+            # Pruning mail_history never drops a user's durable mark.
+            with patch("helper.store.MAIL_HISTORY_LIMIT", 3):
+                store.record_mail(scope="https://home.test", kind="idle_reminder", user_id=20, rule_id=1, rule_name="R1", subject="s0")
+                for i in range(5):
+                    store.record_mail(scope="https://home.test", kind="manual_console", user_id=30 + i, subject=f"m{i}")
+            self.assertEqual(store.mail_history_page(scope="https://home.test")["total"], 3)
+            after = store.mail_summaries(scope="https://home.test", user_ids=[20])
+            self.assertIn(20, after)
+            self.assertTrue(after[20]["reminded"])
+        finally:
+            store.close()
+
+    async def test_clear_mail_marks_resets_one_user_keeps_history_and_ledger_and_counts_from_zero(self):
+        site = "https://home.test"
+        store = Store(":memory:")
+        try:
+            rule = store.create("rules", {"name": "历史规则", "days": 30, "enabled": True})
+            legacy_key = f"rule:{rule['id']}:user:11:usage:aaa"
+            store.ledger_set(legacy_key, {"status": "done", "email_sent": True, "at": "2026-10-01T00:00:00+00:00"})
+            store.ledger_set("reminder-test:user:11", {"rule_id": rule["id"], "rule_name": "测试", "at": "2026-10-02T00:00:00+00:00"})
+            store.record_mail(scope=site, kind="idle_reminder", user_id=11, rule_id=rule["id"], rule_name="历史规则", subject="s", at="2026-11-01T00:00:00+00:00")
+            store.record_mail(scope=site, kind="idle_reminder", user_id=12, rule_id=rule["id"], rule_name="历史规则", subject="s", at="2026-11-01T00:00:00+00:00")
+            self.assertTrue(store.mail_summaries(scope=site)[11]["reminded"])
+            self.assertIn("11", store.reminder_test_marks(scope=site))
+
+            result = store.clear_mail_marks(scope=site, user_id=11)
+            self.assertEqual((result["cleared"], result["reminded"]), (True, True))
+            # The row is plain again, in both projections; the neighbour is untouched.
+            self.assertNotIn(11, store.mail_summaries(scope=site))
+            self.assertNotIn("11", store.reminder_test_marks(scope=site))
+            self.assertTrue(store.mail_summaries(scope=site)[12]["reminded"])
+            # History is the truthful record and the idempotency ledger must survive: deleting it could re-send.
+            self.assertEqual(store.mail_history_page(scope=site, user_id=11)["total"], 1)
+            self.assertEqual(store.ledger_get(legacy_key)["status"], "done")
+            # Clearing again is harmless and reports nothing to clear.
+            self.assertEqual(store.clear_mail_marks(scope=site, user_id=11)["cleared"], False)
+            # A later send marks the row again, counting from one rather than from the old total.
+            store.record_mail(scope=site, kind="idle_reminder", user_id=11, rule_id=rule["id"], rule_name="历史规则", subject="s2")
+            again = store.mail_summaries(scope=site)[11]
+            self.assertTrue(again["reminded"])
+            self.assertEqual(again["count"], 1)
+        finally:
+            store.close()
+
+    async def test_clear_mail_marks_is_scoped_to_the_site_and_ignores_offsetless_timestamps(self):
+        store = Store(":memory:")
+        try:
+            store.ledger_set("rule:1:user:21:usage:a", {"status": "done", "email_sent": True, "at": "2026-10-01T08:00:00"})
+            store.ledger_set("rule:1:user:21:usage:b", {"status": "done", "email_sent": True, "at": "not a time"})
+            self.assertTrue(store.mail_summaries(scope="https://home.test")[21]["reminded"])
+            store.clear_mail_marks(scope="https://home.test", user_id=21)
+            self.assertNotIn(21, store.mail_summaries(scope="https://home.test"))
+            # A legacy row stamped after the clear shows again; an unreadable stamp never does.
+            store.ledger_set("rule:1:user:21:usage:c", {"status": "done", "email_sent": True, "at": "2999-01-01T00:00:00+00:00"})
+            self.assertEqual(store.mail_summaries(scope="https://home.test")[21]["count"], 1)
+            # Another site never saw the legacy rows, so a clear there neither shows nor hides anything here.
+            store.clear_mail_marks(scope="https://other.test", user_id=21)
+            self.assertEqual(store.mail_summaries(scope="https://home.test")[21]["count"], 1)
+        finally:
+            store.close()
+
+    async def test_template_mail_tints_the_row_free_form_does_not_and_reminders_are_yellow(self):
+        site = "https://home.test"
+        store = Store(":memory:")
+        try:
+            # A free-form manual mail leaves no tint (the row is still recorded for the history and count).
+            store.record_mail(scope=site, kind="manual_native", user_id=1, subject="x", at="2026-11-01T00:00:00+00:00")
+            plain = store.mail_summaries(scope=site)[1]
+            self.assertEqual((plain["tone"], plain["tone_label"], plain["count"]), (None, "", 1))
+            # A template mail carries the template's tone; the latest toned mail wins.
+            store.record_mail(scope=site, kind="manual_native", user_id=1, subject="x", tone="gray", tone_label="已发模板邮件「A」", at="2026-11-02T00:00:00+00:00")
+            store.record_mail(scope=site, kind="manual_console", user_id=1, subject="x", tone="blue", tone_label="已发模板邮件「B」", at="2026-11-03T00:00:00+00:00")
+            self.assertEqual(store.mail_summaries(scope=site)[1]["tone"], "blue")
+            # A later free-form mail does not erase it.
+            store.record_mail(scope=site, kind="manual_native", user_id=1, subject="x", at="2026-11-04T00:00:00+00:00")
+            kept = store.mail_summaries(scope=site)[1]
+            self.assertEqual((kept["tone"], kept["tone_label"], kept["count"]), ("blue", "已发模板邮件「B」", 4))
+            # A reminder is always yellow and, being newer, replaces the template tint.
+            store.record_mail(scope=site, kind="idle_reminder", user_id=1, rule_id=3, rule_name="闲置规则", subject="s", at="2026-11-05T00:00:00+00:00")
+            yellow = store.mail_summaries(scope=site)[1]
+            self.assertEqual((yellow["tone"], yellow["tone_label"], yellow["reminded"]), ("yellow", "已发闲置提醒（闲置规则）", True))
+            # An unknown tone, or a tone on a reminder kind, is ignored rather than stored.
+            store.record_mail(scope=site, kind="manual_native", user_id=2, subject="x", tone="hotpink", at="2026-11-01T00:00:00+00:00")
+            store.record_mail(scope=site, kind="idle_reminder", user_id=3, rule_name="r", subject="x", tone="green", at="2026-11-01T00:00:00+00:00")
+            states = store.mail_summaries(scope=site)
+            self.assertIsNone(states[2]["tone"])
+            self.assertEqual(states[3]["tone"], "yellow")
+            # Clearing removes the template tint too; the next toned mail starts again.
+            store.clear_mail_marks(scope=site, user_id=1)
+            self.assertNotIn(1, store.mail_summaries(scope=site))
+            store.record_mail(scope=site, kind="manual_native", user_id=1, subject="x", tone="green", tone_label="L")
+            self.assertEqual(store.mail_summaries(scope=site)[1]["tone"], "green")
+        finally:
+            store.close()
+
+    async def test_balance_flags_need_an_enabled_fresh_rule_for_this_site_and_outrank_mail_tint(self):
+        site = "https://home.test"
+        store = Store(":memory:")
+        try:
+            rule = store.create("automations", {"name": "余额", "type": "balance_below_usage", "enabled": True, "color": "red", "timezone": "Asia/Shanghai"})
+            now = datetime(2026, 12, 11, 4, 0, tzinfo=timezone.utc)
+            store.set_setting("user_flags", {"rule_id": rule["id"], "site": site, "computed_at": now.isoformat(), "truncated": False,
+                                             "users": {"40": {"balance": "1.2", "spent": "3.4"}}})
+            flags = store.balance_flags(scope=site, now=now)
+            self.assertEqual(flags[40]["tone"], "red", "the rule's colour as saved now")
+            self.assertEqual(flags[40]["label"], "余额 $1.2 低于今日已消耗 $3.4")
+            # A flag-only user has nothing mail-related to clear.
+            states = store.row_states(scope=site, now=now)
+            self.assertEqual((states[40]["tone"], states[40]["source"], states[40]["has_mail"], states[40]["count"]), ("red", "balance", False, 0))
+            # Live state outranks a past mail tint.
+            store.record_mail(scope=site, kind="idle_reminder", user_id=40, rule_name="r", subject="s", at=now.isoformat())
+            merged = store.row_states(scope=site, now=now)[40]
+            self.assertEqual((merged["tone"], merged["source"], merged["has_mail"], merged["reminded"]), ("red", "balance", True, True))
+            self.assertEqual(store.row_states(scope=site, user_ids=[41], now=now), {})
+            # No flag survives: another site, a stalled evaluator, a disabled rule or a replaced rule.
+            self.assertEqual(store.balance_flags(scope="https://other.test", now=now), {})
+            self.assertEqual(store.balance_flags(scope=site, now=now + timedelta(minutes=16)), {})
+            self.assertIn(40, store.balance_flags(scope=site, now=now + timedelta(minutes=14)))
+            store.update("automations", rule["id"], {"color": "bogus"})
+            self.assertEqual(store.balance_flags(scope=site, now=now)[40]["tone"], "green", "an unknown colour falls back to the default")
+            store.update("automations", rule["id"], {"enabled": False})
+            self.assertEqual(store.balance_flags(scope=site, now=now), {})
+            store.update("automations", rule["id"], {"enabled": True})
+            store.set_setting("user_flags", {"rule_id": rule["id"] + 1, "site": site, "computed_at": now.isoformat(), "users": {"40": {"balance": "1", "spent": "2"}}})
+            self.assertEqual(store.balance_flags(scope=site, now=now), {})
+        finally:
+            store.close()
+
     async def test_run_stop(self):
         task = asyncio.create_task(self.engine.run())
         await asyncio.sleep(0)

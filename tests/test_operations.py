@@ -119,15 +119,16 @@ class CashbookTests(unittest.IsolatedAsyncioTestCase):
         await book.create(income("300"), "k1")
         await book.create(expense("500", note="官方订阅年付", reference="V-9"), "k2")
         view = await book.view("2026-12")
-        self.assertEqual(view["summary"], {"income": "300.00", "expense": "500.00", "net": "-200.00"})
+        self.assertEqual(view["summary"], {"income": "300.00", "expense": "500.00", "net": "-200.00", "actual_expense": "500.00", "actual_net": "-200.00"})
         self.assertEqual(view["categories"], {"income": [{"category": "recharge", "amount": "300.00"}],
-                                               "expense": [{"category": "subscription", "amount": "500.00"}]})
+                                               "expense": [{"category": "subscription", "amount": "500.00", "actual_amount": "500.00"}]})
         self.assertEqual((view["period"], view["timezone"], view["currency"], view["page"], view["page_size"], view["total"]),
                          ("2026-12", ZONE, "CNY", 1, 20, 2))
         # the year gives the same figures; another month is empty, not zero income claimed as fact
         self.assertEqual((await book.view("2026"))["summary"], view["summary"])
-        self.assertEqual((await book.view("2026-11"))["summary"], {"income": "0.00", "expense": "0.00", "net": "0.00"})
-        self.assertEqual((await book.view("2026-12", public=True))["summary"], view["summary"])
+        self.assertEqual((await book.view("2026-11"))["summary"], {"income": "0.00", "expense": "0.00", "net": "0.00", "actual_expense": "0.00", "actual_net": "0.00"})
+        # the public book never carries the management-only actual figures
+        self.assertEqual((await book.view("2026-12", public=True))["summary"], {"income": "300.00", "expense": "500.00", "net": "-200.00"})
 
     async def test_amounts_are_added_as_exact_fen(self):
         book, _ = make()
@@ -186,18 +187,23 @@ class CashbookTests(unittest.IsolatedAsyncioTestCase):
         await book.sync(upstream)
         public, admin = await book.view("2026-12", public=True), await book.view("2026-12")
         for item in public["items"]:
-            self.assertEqual(set(item), set(PUBLIC_FIELDS))
+            self.assertLessEqual(set(item), set(PUBLIC_FIELDS) | {"payment_icon", "payment_label"})
         for item in admin["items"]:
             self.assertEqual(set(item), set(ADMIN_FIELDS))
+        # A receipt synced from upstream carries the mark of its payment type; the manual entry named
+        # its method only in words, which are the administrator's and stay with management.
+        self.assertEqual(sorted(f"{item.get('payment_icon', '')}|{item.get('payment_label', '')}" for item in public["items"]),
+                         ["alipay|支付宝"] * 4 + ["|"])
         self.assertEqual(set(public), {"period", "timezone", "currency", "page", "page_size", "total", "summary", "annual_summary", "categories", "items", "sync"})
         self.assertEqual(set(public["sync"]), {"state", "last_complete_at", "review_count"})
         self.assertNotIn("unresolved", public)
         text = json.dumps(public, ensure_ascii=False)
-        for secret in ("V-9", "内部备注", "张伟", "alice", "bob@example.com", "abcd", "ab***", "order_id", "note", "reference", "payment_method", "TRADE-SECRET", "CODE-SECRET"):
+        for secret in ("V-9", "内部备注", "张伟", "alice", "bob@example.com", "abcd", "ab***", "person", "order_id", "note", "reference",
+                       "payment_method", "微信", "TRADE-SECRET", "CODE-SECRET"):
             self.assertNotIn(secret, text)
-        self.assertEqual(sorted(item["person"] for item in public["items"]), sorted(["张***", "al***", "用户", "用户", "用户"]))
+        self.assertTrue(all("person" not in item for item in public["items"]), "the public ledger names no one, masked or not")
         typed = next(item for item in admin["items"] if item["source"] == "manual")
-        self.assertEqual((typed["person"], typed["public_person"]), ("张伟", "张***"))  # management sees what it typed and what users see
+        self.assertEqual((typed["person"], typed["public_person"]), ("张伟", "张***"))  # management sees what it typed and the masked form it used to publish
         self.assertEqual(public["sync"]["review_count"], 1)
         self.assertEqual(set(admin["unresolved"][0]), {"order_id", "status", "review", "review_text", "amount", "currency", "paid_date", "entry_id", "payment_type", "updated_at"})
         stored = store._db.execute("SELECT * FROM cashbook_orders").fetchall()[0].keys()
@@ -321,7 +327,7 @@ class CashbookTests(unittest.IsolatedAsyncioTestCase):
         upstream.orders = [order(1)]
         await book.sync(upstream)
         view = await book.view("2026-12")  # a deletion upstream is neither a refund nor a reason to forget a hint
-        self.assertEqual((view["summary"], codes(view)), ({"income": "72.00", "expense": "0.00", "net": "72.00"}, {2: "currency"}))
+        self.assertEqual((view["summary"], codes(view)), ({"income": "72.00", "expense": "0.00", "net": "72.00", "actual_expense": "0.00", "actual_net": "72.00"}, {2: "currency"}))
 
     async def test_a_refund_keeps_the_gross_until_the_actual_refund_is_recorded(self):
         upstream = FakeUpstream([order(1, pay_amount="300"), order(2, pay_amount="100"), order(3, currency="USD")])
@@ -332,7 +338,7 @@ class CashbookTests(unittest.IsolatedAsyncioTestCase):
         await book.sync(upstream)
         view = await book.view("2026-12")
         # refund_amount counts credits: no yuan is derived from it and the receipt is kept
-        self.assertEqual((view["summary"], codes(view)), ({"income": "400.00", "expense": "0.00", "net": "400.00"}, {1: "refunded", 3: "currency"}))
+        self.assertEqual((view["summary"], codes(view)), ({"income": "400.00", "expense": "0.00", "net": "400.00", "actual_expense": "0.00", "actual_net": "400.00"}, {1: "refunded", 3: "currency"}))
         with self.assertRaisesRegex(CashbookError, "超过"):
             await book.create(linked_refund("300.01", 1, "voucher-A", date="2026-12-20"), "r1")
         await book.create(linked_refund("300", 1, "voucher-A", date="2026-12-20"), "r1")
@@ -473,7 +479,7 @@ class CashbookTests(unittest.IsolatedAsyncioTestCase):
             upstream.orders = [order(1, status=status)]
             await book.sync(upstream)
             view = await book.view("2026-12")
-            self.assertEqual((codes(view).get(1), view["summary"]), (code, {"income": "72.00", "expense": "0.00", "net": "72.00"}), status)
+            self.assertEqual((codes(view).get(1), view["summary"]), (code, {"income": "72.00", "expense": "0.00", "net": "72.00", "actual_expense": "0.00", "actual_net": "72.00"}), status)
 
     async def test_a_voided_receipt_is_not_booked_again_and_a_changed_order_is_flagged(self):
         upstream = FakeUpstream([order(1), order(2)])
@@ -594,9 +600,9 @@ class CashbookTests(unittest.IsolatedAsyncioTestCase):
         with store._db:
             store._db.execute("UPDATE cashbook_entries SET scope='' WHERE id=?", (created['id'],))
         await east.create(expense("1", category="fees", date="2026-12-03"), "k-east-fee")
-        self.assertEqual((await east.view("2026-12"))["summary"], {"income": "10.00", "expense": "1.00", "net": "9.00"})
+        self.assertEqual((await east.view("2026-12"))["summary"], {"income": "10.00", "expense": "1.00", "net": "9.00", "actual_expense": "1.00", "actual_net": "9.00"})
         self.assertEqual((await make(OTHER_SITE, store=store)[0].view("2026-12"))["summary"],
-                         {"income": "99.00", "expense": "0.00", "net": "99.00"})
+                         {"income": "99.00", "expense": "0.00", "net": "99.00", "actual_expense": "0.00", "actual_net": "99.00"})
 
     async def test_cny_currency_fallback_cannot_book_an_unverified_provider(self):
         book, _ = make()
@@ -707,7 +713,7 @@ class CashbookTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(CashbookError) as refused:
                 await book.update(receipt["id"], blocked)
             self.assertEqual(refused.exception.status, 409)
-        self.assertEqual((await book.view("2026-12"))["summary"], {"income": "100.00", "expense": "30.00", "net": "70.00"})
+        self.assertEqual((await book.view("2026-12"))["summary"], {"income": "100.00", "expense": "30.00", "net": "70.00", "actual_expense": "30.00", "actual_net": "70.00"})
         # an expense linked to the order cannot turn into a second receipt of it
         fee = await book.create(expense("2", category="fees", order_id=1), "f1")
         with self.assertRaisesRegex(CashbookError, "重复"):
@@ -733,6 +739,156 @@ class CashbookTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(codes(await book.view("2026-12")), {1: "refund_partial"})
         await book.create(linked_refund("295", 1, "voucher-B"), "r2")
         self.assertEqual(codes(await book.view("2026-12")), {})  # 5 + 295 reach the receipt
+
+    async def test_discounted_amount_input_is_validated_like_money(self):
+        for fields in ({"discounted_amount": "-0.01"}, {"discounted_amount": "1.001"}, {"discounted_amount": "1000000000.01"},
+                       {"discounted_amount": "NaN"}, {"discounted_amount": "Infinity"}, {"discounted_amount": True}):
+            with self.subTest(fields=fields), self.assertRaises(ValidationError):
+                expense("5", **fields)
+        # an expense is the only direction that may carry a discount
+        with self.assertRaises(ValidationError):
+            income("5", discounted_amount="3")
+        self.assertEqual(expense("5", category="fees", discounted_amount="1").discounted_amount, Decimal("1"))
+        # empty or whitespace-only input is the same as no discount at all
+        for blank in ("", "  "):
+            with self.subTest(blank=blank):
+                self.assertIsNone(expense("5", discounted_amount=blank).discounted_amount)
+        for valid, expected in (("0", Decimal("0")), ("0.00", Decimal("0.00")), ("15", Decimal("15")), ("15.50", Decimal("15.50"))):
+            with self.subTest(valid=valid):
+                self.assertEqual(expense("5", discounted_amount=valid).discounted_amount, expected)
+
+    async def test_an_unfilled_discount_defaults_the_actual_amount_to_the_full_amount(self):
+        book, _ = make()
+        full = await book.create(expense("144.00", category="servers", date="2026-12-01"), "full")
+        self.assertEqual((full["discounted_original_amount"], full["actual_amount"]), (None, "144.00"))
+        row = book._db.execute("SELECT discounted_original_amount, discounted_amount FROM cashbook_entries WHERE id=?", (full["id"],)).fetchone()
+        self.assertEqual((row["discounted_original_amount"], row["discounted_amount"]), (None, None))
+        # discounted and undiscounted expenses sum across pages; paging never changes the totals
+        for day in range(2, 12):
+            await book.create(expense("10", category="servers", date=f"2026-12-{day:02d}", discounted_amount="7.50"), f"disc-{day}")
+        for month in ("2026-12", "2026"):
+            first, second = await book.view(month, 1, 3), await book.view(month, 5, 3)
+            self.assertEqual((first["summary"], first["categories"]), (second["summary"], second["categories"]))
+            self.assertEqual((first["summary"]["expense"], first["summary"]["actual_expense"]), ("244.00", "219.00"))
+            self.assertEqual((first["annual_summary"]["expense"], first["annual_summary"]["actual_expense"]), ("244.00", "219.00"))
+            self.assertEqual(first["categories"]["expense"], [{"category": "servers", "amount": "244.00", "actual_amount": "219.00"}])
+        self.assertEqual((await book.view("2026-12", 5, 3))["total"], 11)
+        # an income never carries the actual figures
+        income_entry = await book.create(income("50"), "receipt")
+        self.assertEqual((income_entry["discounted_original_amount"], income_entry["actual_amount"]), (None, None))
+
+    async def test_an_update_can_keep_clear_or_change_a_discount_and_a_direction_change_drops_it(self):
+        book, _ = make()
+        entry = await book.create(expense("100", category="servers", discounted_amount="80"), "d1")
+        # an old client that never sends the field preserves the stored discount
+        preserved = await book.update(entry["id"], change(entry, "补备注", note="已对账"))
+        self.assertEqual((preserved["discounted_original_amount"], preserved["actual_amount"]), ("80.00", "80.00"))
+        # explicitly clearing it falls back to the full amount
+        cleared = await book.update(preserved["id"], change(preserved, "无折扣", discounted_amount=None))
+        self.assertEqual((cleared["discounted_original_amount"], cleared["actual_amount"]), (None, "100.00"))
+        row = book._db.execute("SELECT discounted_original_amount, discounted_amount FROM cashbook_entries WHERE id=?", (entry["id"],)).fetchone()
+        self.assertEqual((row["discounted_original_amount"], row["discounted_amount"]), (None, None))
+        # setting it again, then turning the expense into income, drops it for good
+        again = await book.update(cleared["id"], change(cleared, "又有折扣", discounted_amount="90"))
+        self.assertEqual(again["actual_amount"], "90.00")
+        turned = await book.update(again["id"], change(again, "实为收入", direction="income", category="recharge", discounted_amount=None))
+        self.assertEqual((turned["direction"], turned["discounted_original_amount"], turned["actual_amount"]), ("income", None, None))
+        row = book._db.execute("SELECT discounted_original_amount, discounted_amount FROM cashbook_entries WHERE id=?", (entry["id"],)).fetchone()
+        self.assertEqual((row["discounted_original_amount"], row["discounted_amount"]), (None, None))
+        self.assertEqual((await book.view("2026-12"))["summary"], {"income": "100.00", "expense": "0.00", "net": "100.00", "actual_expense": "0.00", "actual_net": "100.00"})
+
+    async def test_voiding_a_discounted_expense_removes_it_from_every_actual_total(self):
+        book, _ = make()
+        await book.create(expense("100", category="servers", discounted_amount="80", date="2026-11-15"), "november")
+        december = await book.create(expense("50", category="servers", discounted_amount="40"), "december")
+        before = await book.view("2026-12")
+        self.assertEqual((before["summary"]["actual_expense"], before["summary"]["actual_net"],
+                          before["annual_summary"]["actual_expense"], before["annual_summary"]["actual_net"]),
+                         ("40.00", "-40.00", "120.00", "-120.00"))
+        self.assertEqual(before["categories"]["expense"][0]["actual_amount"], "40.00")
+        await book.void(december["id"], EntryVoid(revision=1, reason="登记错误"))
+        after = await book.view("2026-12")
+        self.assertEqual((after["summary"]["expense"], after["summary"]["actual_expense"], after["summary"]["actual_net"]), ("0.00", "0.00", "0.00"))
+        self.assertEqual((after["annual_summary"]["expense"], after["annual_summary"]["actual_expense"], after["annual_summary"]["actual_net"]), ("100.00", "80.00", "-80.00"))
+        self.assertEqual(after["categories"]["expense"], [])
+
+    async def test_actual_net_handles_deficit_reduction_zero_and_surplus_flip_across_pages(self):
+        book, _ = make()
+        # November: income 100, nominal expense 144 -> deficit -44; discounted expense 108 -> smaller deficit -8.
+        await book.create(income("100.00", date="2026-11-01"), "nov-inc")
+        await book.create(expense("144.00", category="servers", date="2026-11-02", discounted_amount="108.00"), "nov-exp")
+        nov = await book.view("2026-11")
+        self.assertEqual(nov["summary"], {"income": "100.00", "expense": "144.00", "net": "-44.00", "actual_expense": "108.00", "actual_net": "-8.00"})
+        # October: income 100, nominal expense 144 -> deficit -44; discounted expense 100 -> exact zero 0.00.
+        await book.create(income("100.00", date="2026-10-01"), "oct-inc")
+        await book.create(expense("144.00", category="servers", date="2026-10-02", discounted_amount="100.00"), "oct-exp")
+        oct_view = await book.view("2026-10")
+        self.assertEqual(oct_view["summary"], {"income": "100.00", "expense": "144.00", "net": "-44.00", "actual_expense": "100.00", "actual_net": "0.00"})
+        # December: income 100, nominal expense 144 -> deficit -44; discounted expense 80 -> flips to surplus +20.00.
+        await book.create(income("100.00", date="2026-12-01"), "dec-inc")
+        await book.create(expense("144.00", category="servers", date="2026-12-02", discounted_amount="80.00"), "dec-exp")
+        voided = await book.create(expense("500.00", category="servers", date="2026-12-03", discounted_amount="10.00"), "dec-void")
+        await book.void(voided["id"], EntryVoid(revision=1, reason="作废不影响净现金流"))
+        # Paging across December never changes period or annual actual_net.
+        page1, page2 = await book.view("2026-12", 1, 1), await book.view("2026-12", 2, 1)
+        expected_dec = {"income": "100.00", "expense": "144.00", "net": "-44.00", "actual_expense": "80.00", "actual_net": "20.00"}
+        # Annual across Oct+Nov+Dec: income 300, nominal expense 432 -> net -132; actual expense 288 -> actual_net +12.00.
+        expected_year = {"year": 2026, "income": "300.00", "expense": "432.00", "net": "-132.00", "count": 6, "actual_expense": "288.00", "actual_net": "12.00"}
+        for view in (page1, page2):
+            self.assertEqual(view["summary"], expected_dec)
+            self.assertEqual(view["annual_summary"], expected_year)
+        # Public projection omits actual_net and actual_expense completely.
+        public_dec = await book.view("2026-12", public=True)
+        self.assertEqual(public_dec["summary"], {"income": "100.00", "expense": "144.00", "net": "-44.00"})
+        self.assertEqual(public_dec["annual_summary"], {"year": 2026, "income": "300.00", "expense": "432.00", "net": "-132.00", "count": 6})
+
+    async def test_the_discount_joins_the_idempotency_fingerprint_without_breaking_old_replays(self):
+        book, store = make()
+        legacy = expense("50", category="servers", note="无折扣")
+        first = await book.create(legacy, "legacy-key")
+        replay = await book.create(legacy, "legacy-key")  # a stored pre-discount fingerprint still matches
+        self.assertEqual((replay["id"], replay["revision"]), (first["id"], 1))
+        for conflict in (expense("50", category="servers", note="无折扣", discounted_amount="40"),
+                         expense("50", category="servers", note="无折扣", discounted_amount="0.00")):
+            with self.subTest(conflict=conflict.discounted_amount), self.assertRaises(CashbookError) as refused:
+                await book.create(conflict, "legacy-key")
+            self.assertEqual(refused.exception.status, 409)
+        discounted = expense("50", category="servers", note="有折扣", discounted_amount="40")
+        saved = await book.create(discounted, "discount-key")
+        self.assertEqual((await book.create(discounted, "discount-key"))["id"], saved["id"])
+        for other in (expense("50", category="servers", note="有折扣"), expense("50", category="servers", note="有折扣", discounted_amount="41"),
+                      expense("50", category="servers", note="有折扣", discounted_amount="0.00")):
+            with self.subTest(other=other.discounted_amount), self.assertRaises(CashbookError) as mismatch:
+                await book.create(other, "discount-key")
+            self.assertEqual(mismatch.exception.status, 409)
+        # an explicit zero is not a missing discount and replays only itself (signed zero normalizes too)
+        zero = expense("50", category="servers", note="全额减免", discounted_amount="0")
+        saved_zero = await book.create(zero, "zero-key")
+        self.assertEqual((await book.create(expense("50", category="servers", note="全额减免", discounted_amount="0.00"), "zero-key"))["id"], saved_zero["id"])
+        self.assertEqual((await book.create(expense("50", category="servers", note="全额减免", discounted_amount="-0.00"), "zero-key"))["id"], saved_zero["id"])
+        neg_zero = await book.create(expense("50", category="servers", note="负零测试", discounted_amount="-0.00"), "neg-zero-key")
+        self.assertEqual((await book.create(expense("50", category="servers", note="负零测试", discounted_amount="0.00"), "neg-zero-key"))["id"], neg_zero["id"])
+        with self.assertRaises(CashbookError):
+            await book.create(expense("50", category="servers", note="负零测试"), "neg-zero-key")
+        with self.assertRaises(CashbookError):
+            await book.create(expense("50", category="servers", note="全额减免"), "zero-key")
+        with self.assertRaises(CashbookError):
+            await book.create(expense("50", category="servers", note="全额减免", discounted_amount="0.01"), "zero-key")
+        self.assertEqual((await book.view("2026-12"))["total"], 4)
+
+    async def test_the_refund_cap_uses_the_full_amount_not_the_discounted_one(self):
+        book, _ = make()
+        await book.sync(FakeUpstream([order(1, pay_amount="100")]))
+        refund = await book.create(linked_refund("60", 1, "voucher-A", discounted_amount="55"), "r1")
+        self.assertEqual((refund["amount"], refund["actual_amount"]), ("60.00", "55.00"))
+        # the cap still counts the recorded refund amount, not what it cost after a discount
+        with self.assertRaisesRegex(CashbookError, "超过"):
+            await book.create(linked_refund("40.01", 1, "voucher-B"), "r2")
+        exact = await book.create(linked_refund("40", 1, "voucher-B"), "r2")
+        self.assertEqual((exact["actual_amount"], (await book.view("2026-12"))["summary"]),
+                         ("40.00", {"income": "100.00", "expense": "100.00", "net": "0.00", "actual_expense": "95.00", "actual_net": "5.00"}))
+        with self.assertRaisesRegex(CashbookError, "超过"):
+            await book.update(exact["id"], change(exact, "多退了", amount="40.01"))
 
     async def test_old_databases_only_gain_empty_tables(self):
         store = Store(":memory:")

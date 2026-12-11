@@ -4,7 +4,7 @@ from typing import Annotated, Literal
 from unicodedata import category
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from pydantic import AfterValidator, BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import AfterValidator, BaseModel, ConfigDict, Field, field_validator, model_serializer, model_validator
 
 from .subscription_platforms import SUBSCRIPTION_PLATFORMS
 
@@ -27,7 +27,11 @@ class Schedule(Input):
     def valid_time(cls, value):
         if len(value) != 5 or value[2] != ":":
             raise ValueError("时间格式必须为 HH:MM")
-        time.fromisoformat(value)
+        try:
+            time.fromisoformat(value)
+        except ValueError:
+            # The library error echoes the submitted string; 422 responses must not.
+            raise ValueError("时间格式必须为 HH:MM") from None
         return value
 
     @field_validator("timezone")
@@ -71,9 +75,15 @@ class ReminderTest(Input):
     token: str = Field(min_length=1, max_length=64)
 
 
+Tone = Literal["gray", "yellow", "green", "red", "blue"]
+
+
 class Email(Input):
     subject: str = Field(min_length=1, max_length=200)
     body: str = Field(min_length=1, max_length=20000)
+    # The template the mail was composed from, if any. The server derives the row tint from it;
+    # a free-form mail sends none and leaves the row alone.
+    template_id: str | None = Field(default=None, min_length=1, max_length=64)
 
     @field_validator("subject")
     @classmethod
@@ -91,6 +101,7 @@ class EmailTemplate(Input):
     name: str = Field(min_length=1, max_length=100)
     subject: str = Field(min_length=1, max_length=200)
     body: str = Field(min_length=1, max_length=20000)
+    color: Tone = "gray"
 
     @field_validator("subject")
     @classmethod
@@ -194,11 +205,24 @@ class CostItem(Input):
     def calendar_date(cls, value):
         from datetime import date
         if isinstance(value, str):
-            date.fromisoformat(value)
+            try:
+                date.fromisoformat(value)
+            except ValueError:
+                # The library error echoes the submitted string; 422 responses must not.
+                raise ValueError("支付日期格式无效，应为 YYYY-MM-DD") from None
         return value
 
 
 UnitPrice = Annotated[Decimal, Field(ge=0, le=1000000, decimal_places=8)]
+MODEL_MODALITIES = ("text", "image", "audio", "video")
+MODEL_REASONING_EFFORTS = ("minimal", "low", "medium", "high", "xhigh", "max")
+ModelModality = Literal["text", "image", "audio", "video"]
+ModelReasoningEffort = Literal["minimal", "low", "medium", "high", "xhigh", "max"]
+_MODEL_CAPABILITY_FIELDS = (
+    "context_tokens", "max_output_tokens",
+    "input_modalities", "output_modalities",
+    "reasoning_efforts", "supports_reasoning",
+)
 
 
 class ModelPrice(Input):
@@ -206,12 +230,78 @@ class ModelPrice(Input):
     output: UnitPrice | None = None
     cache_read: UnitPrice | None = None
     cache_write: UnitPrice | None = None
+    context_tokens: int | None = None
+    max_output_tokens: int | None = None
+    input_modalities: list[ModelModality] | None = None
+    output_modalities: list[ModelModality] | None = None
+    reasoning_efforts: list[ModelReasoningEffort] | None = None
+    supports_reasoning: bool | None = Field(default=None, strict=True)
+
+    @field_validator("context_tokens", "max_output_tokens", mode="before")
+    @classmethod
+    def valid_token_limit(cls, value):
+        if value is None:
+            return None
+        if isinstance(value, bool):
+            raise ValueError("Token 上限必须为正整数")
+        if isinstance(value, int):
+            parsed = value
+        elif isinstance(value, str):
+            text = value.strip()
+            if not text.isascii() or not text.isdigit():
+                raise ValueError("Token 上限必须为正整数")
+            parsed = int(text)
+        else:
+            raise ValueError("Token 上限必须为正整数")
+        if not 1 <= parsed <= 100_000_000:
+            raise ValueError("Token 上限须在 1 至 100000000 之间")
+        return parsed
+
+    @field_validator("input_modalities", "output_modalities")
+    @classmethod
+    def normalize_modalities(cls, value):
+        if value is None:
+            return None
+        return [item for item in MODEL_MODALITIES if item in value] or None
+
+    @field_validator("reasoning_efforts")
+    @classmethod
+    def normalize_efforts(cls, value):
+        if value is None:
+            return None
+        return [item for item in MODEL_REASONING_EFFORTS if item in value] or None
 
     @model_validator(mode="after")
-    def has_price(self):
-        if all(price is None for price in (self.input, self.output, self.cache_read, self.cache_write)):
-            raise ValueError("至少填写一种单价")
+    def has_info(self):
+        if self.reasoning_efforts and self.supports_reasoning is False:
+            raise ValueError("已选择思考档位时不能同时标记为不支持思考")
+        if all(value is None for value in (
+            self.input, self.output, self.cache_read, self.cache_write,
+            self.context_tokens, self.max_output_tokens,
+            self.input_modalities, self.output_modalities,
+            self.reasoning_efforts, self.supports_reasoning,
+        )):
+            raise ValueError("至少填写一种单价或模型信息")
         return self
+
+    @model_serializer(mode="wrap")
+    def _serialize(self, handler):
+        data = handler(self)
+        for key in _MODEL_CAPABILITY_FIELDS:
+            if data.get(key) is None:
+                data.pop(key, None)
+        return data
+
+
+class ModelSyncRequest(Input):
+    model: str = Field(min_length=1, max_length=200)
+
+    @field_validator("model", mode="before")
+    @classmethod
+    def valid_model(cls, value):
+        if isinstance(value, str) and any(category(char) == "Cc" for char in value):
+            raise ValueError("模型名称格式无效")
+        return value
 
 
 class PricingSettings(Input):
@@ -290,19 +380,15 @@ class RankReward(Input):
 
 
 class Automation(Input):
+    # Two types: monthly balance rewards, and the live list tint for users whose balance has fallen below
+    # today's spend. The retired near-expiry multiplier is not accepted: legacy stored rows stay inert.
     name: str = Field(min_length=1, max_length=100)
-    type: Literal["subscription_multiplier", "monthly_rewards"]
+    type: Literal["monthly_rewards", "balance_below_usage"]
     enabled: bool = False
     timezone: str = "Asia/Shanghai"
-    group_id: int | None = Field(default=None, gt=0)
-    expires_within_days: int = Field(default=2, ge=1, le=365)
-    remaining_fraction_gt: float = Field(default=.5, ge=0, le=1, allow_inf_nan=False)
-    quota_period: Literal["day", "week", "month"] = "month"
-    multiplier: float = Field(default=.5, gt=0, le=100, allow_inf_nan=False)
-    scope: Literal["user_group", "global_group"] = "user_group"
-    restore_on_exit: bool = True
     mode: Literal["automatic", "approval"] = "automatic"
     rewards: list[RankReward] = Field(default_factory=lambda: [RankReward(rank=n) for n in (1, 2, 3)], min_length=3, max_length=3)
+    color: Tone = "green"
 
     @field_validator("timezone")
     @classmethod
@@ -311,10 +397,16 @@ class Automation(Input):
 
     @model_validator(mode="after")
     def valid_automation(self):
-        if self.type == "subscription_multiplier" and self.group_id is None:
-            raise ValueError("订阅倍率规则必须选择分组")
-        if {r.rank for r in self.rewards} != {1, 2, 3}:
-            raise ValueError("奖励名次必须为第 1、2、3 名且不能重复")
-        if self.type == "monthly_rewards" and self.enabled and not any(r.amount > 0 for r in self.rewards):
-            raise ValueError("启用月度奖励前请至少设置一个大于零的奖励金额")
+        if self.type == "monthly_rewards":
+            if {r.rank for r in self.rewards} != {1, 2, 3}:
+                raise ValueError("奖励名次必须为第 1、2、3 名且不能重复")
+            if self.enabled and not any(r.amount > 0 for r in self.rewards):
+                raise ValueError("启用月度奖励前请至少设置一个大于零的奖励金额")
         return self
+
+
+# Fields that belong to one automation type only; the other type's rows do not carry them.
+AUTOMATION_FIELDS = {
+    "monthly_rewards": ("name", "type", "enabled", "timezone", "mode", "rewards"),
+    "balance_below_usage": ("name", "type", "enabled", "timezone", "color"),
+}

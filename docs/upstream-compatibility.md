@@ -35,12 +35,8 @@
 | 管理员归属 | `GET /api/v1/admin/compliance` | `acknowledgement.admin_user_id` 是当前管理凭证对应身份 |
 | 管理员模型密钥 | `GET /api/v1/admin/users/:id/api-keys` | 分页，包含原始 `key`、`user_id`、`group_id`、状态与额度，只在服务端使用 |
 | 分组列表/详情 | `GET /api/v1/admin/groups`、`GET /api/v1/admin/groups/:id` | 完整分页；`rate_multiplier` 和日/周/月额度上限；可用模型页取 active 分组的 `id,name,platform` |
-| 有效订阅列表/详情 | `GET /api/v1/admin/subscriptions?status=active&group_id=...`、`GET /api/v1/admin/subscriptions/:id` | `user_id,group_id,starts_at,expires_at,status` 和窗口用量 |
-| 订阅窗口进度 | `GET /api/v1/admin/subscriptions/:id/progress` | `daily/weekly/monthly`，含 `limit_usd,remaining_usd,resets_at` |
-| 用户专属分组倍率 | `PUT /api/v1/admin/users/:id` | `{"group_rates":{"<group_id>":0.5}}`；单项 `null` 清除 |
-| 可靠专属倍率读取 | `GET /api/v1/admin/groups/:id/rate-multipliers` | `user_id,rate_multiplier`，错误不会被吞掉 |
-| 分组默认倍率 | `PUT /api/v1/admin/groups/:id` | 仅 `{"rate_multiplier":0.5}`，影响全组默认计费 |
 | 完整用户月消费 | `GET /api/v1/admin/usage/stats?user_id=...` | 显式月起止日期、时区、`nocache=true`；`total_actual_cost,total_requests,total_tokens` |
+| 今日余额扣费（标色规则） | `GET /api/v1/admin/usage/stats?user_id=...&billing_type=0` | 「余额低于今日消耗标色」规则先用 `user-breakdown` 当日总额作上界筛选候选，再以 `billing_type=0`（余额扣费）确认。**`billing_type` 参数尚未对照上游源码核实**：Helper 对首个候选比较无过滤、`0`、`1` 三个结果，若三者相等且大于零即判定上游忽略过滤，规则报错且不写任何标记（fail closed） |
 | 余额奖励 | `POST /api/v1/admin/users/:id/balance` | `balance` 为增加额、`operation:add`、月结快照中的备注 `notes`（年月、名次、奖励金额）和 `Idempotency-Key` |
 
 统计日期为 `start_date`、`end_date`，格式 `YYYY-MM-DD`，结束日期含当天。显式传递 `timezone=Asia/Shanghai`（门户排名页传规则时区，未启用规则时为配置时区）。模型统计的 `cost` 为标准计费，`actual_cost` 为实际扣除，`account_cost` 为管理端成本；普通用户页面不应暴露管理端成本。默认模型定价为每 token，换算每百万 token 需乘以一百万，不能直接将累计消费称为单价。
@@ -68,7 +64,7 @@
 
 Helper 仅从上游读取管理设置和订单列表，不请求支付凭证、订单详情、渠道配置、兑换码列表或执行任何支付操作。明确 `payment_enabled=false` 时转手工口径并保留最近完整同步时间；无权限、接口不可用、超时或分页失败都不等于零收入。处理待核对项时须绑定原订单，不要另记无关联收入。
 
-**本地权限**：`/_helper/api/admin/operations` 的管理会话可以记账、同步、核对和查更正历史。新增用 `Idempotency-Key`；编辑/作废提交当前 `revision` 与原因，旧值、新值与操作同事务保存。`GET /_helper/api/portal/operations` 受 `module_access` 保护：模块关闭返回 404，仅管理员端时普通用户返回 403。授权访客（包括管理员）只收到所选期间的分类、合计、同步覆盖信息及明细白名单 `date,direction,category,amount,person`；`person` 为脱敏名或空值，不传内部 ID、订单号、支付方式、凭证或备注。门户没有写入接口。
+**本地权限**：`/_helper/api/admin/operations` 的管理会话可以记账、同步、核对和查更正历史。新增用 `Idempotency-Key`；编辑/作废提交当前 `revision` 与原因，旧值、新值与操作同事务保存。`GET /_helper/api/portal/operations` 受 `module_access` 保护：模块关闭返回 404，仅管理员端时普通用户返回 403。授权访客（包括管理员）只收到所选期间的分类、合计、同步覆盖信息及公开明细：日期、收支方向、分类、金额、可识别的支付方式，以及官方订阅适用的公开平台和美元原额。不返回付款人、内部 ID、订单号、支付方式自由文本、凭证或备注。门户没有写入接口。
 
 ## 必须保留的行为与限制
 
@@ -77,6 +73,7 @@ Helper 仅从上游读取管理设置和订单列表，不请求支付凭证、�
 - 上游没有发送自定义主题和正文的管理邮件接口。`/admin/settings/send-test-email` 使用写死的测试内容；读取 SMTP 设置只返回密码是否已配置。Helper 用管理 Key 读取上游 SMTP 的主机、端口、账号、发件人与 TLS 开关并在每次发信前重新解析，密码由管理员在 Helper 另行填写、加密保存并与主机和账号绑定，不能凭管理 Key 取得；只有成功读到上游主机和发件人均为空时才整体回退到 Helper 环境变量；读取失败不回退。Helper 对上游配置仅在 `smtp_use_tls=true` 且端口为 465 时使用隐式 TLS，其余均强制 STARTTLS，始终验证证书。
 - 智商检测作品画廊通过管理员凭证查找其所属账号已有的普通模型密钥，调用配置绑定的确切分组。每轮生成前重新验证密钥有效性，用量和费用记在所选模型 Key 上。浏览器只接收密钥名称和 ID，原始密钥只用于服务端请求。普通用户的画廊列表和作品详情均以当前 JWT 的可用分组为准。固定题检测后端保留原有调用方式与历史摘要，但「智商检测」管理页不再提供固定题自检入口。
 - 画廊单条配置的 `prompt` 仅为旧库兼容保留，旧客户端提交该字段会被忽略。独立配置的手动及定时任务启动时读取已保存的同题提示词（不限同题成员）；无同题设置时使用 `DEFAULT_PROMPT`。作品记录的是实际执行的提示词，编辑或清除设置不改历史，同题轮次仍使用本轮快照。
+- 管理台按选定分组和普通 API Key 读取 `/v1/models`；模型清单和档位仅供选择，不保证网关实际采用某一档。「测试生成」与正式生成共用单任务槽，只请求一次并消耗所选 Key 的额度，结果仅供管理端预览，不进入公开作品和统计。生成可预览作品后记录与分组、Key ID、模型、接口、档位和超时匹配的通过标记；新建或更改调用设置的配置在未通过测试时不得加入同题对比或周期生成。它不证明换题后一定成功。旧配置未修改时保留原计划。
 - 新配置不接受 `reasoning_effort=none`。旧 `none` 在执行和重复检查时等同 `default`，Chat/Responses 都省略思考强度字段；历史作品保留当时的值。若转换后同组有相同模型、Key、接口格式和档位，阻止冲突旧配置及包含它的同题轮次发出手动/定时请求，不删除配置、不自动重试。
 - 画廊生成不会转发网关错误正文。读取错误体的唯一例外是非 2xx 的画廊生成响应：仅接受完整、未压缩且不超过 16 KiB 的 JSON 对象，从 `error.{type,code,message}` 或顶层 `code`、`message` 提取脱敏摘要；`error.param` 只用于判断是否拒绝了思考力度，不保存。管理员日志另附 HTTP 状态及合法的 `X-Client-Request-ID`，不向门户返回诊断字段，不跟随重定向或重试。
 - 内嵌普通用户通过本人 JWT 读取 `/api/v1/keys`，只能选择自己已有有效密钥绑定的分组，不能借用管理员密钥消费。
@@ -94,27 +91,13 @@ Helper 仅从上游读取管理设置和订单列表，不请求支付凭证、�
 - `adm_sc_` 受限 Key 可授予 `accounts.read`、`accounts.status`、`users.read`、`dashboard.read`、`system.read`。用户禁用、菜单设置、模型定价目前缺少对应细粒度权限，需要旧管理 Key 或 FullAccess 管理 Key。
 - 上游可能返回 HTTP 423、`ADMIN_COMPLIANCE_ACK_REQUIRED`。需管理员在 sub2api 自己的界面完成部署与运营确认，助手不代确认。
 
-## 订阅倍率规则
-
-订阅余额与钱包 `balance` 是不同数据。上游只提供日、周、月额度窗口，不提供统一的“订阅整个生命周期剩余额度百分比”。规则必须明确选择 `daily`、`weekly` 或 `monthly`；剩余比例使用 `remaining_usd / limit_usd`，接口的 `percentage` 字段反而是**已用比例**。
-
-`expires_in_days` 向上取整，因此“小于 1/2 天”应比较实际 `expires_at` 与当前时间差。订阅详情含 `starts_at`、`expires_at`、`status`，必须重新确认用户、分组、订阅仍有效，防止根据旧列表对已续费、撤销或过期对象操作。`GET progress` 不会初始化或重置窗口；额度窗口缺失、未激活、上限不限额、数值无效或 `resets_at` 已过去时，不能据此触发优惠。适配器读取订阅详情时另取最新分组，避免沿用已修改的旧套餐上限。
-
-个人分组倍率是一个**绝对覆盖值**，优先于分组默认倍率，不是与默认值相乘。设置 `0.5` 表示该用户在这个分组使用 `0.5` 倍率。非空 `group_rates` 仅修改传入的分组；单项 `null` 清除这一分组的覆盖值，空对象 `{}` 会清除该用户所有专属倍率。因此助手始终只发送一个非空键值映射。
-
-不要将 `PUT /groups/:id/rate-multipliers` 用作单用户修改：该接口替换整个分组的用户专属倍率集合。`PUT /groups/:id` 仅写 `rate_multiplier` 是安全的窄更新，但它会影响所有继承分组默认倍率的用户；已有个人覆盖值仍然优先。
-
-上游 `UpdateUser` 对部分专属倍率写入错误仅记录日志、仍返回成功；`get_user.group_rates` 的读取错误也可能被忽略。因此助手通过组侧 `GET /groups/:id/rate-multipliers` 读取原值并验证写入/恢复，失败时不能当作“原来没有覆盖值”。倍率必须为有限正数，零值不被上游接受。上游没有用于倍率更新的原子 compare-and-set 接口，助手的写前重读和写后验证不能消除外部管理员在中间同时修改的竞争窗口。
-
-读取订阅需要 `subscriptions.read`；分组和用户资料有对应读取权限。个人倍率修改与全组默认倍率修改目前需要旧管理 Key 或 FullAccess 管理 Key，受限 Key 的 `groups.models.write` 只允许模型字段，不能拿来修改计费倍率。
-
 ## 月度奖励与不能重复入账的边界
 
 上游 `dashboard/users-ranking` 将 `limit` 强制限制为 50，也没有分页；它按 `actual_cost DESC, tokens DESC, user_id ASC` 排序。月度奖励不能将这个接口称为“完整普通用户排行榜”。
 
 门户排名页读取的是 `dashboard/user-breakdown`（`limit` 上限 200，含输入、输出、缓存 token 拆分）：取规则时区的本自然月至今数据，日界使用同一时区；Helper 仅保留符合当前 `ranking_admins` 开关的启用用户（默认包括管理员）。普通访客看到的行不含用户 ID 或角色，掩码避免与整个目录中的完整邮箱或用户名重合；管理员查看本人行时仍有 `is_me=true`。榜单按与结算相同的顺序（`actual_cost DESC, total_tokens DESC, user_id ASC`）在服务端固定名次，浏览器只能改变展示的排序。行内奖励是按当前名次与规则金额给出的预计值（零消费行与金额为零的名次没有奖励；金额按规则原值显示，至少两位、最多六位小数，不做四舍五入），响应中的 `settlement_at`（月末 23:59:59）只是统计截止时间，不是保证到账的时刻。上游结果达到 200 行时接口返回 `truncated=true`（按过滤前的上游行数判断），页面改为提示“已列出 N 位用户，榜单可能不完整”，即使截断出的行里没有可评奖用户也照常提示。上游只按 `actual_cost DESC` 截断、没有并列次序，因此被截断时与末行费用相同的行名次无法确定：接口对这些行返回 `tentative=true` 且不给奖励，页面不显示名次徽章，奖励一栏显示“暂定”。`user_id` 为 0 的无归属用量行（上游 `COALESCE(ul.user_id, 0)`）是合法数据，由资格过滤丢弃。该榜单只用于展示，不用于入账。
 
-月度结算不使用这两个榜单接口。助手完整分页读取当前用户后，对每个启用的普通用户，以及 `ranking_admins=true` 时启用的管理员，调用带月起止日期、时区的 `usage/stats` 汇总，并以实际扣除 `total_actual_cost` 生成完整候选列表；不奖励零消费用户。每次结算需要约 N 个读取请求，最多四个并发；缺失资格字段或任何汇总失败会中止整个快照。首次入账前同时冻结开关、名单与金额；恢复未完成的结算只认快照，旧快照缺少该字段按关闭处理。每笔发放前按冻结的开关重读获奖者资格，不再符合条件则跳过，不递补。全局开关不影响订阅倍率或自动闲置提醒，也不写上游菜单。
+月度结算不使用这两个榜单接口。助手完整分页读取当前用户后，对每个启用的普通用户，以及 `ranking_admins=true` 时启用的管理员，调用带月起止日期、时区的 `usage/stats` 汇总，并以实际扣除 `total_actual_cost` 生成完整候选列表；不奖励零消费用户。每次结算需要约 N 个读取请求，最多四个并发；缺失资格字段或任何汇总失败会中止整个快照。首次入账前同时冻结开关、名单与金额；恢复未完成的结算只认快照，旧快照缺少该字段按关闭处理。每笔发放前按冻结的开关重读获奖者资格，不再符合条件则跳过，不递补。全局开关不影响自动闲置提醒，也不写上游菜单。
 
 奖励使用 `operation:add`，不读取旧余额后使用 `set`，避免覆盖同时发生的真实计费扣款。`balance` 是增加额，`notes` 在首次入账前与名单和金额一起冻结；缺少备注的旧快照沿用旧的固定奖励标识，不重算备注；同一奖励的 payload、用户、金额和幂等 Key 必须保持不变。管理员加余额可能触发上游的 `admin_recharge_rebate_enabled` 邀请返利设置；当前接口没有单次禁止返利的参数。
 

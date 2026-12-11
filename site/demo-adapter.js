@@ -61,13 +61,14 @@
   let sequence = 20; // IDs of the schedules saved from an account row
   const clone = value => JSON.parse(JSON.stringify(value));
   const created = '2026-08-01T09:00:00+08:00';
+  // type: the site offers its own "sync" button after the name of an API-key account only.
   const accounts = [
-    { id: 1, name: '夜间免费额度 · OpenAI A', platform: 'openai', status: 'active', schedulable: true, group_ids: [1] },
-    { id: 2, name: '夜间免费额度 · OpenAI B', platform: 'openai', status: 'active', schedulable: true, group_ids: [1] },
-    { id: 3, name: 'Claude 日常账号', platform: 'anthropic', status: 'active', schedulable: true, group_ids: [2] },
-    { id: 4, name: 'Gemini 备用账号', platform: 'gemini', status: 'active', schedulable: false, group_ids: [2, 5] },
-    { id: 5, name: '测试账号 · 可手动切换', platform: 'openai', status: 'active', schedulable: false, group_ids: [3] },
-    { id: 6, name: 'Codex 团队账号', platform: 'openai', status: 'active', schedulable: true, group_ids: [3] },
+    { id: 1, name: '夜间免费额度 · OpenAI A', platform: 'openai', type: 'apikey', status: 'active', schedulable: true, group_ids: [1] },
+    { id: 2, name: '夜间免费额度 · OpenAI B', platform: 'openai', type: 'apikey', status: 'active', schedulable: true, group_ids: [1] },
+    { id: 3, name: 'Claude 日常账号', platform: 'anthropic', type: 'oauth', status: 'active', schedulable: true, group_ids: [2] },
+    { id: 4, name: 'Gemini 备用账号', platform: 'gemini', type: 'oauth', status: 'active', schedulable: false, group_ids: [2, 5] },
+    { id: 5, name: '测试账号 · 可手动切换', platform: 'openai', type: 'apikey', status: 'active', schedulable: false, group_ids: [3] },
+    { id: 6, name: 'Codex 团队账号', platform: 'openai', type: 'apikey', status: 'active', schedulable: true, group_ids: [3] },
   ];
   const users = [
     { id: 101, username: '示例用户 A', email: 'demo.a@example.invalid', role: 'user', status: 'active', last_used_at: '2026-11-16T21:05:00+08:00', created_at: created },
@@ -174,10 +175,16 @@
     schedules: [
       { id: 1, name: '每天夜间免费时段', owner: 'native-account', native_account_id: 1, account_ids: [1], start: '23:00', end: '09:00', timezone: 'Asia/Shanghai', weekdays: [0, 1, 2, 3, 4, 5, 6], enabled: true },
       { id: 2, name: '工作日团队时段', account_ids: [6], start: '09:00', end: '18:00', timezone: 'Asia/Shanghai', weekdays: [0, 1, 2, 3, 4], enabled: false },
+      // A rule two accounts are in: the account rows show it as a shared rule.
+      { id: 3, name: '夜间运行', account_ids: [2, 4], start: '23:00', end: '09:00', timezone: 'Asia/Shanghai', weekdays: [4], enabled: true },
     ],
     email_templates: [
-      { id: 1, name: '账户续费提醒', subject: '账户额度与续费提醒', body: '您好 {username}，您的邮箱 {email} 关联账户最近使用时间为 {last_used_at}，如需调整套餐请及时联系管理员。' },
+      { id: 1, color: 'green', name: '账户续费提醒', subject: '账户额度与续费提醒', body: '您好 {username}，您的邮箱 {email} 关联账户最近使用时间为 {last_used_at}，如需调整套餐请及时联系管理员。' },
     ],
+    user_mails: new Map([
+      [102, { reminded: false, kind: '', idle_reminder: null, reminder_test: null, at: null, count: 0, tone: 'green', tone_label: '余额低于今日消耗：余额 $0.80，今日已消耗 $2.35', tone_at: null, source: 'balance', has_mail: false }],
+      [103, { reminded: true, kind: 'idle_reminder', idle_reminder: { at: '2026-11-16T09:00:00+08:00', rule_name: '30 天未活跃提醒' }, reminder_test: null, at: '2026-11-16T09:00:00+08:00', count: 1, tone: 'yellow', tone_label: '已发闲置提醒（30 天未活跃提醒）', tone_at: '2026-11-16T09:00:00+08:00', source: 'mail', has_mail: true }],
+    ]),
     // Which Helper pages are on, and for whom: both are placed in the visitor's own menu.
     modules: { benchmark: true, pricing: true, visibility: { benchmark: 'user', pricing: 'user' } },
   };
@@ -234,6 +241,18 @@
       ...galleryConfigs.filter(group => group.enabled && !comparisonConfig?.config_ids.includes(group.config_id)).map(group => group.next_at)]
       .filter(value => value && Number.isFinite(Date.parse(value))).sort((left, right) => Date.parse(left) - Date.parse(right));
     return { items: latest, next_at: due[0] || null, timezone: 'Asia/Shanghai' };
+  }
+  // ownership() of native_api.py on the example plans: the account's own plan, or the one rule it is
+  // in; nothing where plans overlap, disagree or are switched off.
+  function planOf(id) {
+    const own = [], shared = [], other = [];
+    for (const item of state.schedules) {
+      const inIt = item.account_ids.includes(id), mine = item.owner === 'native-account' && item.native_account_id === id;
+      if (mine && inIt && item.account_ids.length === 1 && item.enabled !== false) own.push(item);
+      else if (item.owner !== 'native-account' && inIt && item.enabled) shared.push(item);
+      else if (mine || (inIt && item.owner === 'native-account')) other.push(item);
+    }
+    return other.length || own.length + shared.length !== 1 ? null : own[0] || shared[0];
   }
   function response(value, status = 200) { return new Response(JSON.stringify(value), { status, headers: { 'Content-Type': 'application/json' } }); }
   function bad(detail, status = 422) { return response({ detail }, status); }
@@ -349,23 +368,56 @@
       if (!key) return bad('密钥不存在或无权查看', 404);
       return served(guides.get(key.group_id)); // An unbound key has no group, and therefore no guide.
     }
-    let native = path.match(/^\/_helper\/api\/users\/(\d+)(\/email)?$/);
+    let native = path.match(/^\/_helper\/api\/users\/mail-summaries$/);
+    if (native && method === 'GET') {
+      const ids = query.getAll('user_id').map(Number);
+      if (!ids.length || ids.length > 100 || ids.some(id => !Number.isInteger(id) || id < 1)) return bad('一次最多查询 100 个用户。', 422);
+      const items = [];
+      for (const id of new Set(ids)) {
+        if (!users.some(user => user.id === id)) continue;
+        const summary = state.user_mails.get(id);
+        if (summary) items.push({ user_id: id, ...clone(summary) });
+      }
+      return { items };
+    }
+    native = path.match(/^\/_helper\/api\/users\/(\d+)(\/email)?$/);
     if (native) {
       const user = users.find(item => item.id === Number(native[1]));
       if (!user) return bad('示例用户不存在。', 404);
       if (!native[2] && method === 'GET') {
         const templates = [
-          ...state.email_templates.map(item => ({ id: `template:${item.id}`, name: item.name, subject: item.subject, body: item.body, builtin: false })),
-          { id: 'builtin:inactive', name: '长期未使用提醒', subject: '账户长期未使用提醒', body: '您好 {username}，您的账户已较长时间未使用，如需继续使用请及时登录查看。', builtin: true },
-          { id: 'builtin:maintenance', name: '服务维护通知', subject: '服务维护通知', body: '您好 {username}，服务将进行例行维护，请提前做好安排。', builtin: true },
+          ...state.email_templates.map(item => ({ id: `template:${item.id}`, name: item.name, subject: item.subject, body: item.body, color: item.color, builtin: false })),
+          { id: 'builtin:inactive', name: '长期未使用提醒', subject: '账户长期未使用提醒', body: '您好 {username}，您的账户已较长时间未使用，如需继续使用请及时登录查看。', color: 'yellow', builtin: true },
+          { id: 'builtin:maintenance', name: '服务维护通知', subject: '服务维护通知', body: '您好 {username}，服务将进行例行维护，请提前做好安排。', color: 'gray', builtin: true },
         ];
         return { ...clone(user), templates };
       }
       if (native[2] && method === 'POST') {
         if (!data.subject?.trim() || !data.body?.trim()) return bad('请填写邮件标题和正文。');
+        const prev = state.user_mails.get(user.id), now = new Date().toISOString();
+        const tpl = String(data.template_id || '');
+        const tone = tpl === 'builtin:inactive' ? 'yellow' : tpl === 'builtin:maintenance' ? 'gray'
+          : (state.email_templates.find(item => `template:${item.id}` === tpl) || {}).color || null;
+        const base = prev || { reminded: false, kind: 'manual_native', idle_reminder: null, reminder_test: null, count: 0, has_mail: true, source: '' };
+        const next = { ...base, count: (base.count || 0) + 1, at: base.reminded ? base.at : now, has_mail: true };
+        if (tone && next.source !== 'balance') Object.assign(next, { tone, tone_label: '已发模板邮件', tone_at: now, source: 'mail' });
+        state.user_mails.set(user.id, next);
         changed();
         return { ok: true, demo: true };
       }
+    }
+    // native_api.py: what the account rows show about each account, its one valid, switched-on plan.
+    native = path.match(/^\/_helper\/api\/accounts\/schedule-summaries$/);
+    if (native && method === 'GET') {
+      const ids = query.getAll('account_id').map(Number);
+      if (!ids.length || ids.length > 100 || ids.some(id => !Number.isInteger(id) || id < 1)) return bad('一次最多查询 100 个账号。', 422);
+      const items = [];
+      for (const id of new Set(ids)) {
+        if (!accounts.some(account => account.id === id)) continue; // only what the administrator's Key can see
+        const plan = planOf(id);
+        if (plan) items.push({ account_id: id, mode: plan.owner === 'native-account' ? 'window' : 'rule', name: plan.name, start: plan.start, end: plan.end, timezone: plan.timezone, weekdays: plan.weekdays });
+      }
+      return { items };
     }
     native = path.match(/^\/_helper\/api\/accounts\/(\d+)\/schedule$/);
     if (native) {

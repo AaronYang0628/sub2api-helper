@@ -15,3 +15,10 @@ It also verifies one shared prompt for multiple dynamic groups, comparison
 progress, paused membership suppressing individual generation, and exiting a
 comparison while keeping its history and restoring individual controls.
 It does not call models, external services, or use real API keys.
+
+The same run covers the model picker (the list each Key really offers, an
+explicit custom name, a late reply for a Key left meanwhile), test generation
+(confirmation, one paid request, the reply in a sandboxed frame, a pass shown
+separately from a successful reply) and the test flag that withholds a timer
+or a new comparison member. The fixture loads the real `gallery-view.js` for
+the sandbox renderer and the management work modal; only the feed is stubbed.

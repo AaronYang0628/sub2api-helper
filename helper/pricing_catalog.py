@@ -243,6 +243,7 @@ class PriceCatalog:
             self.loaded_at = self.clock()
             self.reference_at = datetime.fromtimestamp(verified, timezone.utc).isoformat(timespec="seconds")
             self.retry_at = 0.0
+            return True
         except (httpx.HTTPError, TimeoutError, ValueError, ArithmeticError, RecursionError) as exc:
             self.retry_at = self.clock() + RETRY_SECONDS  # keep the last trusted source and its date
             # Exception messages may contain a configured URL or remote text. Log fixed categories only.
@@ -251,6 +252,25 @@ class PriceCatalog:
                       '网络异常' if isinstance(exc, httpx.HTTPError) else '格式、大小或校验不符')
             source = '内置快照' if self.bundled else '已核验缓存' if self.models else '无可用目录'
             logging.getLogger(__name__).warning('公开价格库刷新失败：%s / %s；%s，%s 秒后可重试', phase, reason, source, RETRY_SECONDS)
+            return False
+
+    async def refresh(self) -> bool:
+        """Force a fresh verified network refresh bypassing TTL and backoff.
+
+        An in-flight fetch is joined (coalescing is fine for a success), but a forced
+        refresh never inherits a failure from a fetch that predates the call: it starts
+        one more attempt of its own, since backoff does not apply here."""
+        if not self.url or self._closed:
+            return False
+        for _ in range(2):  # join the current flight once, then at most one retry of our own
+            flight = self._flight
+            if flight is None or flight.done():
+                flight = self._flight = asyncio.create_task(self._refresh())
+            if await asyncio.shield(flight):
+                return True
+            if self._closed:
+                return False
+        return False
 
     async def ensure(self) -> bool:
         """Cold callers share one fetch; warm callers never wait for a network refresh."""
@@ -296,8 +316,19 @@ class CustomPrices:
     def __init__(self, model_prices):
         self.prices = {str(name).strip().lower(): price for name, price in (model_prices or {}).items()}
 
+    def match_entry(self, model):
+        return next(((key, self.prices[key]) for key in name_candidates(model)
+                     if key in self.prices and isinstance(self.prices[key], dict)), (None, None))
+
+    def entry_for(self, model):
+        return self.match_entry(model)[1]
+
     def match_price(self, model):
-        return next(((key, self.prices[key]) for key in name_candidates(model) if key in self.prices), (None, None))
+        for key in name_candidates(model):
+            entry = self.prices.get(key)
+            if isinstance(entry, dict) and any(_decimal(entry.get(name)) is not None for name in PRICE_KEYS):
+                return key, entry
+        return None, None
 
     def lookup(self, model):
         return self.match_price(model)[1]
