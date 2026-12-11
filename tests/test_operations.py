@@ -278,6 +278,21 @@ class CashbookTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((again["booked"], (await book.view("2026-12"))["total"]), (0, 3))
         self.assertIn(("cashbook.sync", "ok"), [(row["action"], row["status"]) for row in store.audits()])
 
+    async def test_expired_order_paid_later_is_booked_once_on_the_local_payment_date(self):
+        book, _ = make()
+        expired = order(1, status="EXPIRED", paid_at=None, created_at="2026-12-01T00:00:00Z")
+        self.assertEqual((await book.sync(FakeUpstream([expired])))["booked"], 0)
+
+        # v0.2.28 wakes an expired order on verified payment, even long after expiry.
+        paid = {**expired, "status": "COMPLETED", "pay_amount": "28.40", "paid_at": "2026-12-31T16:30:00Z"}
+        upstream = FakeUpstream([paid])
+        self.assertEqual((await book.sync(upstream))["booked"], 1)
+        self.assertEqual((await book.sync(upstream))["booked"], 0)
+        self.assertEqual((await book.view("2026-12"))["summary"]["income"], "0.00")
+        january = await book.view("2027-01")
+        self.assertEqual((january["total"], january["summary"]["income"]), (1, "28.40"))
+        self.assertEqual(entry_with(january, 1)["date"], "2027-01-01")
+
     async def test_json_amount_strings_are_exact_and_set_the_same_refund_cap(self):
         book, _ = make()
         upstream = FakeUpstream([{**order(i), "pay_amount": text} for i, text in enumerate(

@@ -28,7 +28,7 @@ Three sidebar icons are recolored from SVG Repo under the [SVG Repo License](htt
 
 ## Subscription platform icons
 
-`helper/static/subscription-platform.js` adapts the local SVG geometry of [PlatformIcon.vue, sub2api v0.2.27](https://github.com/Wei-Shaw/sub2api/blob/4f41f253f4422753ce7ba16f7ad7ab5d0bdf05e5/frontend/src/components/common/PlatformIcon.vue), under [LGPL-3.0-or-later](LICENSES/sub2api-LGPL-3.0.txt). It uses the component's 12 platform-specific marks and its generic globe for TypeSafe / Jev, as that version does. The Command Code and Cline marks are credited upstream to `commandcode.ai/favicon/2024/safari-pinned-tab.svg` and `cline.bot/assets/branding/logos/cline-icon-dark.svg`. Platform names and marks identify the recorded subscription only; trademarks belong to their respective owners. No external asset is fetched.
+`helper/static/subscription-platform.js` adapts the local SVG geometry of [PlatformIcon.vue, sub2api v0.2.28](https://github.com/Wei-Shaw/sub2api/blob/aa5d53fe81509314f371d53e3b3aa6495ac88b00/frontend/src/components/common/PlatformIcon.vue), under [LGPL-3.0-or-later](LICENSES/sub2api-LGPL-3.0.txt). It uses the component's 13 platform-specific marks (including Ollama Cloud) and its generic globe for TypeSafe / Jev, as that version does. The Command Code and Cline marks are credited upstream to `commandcode.ai/favicon/2024/safari-pinned-tab.svg` and `cline.bot/assets/branding/logos/cline-icon-dark.svg`. Platform names and marks identify the recorded subscription only; trademarks belong to their respective owners. No external asset is fetched.
 
 ## Payment method logos
 

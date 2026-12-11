@@ -682,7 +682,7 @@ async function checkFeaturePage(browser, origin, directory, check) {
       // cell and nothing is derived from the CNY figure. Management has no such line.
       assert.deepEqual((await amountCells(page)).map(([, lines]) => lines.join()), admin ? ['', '', '', ''] : ['美元原额未提供|', '美元原额未提供|', '', '美元原额未提供|']);
     }
-    const providers = ['anthropic', 'openai', 'gemini', 'antigravity', 'grok', 'kimi', 'zhipu', 'deepseek', 'minimax', 'opencode_go', 'typesafe', 'command_code', 'cline', 'ollama', 'devin'];
+    const providers = ['anthropic', 'openai', 'gemini', 'antigravity', 'grok', 'kimi', 'zhipu', 'deepseek', 'minimax', 'opencode_go', 'typesafe', 'command_code', 'cline', 'ollama_cloud', 'ollama', 'devin'];
     await mount({ data: { ...subscriptions, total: providers.length, items: providers.map(id => ({ ...subscriptions.items[0], subscription_platform: id, subscription_platform_label: id })) } });
     const shapes = await categoryCells.locator('.ov-platform-badge svg').evaluateAll(nodes => nodes.map(node => node.outerHTML));
     assert.equal(new Set(shapes).size, providers.length);

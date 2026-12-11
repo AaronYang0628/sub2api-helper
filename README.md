@@ -116,7 +116,7 @@ flowchart LR
 | 方式 | 命令 | 适合 |
 | :-- | :-- | :-- |
 | 源码构建 | `docker compose up -d --build` | 想看着源码跑 |
-| 发布镜像 | `docker pull ghcr.io/aaronyang0628/sub2api-helper:0.2.27` | 直接上生产 |
+| 发布镜像 | `docker pull ghcr.io/aaronyang0628/sub2api-helper:0.2.28` | 直接上生产 |
 | 逐提交镜像 | `ghcr.io/aaronyang0628/sub2api-helper:sha-<提交 SHA>` | 尝鲜尚未发版的改动（amd64） |
 
 ```sh
@@ -145,7 +145,7 @@ node site/build.mjs                                   # 构建演示站
 python3 -m http.server 8090 --directory _site
 ```
 
-改了共享样式后用 `npm --prefix ui ci && npm --prefix ui run build` 重新生成 CSS。浏览器回归见[测试说明](tests/native_ui/README.md)；构建镜像后可运行 `python3 tests/container_smoke.py sub2api-helper:0.2.27` 验证容器流程。
+改了共享样式后用 `npm --prefix ui ci && npm --prefix ui run build` 重新生成 CSS。浏览器回归见[测试说明](tests/native_ui/README.md)；构建镜像后可运行 `python3 tests/container_smoke.py sub2api-helper:0.2.28` 验证容器流程。
 
 ## 📚 文档索引
 

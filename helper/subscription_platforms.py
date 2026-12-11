@@ -1,4 +1,4 @@
-"""Public account platforms, in sub2api v0.2.27 domain/platforms.go display order.
+"""Public account platforms, in sub2api v0.2.28 domain/platforms.go display order.
 
 These are platform IDs, not accounts, groups, credentials, or inferred model names.
 """
@@ -17,6 +17,7 @@ SUBSCRIPTION_PLATFORMS = {
     'typesafe': 'TypeSafe / Jev',
     'command_code': 'Command Code',
     'cline': 'Cline',
+    'ollama_cloud': 'Ollama Cloud',
     # Helper additions beyond upstream's platform list: public product names of
     # further hosted subscriptions the administrator pays for. Appended at the end
     # so upstream's own order is preserved verbatim ahead of them.
