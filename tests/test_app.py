@@ -1757,6 +1757,18 @@ class AppTests(unittest.TestCase):
         marks = self.client.get("/_helper/api/admin/reminder-marks", headers=self.auth).json()["marks"]
         self.assertEqual(list(marks), ["7"])
 
+        # Clearing returns one user's row to normal without touching the others or the history.
+        clear = "/_helper/api/admin/users/7/mail-marks/clear"
+        self.assertEqual(self.client.post(clear).status_code, 401)
+        cleared = self.client.post(clear, headers=self.auth)
+        self.assertEqual(cleared.status_code, 200, cleared.text)
+        self.assertTrue(cleared.json()["reminded"])
+        after = self.client.get("/_helper/api/admin/mail-summaries", headers=self.auth).json()["summaries"]
+        self.assertEqual(sorted(after), ["8"])
+        self.assertEqual(self.client.get("/_helper/api/admin/reminder-marks", headers=self.auth).json()["marks"], {})
+        self.assertGreaterEqual(self.client.get("/_helper/api/admin/mail-history?user_id=7", headers=self.auth).json()["total"], 3)
+        self.assertEqual(self.client.post("/_helper/api/admin/users/0/mail-marks/clear", headers=self.auth).status_code, 422)
+
         # Auth & validation
         for path in ("/_helper/api/admin/mail-history", "/_helper/api/admin/mail-summaries"):
             self.assertEqual(self.client.get(path, headers=self.portal()).status_code, 401)

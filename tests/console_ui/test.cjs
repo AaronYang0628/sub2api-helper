@@ -263,6 +263,11 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
       else if (route === '/users') result = reminderUsers;
       else if (route === '/reminder-marks') result = { marks: reminderMarks };
       else if (route === '/mail-summaries') result = { summaries: mailSummaries };
+      else if (/^\/users\/\d+\/mail-marks\/clear$/.test(route) && req.method === 'POST') {
+        const id = Number(route.split('/')[2]);
+        result = { ok: true, cleared: Boolean(mailSummaries[id]), reminded: Boolean(mailSummaries[id]?.reminded), count: mailSummaries[id]?.count || 0 };
+        delete mailSummaries[id]; delete reminderMarks[id];
+      }
       else if (route === '/mail-history') {
         if (failMailHistory) { code = 503; result = { detail: '邮件发送记录暂不可用' }; }
         else {
@@ -699,6 +704,17 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
     await firstUser.locator('.pill.amber').getByText(/已发测试提醒 · /).waitFor();
     await idleUser.locator('.pill.amber').getByText(/已发闲置提醒 · /).waitFor();
     await manualUser.locator('.pill').getByText(/已发邮件 · /).waitFor();
+    // 清除标记: only rows that carry a mark offer it, and it returns that one row to normal.
+    const clearButton = row => row.getByRole('button', { name: '清除标记', exact: true });
+    assert.equal(await clearButton(secondUser).count(), 0, 'an unmarked user has nothing to clear');
+    assert.equal(await clearButton(firstUser).count(), 1); assert.equal(await clearButton(idleUser).count(), 1);
+    const clearWrites = writes.length;
+    await clearButton(manualUser).click();
+    await manualUser.locator('.user-marks .pill').waitFor({ state: 'detached' });
+    assert.deepEqual(writes.slice(clearWrites).map(w => [w.method, w.path]), [['POST', '/_helper/api/admin/users/5/mail-marks/clear']]);
+    assert.equal(await clearButton(manualUser).count(), 0, 'a cleared row loses the button');
+    await idleUser.locator('.pill.amber').getByText(/已发闲置提醒 · /).waitFor();
+    assert.equal(await idleUser.evaluate(node => node.classList.contains('reminded')), true, 'other rows keep their marks');
     await page.mouse.move(0, 0);
     assert.equal(await firstUser.getAttribute('class'), 'reminded');
     assert.equal(await firstUser.locator('td').first().evaluate(td => getComputedStyle(td).backgroundColor), 'rgb(255, 251, 235)');

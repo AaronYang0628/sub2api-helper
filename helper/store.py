@@ -82,6 +82,12 @@ class Store:
                   PRIMARY KEY (scope, user_id, kind)
                 );
                 CREATE INDEX IF NOT EXISTS idx_mail_user_marks_scope_user ON mail_user_marks(scope, user_id);
+                CREATE TABLE IF NOT EXISTS mail_user_clears (
+                  scope TEXT NOT NULL DEFAULT '',
+                  user_id INTEGER NOT NULL,
+                  cleared_at TEXT NOT NULL,
+                  PRIMARY KEY (scope, user_id)
+                );
             """)
 
     def _kind(self, kind):
@@ -388,6 +394,49 @@ class Store:
                 "max_id": snapshot,
             }
 
+    @staticmethod
+    def _when(value):
+        # Mixed writers stamp ISO strings with and without an offset; compare instants, not text.
+        if not isinstance(value, str) or not value.strip():
+            return None
+        try:
+            parsed = datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
+        except ValueError:
+            return None
+        return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
+
+    def _mail_cutoffs(self, scope_key):
+        return {int(row["user_id"]): self._when(row["cleared_at"]) for row in self._db.execute(
+            "SELECT user_id, cleared_at FROM mail_user_clears WHERE scope=?", (scope_key,))}
+
+    @classmethod
+    def _after_clear(cls, cutoff, at):
+        # A legacy ledger row survives a clear only when it is provably newer than it.
+        if cutoff is None:
+            return True
+        moment = cls._when(at)
+        return moment is not None and moment > cutoff
+
+    def clear_mail_marks(self, *, scope="", user_id):
+        """Return one user's mail-derived row state to normal.
+
+        The marks table row goes away and a cut-off is recorded so pre-upgrade ledger
+        rows stop counting. The idempotency ledger itself is never touched (deleting it
+        could re-send an idle reminder), and mail_history stays as the truthful record.
+        """
+        uid = int(user_id)
+        with self._lock, self._db:
+            scope_key, _ = self._mail_scope(scope, bind=True)
+            before = self.mail_summaries(scope=scope, user_ids=[uid]).get(uid)
+            self._db.execute("DELETE FROM mail_user_marks WHERE scope=? AND user_id=?", (scope_key, uid))
+            self._db.execute(
+                """INSERT INTO mail_user_clears(scope, user_id, cleared_at) VALUES (?,?,?)
+                   ON CONFLICT(scope, user_id) DO UPDATE SET cleared_at = excluded.cleared_at""",
+                (scope_key, uid, utcnow()),
+            )
+            return {"cleared": before is not None, "reminded": bool(before and before.get("reminded")),
+                    "count": int(before["count"]) if before else 0}
+
     def reminder_test_marks(self, *, scope=""):
         # Scope-safe projection for the legacy /reminder-marks endpoint: per-user
         # reminder-test marks from the scoped table, plus pre-upgrade ledger rows
@@ -404,6 +453,7 @@ class Store:
                 for row in rows
             }
             if is_home:
+                cutoffs = self._mail_cutoffs(scope_key)
                 for key, val in self.ledger_list("reminder-test:user:").items():
                     if not isinstance(val, dict):
                         continue
@@ -412,6 +462,8 @@ class Store:
                         continue
                     uid = match.group(1)
                     at = val.get("at") if isinstance(val.get("at"), str) else ""
+                    if not self._after_clear(cutoffs.get(int(uid)), at):
+                        continue
                     rid = val.get("rule_id") if type(val.get("rule_id")) is int else None
                     existing = marks.get(uid)
                     if existing is None or at > (existing["at"] or ""):
@@ -453,6 +505,7 @@ class Store:
                     "count": int(row["count"]),
                 }
             if is_home:
+                cutoffs = self._mail_cutoffs(scope_key)
                 rule_names = None
                 legacy_idle = {}
                 for key, val in self.ledger_list("rule:").items():
@@ -472,6 +525,8 @@ class Store:
                         }
                     raw_at = val.get("at") or val.get("finished_at") or ""
                     at = raw_at if isinstance(raw_at, str) else ""
+                    if not self._after_clear(cutoffs.get(uid), at):
+                        continue
                     rname = rule_names.get(rid, "")
                     prev = legacy_idle.get(uid)
                     if prev is None:
@@ -504,6 +559,8 @@ class Store:
                         continue
                     raw_at = val.get("at")
                     at = raw_at if isinstance(raw_at, str) else ""
+                    if not self._after_clear(cutoffs.get(uid), at):
+                        continue
                     rid = val.get("rule_id") if type(val.get("rule_id")) is int else None
                     rname = str(val.get("rule_name") or "")
                     user_marks = marks.setdefault(uid, {})

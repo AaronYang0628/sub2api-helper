@@ -431,6 +431,9 @@ async function usersPage() {
         el('td', {}, fmtTime(u.last_used_at)), el('td', {}, fmtTime(u.created_at)),
         el('td', {}, el('div', { class: 'button-group' }, button('✉ 发邮件', () => sendEmail(u), 'small', { disabled: !state.status.mail_configured }),
           button('测试提醒', () => reminderTestDialog({ user: u }), 'small', { disabled: !u.email || !state.rules.length }),
+          isReminded || hasManual ? button('清除标记', () => {
+            if (confirm(`确认清除 ${u.email} 的邮件标记？行将恢复正常显示；发信记录与防重复发信的台账保留，之后再发信会重新标记。`)) run(() => api(`/users/${u.id}/mail-marks/clear`, 'POST'), '邮件标记已清除');
+          }, 'small') : null,
           button(u.status === 'active' ? '禁用' : '启用', () => {
             const status = u.status === 'active' ? 'disabled' : 'active'; if (confirm(`确认${status === 'active' ? '启用' : '禁用'}用户 ${u.email}？`)) run(() => api(`/users/${u.id}/status`, 'POST', { status }), '用户状态已更新');
           }, `small ${u.status === 'active' ? 'danger' : ''}`, { disabled: u.role === 'admin' }))));

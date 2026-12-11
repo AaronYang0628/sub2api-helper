@@ -402,6 +402,16 @@ def install_native_api(app, store, upstream, mailer, engine, config_provider, na
             })
         return {"items": items}
 
+    @app.post(prefix + "/users/{user_id}/mail-marks/clear")
+    async def clear_mail_marks(request: Request, user_id: int = Path(gt=0), actor=Depends(native_admin)):
+        # Only the Helper's own mail marks change: no upstream write, no ledger delete, history kept.
+        limit(request, "native.mail_marks_clear", 60)
+        await user(user_id)
+        result = store.clear_mail_marks(scope=mail_scope(), user_id=user_id)
+        store.audit("native.user.mail_marks_clear", user_id,
+                    detail=f"actor={actor['id']} reminded={result['reminded']} count={result['count']}")
+        return {"ok": True, **result}
+
     @app.get(prefix + "/users/{user_id}")
     async def get_user(user_id: int = Path(gt=0), actor=Depends(native_admin)):
         row = await user(user_id)

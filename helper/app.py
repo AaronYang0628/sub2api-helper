@@ -1044,6 +1044,13 @@ def create_app(config=None, upstream=None, store=None, mailer=None, background=T
     async def mail_summaries():
         return {"summaries": {str(uid): item for uid, item in store.mail_summaries(scope=config.sub2api_url).items()}}
 
+    @admin_api.post("/users/{user_id}/mail-marks/clear", dependencies=[Depends(admin)])
+    async def clear_mail_marks(request: Request, user_id: int = ApiPath(gt=0, le=2**53 - 1)):
+        limit(request, "mail.marks_clear", 60)
+        result = store.clear_mail_marks(scope=config.sub2api_url, user_id=user_id)
+        store.audit("mail.marks_clear", str(user_id), detail=f"reminded={result['reminded']} count={result['count']}")
+        return {"ok": True, **result}
+
     @admin_api.post("/users/{user_id}/status", dependencies=[Depends(admin)])
     async def user_status(value: UserStatus, user_id: int = ApiPath(gt=0)):
         async with mutations:

@@ -789,6 +789,43 @@
         }
       });
   }
+  // ---- 清除提醒标记 inside the official row 更多 menu ----------------------------------------------
+  // The menu is teleported to <body>, so a click on a row's 更多 button is remembered and the menu that
+  // opens next is matched by structure (a py-1 list that ends with the red 删除 item). No match, nothing added.
+  const MENU_ITEM = 'flex w-full items-center gap-2 px-4 py-2 text-sm text-gray-700 hover:bg-gray-100 dark:text-gray-300 dark:hover:bg-dark-700';
+  const moreMenu = { id: null, at: 0 };
+  function observeMoreMenu(event) {
+    const control = event.target instanceof Element ? event.target.closest('button') : null;
+    if (!control || control.hasAttribute('data-helper-native-action') || currentKind() !== 'users' || !/^(更多|More)$/.test(control.textContent.trim())) return;
+    const id = rowUserID(control);
+    if (id) { moreMenu.id = id; moreMenu.at = Date.now(); }
+  }
+  function scanMoreMenu() {
+    const ready = currentKind() === 'users' && state.phase === 'ready';
+    for (const list of document.querySelectorAll('body div.py-1')) {
+      if (list.closest(TABLE) || list.querySelector(':scope > [data-helper-native-menu]')) continue;
+      const items = [...list.querySelectorAll(':scope > button')], remove = items[items.length - 1];
+      if (!ready || items.length < 3 || !remove || !/text-red-/.test(remove.className) || !moreMenu.id || Date.now() - moreMenu.at > 60000) continue;
+      const id = moreMenu.id, summary = userMails.items.get(id);
+      if (!summary) continue; // Nothing to clear: a plain row gets a plain menu.
+      const divider = remove.previousElementSibling;
+      const label = '清除提醒标记', title = '清除此用户的邮件标记，行恢复正常显示；发信记录保留';
+      const item = element('button', { type: 'button', class: MENU_ITEM, 'data-helper-native-menu': 'clear-marks', title }, icon('x'), label);
+      item.addEventListener('click', async event => {
+        event.preventDefault(); event.stopPropagation();
+        if (item.disabled || currentKind() !== 'users' || !token() || token() !== state.observedToken) return;
+        item.disabled = true; item.textContent = '正在清除…';
+        const key = state.key;
+        try {
+          await request(`/users/${id}/mail-marks/clear`, 'POST', {});
+          if (state.key === key) recheckUserMail(id);
+          item.remove();
+          document.body.click(); // The official menu closes on an outside click.
+        } catch (error) { item.disabled = false; item.textContent = label; item.title = errorMessage(error); item.classList.add('text-red-600'); }
+      });
+      list.insertBefore(item, divider && divider.tagName === 'DIV' ? divider : remove);
+    }
+  }
   // ---- A group's guide inside the official Use Key dialog ---------------------------------------
   // state.useKey follows one click on the official Use Key button:
   //   { id, credential, button, seen, at }                      the click, waiting for the dialog Vue opens
@@ -1007,11 +1044,13 @@
     const usableUsers = usersReady ? availableRows.map(info => [userRowID(info.row, info.id), info]).filter(([id]) => id) : [];
     reconcileUserMails(usableUsers);
     if (usersReady) loadUserMails(usableUsers, key);
+    scanMoreMenu();
   }
   function scheduleScan() { if (!state.scheduled) { state.scheduled = true; requestAnimationFrame(scan); } }
   const observer = new MutationObserver(scheduleScan);
   observer.observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ['data-row-id', 'hidden', 'aria-hidden'] });
   document.addEventListener('click', observeUseKey, true);
+  document.addEventListener('click', observeMoreMenu, true);
   // The note on an account plan mark: shown to a pointer that rests on it and to a keyboard that focuses it.
   for (const [name, handler] of [['pointerover', tipOver], ['pointerout', tipOut], ['focusin', tipFocus], ['focusout', tipBlur], ['keydown', tipEscape]]) document.addEventListener(name, handler);
   document.addEventListener('scroll', tipFollow, true);

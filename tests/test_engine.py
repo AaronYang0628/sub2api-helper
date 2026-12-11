@@ -470,6 +470,55 @@ class EngineTests(unittest.IsolatedAsyncioTestCase):
         finally:
             store.close()
 
+    async def test_clear_mail_marks_resets_one_user_keeps_history_and_ledger_and_counts_from_zero(self):
+        site = "https://home.test"
+        store = Store(":memory:")
+        try:
+            rule = store.create("rules", {"name": "历史规则", "days": 30, "enabled": True})
+            legacy_key = f"rule:{rule['id']}:user:11:usage:aaa"
+            store.ledger_set(legacy_key, {"status": "done", "email_sent": True, "at": "2026-10-01T00:00:00+00:00"})
+            store.ledger_set("reminder-test:user:11", {"rule_id": rule["id"], "rule_name": "测试", "at": "2026-10-02T00:00:00+00:00"})
+            store.record_mail(scope=site, kind="idle_reminder", user_id=11, rule_id=rule["id"], rule_name="历史规则", subject="s", at="2026-11-01T00:00:00+00:00")
+            store.record_mail(scope=site, kind="idle_reminder", user_id=12, rule_id=rule["id"], rule_name="历史规则", subject="s", at="2026-11-01T00:00:00+00:00")
+            self.assertTrue(store.mail_summaries(scope=site)[11]["reminded"])
+            self.assertIn("11", store.reminder_test_marks(scope=site))
+
+            result = store.clear_mail_marks(scope=site, user_id=11)
+            self.assertEqual((result["cleared"], result["reminded"]), (True, True))
+            # The row is plain again, in both projections; the neighbour is untouched.
+            self.assertNotIn(11, store.mail_summaries(scope=site))
+            self.assertNotIn("11", store.reminder_test_marks(scope=site))
+            self.assertTrue(store.mail_summaries(scope=site)[12]["reminded"])
+            # History is the truthful record and the idempotency ledger must survive: deleting it could re-send.
+            self.assertEqual(store.mail_history_page(scope=site, user_id=11)["total"], 1)
+            self.assertEqual(store.ledger_get(legacy_key)["status"], "done")
+            # Clearing again is harmless and reports nothing to clear.
+            self.assertEqual(store.clear_mail_marks(scope=site, user_id=11)["cleared"], False)
+            # A later send marks the row again, counting from one rather than from the old total.
+            store.record_mail(scope=site, kind="idle_reminder", user_id=11, rule_id=rule["id"], rule_name="历史规则", subject="s2")
+            again = store.mail_summaries(scope=site)[11]
+            self.assertTrue(again["reminded"])
+            self.assertEqual(again["count"], 1)
+        finally:
+            store.close()
+
+    async def test_clear_mail_marks_is_scoped_to_the_site_and_ignores_offsetless_timestamps(self):
+        store = Store(":memory:")
+        try:
+            store.ledger_set("rule:1:user:21:usage:a", {"status": "done", "email_sent": True, "at": "2026-10-01T08:00:00"})
+            store.ledger_set("rule:1:user:21:usage:b", {"status": "done", "email_sent": True, "at": "not a time"})
+            self.assertTrue(store.mail_summaries(scope="https://home.test")[21]["reminded"])
+            store.clear_mail_marks(scope="https://home.test", user_id=21)
+            self.assertNotIn(21, store.mail_summaries(scope="https://home.test"))
+            # A legacy row stamped after the clear shows again; an unreadable stamp never does.
+            store.ledger_set("rule:1:user:21:usage:c", {"status": "done", "email_sent": True, "at": "2999-01-01T00:00:00+00:00"})
+            self.assertEqual(store.mail_summaries(scope="https://home.test")[21]["count"], 1)
+            # Another site never saw the legacy rows, so a clear there neither shows nor hides anything here.
+            store.clear_mail_marks(scope="https://other.test", user_id=21)
+            self.assertEqual(store.mail_summaries(scope="https://home.test")[21]["count"], 1)
+        finally:
+            store.close()
+
     async def test_run_stop(self):
         task = asyncio.create_task(self.engine.run())
         await asyncio.sleep(0)

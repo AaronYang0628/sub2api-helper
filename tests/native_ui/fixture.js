@@ -85,13 +85,32 @@
     b.addEventListener('click', () => { window.fixture.nativeClicks++; });
     return b;
   }
+  /* The row action menu of UsersView.vue: teleported to <body>, one py-1 list whose last item is the red
+   * delete behind a divider, closed by any click outside it (the fixture's items only record that they ran). */
+  let userMenu = null;
+  const MENU_BTN = 'flex w-full items-center gap-2 px-4 py-2 text-sm text-gray-700 hover:bg-gray-100 dark:text-gray-300 dark:hover:bg-dark-700';
+  function closeUserMenu() { userMenu?.remove(); userMenu = null; }
+  function openUserMenu(id) {
+    closeUserMenu();
+    const item = (label, cls = MENU_BTN) => { const b = node('button', { class: cls }, label); b.addEventListener('click', e => { e.stopPropagation(); window.fixture.menuClicks.push(label + ':' + id); closeUserMenu(); }); return b; };
+    const divider = () => node('div', { class: 'my-1 border-t border-gray-100 dark:border-dark-700' });
+    const list = node('div', { class: 'py-1' }, item('API密钥'), item('分组'), divider(), item('充值'), item('退款'), item('平台限额'), item('充值记录'), divider(),
+      item('删除', 'flex w-full items-center gap-2 px-4 py-2 text-sm text-red-600 hover:bg-red-50 dark:text-red-400 dark:hover:bg-red-900/20'));
+    userMenu = node('div', { class: 'action-menu-content fixed z-[9999] w-48 rounded-lg bg-white shadow-lg' }, list);
+    userMenu.style.top = '120px'; userMenu.style.left = '300px'; // CSSOM, not a style attribute: the page's CSP forbids those
+    document.body.append(userMenu);
+  }
+  document.addEventListener('click', event => { if (userMenu && !userMenu.contains(event.target)) closeUserMenu(); });
   // #cell-actions of the user and account lists (compact), of GroupsView and of KeysView.
   function nativeActions(id) {
     const group = node('div', { class: 'flex items-center gap-1' }), current = typeof id === 'function' ? id : () => id;
     if (kind === 'users' || kind === 'accounts') {
       for (const label of ['编辑', '更多']) {
         const b = node('button', { type: 'button', class: 'btn btn-ghost btn-sm' }, label);
-        b.addEventListener('click', () => { window.fixture.nativeClicks++; }); group.append(b);
+        b.addEventListener('click', event => {
+          if (kind === 'users' && label === '更多') { event.stopPropagation(); openUserMenu(current()); return; }
+          window.fixture.nativeClicks++;
+        }); group.append(b);
       }
       return group;
     }
@@ -373,6 +392,7 @@
 
   window.fixture = {
     nativeClicks: 0,
+    menuClicks: [],
     syncClicks: 0,
     sync(id, count = 1, lang = 'zh') { if (count > 0) synced.set(Number(id), { count, lang }); else synced.delete(Number(id)); render(); },
     decoy: false, // opens an unrelated dialog together with the next Use Key dialog

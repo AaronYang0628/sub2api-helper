@@ -620,6 +620,25 @@ class NativeApiTests(unittest.TestCase):
         self.assertNotIn("body", row)
         self.assertNotIn("敏感正文", str(row))
 
+    def test_clear_mail_marks_native_requires_admin_a_visible_user_and_touches_only_marks(self):
+        self.store.record_mail(kind="idle_reminder", user_id=7, recipient="current@example.test", username="Alice",
+                               rule_id=3, rule_name="闲置30天", subject="主题", at="2026-12-01T00:00:00+00:00")
+        self.store.ledger_set("rule:3:user:7:usage:abc", {"status": "done", "email_sent": True, "at": "2026-12-01T00:00:00+00:00"})
+        path = "/_helper/api/users/7/mail-marks/clear"
+        self.assertEqual(self.client.post(path, headers={"Authorization": "Bearer nope"}).status_code, 401)
+        # An id the upstream does not confirm stops before anything is written (same 502 as the other user actions).
+        self.assertEqual(self.client.post("/_helper/api/users/999/mail-marks/clear").status_code, 502)
+        self.assertEqual(self.store.mail_summaries(user_ids=[999]), {})
+        self.assertIn(7, self.store.mail_summaries())
+        response = self.client.post(path)
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(response.json(), {"ok": True, "cleared": True, "reminded": True, "count": 1})
+        self.assertNotIn(7, self.store.mail_summaries())
+        self.assertEqual(self.store.mail_history_page(user_id=7)["total"], 1)
+        self.assertEqual(self.store.ledger_get("rule:3:user:7:usage:abc")["status"], "done")
+        self.assertIn(("native.mail_marks_clear", 60), self.limits)
+        self.assertEqual([a for a in self.store.audits() if a["action"] == "native.user.mail_marks_clear"][0]["target"], "7")
+
     def test_user_mail_summaries_batch_visibility_narrow_projection_cap_and_zero_writes(self):
         self.upstream.users[8] = {"id": 8, "username": "Bob", "email": "bob@example.test", "role": "user", "status": "active"}
         self.store.record_mail(kind="idle_reminder", user_id=7, recipient="current@example.test",

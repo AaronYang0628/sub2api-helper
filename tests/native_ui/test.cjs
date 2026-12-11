@@ -46,7 +46,7 @@ const { chromium } = requireDependency(process.env.HELPER_PLAYWRIGHT_PATH || 'pl
     [7, { user_id: 7, reminded: true, kind: 'idle_reminder', idle_reminder: { rule_id: 1, rule_name: '30 天未活跃提醒', at: '2026-11-02T08:00:00Z' }, reminder_test: null, at: '2026-11-02T08:00:00Z', count: 1 }],
     [8, { user_id: 8, reminded: false, kind: 'manual_native', idle_reminder: null, reminder_test: null, at: '2026-11-02T09:30:00Z', count: 1 }],
   ]);
-  let userMailFail = 0;
+  let userMailFail = 0, clearMarksFail = false;
   // What native_api.py derives a row's summary from: the same plans as the detail endpoint below.
   const planSummary = id => {
     const value = schedules.get(id);
@@ -145,6 +145,15 @@ const { chromium } = requireDependency(process.env.HELPER_PLAYWRIGHT_PATH || 'pl
           if (userMailFail) { const status = userMailFail; userMailFail = 0; return send(status, { detail: '模拟用户邮件摘要读取失败' }); }
           const items = [...new Set(ids)].map(id => userMailsMap.get(Number(id))).filter(Boolean);
           return send(200, { items });
+        }
+        match = url.pathname.match(/^\/_helper\/api\/users\/(\d+)\/mail-marks\/clear$/);
+        if (match) {
+          assert.equal(request.method, 'POST', 'clearing marks is a POST');
+          assert.match(request.headers.authorization || '', /^Bearer /, 'clearing marks carries the administrator session');
+          if (clearMarksFail) { clearMarksFail = false; return send(500, { detail: '模拟清除失败' }); }
+          const id = Number(match[1]), before = userMailsMap.get(id);
+          userMailsMap.delete(id);
+          return send(200, { ok: true, cleared: Boolean(before), reminded: Boolean(before?.reminded), count: before?.count || 0 });
         }
         match = url.pathname.match(/\/users\/(\d+)(\/email)?$/);
         if (match) {
@@ -426,6 +435,34 @@ const { chromium } = requireDependency(process.env.HELPER_PLAYWRIGHT_PATH || 'pl
     assert.equal((await recheckPromise).status(), 200, 'sending email rechecks user mail summary');
     assert(mailSummaryCalls(beforeSendMail).some(c => c.path === '/_helper/api/users/mail-summaries?user_id=8'));
     await close();
+    // 清除提醒标记 lives in the official row 更多 menu and returns a marked row to normal.
+    const clearItem = page.locator('[data-helper-native-menu="clear-marks"]');
+    await page.locator('tr[data-row-id="7"]').getByRole('button', { name: '更多', exact: true }).click();
+    await clearItem.waitFor();
+    assert.equal(await clearItem.count(), 1, 'one clear item per opened menu');
+    assert.deepEqual(await page.locator('.action-menu-content .py-1 > *').evaluateAll(nodes => nodes.map(n => n.dataset.helperNativeMenu || n.textContent.trim() || 'divider')),
+      ['API密钥', '分组', 'divider', '充值', '退款', '平台限额', '充值记录', 'clear-marks', 'divider', '删除'], 'the item sits with the other actions, above the divider and the red 删除');
+    assert.equal(await clearItem.evaluate(node => node.className), 'flex w-full items-center gap-2 px-4 py-2 text-sm text-gray-700 hover:bg-gray-100 dark:text-gray-300 dark:hover:bg-dark-700', 'same classes as the official items');
+    // A failed clear keeps the row yellow, says why and stays usable.
+    clearMarksFail = true;
+    await clearItem.click();
+    await page.waitForFunction(() => /模拟清除失败/.test(document.querySelector('[data-helper-native-menu="clear-marks"]')?.title || ''));
+    assert.equal(await clearItem.isDisabled(), false, 'a failed clear can be retried');
+    assert.equal(await page.locator('tr[data-row-id="7"]').getAttribute('data-helper-reminded'), 'true', 'a failed clear leaves the row yellow');
+    const clearStart = calls.length;
+    await clearItem.click();
+    await page.waitForFunction(() => !document.querySelector('.action-menu-content'));
+    await page.waitForFunction(() => !document.querySelector('tr[data-row-id="7"].helper-native-reminded'));
+    assert.deepEqual(calls.slice(clearStart).filter(c => c.path.includes('mail-marks')).map(c => [c.method, c.path]), [['POST', '/_helper/api/users/7/mail-marks/clear']]);
+    assert.equal(await page.locator('tr[data-row-id="7"]').getAttribute('data-helper-reminded'), null, 'the row is plain after clearing');
+    assert.equal(await row7.locator('[data-helper-native-action="users"]').evaluate(node => node.classList.contains('helper-native-reminded-btn')), false);
+    // A user with nothing recorded gets the plain official menu; a menu not opened from a row gets nothing.
+    await page.locator('tr[data-row-id="7"]').getByRole('button', { name: '更多', exact: true }).click();
+    await page.locator('.action-menu-content').waitFor(); await frames();
+    assert.equal(await clearItem.count(), 0, 'no marks, no clear item');
+    await page.mouse.click(5, 5);
+    userMailsMap.set(7, { user_id: 7, reminded: true, kind: 'idle_reminder', idle_reminder: { rule_id: 3, rule_name: '30 天未活跃提醒', at: '2026-11-01T10:00:00Z' }, reminder_test: null, at: '2026-11-01T10:00:00Z', count: 1 });
+    // Restore the fixture record for the identity scenario below, which reloads every summary.
     // Identity change clears stale reminded highlight immediately when the new identity has none.
     const saved7 = userMailsMap.get(7);
     userMailsMap.delete(7);
