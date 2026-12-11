@@ -36,7 +36,7 @@
 | 管理员模型密钥 | `GET /api/v1/admin/users/:id/api-keys` | 分页，包含原始 `key`、`user_id`、`group_id`、状态与额度，只在服务端使用 |
 | 分组列表/详情 | `GET /api/v1/admin/groups`、`GET /api/v1/admin/groups/:id` | 完整分页；`rate_multiplier` 和日/周/月额度上限；可用模型页取 active 分组的 `id,name,platform` |
 | 完整用户月消费 | `GET /api/v1/admin/usage/stats?user_id=...` | 显式月起止日期、时区、`nocache=true`；`total_actual_cost,total_requests,total_tokens` |
-| 今日余额扣费（标色规则） | `GET /api/v1/admin/usage/stats?user_id=...&billing_type=0` | 「余额低于今日消耗标色」规则先用 `user-breakdown` 当日总额作上界筛选候选，再以 `billing_type=0`（余额扣费）确认。**`billing_type` 参数尚未对照上游源码核实**：Helper 对首个候选比较无过滤、`0`、`1` 三个结果，若三者相等且大于零即判定上游忽略过滤，规则报错且不写任何标记（fail closed） |
+| 今日余额扣费（标色规则） | `GET /api/v1/admin/usage/stats?user_id=...&billing_type=0` | 「余额低于今日消耗标色」规则先用 `user-breakdown` 当日总额作上界筛选候选，再以 `billing_type=0`（余额扣费）确认。已核实上游 v0.2.28 的 `UsageHandler.Stats` 将 `billing_type` 传给 `GetStatsWithFilters`，由查询按 `billing_type` 过滤（`0` 为钱包余额，`1` 为订阅）。Helper 保留三路比较，以防其他版本忽略过滤参数；若三者相等且大于零，规则报错且不写入新标记 |
 | 余额奖励 | `POST /api/v1/admin/users/:id/balance` | `balance` 为增加额、`operation:add`、月结快照中的备注 `notes`（年月、名次、奖励金额）和 `Idempotency-Key` |
 
 统计日期为 `start_date`、`end_date`，格式 `YYYY-MM-DD`，结束日期含当天。显式传递 `timezone=Asia/Shanghai`（门户排名页传规则时区，未启用规则时为配置时区）。模型统计的 `cost` 为标准计费，`actual_cost` 为实际扣除，`account_cost` 为管理端成本；普通用户页面不应暴露管理端成本。默认模型定价为每 token，换算每百万 token 需乘以一百万，不能直接将累计消费称为单价。
@@ -58,7 +58,7 @@
 | 上游事实 | Helper 记账规则 |
 | --- | --- |
 | 订单列表按 `created_at` 倒序，最多 100 条/页，没有按支付日期过滤的参数。 | 一次只允许一个管理员同步；默认最多 200 页，读取阶段总时限 120 秒。校验总数、唯一 ID、返回的页码与可解析的创建时间顺序；遇到变化、超限或提前结束不提交部分账目。成功扫描才在本地事务中入账并推进截止时间。普通查看/翻页只读本地账本。上游没有跨页快照保证。 |
-| 确认支付时上游写 `pay_amount` 与 `paid_at`；`amount` 是订单额度口径，可含充值奖励。 | 仅 `order_type=balance`、状态为 `PAID`/`RECHARGING`/`COMPLETED`、付款时间有效、金额为正且精确到分、人民币币种可核实时自动入账。记的是毛收款，不是支付商结算净额。以付款时刻换算站点当地日期，按绑定上游地址和订单 ID 去重；改变绑定地址会切换账本范围。 |
+| 确认支付时上游写 `pay_amount` 与 `paid_at`；`amount` 是订单额度口径，可含充值奖励。自 v0.2.28 起，已经过验证的成功付款可恢复已过期订单，不再受原来的 5 分钟宽限期限制。 | 仅 `order_type=balance`、状态为 `PAID`/`RECHARGING`/`COMPLETED`、付款时间有效、金额为正且精确到分、人民币币种可核实时自动入账。记的是毛收款，不是支付商结算净额。以付款时刻换算站点当地日期，按绑定上游地址和订单 ID 去重；改变绑定地址会切换账本范围。 |
 | 列表的 `currency` 在订单快照缺失或无效时也可能返回默认 `CNY`。`payment_type` 不等于提供商身份。 | 同时要求 `currency=CNY` 和已核对的 `provider_key`（`alipay`、`wxpay`、`easypay`）。Stripe、Airwallex、未知或缺失提供商即便显示 CNY 也不自动入账。外币、无法确认的已付款订单交管理员按人民币凭证处理，不自动换汇。 |
 | `refund_amount` 按订单金额口径记录，实际网关退款可另行按比例、币种精度计算。 | 不将该字段视为人民币或自动扣款。保留原实收，核实后按实际退款日、金额及私有凭证编号登记关联支出；部分退款可多笔但不能重复或超过实收。首次同步就已退款的订单也不反推原收款；先核实收入，再处理退款。 |
 

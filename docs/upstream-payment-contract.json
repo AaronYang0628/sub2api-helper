@@ -1,6 +1,6 @@
 {
-  "reviewed_tag": "v0.2.27",
-  "reviewed_commit": "4f41f253f4422753ce7ba16f7ad7ab5d0bdf05e5",
+  "reviewed_tag": "v0.2.28",
+  "reviewed_commit": "aa5d53fe81509314f371d53e3b3aa6495ac88b00",
   "files": {
     "backend/internal/handler/admin/payment_handler.go": "8dbeb9a295595db97a0c4bddc6ae8dc6b903257a985ee6341512ce7b89536cdd",
     "backend/internal/payment/currency.go": "0813c724612422908b8835930185cc55283bdf1726b5600b977a7306765e32f8",
@@ -9,9 +9,9 @@
     "backend/internal/server/routes/payment.go": "f3d544119054b635c11d1a294ebfae2df2ab92cb908e616801d357bd1a4eaef5",
     "backend/internal/service/payment_amounts.go": "b5588f3027fafe73709722b8efe8b21f4e1ec91db37495c46c690d1ec3abf7cc",
     "backend/internal/service/payment_currency.go": "6f074b0137594453467b4d7dcd0831154393f3dbe332190a82eeaa99e1982480",
-    "backend/internal/service/payment_fulfillment.go": "0e0e17eedebaff0231d50d8e55386db10d5aad6d1c41b03fee8c8bc71ab3bc01",
+    "backend/internal/service/payment_fulfillment.go": "966279ada8389bf48580a42dd545d62f9a8d8167f225e5bc36152830502c725e",
     "backend/internal/service/payment_order.go": "56289b09554bfec5354f41e00a5b8f6d6b4bc315e00735cfbd227be75fadb179",
     "backend/internal/service/payment_refund.go": "915c7344da8cce866d84db9d69c24af99bbb361cd21b830c8378b0e14caeb910",
-    "backend/internal/service/payment_service.go": "072a60434665877dfd83b4e0f360f86e79cc80015d4e73b024736848b48ae631"
+    "backend/internal/service/payment_service.go": "98790e6c41d84882dea23f7a9bd22c0c6c0cf5fcedd830b918d104292a6ba1ee"
   }
 }
