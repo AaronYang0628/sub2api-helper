@@ -1,11 +1,15 @@
 """Native row actions use fresh IDs and never adopt accounts on read."""
 
+import asyncio
 from copy import deepcopy
 from datetime import datetime, timezone
 from functools import partial
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
+from zoneinfo import ZoneInfo
+
+import httpx
 
 from fastapi import FastAPI, Header, HTTPException
 from fastapi.testclient import TestClient
@@ -731,6 +735,89 @@ class NativeApiTests(unittest.TestCase):
         self.assertEqual(self.client.get(path + "?user_id=7").status_code, 401)
         self.assertEqual(self.upstream.user_list_reads, reads_before)
         self.assertEqual(self.upstream.writes, [])
+
+    def flag_user(self, uid=7, balance="1", spent="3"):
+        now = datetime.now(timezone.utc)
+        rule = next(iter(self.store.list("automations")), None) or self.store.create(
+            "automations", {"name": "余额", "type": "balance_below_usage", "enabled": True, "color": "green", "timezone": "Asia/Shanghai"})
+        self.store.record_balance_scan(rule_id=rule["id"], site="", zone="Asia/Shanghai", now=now, truncated=False, cleared=set(),
+                                       day=now.astimezone(ZoneInfo("Asia/Shanghai")).date().isoformat(),
+                                       flagged=[{"user_id": uid, "balance": balance, "spent": spent}])
+
+    def test_balance_rows_are_rechecked_live_with_one_shared_listing_and_a_targeted_refresh(self):
+        self.flag_user()
+        self.upstream.users[7]["balance"] = 1
+        path = "/_helper/api/users/mail-summaries"
+        item = self.client.get(path, params=[("user_id", 7)]).json()["items"][0]
+        self.assertEqual((item["tone"], item["source"], item["has_mail"]), ("green", "balance", False))
+        self.assertTrue(item["balance_flag_id"])
+        self.assertTrue(item["balance_expires_at"].endswith("+00:00"))
+        self.assertEqual(item["tone_label"], "余额 $1 低于今日已消耗 $3")
+        # Top-ups below the usage keep the tint and update the amount; a snapshot is shared, not repeated.
+        self.upstream.users[7]["balance"] = 2
+        self.assertEqual(self.client.get(path, params=[("user_id", 7)]).json()["items"][0]["tone_label"], "余额 $1 低于今日已消耗 $3",
+                         "a seconds-old shared snapshot")
+        self.assertEqual(self.upstream.user_list_reads, 1)
+        # Refresh asks the upstream for that one user only and invalidates the snapshot.
+        refreshed = self.client.get(path, params=[("user_id", 7), ("refresh", "true")]).json()["items"][0]
+        self.assertEqual(refreshed["tone_label"], "余额 $2 低于今日已消耗 $3")
+        self.assertEqual((self.upstream.user_list_reads, self.upstream.user_reads), (1, 1))
+        self.upstream.users[7]["balance"] = 3
+        self.assertEqual(self.client.get(path, params=[("user_id", 7), ("refresh", "true")]).json()["items"], [])
+        self.upstream.users[7]["balance"] = 2.5
+        self.assertEqual(self.client.get(path, params=[("user_id", 7)]).json()["items"][0]["tone_label"], "余额 $2.5 低于今日已消耗 $3")
+        self.assertEqual(self.client.get(path, params=[("user_id", 7), ("user_id", 8), ("refresh", "true")]).status_code, 422)
+        self.assertEqual(self.client.get(path, params=[("user_id", 999), ("refresh", "true")]).json(), {"items": []})
+        self.assertEqual(self.upstream.writes, [])
+        self.assertEqual(self.store.audits(), [])
+
+    def test_balance_dismiss_is_local_idempotent_and_fails_on_a_stale_target(self):
+        self.flag_user()
+        self.upstream.users[7]["balance"] = 1
+        path = "/_helper/api/users/mail-summaries"
+        flag_id = self.client.get(path, params=[("user_id", 7)]).json()["items"][0]["balance_flag_id"]
+        dismiss = "/_helper/api/users/7/balance-flag/dismiss"
+        self.assertEqual(self.client.post(dismiss, json={"balance_flag_id": flag_id}, headers={"Authorization": "Bearer nope"}).status_code, 401)
+        for bad in ({}, {"balance_flag_id": ""}, {"balance_flag_id": "x y"}, {"balance_flag_id": flag_id, "tone": "red"}):
+            self.assertEqual(self.client.post(dismiss, json=bad).status_code, 422)
+        self.assertEqual(self.client.post(dismiss, json={"balance_flag_id": "stale"}).status_code, 409)
+        self.assertEqual(self.client.post("/_helper/api/users/999/balance-flag/dismiss", json={"balance_flag_id": flag_id}).status_code, 502)
+        # A wallet that already covers the usage makes the target stale too.
+        self.upstream.users[7]["balance"] = 3
+        self.assertEqual(self.client.post(dismiss, json={"balance_flag_id": flag_id}).status_code, 409)
+        self.upstream.users[7]["balance"] = 1
+        self.store.record_mail(kind="idle_reminder", user_id=7, rule_id=1, rule_name="r", subject="s", at="2026-12-01T00:00:00+00:00")
+        done = self.client.post(dismiss, json={"balance_flag_id": flag_id})
+        self.assertEqual((done.status_code, done.json()), (200, {"ok": True}))
+        self.assertEqual(self.upstream.writes, [])
+        self.assertIn(("native.balance_flag_dismiss", 60), self.limits)
+        self.upstream.users[7]["balance"] = 1.5  # snapshot may still be fresh; the mail tint returns, the balance mark does not
+        item = self.client.get(path, params=[("user_id", 7), ("refresh", "true")]).json()["items"][0]
+        self.assertEqual((item["source"], item["tone"], item["has_mail"]), ("mail", "yellow", True))
+        self.assertNotIn("balance_flag_id", item)
+        self.assertEqual(self.store.mail_summaries()[7]["count"], 1, "mail marks and history untouched")
+        self.assertEqual(self.client.post(dismiss, json={"balance_flag_id": flag_id}).status_code, 200, "repeating is harmless")
+
+    def test_concurrent_summary_reads_share_one_listing(self):
+        self.flag_user()
+        calls = []
+        original = self.upstream.list_users
+
+        async def slow():
+            calls.append(1)
+            await asyncio.sleep(0.05)
+            return await original()
+
+        self.upstream.list_users = slow
+
+        async def run():
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=self.app), base_url="http://t",
+                                         headers={"Authorization": "Bearer verified-admin"}) as client:
+                return await asyncio.gather(*(client.get("/_helper/api/users/mail-summaries", params=[("user_id", 7)]) for _ in range(5)))
+
+        responses = asyncio.run(run())
+        self.assertEqual([r.status_code for r in responses], [200] * 5)
+        self.assertEqual(len(calls), 1)
 
 
 if __name__ == "__main__":

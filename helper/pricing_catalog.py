@@ -24,11 +24,11 @@ from typing import Any
 import httpx
 
 DEFAULT_URL = "https://raw.githubusercontent.com/Wei-Shaw/model-price-repo/main/model_prices_and_context_window.json"
-# Exact published bytes at model-price-repo/e6dd800f0d023b1a8cc388d4f74d0d0fd3fc4477.
+# Exact published bytes at model-price-repo/8994b45430f8944bf4ca735c322a1f069f3727e5.
 # Digest is the upstream .sha256 at that commit; the date is the snapshot's version, not boot time.
 BUNDLED_PATH = Path(__file__).with_name('resources') / 'public-model-prices.json'
-BUNDLED_SHA256 = 'b7a523167f7a4486ec19e1d11968ce2b0096387e835c84cf3a221588de6c3f8f'
-BUNDLED_AT = '2026-12-05T00:46:20+00:00'
+BUNDLED_SHA256 = 'c0ed6d28a08800f07180cb9368ac99fab3cc93a951f62dc98266f53849668ad9'
+BUNDLED_AT = '2026-12-12T02:31:35+00:00'
 MAX_BYTES = 8 * 1024 * 1024
 TTL_SECONDS = 6 * 3600
 RETRY_SECONDS = 300

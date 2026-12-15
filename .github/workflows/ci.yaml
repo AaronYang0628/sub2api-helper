@@ -89,8 +89,13 @@ jobs:
               exit 1
             fi
           done
-      - name: Build the GitHub Pages demo from the current UI
-        run: node site/build.mjs
+      - name: Verify the GitHub Pages demo under a repository prefix
+        env:
+          HELPER_CHROMIUM_PATH: /usr/bin/google-chrome
+          HELPER_PLAYWRIGHT_PATH: ${{ runner.temp }}/helper-browser/node_modules/playwright-core
+        run: |
+          node site/build.mjs
+          node tests/pages_ui/test.cjs
       - run: docker build --label "org.opencontainers.image.revision=$GITHUB_SHA" -t sub2api-helper:test .
       - run: python tests/container_smoke.py sub2api-helper:test
       - name: Verify ingress isolation and native UI rollback

@@ -55,8 +55,9 @@
 - 🏆 **用量排名**：沿用上游用量表并追加预计奖励；普通用户看到去标识化榜单，管理员行与其他行完全一样。
 - 🧭 **可用模型**：每个分组能用哪些模型，一键复制模型名与思考档位；不碰上游「可用渠道」。
 - 📒 **运营流水**：人民币现金收支，订单同步、支付宝微信账单导入、定期记账；对外只读且白名单化，不含付款人。
-- 📖 **接入指南**：按分组、客户端、系统写接入教程，用户在原生「使用密钥」弹窗里直接看到。
-- 🔐 **Key 不外泄**：管理 Key 只在服务端加密保存；模型调用只用分组已有的普通 Key，浏览器只拿到名称和 ID。
+- 📖 **使用前必读**：用标注图讲清怎么建密钥、充值、看状态、找模型，报错后先查哪里。管理员可单独开启[免登录阅读](docs/deployment.md#可选分享免登录的使用前必读)，分享 `/_helper/guide`。
+- 🧩 **接入指南**：每个分组按客户端和系统配置图文步骤，用户在「使用密钥」里复制已填好本人 Key 的代码。
+- 🔐 **凭据隔离**：管理 Key 只在服务端加密保存；画廊等模型调用只用分组已有的普通 Key，浏览器只拿到名称和 ID。
 
 ## 🧩 它是怎么接进去的
 
@@ -116,7 +117,7 @@ flowchart LR
 | 方式 | 命令 | 适合 |
 | :-- | :-- | :-- |
 | 源码构建 | `docker compose up -d --build` | 想看着源码跑 |
-| 发布镜像 | `docker pull ghcr.io/aaronyang0628/sub2api-helper:0.2.28` | 直接上生产 |
+| 发布镜像 | `docker pull ghcr.io/aaronyang0628/sub2api-helper:0.2.29` | 直接上生产 |
 | 逐提交镜像 | `ghcr.io/aaronyang0628/sub2api-helper:sha-<提交 SHA>` | 尝鲜尚未发版的改动（amd64） |
 
 ```sh
@@ -145,7 +146,7 @@ node site/build.mjs                                   # 构建演示站
 python3 -m http.server 8090 --directory _site
 ```
 
-改了共享样式后用 `npm --prefix ui ci && npm --prefix ui run build` 重新生成 CSS。浏览器回归见[测试说明](tests/native_ui/README.md)；构建镜像后可运行 `python3 tests/container_smoke.py sub2api-helper:0.2.28` 验证容器流程。
+改了共享样式后用 `npm --prefix ui ci && npm --prefix ui run build` 重新生成 CSS。浏览器回归见[测试说明](tests/native_ui/README.md)；构建镜像后可运行 `python3 tests/container_smoke.py sub2api-helper:0.2.29` 验证容器流程。
 
 ## 📚 文档索引
 

@@ -120,14 +120,14 @@ function table(headers, rows) {
 }
 function row(cells) { return el('tr', {}, cells.map(cell => el('td', {}, cell))); }
 function nameCell(name, secondary) { return el('div', {}, el('span', { class: 'name' }, name || '—'), secondary ? el('span', { class: 'secondary' }, secondary) : null); }
-function switcher(checked, action, label = '') {
+function switcher(checked, action, label = '', isDisabled = () => false) {
   const caption = el('span', {}, label);
   const values = ['已启用', '已暂停'].includes(label) ? ['已暂停', '已启用'] : ['开启', '关闭'].includes(label) ? ['关闭', '开启'] : label === '启用' ? ['启用', '已启用'] : null;
   const input = el('input', { type: 'checkbox', class: 'helper-switch-input', checked, 'aria-label': label || '启用', onchange: async event => {
     input.disabled = true;
     try { await action(event.target.checked); if (values) { caption.textContent = values[Number(input.checked)]; input.setAttribute('aria-label', caption.textContent); } }
     catch (error) { input.checked = !input.checked; toast(errorText(error), true); }
-    finally { input.disabled = false; }
+    finally { input.disabled = isDisabled(); }
   } });
   return el('label', { class: 'helper-switch' }, input, el('span', { class: 'switch', 'aria-hidden': 'true' }, el('span', { class: 'switch-thumb' })), caption);
 }
@@ -406,21 +406,45 @@ function indexMailSummaries(value) {
   for (const [id, item] of Object.entries(obj)) if (item && typeof item === 'object') map[id] = item;
   return map;
 }
+// Rows, mail marks and the live balance marks come from one combined read: no per-user requests.
+// While the list stays visible it is re-read about once a minute (and once when the tab comes back to
+// the foreground), so a recharged or otherwise recovered user loses the tint without reopening the page.
+const USERS_REFRESH_MS = 60000;
+let usersViewStop = null;
+function balanceFlagLive(summary) {
+  // A balance tint is valid only until the server's own expiry; a failed re-read never extends it.
+  // What lies underneath is not guessed here: the next successful read shows it.
+  if (!summary || summary.source !== 'balance' || typeof summary.balance_flag_id !== 'string' || !summary.balance_flag_id) return null;
+  const until = typeof summary.balance_expires_at === 'string' ? Date.parse(summary.balance_expires_at) : NaN;
+  return Number.isFinite(until) && until > Date.now() ? summary.balance_flag_id : null;
+}
 async function usersPage() {
-  const [users, rules, marks, summariesRes] = await Promise.allSettled(['/users', '/rules', '/reminder-marks', '/mail-summaries'].map(path => api(path)));
-  if (users.status === 'rejected') throw users.reason;
-  state.users = users.value; state.rules = rules.status === 'fulfilled' ? rules.value : [];
-  const reminded = marks.status === 'fulfilled' ? (marks.value?.marks || {}) : {};
-  const mailSummaries = summariesRes.status === 'fulfilled' ? indexMailSummaries(summariesRes.value) : {};
+  const version = generation;
+  const readCombined = () => api('/users?with_marks=true');
+  const [usersRes, rules] = await Promise.allSettled([readCombined(), api('/rules')]);
+  // A page that finishes after the admin moved on must never register its timers or overwrite state.
+  if (version !== generation) throw new Error('页面已切换');
+  if (usersRes.status === 'rejected') throw usersRes.reason;
+  const initial = usersRes.value;
+  if (!Array.isArray(initial?.users) || !initial.summaries || typeof initial.summaries !== 'object' || !initial.marks || typeof initial.marks !== 'object') {
+    throw new Error('用户列表读取失败：响应格式不兼容');
+  }
+  state.users = initial.users; state.rules = rules.status === 'fulfilled' ? rules.value : [];
+  let reminded = initial.marks;
+  let mailSummaries = indexMailSummaries(initial.summaries);
   const target = el('div');
-  function paint(query = '', onlyActive = true) {
-    const users = state.users.filter(u => (!onlyActive || u.status === 'active') && `${u.email} ${u.username} ${u.id}`.toLowerCase().includes(query.toLowerCase()));
+  const count = el('span', { class: 'count' }, `共 ${state.users.length} 位用户`);
+  let query = ''; let active = true;
+  function paint() {
+    const users = state.users.filter(u => (!active || u.status === 'active') && `${u.email} ${u.username} ${u.id}`.toLowerCase().includes(query.toLowerCase()));
     target.replaceChildren(users.length ? table(['用户', '状态', '角色', '最后模型调用', '注册时间', '操作'], users.map(u => {
       const mark = reminded[u.id];
       const summary = mailSummaries[u.id];
       const isReminded = Boolean(summary?.reminded || mark);
-      // The server decides the tint; without a summary (it failed to load) a known test mark still shows yellow.
-      const tone = tones[summary?.tone] ? summary.tone : (!summary && mark ? 'yellow' : null);
+      // The server decides the tint; without a summary (that user has no row state) a known test mark still shows yellow.
+      let tone = tones[summary?.tone] ? summary.tone : (!summary && mark ? 'yellow' : null);
+      const liveFlag = balanceFlagLive(summary);
+      if (tone && summary?.source === 'balance' && !liveFlag) tone = null; // expired while a re-read failed: show nothing rather than a stale tint
       const hasMail = summary ? summary.has_mail !== false : Boolean(mark);
       const toneIsReminder = /^已发(闲置|测试)提醒/.test(summary?.tone_label || '');
       const hasIdle = Boolean(summary?.idle_reminder || summary?.kind === 'idle_reminder');
@@ -445,20 +469,95 @@ async function usersPage() {
         el('td', {}, el('div', { class: 'button-group' }, button('✉ 发邮件', () => sendEmail(u), 'small', { disabled: !state.status.mail_configured }),
           button('测试提醒', () => reminderTestDialog({ user: u }), 'small', { disabled: !u.email || !state.rules.length }),
           hasMail && (isReminded || hasManual || summary?.tone) ? button('清除标记', () => {
-            if (confirm(`确认清除 ${u.email} 的邮件标记？行将恢复正常显示；发信记录与防重复发信的台账保留，之后再发信会重新标记。`)) run(() => api(`/users/${u.id}/mail-marks/clear`, 'POST'), '邮件标记已清除');
+            if (confirm(`确认清除 ${u.email} 的邮件标记？发信记录与防重复发信的台账保留，之后再发信会重新标记；若仍有余额标记等其他标色，行会保留对应颜色。`)) run(() => api(`/users/${u.id}/mail-marks/clear`, 'POST'), '邮件标记已清除');
+          }, 'small') : null,
+          // Offered by the mark's source, not its colour: a balance-only row has no mail to clear, and
+          // the mail clear above never touches the balance episode. The id is read at click time so a
+          // background refresh can never make the button quote an episode the server already dropped.
+          liveFlag ? button('清除余额标记', () => {
+            if (!confirm(`确认清除 ${u.email} 的这次余额标记？不改余额；条件解除后再次跌破或新的一天会重新标记。`)) return;
+            run(async () => {
+              try {
+                const flag = balanceFlagLive(mailSummaries[u.id]);
+                if (!flag) throw new Error('余额标记已变化或已解除，请刷新后重试。');
+                await api(`/users/${u.id}/balance-flag/dismiss`, 'POST', { balance_flag_id: flag });
+                // A confirmed dismissal stands even if the follow-up listing is unavailable.
+                // Only the server can say which mail tint, if any, should reappear.
+                const current = mailSummaries[u.id];
+                if (version === generation && current?.balance_flag_id === flag) {
+                  mailSummaries[u.id] = { ...current, tone: null, source: '', tone_label: '', balance_flag_id: null, balance_expires_at: null };
+                  paint(); armExpiry();
+                }
+              } finally {
+                // Whatever the server answered, the row is re-read at once: a success drops the tint,
+                // a refusal adopts the episode the server holds now so the retry quotes the right id.
+                await refreshNow(true);
+              }
+            }, '余额标记已清除', false);
           }, 'small') : null,
           button(u.status === 'active' ? '禁用' : '启用', () => {
             const status = u.status === 'active' ? 'disabled' : 'active'; if (confirm(`确认${status === 'active' ? '启用' : '禁用'}用户 ${u.email}？`)) run(() => api(`/users/${u.id}/status`, 'POST', { status }), '用户状态已更新');
           }, `small ${u.status === 'active' ? 'danger' : ''}`, { disabled: u.role === 'admin' }))));
     })) : empty('没有匹配的用户'));
   }
-  let query = ''; let active = true;
-  const search = input('search', '', 'search', { placeholder: '搜索邮箱、用户名或 ID', oninput: e => { query = e.target.value; paint(query, active); } });
+  const refreshState = { seq: 0, busy: false, disposed: false, timer: 0, expiryTimer: 0 };
+  function armExpiry() {
+    clearTimeout(refreshState.expiryTimer); refreshState.expiryTimer = 0;
+    let next = 0;
+    for (const item of Object.values(mailSummaries)) {
+      if (!balanceFlagLive(item)) continue;
+      const at = Date.parse(item.balance_expires_at);
+      if (!next || at < next) next = at;
+    }
+    if (!next) return;
+    // The server's own deadline is enforced locally too: past it the tint goes with the next repaint,
+    // even while every re-read is failing. What replaces it is never guessed.
+    refreshState.expiryTimer = setTimeout(() => {
+      if (refreshState.disposed || version !== generation) return;
+      paint();
+      armExpiry();
+    }, Math.min(Math.max(next - Date.now(), 0) + 100, 2147483000));
+  }
+  async function refreshNow(force = false) {
+    if (refreshState.disposed || version !== generation || !authorized) return;
+    if (refreshState.busy && !force) return;
+    refreshState.busy = true;
+    const seq = ++refreshState.seq;
+    try {
+      const data = await readCombined();
+      if (refreshState.disposed || version !== generation || !authorized || seq !== refreshState.seq) return;
+      if (!Array.isArray(data?.users) || !data.summaries || typeof data.summaries !== 'object' || !data.marks || typeof data.marks !== 'object') return;
+      state.users = data.users;
+      reminded = data.marks;
+      mailSummaries = indexMailSummaries(data.summaries);
+      count.textContent = `共 ${state.users.length} 位用户`;
+      paint();
+      armExpiry();
+    } catch (_) {
+      // A failed re-read changes nothing shown: the last confirmed state stays, and a balance tint
+      // still ends at its own server-given expiry, never later.
+    } finally { if (seq === refreshState.seq) refreshState.busy = false; }
+  }
+  function dispose() {
+    if (refreshState.disposed) return;
+    refreshState.disposed = true;
+    clearInterval(refreshState.timer);
+    clearTimeout(refreshState.expiryTimer);
+    document.removeEventListener('visibilitychange', onVisible);
+    if (usersViewStop === dispose) usersViewStop = null;
+  }
+  function onVisible() { if (!document.hidden) refreshNow(); }
+  document.addEventListener('visibilitychange', onVisible);
+  refreshState.timer = setInterval(() => {
+    if (refreshState.disposed || version !== generation || !target.isConnected) { dispose(); return; }
+    if (!document.hidden) refreshNow();
+  }, USERS_REFRESH_MS);
+  usersViewStop = dispose;
+  const search = input('search', '', 'search', { placeholder: '搜索邮箱、用户名或 ID', oninput: e => { query = e.target.value; paint(); } });
   paint();
+  armExpiry();
   return [mailNotice(), rules.status === 'rejected' ? notice(`闲置提醒读取失败：${errorText(rules.reason)}`, 'error') : null,
-    marks.status === 'rejected' ? notice(`测试提醒标记读取失败：${errorText(marks.reason)}`, 'error') : null,
-    summariesRes.status === 'rejected' ? notice(`邮件摘要读取失败：${errorText(summariesRes.reason)}`, 'error') : null,
-    card('', '', [el('div', { class: 'toolbar' }, el('div', { class: 'search' }, search), switcher(true, async value => { active = value; paint(query, active); }, '仅启用用户'), el('span', { class: 'count' }, `共 ${state.users.length} 位用户`)), target])];
+    card('', '', [el('div', { class: 'toolbar' }, el('div', { class: 'search' }, search), switcher(true, async value => { active = value; paint(); }, '仅启用用户'), count), target])];
 }
 function editEmailTemplate(item = {}) {
   modal(item.id ? '编辑邮件模板' : '新建邮件模板', [
@@ -506,7 +605,7 @@ async function editAutomation(item = {}) {
     const nameInput = input('name', item.name || '', 'text', { maxlength: 100, placeholder: '默认：余额低于今日消耗标色' });
     const zoneInput = input('timezone', item.timezone || defaultZone, 'text', { required: true });
     details.replaceChildren(
-      notice('当用户的钱包余额小于今天已经从余额扣掉的额度时，在用户列表里把该用户的行标成下面的颜色。只标色：不发邮件、不改余额、不改用户状态；订阅额度的消耗不计入。约每 5 分钟刷新一次，余额充值后最多几分钟恢复。仅统计启用中的普通用户。'),
+      notice('当用户的钱包余额小于今天已经从余额扣掉的额度时，在用户列表里把该用户的行标成下面的颜色。只标色：不发邮件、不改余额、不改用户状态；订阅额度的消耗不计入。约每 5 分钟扫描一次今日消耗，用户列表的标色约每 60 秒复核一次，余额充值后通常一分钟内恢复、无需重开页面。仅统计启用中的普通用户。'),
       field('标注颜色', toneSelect('color', item.color || 'green'), '默认绿色。同一用户同时有此标色和邮件标色时，显示此标色。'),
       el('details', { class: 'more-settings' }, el('summary', {}, '更多设置'),
         el('div', { class: 'more-settings-body' }, field('规则名称', nameInput), field('「今天」的时区', zoneInput, '按此时区的自然日统计今日消耗。'))));
@@ -1363,18 +1462,21 @@ async function modulesPage() {
     finally { busy = false; paint(); }
   });
   function setFeedback(text, failed = false) { feedback.textContent = text; feedback.className = `connection-feedback${failed ? ' error' : ''}`; }
-  function draftOrigin() {
-    const value = origin.value.trim();
+  function validOrigin(value) {
     try { const url = new URL(value); return ['http:', 'https:'].includes(url.protocol) && !url.username && !url.password && !url.search && !url.hash && url.pathname === '/' ? url.origin : ''; } catch (_) { return ''; }
   }
+  const draftOrigin = () => validOrigin(origin.value.trim());
   function dirty() { return origin.value.trim().replace(/\/+$/, '') !== savedOrigin.replace(/\/+$/, ''); }
   function accept(data) { settings = data; savedOrigin = data.public_origin || ''; origin.value = savedOrigin; state.status.public_url = savedOrigin; settingsError = ''; syncUncertain = false; }
   // Upstream lists a custom menu item either for users (and an admin's personal section) or for admins only.
   const placementOf = key => state.modules.visibility?.[key] === 'admin' ? 'admin' : 'user';
   const placements = [];
+  const revokeHint = '免登录公开链接也将关闭；重新上线或移回用户端不会自动恢复。';
   async function saveModules(changes, message) {
     busy = true; paint(); setFeedback('正在更新功能并核对上游菜单…');
-    try { state.modules = await api('/modules', 'PUT', { ...state.modules, ...changes }); toast(message); await render(); }
+    // Consent to public access is never part of an ordinary module save, even from a stale tab.
+    const { guide_public, ...modules } = state.modules;
+    try { state.modules = await api('/modules', 'PUT', { ...modules, ...changes }); toast(message); await render(); }
     catch (error) { syncUncertain = true; paint(); throw error; }
     finally { busy = false; paint(); }
   }
@@ -1389,7 +1491,8 @@ async function modulesPage() {
           const target = event.target.value;
           if (target === placementOf(key)) return;
           const wording = target === 'admin' ? '移到管理员端？普通用户将无法再打开该页面' : '移回用户端';
-          if (!confirm(`确认将「${title}」${wording}，并同步上游菜单？`)) { sync(); return; }
+          const hint = key === 'guide' && target === 'admin' ? `\n${revokeHint}` : '';
+          if (!confirm(`确认将「${title}」${wording}，并同步上游菜单？${hint}`)) { sync(); return; }
           try { await saveModules({ visibility: { ...(state.modules.visibility || {}), [key]: target } }, `「${title}」已${target === 'admin' ? '移到管理员端' : '移回用户端'}，菜单已同步`); }
           catch (error) { sync(); toast(errorText(error), true); }
         } });
@@ -1413,8 +1516,64 @@ async function modulesPage() {
   function referencePrices() {
     return moduleOption('catalog', '显示参考价', state.modules.catalog_prices !== false, value => saveModules({ catalog_prices: value }, value ? '已显示参考价' : '已隐藏参考价'));
   }
+  // Unlike the menu preview, this link never uses a draft, the detected origin or location.origin.
+  const publicGuideOrigin = () => {
+    const current = settings || state.status;
+    const root = validOrigin(savedOrigin);
+    return root && current.guide_public_url === `${root}/_helper/guide` ? root : '';
+  };
+  const guidePublicDisabled = () => busy || (state.modules.guide_public !== true &&
+    (!state.modules.guide || placementOf('guide') !== 'user' || !publicGuideOrigin() || dirty()));
+  const modulePageGeneration = generation;
+  const guidePublicLabel = '允许免登录访问';
+  const guidePublicToggle = switcher(state.modules.guide_public === true, async value => {
+    busy = true; paint();
+    try {
+      const headers = {};
+      if (value) {
+        const { etag } = await api('/guide', 'GET', undefined, { etag: true });
+        if (!guidePublicControl.isConnected) return;
+        if (!etag) throw new Error('无法核对教程版本，请刷新后重试。');
+        if (!confirm('允许免登录访问「使用前必读」？任何人都能阅读正文、查看截图并打开已填写的状态页地址。请先确认其中没有密钥、用户资料或内部地址。')) return;
+        headers['If-Match'] = etag;
+      }
+      const saved = await api('/modules', 'PUT', { guide_public: value }, { headers });
+      if (generation !== modulePageGeneration) return;
+      if (saved?.guide_public !== value) throw new Error('公开状态未确认，请刷新核对。');
+      state.modules.guide_public = value;
+      toast(value ? '已开启免登录访问' : '已关闭免登录访问');
+    } catch (error) {
+      // A lost response can follow a committed write. Read the local switch, not upstream menus.
+      if (generation !== modulePageGeneration) return;
+      try {
+        const actual = await api('/modules');
+        if (generation !== modulePageGeneration) return;
+        if (typeof actual?.guide_public !== 'boolean') throw new Error();
+        state.modules.guide_public = actual.guide_public;
+      } catch (_) { setFeedback('无法确认免登录访问是否已变更。请刷新核对后再分享链接或修改指南。', true); }
+      toast(errorText(error), true);
+    } finally { busy = false; paint(); }
+  }, '', guidePublicDisabled);
+  const guidePublicControl = guidePublicToggle.querySelector('input');
+  guidePublicControl.setAttribute('aria-label', guidePublicLabel);
+  const guidePublicHint = el('p', { class: 'caption' });
+  const publicLink = el('a', { class: 'module-url-text', target: '_blank', rel: 'noopener noreferrer', 'aria-label': '在新标签页打开公开指南' });
+  const publicCopy = el('button', { type: 'button', title: '复制公开链接', 'aria-label': '复制公开链接', onclick: async () => {
+    const copied = await copyText(publicLink.href); toast(copied ? '已复制公开链接' : '复制失败，请手动复制', !copied);
+  } }, helperIcon('clipboard'));
+  const publicLinkBox = el('div', {}, el('span', { class: 'caption' }, '公开链接（免登录，只读）'), el('div', { class: 'module-url' }, publicLink, publicCopy));
   function paint() {
     const changed = dirty(), previewOrigin = draftOrigin();
+    const isPublic = state.modules.guide_public === true, publicOrigin = publicGuideOrigin();
+    guidePublicControl.checked = isPublic;
+    guidePublicControl.disabled = guidePublicDisabled();
+    guidePublicHint.textContent = isPublic ? (publicOrigin ? '' : '免登录访问已开启。当前无法核对公开地址，仍可关闭访问。') :
+      !state.modules.guide || placementOf('guide') !== 'user' ? '先启用本页并将显示位置设为用户端，才能公开。' :
+      !publicOrigin || changed ? '请先核对并保存访问域名，再开启免登录访问。' : '未开启时，只能从登录后的菜单访问。';
+    guidePublicHint.hidden = !guidePublicHint.textContent;
+    publicLinkBox.hidden = !(isPublic && publicOrigin);
+    if (publicLinkBox.hidden) { publicLink.removeAttribute('href'); publicLink.textContent = ''; }
+    else { publicLink.href = `${publicOrigin}/_helper/guide`; publicLink.textContent = publicLink.href; publicLink.title = '在新标签页打开：' + publicLink.href; }
     origin.disabled = busy; save.disabled = busy || (!changed && Boolean(settings)); detect.disabled = busy || !detectedOrigin(); detect.textContent = settings?.sub2api_public_origin ? '使用 sub2api 地址' : '使用当前域名';
     sync.disabled = busy || changed || !settings?.ready;
     for (const { control, key } of switches) control.disabled = busy || changed || (!settings?.ready && !state.modules[key]);
@@ -1439,10 +1598,11 @@ async function modulesPage() {
     finally { busy = false; paint(); }
   });
   form.append(field('用户访问域名', origin, '填写用户浏览器访问 sub2api 的域名与协议，不含 /_helper 路径。'), el('div', { class: 'button-group' }, detect, save, sync), feedback, status);
-  const definitions = [ ['benchmark', 'sparkles', '智商检测'], ['pricing', 'chartBar', '模型价格统计'], ['ranking', 'trophy', '用户用量排名'], ['catalog', 'cube', '可用模型'], ['operations', 'creditCard', '站点收支公开'] ];
+  const definitions = [ ['benchmark', 'sparkles', '智商检测'], ['pricing', 'chartBar', '模型价格统计'], ['ranking', 'trophy', '用户用量排名'], ['catalog', 'cube', '可用模型'], ['operations', 'creditCard', '站点收支公开'], ['guide', 'infoCircle', '使用前必读'] ];
   const cards = el('div', { class: 'module-grid' }, definitions.map(([key, icon, title]) => {
     const toggle = switcher(state.modules[key], async value => {
-        if (!confirm(`确认${value ? '上线' : '下线'}「${title}」并同步上游菜单？`)) throw new Error('已取消操作');
+        const hint = key === 'guide' && !value ? `\n${revokeHint}` : '';
+        if (!confirm(`确认${value ? '上线' : '下线'}「${title}」并同步上游菜单？${hint}`)) throw new Error('已取消操作');
         await saveModules({ [key]: value }, '功能状态与上游菜单已确认同步');
       }, state.modules[key] ? '已启用' : '启用');
     switches.push({ control: toggle.querySelector('input'), key });
@@ -1454,8 +1614,11 @@ async function modulesPage() {
     const url = el('div', { class: 'module-url' }, text, copy);
     previews.set(key, { text, copy });
     return el('section', { class: 'card module-card' }, el('div', { class: 'module-icon' }, helperIcon(icon)), el('h2', {}, title),
-      key === 'catalog' ? referencePrices() : key === 'ranking' ? rankingAdmins() : null,
-      el('div', { class: 'module-bottom' }, pill(state.modules[key] ? '功能已启用' : '功能已关闭', state.modules[key] ? 'green' : ''), toggle), placement(key, title), url);
+      key === 'catalog' ? referencePrices() : key === 'ranking' ? rankingAdmins() :
+        key === 'guide' ? el('div', { class: 'module-option' }, button('编辑图文', () => helperOnboarding.edit(api), 'small')) : null,
+      el('div', { class: 'module-bottom' }, pill(state.modules[key] ? '功能已启用' : '功能已关闭', state.modules[key] ? 'green' : ''), toggle), placement(key, title),
+      key === 'guide' ? [el('p', { class: 'caption' }, '菜单链接（需登录）'), url,
+        el('div', { class: 'module-option mt-3' }, el('span', {}, guidePublicLabel), guidePublicToggle), guidePublicHint, publicLinkBox] : url);
   }));
   paint();
   return [card('菜单访问地址', '', el('div', { class: 'card-body' }, form)), previewLabel, cards];
@@ -1803,7 +1966,8 @@ async function rulesHubPage() {
     mailHistory.node);
 
   const autoRows = state.automations.map(item => row([
-    nameCell(item.name, automationTypes[item.type] || item.type),
+    // A rule named exactly after its type (the default name of the balance rule) shows that text once.
+    nameCell(item.name, item.name !== (automationTypes[item.type] || item.type) ? automationTypes[item.type] || item.type : ''),
     item.type === 'balance_below_usage'
       ? el('span', { class: 'inline-flex items-center gap-1.5' }, '余额 < 今日已消耗 → ', swatch(item.color || 'green'), tones[item.color] || tones.green)
       : (item.rewards || []).map(t => `第 ${t.rank} 名 $${t.amount}`).join(' / '),
@@ -2077,6 +2241,7 @@ function resolveRoute(hashRoute) {
 }
 async function render() {
   operationsView?.destroy(); operationsView = null;
+  usersViewStop?.(); usersViewStop = null;
   const version = ++generation;
   const target = resolveRoute(location.hash.slice(1));
   setConnectionState(authorized);

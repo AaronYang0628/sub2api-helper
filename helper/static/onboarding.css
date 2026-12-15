@@ -1,0 +1,167 @@
+/* 「使用前必读」 reader and editor layout. Step cards themselves come from guide-steps.css;
+ * this file owns the chapter shell, links and the editor dialog, in the
+ * upstream palette already used by feature-view.css and native.css (light + .dark). */
+
+/* Standalone reader, outside the signed-in menu's iframe. */
+.onb-public { max-width: 68rem; margin: 0 auto; }
+.onb-public-header { display: flex; align-items: center; justify-content: space-between; gap: .875rem; padding-bottom: 1.125rem; margin-bottom: 1.5rem; border-bottom: 1px solid #e5e7eb; }
+.dark .onb-public-header { border-color: #334155; }
+.onb-public-header .caption { margin-top: .25rem; line-height: 1.625; }
+.onb-public-header a { flex-shrink: 0; }
+@media (max-width: 767px) {
+  .onb-public-header { padding-bottom: .875rem; margin-bottom: 1rem; }
+}
+
+/* ---- Reader ----------------------------------------------------------------------------------- */
+.onb { display: block; min-width: 0; }
+.onb-sr-only { position: absolute; width: 1px; height: 1px; margin: -1px; padding: 0; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; border: 0; }
+.onb-empty { margin: 2rem .25rem; text-align: center; font-size: .875rem; color: #6b7280; }
+.dark .onb-empty { color: #94a3b8; }
+.onb-body { display: grid; gap: 1.25rem; min-width: 0; }
+.onb-mobile { display: none; margin-bottom: .75rem; }
+
+/* Chapter rail: the sidebar pattern, small and quiet. */
+.onb-rail { min-width: 0; }
+.onb-rail-list { display: flex; flex-direction: column; gap: .125rem; }
+.onb-rail-item { display: flex; align-items: center; justify-content: space-between; gap: .75rem; width: 100%; margin: 0; padding: .5rem .75rem; border: 0; border-radius: .5rem; background: none; color: #4b5563; font-family: inherit; font-size: .875rem; line-height: 1.25rem; text-align: left; cursor: pointer; transition: color .15s, background-color .15s; }
+.onb-rail-item:hover { background: #f3f4f6; color: #111827; }
+.onb-rail-item[aria-selected="true"] { background: #f0fdfa; color: #0f766e; font-weight: 500; }
+.onb-rail-item:focus-visible { outline: 2px solid rgba(20, 184, 166, .5); outline-offset: -2px; }
+.dark .onb-rail-item { color: #94a3b8; }
+.dark .onb-rail-item:hover { background: #1e293b; color: #f1f5f9; }
+.dark .onb-rail-item[aria-selected="true"] { background: rgba(15, 118, 110, .25); color: #5eead4; }
+.onb-rail-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.onb-rail-count { flex-shrink: 0; font-size: .75rem; color: #9ca3af; }
+.dark .onb-rail-count { color: #64748b; }
+
+.onb-panels { min-width: 0; }
+.onb-panel[hidden] { display: none; }
+.onb-panel-title { margin: 0 0 1rem; font-size: 1.125rem; font-weight: 600; line-height: 1.75rem; color: #111827; overflow-wrap: anywhere; }
+.dark .onb-panel-title { color: #fff; }
+
+/* Steps are a numbered sequence; the badge carries the number so the step card keeps its width. */
+.onb-steps { display: grid; gap: 1rem; margin: 0; padding: 0; list-style: none; counter-reset: onb-step; }
+.onb-step { display: grid; grid-template-columns: 1.75rem minmax(0, 1fr); gap: .625rem; align-items: start; min-width: 0; counter-increment: onb-step; }
+.onb-step::before { display: grid; place-items: center; width: 1.5rem; height: 1.5rem; margin-top: .125rem; border-radius: 9999px; background: #f3f4f6; color: #4b5563; font-size: .75rem; font-weight: 600; line-height: 1; content: counter(onb-step); }
+.dark .onb-step::before { background: rgba(51, 65, 85, .6); color: #cbd5e1; }
+.onb-step > * { min-width: 0; }
+.onb-step-missing { font-size: .875rem; color: #9ca3af; }
+
+/* Chapter action entries: only links the server sent. Inline, small, teal like .button.link. */
+.onb-actions { display: flex; flex-wrap: wrap; gap: .375rem 1.25rem; margin: 1.25rem 0 0; padding-top: 1rem; border-top: 1px solid #f3f4f6; }
+.dark .onb-actions { border-color: rgba(51, 65, 85, .6); }
+.onb-link { display: inline-flex; align-items: center; gap: .25rem; color: #0d9488; font-size: .875rem; font-weight: 500; line-height: 1.25rem; text-decoration: none; overflow-wrap: anywhere; }
+.onb-link:hover { color: #0f766e; text-decoration: underline; }
+.onb-link:focus-visible { outline: 2px solid rgba(20, 184, 166, .5); outline-offset: 2px; border-radius: .25rem; }
+.dark .onb-link { color: #2dd4bf; }
+.dark .onb-link:hover { color: #5eead4; }
+.onb-icon { width: 1rem; height: 1rem; flex-shrink: 0; }
+.onb-icon-small { width: .875rem; height: .875rem; }
+.onb-icon-tiny { width: .75rem; height: .75rem; }
+
+.onb-turn { display: flex; justify-content: space-between; gap: .75rem; margin-top: 1.5rem; }
+.onb-turn button:disabled { opacity: 0; pointer-events: none; }
+
+@media (min-width: 768px) {
+  .onb-body { grid-template-columns: 12rem minmax(0, 1fr); gap: 1.75rem; }
+  .onb-rail { position: sticky; top: 1rem; align-self: start; }
+}
+@media (max-width: 767px) {
+  .onb-rail { display: none; }
+  .onb-mobile { display: block; }
+  .onb-select { width: 100%; }
+}
+
+/* ---- Administrator editor ----------------------------------------------------------------------- */
+/* The console does not load native.css, so the dialog layout the native shell gets from there
+ * is repeated here, scoped to this dialog. Control classes (.btn, .input) are upstream's. */
+dialog.onb-editor-dialog { width: min(42rem, calc(100vw - 2rem)); max-height: 90vh; margin: auto; padding: 0; overflow: hidden; display: flex; flex-direction: column; }
+dialog.onb-editor-dialog:not([open]) { display: none; }
+dialog.onb-editor-dialog::backdrop { background: rgba(0, 0, 0, .5); backdrop-filter: blur(4px); }
+.onb-editor-dialog .modal-header { flex-shrink: 0; }
+.onb-editor-dialog .modal-title { display: flex; flex-wrap: wrap; align-items: baseline; gap: .5rem; min-width: 0; overflow-wrap: anywhere; }
+.onb-editor-dialog .modal-body { display: block; flex: 1 1 auto; min-height: 0; max-height: calc(90vh - 10rem); overflow-y: auto; }
+.onb-editor-dialog .modal-footer { flex-wrap: wrap; align-items: center; flex-shrink: 0; }
+/* The console never loads native.css, so the helper-native pieces this dialog reuses carry
+ * their own rules here, with the same values native.css gives them. */
+.onb-editor-dialog .helper-native-field { display: grid; gap: .375rem; min-width: 0; }
+.onb-editor-dialog .helper-native-field > .input-label { margin-bottom: 0; }
+.onb-editor-dialog .helper-native-message { margin: 0; font-size: .875rem; line-height: 1.6; color: #64748b; overflow-wrap: anywhere; }
+.dark .onb-editor-dialog .helper-native-message { color: #94a3b8; }
+.onb-editor-dialog .helper-native-message.error { color: #ef4444; }
+.onb-editor-dialog .helper-native-message.success { color: #059669; }
+.dark .onb-editor-dialog .helper-native-message.success { color: #34d399; }
+.onb-editor-dialog .helper-native-message[hidden] { display: none; }
+.onb-dirty { font-size: .75rem; font-weight: 400; color: #b45309; }
+.dark .onb-dirty { color: #fcd34d; }
+.onb-footer-space { flex: 1 1 auto; }
+
+.onb-edit { display: grid; gap: 1.25rem; min-width: 0; }
+.onb-edit-form { display: grid; gap: 1rem; min-width: 0; }
+.onb-edit-columns { display: grid; gap: 1rem; min-width: 0; }
+.onb-edit-main { display: grid; gap: 1rem; min-width: 0; align-content: start; }
+.onb-edit-chapter-head { display: grid; gap: .875rem; min-width: 0; }
+
+/* Chapter order rail inside the form; horizontal scroll on narrow dialogs. */
+.onb-edit-rail { display: flex; flex-direction: column; gap: .25rem; min-width: 0; }
+.onb-edit-rail-row { display: flex; align-items: center; gap: .125rem; min-width: 0; border-radius: .5rem; }
+.onb-edit-rail-row.is-active { background: #f0fdfa; }
+.dark .onb-edit-rail-row.is-active { background: rgba(15, 118, 110, .18); }
+.onb-edit-rail-item { flex: 1 1 auto; display: flex; align-items: center; justify-content: space-between; gap: .5rem; min-width: 0; margin: 0; padding: .45rem .625rem; border: 0; border-radius: .5rem; background: none; color: #4b5563; font-family: inherit; font-size: .8125rem; line-height: 1.25rem; text-align: left; cursor: pointer; }
+.onb-edit-rail-item:hover { background: #f3f4f6; color: #111827; }
+.onb-edit-rail-row.is-active .onb-edit-rail-item { color: #0f766e; font-weight: 500; }
+.onb-edit-rail-item:focus-visible, .onb-mini:focus-visible { outline: 2px solid rgba(20, 184, 166, .5); outline-offset: -2px; }
+.dark .onb-edit-rail-item { color: #94a3b8; }
+.dark .onb-edit-rail-item:hover { background: #1e293b; color: #f1f5f9; }
+.dark .onb-edit-rail-row.is-active .onb-edit-rail-item { color: #5eead4; }
+.onb-edit-rail-order { display: inline-flex; flex-shrink: 0; }
+
+/* Small ordering buttons, like the key-guide chips. */
+.onb-mini { display: inline-flex; align-items: center; justify-content: center; width: 1.5rem; height: 1.5rem; padding: 0; border: 0; border-radius: .375rem; background: none; color: #64748b; cursor: pointer; }
+.onb-mini:hover:not(:disabled) { background: #f1f5f9; color: #0f172a; }
+.onb-mini:disabled { opacity: .35; cursor: not-allowed; }
+.dark .onb-mini { color: #94a3b8; }
+.dark .onb-mini:hover:not(:disabled) { background: #334155; color: #fff; }
+.onb-mini-danger { flex-shrink: 0; padding: .25rem .5rem; border: 0; border-radius: .375rem; background: none; color: #64748b; font-family: inherit; font-size: .75rem; cursor: pointer; }
+.onb-mini-danger:hover { background: #f1f5f9; color: #0f172a; }
+.dark .onb-mini-danger { color: #94a3b8; }
+.dark .onb-mini-danger:hover { background: #334155; color: #fff; }
+.onb-mini-danger[data-armed] { color: #b45309; font-weight: 500; }
+.dark .onb-mini-danger[data-armed] { color: #fcd34d; }
+.onb-mini-danger:focus-visible { outline: 2px solid rgba(20, 184, 166, .5); outline-offset: -2px; }
+
+.onb-edit-steps { display: grid; gap: .875rem; min-width: 0; }
+.onb-edit-step { display: grid; gap: .625rem; min-width: 0; padding: .75rem; border: 1px solid #e2e8f0; border-radius: .75rem; }
+.dark .onb-edit-step { border-color: #334155; }
+.onb-edit-step-head { display: flex; align-items: center; gap: .5rem; }
+.onb-edit-step-no { flex: 1 1 auto; font-size: .75rem; font-weight: 600; color: #64748b; }
+.dark .onb-edit-step-no { color: #94a3b8; }
+.onb-edit-step-tools { display: inline-flex; align-items: center; gap: .25rem; }
+.onb-edit-step-order { display: inline-flex; }
+.onb-edit-add { display: flex; }
+
+/* Preview column, after the key-guide editor's side-by-side pattern. */
+.onb-preview { min-width: 0; display: grid; gap: .375rem; align-content: start; }
+.onb-preview .helper-native-preview-title { font-size: .75rem; font-weight: 600; color: #64748b; }
+.dark .onb-preview .helper-native-preview-title { color: #94a3b8; }
+.onb-preview .helper-native-preview { display: grid; gap: .375rem; padding: .75rem; border-radius: .75rem; border: 1px solid #e2e8f0; background: #f8fafc; font-size: .8125rem; line-height: 1.5; color: #334155; min-width: 0; }
+.dark .onb-preview .helper-native-preview { border-color: #334155; background: rgba(15, 23, 42, .5); color: #cbd5e1; }
+.onb-preview-body { min-width: 0; }
+.onb-preview-steps { display: grid; gap: 1rem; min-width: 0; }
+.onb-preview-steps .onb-panel-title { font-size: 1rem; line-height: 1.5rem; margin-bottom: .25rem; }
+
+@media (min-width: 1100px) {
+  dialog.onb-editor-dialog { width: min(76rem, calc(100vw - 2rem)); }
+  .onb-edit { grid-template-columns: minmax(0, 11fr) minmax(0, 9fr); align-items: start; }
+  .onb-preview { position: sticky; top: 0; }
+  .onb-preview-body { max-height: calc(90vh - 16rem); overflow: auto; }
+}
+@media (min-width: 560px) {
+  .onb-edit-columns { grid-template-columns: 11rem minmax(0, 1fr); }
+}
+@media (max-width: 559px) {
+  .onb-edit-rail { flex-direction: row; overflow-x: auto; padding-bottom: .25rem; }
+  .onb-edit-rail-row { flex: none; }
+  .onb-edit-rail-item { white-space: nowrap; }
+  .onb-editor-dialog .modal-header, .onb-editor-dialog .modal-body, .onb-editor-dialog .modal-footer { padding-left: 1rem; padding-right: 1rem; }
+}

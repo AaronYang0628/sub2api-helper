@@ -12,8 +12,8 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
 (async () => {
   const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'helper-console-ui-'));
   let publicOrigin = 'https://api.example.test', syncedOrigin = publicOrigin;
-  let modules = { benchmark: true, pricing: false, ranking: true, catalog: true, operations: false, catalog_prices: true, visibility: { benchmark: 'user', pricing: 'user', ranking: 'user', catalog: 'user', operations: 'admin' } };
-  let rejectSave = false, rejectSync = false, unverified = false, rejectModules = false;
+  let modules = { benchmark: true, pricing: false, ranking: true, catalog: true, operations: false, guide: false, guide_public: false, catalog_prices: true, visibility: { benchmark: 'user', pricing: 'user', ranking: 'user', catalog: 'user', operations: 'admin', guide: 'user' } };
+  let rejectSave = false, rejectSync = false, unverified = false, rejectModules = false, rejectMenuRead = false;
   let legacyMail = true, smtpSaved = false, rejectSmtpSave = false, failSmtpTest = false, noLogin = false;
   const missingSecret = '尚未在 Helper 填写 SMTP 密码';
   // Helper environment settings or a sub2api account without login are ready without a saved secret.
@@ -34,15 +34,42 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
     { id: 4, email: 'idle@example.test', username: 'idle-user', status: 'active', role: 'user' },
     { id: 5, email: 'manual@example.test', username: 'manual-user', status: 'active', role: 'user' },
     { id: 6, email: 'low@example.test', username: 'low-user', status: 'active', role: 'user' },
+    { id: 7, email: 'both@example.test', username: 'both-user', status: 'active', role: 'user' },
   ];
   const reminderAt = '2026-11-02T08:00:00Z';
   const reminderMarks = { 1: { rule_id: 1, rule_name: rules[0].name, at: reminderAt } };
-  const mailSummaries = {
-    1: { reminded: true, idle_reminder: null, reminder_test: { rule_id: 1, rule_name: rules[0].name, at: reminderAt }, manual: null, last_at: reminderAt, last_kind: 'reminder_test', count: 1, tone: 'yellow', tone_label: `已发测试提醒（${rules[0].name}）`, tone_at: reminderAt, source: 'mail', has_mail: true },
-    4: { reminded: true, idle_reminder: { rule_id: 1, rule_name: rules[0].name, at: '2026-11-01T10:00:00Z' }, reminder_test: null, manual: null, last_at: '2026-11-01T10:00:00Z', last_kind: 'idle_reminder', count: 1, tone: 'yellow', tone_label: `已发闲置提醒（${rules[0].name}）`, tone_at: '2026-11-01T10:00:00Z', source: 'mail', has_mail: true },
-    5: { reminded: false, idle_reminder: null, reminder_test: null, manual: { at: '2026-11-02T09:15:00Z', kind: 'manual_console' }, last_at: '2026-11-02T09:15:00Z', last_kind: 'manual_console', count: 1, tone: null, tone_label: '', tone_at: '', source: '', has_mail: true },
-    6: { reminded: false, idle_reminder: null, reminder_test: null, manual: null, last_at: '', last_kind: '', count: 0, tone: 'green', tone_label: '余额 $1 低于今日已消耗 $3', tone_at: '', source: 'balance', has_mail: false },
+  // Mail marks and balance flags are separate server-side state, merged into each row's summary at
+  // read time like store.row_states(): the live balance flag outranks the mail colour, and each of the
+  // two clear actions touches only its own half. balanceTtlMs is how far ahead the served expiry sits.
+  let balanceTtlMs = 600000, failCombined = false, balanceExpiryAt = null;
+  const balanceExpiry = () => balanceExpiryAt || new Date(Date.now() + balanceTtlMs).toISOString();
+  const mailState = {
+    1: { reminded: true, idle_reminder: null, reminder_test: { rule_id: 1, rule_name: rules[0].name, at: reminderAt }, manual: null, last_at: reminderAt, last_kind: 'reminder_test', count: 1, tone: 'yellow', tone_label: `已发测试提醒（${rules[0].name}）`, tone_at: reminderAt },
+    4: { reminded: true, idle_reminder: { rule_id: 1, rule_name: rules[0].name, at: '2026-11-01T10:00:00Z' }, reminder_test: null, manual: null, last_at: '2026-11-01T10:00:00Z', last_kind: 'idle_reminder', count: 1, tone: 'yellow', tone_label: `已发闲置提醒（${rules[0].name}）`, tone_at: '2026-11-01T10:00:00Z' },
+    5: { reminded: false, idle_reminder: null, reminder_test: null, manual: { at: '2026-11-02T09:15:00Z', kind: 'manual_console' }, last_at: '2026-11-02T09:15:00Z', last_kind: 'manual_console', count: 1, tone: null, tone_label: '', tone_at: '' },
+    7: { reminded: true, idle_reminder: { rule_id: 1, rule_name: rules[0].name, at: '2026-11-01T10:00:00Z' }, reminder_test: null, manual: null, last_at: '2026-11-01T10:00:00Z', last_kind: 'idle_reminder', count: 1, tone: 'yellow', tone_label: `已发闲置提醒（${rules[0].name}）`, tone_at: '2026-11-01T10:00:00Z' },
   };
+  const balanceFlags = {
+    6: { tone: 'green', balance: '1', spent: '3', flag: 'flag-6-a' },
+    7: { tone: 'green', balance: '0.5', spent: '3', flag: 'flag-7-a' },
+  };
+  const initialMarkState = () => ({ mail: JSON.parse(JSON.stringify(mailState)), balance: JSON.parse(JSON.stringify(balanceFlags)), marks: JSON.parse(JSON.stringify(reminderMarks)) });
+  const savedMarkState = initialMarkState();
+  function resetMarkState() {
+    for (const key of Object.keys(mailState)) delete mailState[key];
+    for (const key of Object.keys(balanceFlags)) delete balanceFlags[key];
+    for (const key of Object.keys(reminderMarks)) delete reminderMarks[key];
+    Object.assign(mailState, savedMarkState.mail); Object.assign(balanceFlags, savedMarkState.balance); Object.assign(reminderMarks, savedMarkState.marks);
+  }
+  function serveSummaries() {
+    const out = {};
+    for (const [id, mail] of Object.entries(mailState)) out[id] = { ...mail, source: mail.tone ? 'mail' : '', has_mail: true };
+    for (const [id, flag] of Object.entries(balanceFlags)) {
+      const base = out[id] || { reminded: false, idle_reminder: null, reminder_test: null, manual: null, last_at: '', last_kind: '', count: 0, has_mail: false };
+      out[id] = { ...base, tone: flag.tone, tone_label: `余额 $${flag.balance} 低于今日已消耗 $${flag.spent}`, tone_at: '', source: 'balance', balance_expires_at: balanceExpiry(), balance_flag_id: flag.flag };
+    }
+    return out;
+  }
   let nextMailHistoryId = 26;
   const mailHistoryEntries = Array.from({ length: 25 }, (_, index) => {
     const kinds = ['idle_reminder', 'reminder_test', 'manual_console', 'manual_native'];
@@ -117,16 +144,25 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
       { user_id: 104, rank: 1, amount: '50', month: '2026-09', status: 'skipped' }] }
   ];
   const writes = [], errors = [], resources = [], pendingMetrics = [], requests = [];
-  const labels = { benchmark: '智商检测', pricing: '模型价格统计', ranking: '用户用量排名', catalog: '可用模型', operations: '站点收支公开' };
-  const settings = () => ({ public_origin: publicOrigin, origin_source: 'stored', sub2api_public_origin: 'https://api.example.test', modules, menus: Object.entries(labels).map(([key, label]) => ({ key, id: `sub2api-helper-${key}`, label, url: `${publicOrigin}/_helper/features/${key}`, enabled: modules[key], icon_svg: '' })), ready: Boolean(publicOrigin), problems: [], in_sync: publicOrigin === syncedOrigin });
+  const labels = { benchmark: '智商检测', pricing: '模型价格统计', ranking: '用户用量排名', catalog: '可用模型', operations: '站点收支公开', guide: '使用前必读' };
+  const guideDefaults = JSON.parse(await fs.readFile(path.join(root, 'helper/guide-content.json'), 'utf8'));
+  let handbook = structuredClone(guideDefaults);
+  // Uploaded illustrations keep their exact bytes so a regression proves the round trip; the real
+  // server re-encodes, the point here is only that nothing is lost or corrupted on the way in.
+  const uploadedGuideImages = {};
+  let uploadGate = null;
+  const guideAddress = () => publicOrigin ? `${publicOrigin}/_helper/guide` : '';
+  const settings = () => ({ public_origin: publicOrigin, guide_public_url: guideAddress(), origin_source: 'stored', sub2api_public_origin: 'https://api.example.test', modules, menus: Object.entries(labels).map(([key, label]) => ({ key, id: `sub2api-helper-${key}`, label, url: `${publicOrigin}/_helper/features/${key}`, enabled: modules[key], icon_svg: '' })), ready: Boolean(publicOrigin), problems: [], in_sync: publicOrigin === syncedOrigin });
   const server = http.createServer(async (req, res) => {
     const url = new URL(req.url, 'http://localhost');
     if (url.pathname.startsWith('/_helper/api/admin/')) {
-      let raw = ''; for await (const part of req) raw += part;
-      const body = raw ? JSON.parse(raw) : undefined;
-      if (req.method !== 'GET') writes.push({ path: url.pathname, method: req.method, body, ifMatch: req.headers['if-match'] });
+      // Binary uploads (octet-stream) must survive byte for byte; only JSON bodies are parsed.
+      const parts = []; for await (const part of req) parts.push(part);
+      const raw = Buffer.concat(parts);
+      const body = /json/.test(req.headers['content-type'] || '') && raw.length ? JSON.parse(raw.toString('utf8')) : undefined;
+      if (req.method !== 'GET') writes.push({ path: url.pathname, method: req.method, body, ifMatch: req.headers['if-match'], raw, auth: req.headers['authorization'], helperUi: req.headers['x-helper-ui'] });
       const route = url.pathname.slice('/_helper/api/admin'.length);
-      requests.push({ method: req.method, path: route, search: url.search });
+      requests.push({ method: req.method, path: route, search: url.search, auth: req.headers['authorization'] });
       let result = {}, code = 200, extraHeaders = {};
       if (route.startsWith('/analytics/')) {
         if (holdMetrics) { pendingMetrics.push(res); return; }
@@ -136,7 +172,28 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
       if (route === '/connection') result = { configured: true, upstream_url: 'https://api.example.test', public_url: publicOrigin };
       else if (route === '/status') {
         if (unverified) { code = 401; result = { detail: '未授权' }; }
-        else { const smtp = smtpSettings(); result = { upstream_url: 'https://api.example.test', public_url: publicOrigin, timezone: 'America/New_York', mail_configured: smtp.configured, mail_source: smtp.source, mail_problem: smtp.problem, mail_problem_text: smtp.problem_text, version: 'fixture', engine: { running: true } }; }
+        else { const smtp = smtpSettings(); result = { upstream_url: 'https://api.example.test', public_url: publicOrigin, guide_public_url: guideAddress(), timezone: 'America/New_York', mail_configured: smtp.configured, mail_source: smtp.source, mail_problem: smtp.problem, mail_problem_text: smtp.problem_text, version: 'fixture', engine: { running: true } }; }
+      }
+      else if (route === '/guide') {
+        extraHeaders.ETag = '"guide-revision"';
+        if (req.method === 'PUT') { assert.equal(req.headers['if-match'], '"guide-revision"'); handbook = body; }
+        result = { document: handbook, defaults: guideDefaults, guide_public: modules.guide_public };
+      }
+      else if (route === '/guide/images' && req.method === 'POST') {
+        if (uploadGate) { const wait = uploadGate; uploadGate = null; await wait; }
+        // The real server answers only the opaque id; the payload is the administrator's raw file.
+        const id = raw.length ? createHash('sha256').update(raw).digest('hex').slice(0, 32) : '';
+        if (!id || (req.headers['content-type'] || '') !== 'application/octet-stream') { code = 422; result = { detail: '图片内容无效' }; }
+        else { uploadedGuideImages[id] = Buffer.from(raw); result = { id }; }
+      }
+      else if (/^\/guide\/images\/[0-9a-f]{32}$/.test(route) && req.method === 'GET') {
+        const id = route.split('/')[3];
+        if (!uploadedGuideImages[id]) { code = 404; result = { detail: '图片不存在' }; }
+        else {
+          const bytes = uploadedGuideImages[id];
+          const type = bytes[0] === 0xff && bytes[1] === 0xd8 ? 'jpeg' : bytes[0] === 0x52 ? 'webp' : 'png';
+          result = { src: `data:image/${type};base64,${bytes.toString('base64')}` };
+        }
       }
       else if (route === '/price-comparison') {
         extraHeaders.ETag = '"basis-revision"';
@@ -168,8 +225,26 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
         else { if (req.method === 'PUT') smtpSaved = true; result = smtpSettings(); }
       }
       else if (route === '/smtp-settings/test' && req.method === 'POST') result = failSmtpTest ? { ok: false, problem: 'auth_failed', problem_text: 'SMTP 账号或密码不正确' } : { ok: true, problem: null, problem_text: null };
-      else if (route === '/modules') { if (req.method === 'PUT') { if (rejectModules) { code = 502; result = { detail: '上游菜单回读不一致' }; } else { modules = body; syncedOrigin = publicOrigin; } } if (code === 200) result = modules; }
-      else if (route === '/menu-settings') { if (req.method === 'PUT') { if (rejectSave) { code = 422; result = { detail: '此地址不能供用户访问' }; } else publicOrigin = body.public_origin; } if (code === 200) result = settings(); }
+      else if (route === '/modules') {
+        if (req.method === 'PUT') {
+          if (Object.hasOwn(body, 'guide_public')) {
+            assert.deepEqual(Object.keys(body), ['guide_public'], 'only the dedicated switch may grant or revoke public access');
+            assert.equal(req.headers['if-match'], body.guide_public ? '"guide-revision"' : undefined, 'publication must match the checked version; revocation is unconditional');
+            if (rejectModules || (body.guide_public && (!modules.guide || modules.visibility.guide !== 'user'))) { code = 409; result = { detail: '免登录设置未更新' }; }
+            else modules.guide_public = body.guide_public;
+          } else if (rejectModules) { code = 502; result = { detail: '上游菜单回读不一致' }; }
+          else {
+            modules = { ...body, guide_public: modules.guide_public && body.guide && body.visibility.guide === 'user' };
+            syncedOrigin = publicOrigin;
+          }
+        }
+        if (code === 200) result = modules;
+      }
+      else if (route === '/menu-settings') {
+        if (req.method === 'GET' && rejectMenuRead) { code = 502; result = { detail: '上游菜单暂不可用' }; }
+        if (req.method === 'PUT') { if (rejectSave) { code = 422; result = { detail: '此地址不能供用户访问' }; } else publicOrigin = body.public_origin; }
+        if (code === 200) result = settings();
+      }
       else if (route === '/menu-settings/sync') { if (rejectSync) { code = 502; result = { detail: '上游菜单回读不一致' }; } else { const changed = syncedOrigin !== publicOrigin; syncedOrigin = publicOrigin; result = { ...settings(), sync_status: 'verified', changed }; } }
       else if (route === '/accounts') result = [
         { id: 1, name: '跨夜免费额度账号', platform: 'anthropic', status: 'active', schedulable: true, group_ids: [1] },
@@ -262,13 +337,24 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
         else if (req.method === 'POST') { const created = { id: String(automations.length + 1), ...body }; automations.push(created); result = created; }
         else if (req.method === 'PUT') { const id = parts[2]; const idx = automations.findIndex(a => String(a.id) === id); automations[idx] = { ...automations[idx], ...body, id }; result = automations[idx]; }
       }
-      else if (route === '/users') result = reminderUsers;
-      else if (route === '/reminder-marks') result = { marks: reminderMarks };
-      else if (route === '/mail-summaries') result = { summaries: mailSummaries };
+      else if (route === '/users') {
+        if (url.searchParams.get('with_marks') === 'true') {
+          if (failCombined) { code = 503; result = { detail: '用户列表暂时不可用' }; }
+          else result = { users: reminderUsers, summaries: serveSummaries(), marks: { ...reminderMarks } };
+        } else result = reminderUsers;
+      }
+      else if (route === '/reminder-marks') result = { marks: { ...reminderMarks } };
+      else if (route === '/mail-summaries') result = { summaries: serveSummaries() };
+      else if (/^\/users\/\d+\/balance-flag\/dismiss$/.test(route) && req.method === 'POST') {
+        const id = route.split('/')[2], flag = balanceFlags[id];
+        if (!flag || flag.flag !== body?.balance_flag_id) { code = 409; result = { detail: '余额标记已变化或已解除，请刷新后重试' }; }
+        else { delete balanceFlags[id]; result = { ok: true }; }
+      }
       else if (/^\/users\/\d+\/mail-marks\/clear$/.test(route) && req.method === 'POST') {
         const id = Number(route.split('/')[2]);
-        result = { ok: true, cleared: Boolean(mailSummaries[id]), reminded: Boolean(mailSummaries[id]?.reminded), count: mailSummaries[id]?.count || 0 };
-        delete mailSummaries[id]; delete reminderMarks[id];
+        // Only the mail half is cleared: a live balance flag keeps its own colour and its own action.
+        result = { ok: true, cleared: Boolean(mailState[id] || reminderMarks[id]), reminded: Boolean(mailState[id]?.reminded), count: mailState[id]?.count || 0 };
+        delete mailState[id]; delete reminderMarks[id];
       }
       else if (route === '/mail-history') {
         if (failMailHistory) { code = 503; result = { detail: '邮件发送记录暂不可用' }; }
@@ -296,8 +382,8 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
             if (rejectReminder || body.token !== token) { code = 409; result = { detail: '规则或用户资料在预览后发生了变化，请重新预览后再发送' }; }
             else {
               reminderMarks[user.id] = { rule_id: body.rule_id, rule_name: rule.name, at: reminderAt };
-              const prev = mailSummaries[user.id] || { reminded: false, idle_reminder: null, reminder_test: null, manual: null, count: 0 };
-              mailSummaries[user.id] = { ...prev, reminded: true, reminder_test: { rule_id: body.rule_id, rule_name: rule.name, at: reminderAt }, last_at: reminderAt, last_kind: 'reminder_test', count: prev.count + 1, tone: 'yellow', tone_label: `已发测试提醒（${rule.name}）`, tone_at: reminderAt, source: 'mail', has_mail: true };
+              const prev = mailState[user.id] || { reminded: false, idle_reminder: null, reminder_test: null, manual: null, count: 0 };
+              mailState[user.id] = { ...prev, reminded: true, reminder_test: { rule_id: body.rule_id, rule_name: rule.name, at: reminderAt }, last_at: reminderAt, last_kind: 'reminder_test', count: prev.count + 1, tone: 'yellow', tone_label: `已发测试提醒（${rule.name}）`, tone_at: reminderAt };
               mailHistoryEntries.unshift({ id: nextMailHistoryId++, at: reminderAt, kind: 'reminder_test', user_id: user.id, recipient: user.email, username: user.username, rule_id: body.rule_id, rule_name: rule.name, subject: rule.subject.replace('{username}', user.username), actor_id: 1 });
               result = { ok: true, at: reminderAt };
             }
@@ -324,6 +410,19 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
     if (url.pathname === '/favicon.ico') { res.writeHead(204); res.end(); return; }
     if (url.pathname === '/host.css') { res.writeHead(200, { 'Content-Type': 'text/css' }); res.end('body{margin:0}.host{padding:16px}.native-reference{display:flex;align-items:center;gap:16px;margin-bottom:16px}.native-reference input{width:220px}.host iframe{display:block;width:100%;height:1100px;border:0}'); return; }
     if (url.pathname === '/host') { res.writeHead(200, { 'Content-Type': 'text/html' }); res.end('<!doctype html><html lang="zh-CN"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1"><link rel="stylesheet" href="/_helper/static/style.css"><link rel="stylesheet" href="/host.css"></head><body><main class="host"><div class="native-reference"><button class="btn btn-primary">原生按钮</button><input class="input" value="原生输入框"></div><iframe title="助手嵌入界面" src="/_helper/console#modules"></iframe></main></body></html>'); return; }
+    if (/^\/_helper\/static\/guides\/[a-z-]+\.webp$/.test(url.pathname)) {
+      // A missing built-in illustration is a real 404 (and fails the resource audit at the end):
+      // standing in for it would hide exactly the packaging mistake these pages are meant to catch.
+      try {
+        const illustration = await fs.readFile(path.join(root, 'helper/static/guides', path.basename(url.pathname)));
+        res.writeHead(200, { 'Content-Type': 'image/webp' });
+        res.end(illustration);
+      } catch (_) {
+        res.writeHead(404, { 'Content-Type': 'text/plain' });
+        res.end('missing illustration');
+      }
+      return;
+    }
     const asset = url.pathname.startsWith('/_helper/static/');
     const file = path.join(root, 'helper/static', asset ? path.basename(url.pathname) : 'index.html');
     let content = await fs.readFile(file, 'utf8');
@@ -345,6 +444,12 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
       Object.defineProperty(navigator, 'clipboard', { value: { writeText: async text => { window.copiedText = text; } } });
       sessionStorage.setItem('helper_setup_session', 'fixture-only');
       sessionStorage.setItem('helper_native_console_session', 'fixture-native-only');
+      // The main page stays in the background so the users list's minute reader stays quiet and the
+      // request log carries only what each step itself asks for; foreground/background cycles are
+      // driven explicitly where they are part of the test, and the clock page covers the live reader.
+      let hidden = true;
+      Object.defineProperty(document, 'hidden', { configurable: true, get: () => hidden });
+      window.__setHidden = value => { hidden = Boolean(value); document.dispatchEvent(new Event('visibilitychange')); };
     });
     await page.goto(origin + '/_helper/setup#modules');
     await page.getByText('上游菜单与已保存的配置一致。', { exact: true }).waitFor();
@@ -352,7 +457,7 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
     assert.equal(await page.locator('#connection-summary').isVisible(), true, 'connected setup shows compact connection summary bar');
     assert.equal(await page.locator('#connection-form').isVisible(), false, 'connected setup hides credential input form by default');
     const switches = page.locator('.module-bottom .helper-switch');
-    assert.equal(await switches.count(), 5);
+    assert.equal(await switches.count(), 6);
     const measureSwitches = async () => {
       const measured = await switches.evaluateAll(nodes => nodes.map(node => {
         const caption = node.lastElementChild;
@@ -377,12 +482,89 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
     // The green custom-menu icons belong to sub2api's sidebar, not either surface in the Helper console.
     for (const [selector, names] of [
       ['#navigation .nav-item', ['clock', 'grid', 'chartBar', 'trophy', 'creditCard', 'shield']],
-      ['.module-icon', ['sparkles', 'chartBar', 'trophy', 'cube', 'creditCard']],
+      ['.module-icon', ['sparkles', 'chartBar', 'trophy', 'cube', 'creditCard', 'infoCircle']],
     ]) {
       const actual = await page.locator(`${selector} svg`).evaluateAll(nodes => nodes.map(n => n.innerHTML));
       assert.deepEqual(actual, await page.evaluate(keys => keys.map(key => helperIcon(key).innerHTML), names));
     }
     assert(await page.locator('.module-icon svg path').evaluateAll(nodes => nodes.every(node => node.getAttribute('d') && node.getBBox().width > 0)));
+    // The handbook can be edited while its menu is off. Edits preview locally and never publish a menu.
+    const guideButton = page.getByRole('button', { name: '编辑图文', exact: true });
+    const guideEditor = page.locator('dialog.onb-editor-dialog');
+    await guideButton.click();
+    const chapterTitle = guideEditor.getByLabel('章节标题', { exact: true });
+    await chapterTitle.waitFor();
+    assert.equal(await chapterTitle.inputValue(), '创建 API 密钥');
+    await chapterTitle.fill('如何建密钥');
+    await guideEditor.locator('[data-onb="preview"]').getByText('如何建密钥', { exact: true }).waitFor();
+    await guideEditor.getByRole('tab', { name: /请求报错/ }).click();
+    await guideEditor.locator('[data-onb="preview"]').getByText(/500 \/ 502/).first().waitFor();
+    const putGuide = page.waitForResponse(r => r.url().endsWith('/admin/guide') && r.request().method() === 'PUT');
+    await guideEditor.getByRole('button', { name: '保存', exact: true }).click();
+    assert.equal((await putGuide).status(), 200);
+    assert.equal(handbook.chapters[0].title, '如何建密钥');
+    assert.equal(modules.guide, false);
+    await page.keyboard.press('Escape'); await guideEditor.waitFor({ state: 'hidden' });
+    await guideButton.click(); await chapterTitle.waitFor();
+    assert.equal(await chapterTitle.inputValue(), '如何建密钥');
+    await page.keyboard.press('Escape'); await guideEditor.waitFor({ state: 'hidden' });
+    // A replaced illustration is one real upload: raw octet-stream bytes to the server, an opaque id
+    // back, the preview painted from the authenticated read — and the save carries only the reference.
+    const uploadPngBase64 = 'iVBORw0KGgoAAAANSUhEUgAAAAgAAAAGCAIAAABxZ0isAAAAGklEQVR4nGM8ISfHIMKAiVgYGOQYsAF6SAAAEqECPELzXk8AAAAASUVORK5CYII=';
+    const uploadPngBytes = Buffer.from(uploadPngBase64, 'base64');
+    const uploadFilePath = path.join(directory, 'handbook-upload.png');
+    await fs.writeFile(uploadFilePath, uploadPngBytes);
+    await guideButton.click(); await chapterTitle.waitFor();
+    assert.equal(await chapterTitle.inputValue(), '如何建密钥');
+    const keysFirstStep = guideEditor.locator('[data-onb-step="0"]').first();
+    await keysFirstStep.locator('img').first().waitFor();
+    assert((await keysFirstStep.locator('img').first().getAttribute('src')).endsWith('/_helper/static/guides/keys.webp'), 'the built-in illustration of the first step comes from the local assets');
+    const keysSecondStep = guideEditor.locator('[data-onb-step="1"]').first();
+    await keysSecondStep.getByText('还没有配图', { exact: true }).waitFor();
+    assert.equal(await keysSecondStep.locator('img').count(), 0, 'the second default step starts without a picture');
+    const uploadSaveButton = guideEditor.getByRole('button', { name: '保存', exact: true });
+    assert.equal(await uploadSaveButton.isEnabled(), true);
+    let releaseUpload;
+    uploadGate = new Promise(resolve => { releaseUpload = resolve; });
+    await keysSecondStep.locator('input[type=file]').setInputFiles({ name: 'step.png', mimeType: 'image/png', buffer: uploadPngBytes });
+    await keysSecondStep.getByText('正在上传…', { exact: true }).waitFor();
+    assert.equal(await uploadSaveButton.isDisabled(), true, 'saving stays impossible while an upload is in flight');
+    assert.equal(Object.keys(uploadedGuideImages).length, 0, 'a held upload commits nothing yet');
+    releaseUpload();
+    await keysSecondStep.getByText('更换图片', { exact: true }).waitFor();
+    assert.equal(await uploadSaveButton.isEnabled(), true, 'the save is released once the upload finishes');
+    assert.equal(Object.keys(uploadedGuideImages).length, 1);
+    const uploadedId = Object.keys(uploadedGuideImages)[0];
+    const uploadWrite = writes.filter(w => w.method === 'POST' && w.path === '/_helper/api/admin/guide/images')[0];
+    assert(uploadWrite, 'the upload reached the admin image endpoint');
+    assert.equal(uploadWrite.auth, 'Bearer fixture-only');
+    assert.equal(uploadWrite.helperUi, '1');
+    assert.equal(uploadWrite.body, undefined, 'the upload body is never mistaken for JSON');
+    assert(Buffer.isBuffer(uploadWrite.raw) && uploadWrite.raw.equals(uploadPngBytes), 'the server receives the exact bytes of the chosen file');
+    const keysPreview = keysSecondStep.locator('img').first();
+    await keysPreview.waitFor();
+    assert.equal(await keysPreview.getAttribute('src'), `data:image/png;base64,${uploadPngBase64}`, 'the preview paints the bytes the image endpoint answered');
+    assert(requests.filter(r => r.method === 'GET' && r.path === `/guide/images/${uploadedId}`).length >= 1, 'the preview reads the image back through the authenticated endpoint');
+    // A file type the pipeline does not take never reaches the server and is stated in place.
+    await keysSecondStep.locator('input[type=file]').setInputFiles({ name: 'step.gif', mimeType: 'image/gif', buffer: Buffer.from('R0lGODlhAQABAAAAACw=', 'base64') });
+    await guideEditor.getByText('仅支持 PNG、JPEG 或 WebP 图片', { exact: true }).waitFor();
+    assert.equal(Object.keys(uploadedGuideImages).length, 1, 'the rejected file never reaches the server');
+    await uploadSaveButton.click();
+    await guideEditor.getByText('已保存。用户端「使用前必读」使用新内容；菜单是否显示仍由功能开关控制。', { exact: true }).waitFor();
+    assert.equal(handbook.chapters[0].steps[1].image, uploadedId, 'the saved document carries only the opaque reference');
+    assert.equal(writes.filter(w => w.method === 'PUT' && w.path === '/_helper/api/admin/guide').at(-1).body.chapters[0].steps[1].image, uploadedId, 'the save sends the reference, never the bytes');
+    assert.equal(modules.guide, false, 'uploading and saving the handbook never publishes the menu');
+    await page.keyboard.press('Escape'); await guideEditor.waitFor({ state: 'hidden' });
+    // Reopening shows the saved picture from the stored document; nothing is re-uploaded or lost.
+    await guideButton.click(); await chapterTitle.waitFor();
+    const reopenedStep = guideEditor.locator('[data-onb-step="1"]').first();
+    const reopenedImage = reopenedStep.locator('img').first();
+    await reopenedImage.waitFor();
+    assert((await reopenedImage.getAttribute('src')).startsWith('data:image/png;base64,'), 'the saved illustration still displays after reopening the editor');
+    const imageReads = requests.filter(r => r.method === 'GET' && r.path === `/guide/images/${uploadedId}`);
+    assert(imageReads.length >= 1 && imageReads.every(r => r.auth === 'Bearer fixture-only'), 'every image read carries the admin session');
+    assert.equal(writes.filter(w => w.method === 'POST' && w.path === '/_helper/api/admin/guide/images').length, 1, 'reopening never uploads again');
+    await page.keyboard.press('Escape'); await guideEditor.waitFor({ state: 'hidden' });
     const originInput = page.locator('[name=public_origin]');
     const rankingModule = page.locator('.module-card').filter({ has: page.getByRole('heading', { name: '用户用量排名' }) });
     const catalogModule = page.locator('.module-card').filter({ has: page.getByRole('heading', { name: '可用模型' }) });
@@ -404,14 +586,14 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
     await page.getByRole('button', { name: '关闭通知', exact: true }).click();
     // Each page chooses where upstream lists it; the reference-price setting rides on the same verified save.
     const placements = page.locator('.module-placement');
-    assert.deepEqual(await page.locator('.module-card h2').allTextContents(), ['智商检测', '模型价格统计', '用户用量排名', '可用模型', '站点收支公开']);
-    assert.equal(await placements.count(), 5);
+    assert.deepEqual(await page.locator('.module-card h2').allTextContents(), ['智商检测', '模型价格统计', '用户用量排名', '可用模型', '站点收支公开', '使用前必读']);
+    assert.equal(await placements.count(), 6);
     assert.deepEqual(await placements.locator('input[value="admin"]:checked').evaluateAll(inputs => inputs.map(input => input.name)), ['module-placement-operations']);
     assert.equal(await catalogModule.locator('.module-option input').getAttribute('aria-label'), '显示参考价');
     const moduleWrite = () => writes.filter(item => item.path.endsWith('/modules') && item.method === 'PUT').at(-1).body;
     await placements.nth(2).locator('input[value="admin"]').check(); await page.getByText('「用户用量排名」已移到管理员端，菜单已同步', { exact: true }).waitFor();
     assert.equal(moduleWrite().visibility.ranking, 'admin'); assert.equal(moduleWrite().pricing, true, 'the save states the whole module configuration');
-    assert.deepEqual(modules.visibility, { benchmark: 'user', pricing: 'user', ranking: 'admin', catalog: 'user', operations: 'admin' });
+    assert.deepEqual(modules.visibility, { benchmark: 'user', pricing: 'user', ranking: 'admin', catalog: 'user', operations: 'admin', guide: 'user' });
     assert((await page.locator('.module-card').nth(2).locator('.module-url').textContent()).endsWith('/_helper/features/ranking（仅管理员侧栏）'), 'the menu preview says where upstream will list the page');
     assert.equal(await page.locator('.module-placement').nth(2).locator('input[value="admin"]').isChecked(), true);
     const address = publicOrigin + '/_helper/features/ranking';
@@ -445,6 +627,64 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
     await page.getByText('上游菜单回读不一致', { exact: true }).first().waitFor(); rejectModules = false;
     assert.equal(await page.locator('.module-placement').first().locator('input[value="user"]').isChecked(), true, 'an unconfirmed save restores the stored placement');
     assert.equal(modules.visibility.benchmark, 'user');
+
+    const guideCard = page.locator('.module-card').filter({ has: page.getByRole('heading', { name: '使用前必读' }) });
+    const guideEnabled = guideCard.locator('.module-bottom input');
+    const publicSwitch = guideCard.getByRole('checkbox', { name: '允许免登录访问' });
+    const openPublic = guideCard.getByRole('link', { name: '在新标签页打开公开指南' });
+    const publicCopy = guideCard.getByRole('button', { name: '复制公开链接' });
+    const guideAdmin = guideCard.getByRole('radio', { name: '管理员端' });
+    const guideUser = guideCard.getByRole('radio', { name: '用户端' });
+    assert.equal(await publicSwitch.isDisabled(), true, 'a disabled guide cannot be published');
+    await guideEnabled.check(); await guideCard.getByText('功能已启用', { exact: true }).waitFor();
+    assert.equal(await publicSwitch.isChecked(), false); assert.equal(await openPublic.count(), 0);
+    const beforeConsent = writes.length;
+    confirmDialogs = false;
+    const consent = page.waitForEvent('dialog'); await publicSwitch.click();
+    for (const text of ['免登录', '正文', '截图', '状态页地址']) assert((await consent).message().includes(text));
+    assert.equal(await publicSwitch.isChecked(), false); assert.equal(writes.length, beforeConsent);
+    confirmDialogs = true; rejectModules = true;
+    await publicSwitch.click(); await page.getByText('免登录设置未更新', { exact: true }).waitFor();
+    assert.equal(await publicSwitch.isChecked(), false); assert.equal(await openPublic.count(), 0);
+    rejectModules = false;
+    const beforeGrant = writes.length;
+    await publicSwitch.click(); await openPublic.waitFor();
+    assert.deepEqual(writes.slice(beforeGrant).map(w => [w.method, w.path, w.body]), [['PUT', '/_helper/api/admin/modules', { guide_public: true }]], 'opt-in never writes an upstream menu');
+    await originInput.fill('https://unsaved.example.test');
+    const publicAddress = publicOrigin + '/_helper/guide';
+    assert.equal(await openPublic.getAttribute('href'), publicAddress); assert.equal(await openPublic.getAttribute('target'), '_blank');
+    assert.deepEqual((await openPublic.getAttribute('rel')).split(' ').sort(), ['noopener', 'noreferrer']);
+    await guideCard.getByText('https://unsaved.example.test/_helper/features/guide', { exact: true }).waitFor();
+    await publicCopy.click(); assert.equal(await page.evaluate(() => window.copiedText), publicAddress);
+    await originInput.fill(publicOrigin);
+    await guideButton.click(); await guideEditor.getByText(/免登录访问已开启。保存后/).waitFor();
+    await page.keyboard.press('Escape'); await guideEditor.waitFor({ state: 'hidden' });
+
+    // Another administrator revokes access; an ordinary write from this stale console must not regrant it.
+    modules.guide_public = false;
+    await catalogModule.locator('.module-option input').check(); await page.getByText('已显示参考价', { exact: true }).waitFor();
+    assert(!Object.hasOwn(moduleWrite(), 'guide_public')); assert.equal(modules.guide_public, false);
+    await guideCard.getByText('未开启时，只能从登录后的菜单访问。', { exact: true }).waitFor();
+    await publicSwitch.click(); await openPublic.waitFor();
+    const moveGuide = page.waitForEvent('dialog'); await guideAdmin.check();
+    assert((await moveGuide).message().includes('免登录公开链接也将关闭')); await openPublic.waitFor({ state: 'hidden' });
+    await guideCard.getByText('先启用本页并将显示位置设为用户端，才能公开。', { exact: true }).waitFor();
+    assert.equal(await publicSwitch.isDisabled(), true); assert.equal(modules.guide_public, false);
+    await guideUser.check(); await guideCard.getByText('未开启时，只能从登录后的菜单访问。', { exact: true }).waitFor();
+    assert.equal(await publicSwitch.isChecked(), false, 'returning to user placement does not grant access');
+    await publicSwitch.click(); await openPublic.waitFor();
+    rejectMenuRead = true; await page.reload(); await page.getByText(/菜单状态读取失败：上游菜单暂不可用/).waitFor();
+    assert.equal(await openPublic.getAttribute('href'), publicAddress, 'a verified local link remains available during an upstream menu outage');
+    assert.equal(await publicSwitch.isEnabled(), true, 'revocation does not depend on upstream menus');
+    await publicSwitch.click(); await page.getByText('已关闭免登录访问', { exact: true }).waitFor();
+    assert.deepEqual(moduleWrite(), { guide_public: false }); assert.equal(await publicSwitch.isChecked(), false);
+    assert.equal(await openPublic.count(), 0);
+    rejectMenuRead = false; await page.reload(); await publicSwitch.waitFor();
+    await publicSwitch.click(); await openPublic.waitFor();
+    const disableGuide = page.waitForEvent('dialog'); await guideEnabled.uncheck();
+    assert((await disableGuide).message().includes('免登录公开链接也将关闭')); await guideCard.getByText('功能已关闭', { exact: true }).waitFor();
+    assert.equal(await publicSwitch.isDisabled(), true); assert.equal(await publicSwitch.isChecked(), false);
+    assert.equal(await openPublic.count(), 0); assert(!Object.hasOwn(moduleWrite(), 'guide_public'));
     for (const width of [390, 320]) { await page.setViewportSize({ width, height: 844 }); await measureSwitches(); assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), 'no page-wide overflow at narrow widths'); await page.locator('.module-card').last().scrollIntoViewIfNeeded(); await page.getByRole('link', { name: '功能与菜单', exact: true }).scrollIntoViewIfNeeded(); assert.equal(await page.getByRole('link', { name: '功能与菜单', exact: true }).getAttribute('aria-current'), 'page'); }
     await page.evaluate(() => document.documentElement.classList.add('dark')); await page.waitForTimeout(350); assert.equal(await page.locator('.module-card').first().evaluate(node => getComputedStyle(node).backgroundColor), 'rgba(30, 41, 59, 0.5)'); await page.screenshot({ path: path.join(directory, 'modules-mobile-dark.png'), fullPage: true });
     await page.goto(origin + '/_helper/setup#accounts'); await page.locator('#main th').first().waitFor();
@@ -706,20 +946,53 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
     const reminderRule = dialog.getByRole('combobox', { name: '规则', exact: true });
     const reminderUser = dialog.getByRole('combobox', { name: '用户', exact: true });
     const userRow = name => page.locator('#main tbody tr').filter({ has: page.getByText(name, { exact: true }) });
+    const combinedReads = () => requests.filter(r => r.method === 'GET' && r.path === '/users' && r.search.includes('with_marks=true'));
+    const nextCombinedRead = () => page.waitForResponse(response => response.url().includes('/users?with_marks=true'));
+    // A response's arrival only means the headers came back: the row repaint lands after the body is
+    // read and adopted, so the DOM assertions below poll the rows themselves instead of assuming the
+    // paint already happened (a stale identical toast must never pass for a repaint that has not run).
+    const untilDom = async (check, message) => {
+      for (let tries = 0; tries < 100; tries++) { if (await check()) return; await new Promise(resolve => setTimeout(resolve, 25)); }
+      assert.fail(message);
+    };
+    // A failed initial read of the combined list is one page error with an in-place retry, never a
+    // half-drawn table. Recovering through the retry leaves the whole list intact.
+    failCombined = true;
+    await page.goto(origin + '/_helper/setup#users');
+    await page.locator('#main').getByText('用户列表暂时不可用', { exact: true }).waitFor();
+    assert.equal(await page.locator('#main tbody tr').count(), 0, 'a failed list read draws no rows');
+    failCombined = false;
+    await page.locator('#main').getByRole('button', { name: '重试', exact: true }).click();
+    await page.locator('#main').getByText('共 7 位用户', { exact: true }).waitFor();
+    const readsBeforeUsers = combinedReads().length; // the mail-warning detour and the retry opened this page already
+    await page.goto(origin + '/_helper/setup#rules');
+    await reminderRulesCard.getByText('旧闲置提醒规则', { exact: true }).waitFor();
     await page.goto(origin + '/_helper/setup#users');
     const firstUser = userRow('first@example.test'), secondUser = userRow('second@example.test');
     const idleUser = userRow('idle@example.test'), manualUser = userRow('manual@example.test');
+    const lowUser = userRow('low@example.test'), bothUser = userRow('both@example.test');
     await firstUser.locator('.pill.amber').getByText(/已发测试提醒 · /).waitFor();
     await idleUser.locator('.pill.amber').getByText(/已发闲置提醒 · /).waitFor();
     await manualUser.locator('.pill').getByText(/已发邮件 · /).waitFor();
-    // A row only the balance rule colours: its own tone, a pill saying why, and no mail marks to clear.
-    const lowUser = userRow('low@example.test');
+    await page.locator('#main').getByText('共 7 位用户', { exact: true }).waitFor();
+    // The list reads the rows, the reminder marks and the live balance marks in one combined request:
+    // never one API call per user, and never the three separate reads of before.
+    assert.deepEqual(combinedReads().length, readsBeforeUsers + 1, 'the user list loads in a single combined read');
+    assert.equal(requests.filter(r => /^\/users\/\d+$/.test(r.path)).length, 0, 'no per-user API read on the list');
+    assert.equal(requests.filter(r => r.path === '/mail-summaries' || r.path === '/reminder-marks').length, 0, 'the list no longer asks the separate mark endpoints');
+    assert.equal(requests.filter(r => r.path === '/users' && !r.search.includes('with_marks')).length, 0, 'the bare users list is not re-read');
+    // A row only the balance rule colours: its own tone, a pill saying why, and only its own clear to offer.
     assert.equal(await lowUser.getAttribute('data-tone'), 'green');
     assert.equal(await lowUser.locator('td').first().evaluate(td => getComputedStyle(td).backgroundColor), 'rgb(240, 253, 244)');
-    await lowUser.locator('.pill.green').getByText('余额 $1 低于今日已消耗 $3', { exact: true }).waitFor();
+    await lowUser.locator('.user-marks .pill.green').getByText('余额 $1 低于今日已消耗 $3', { exact: true }).waitFor();
     assert.equal(await lowUser.getByRole('button', { name: '清除标记', exact: true }).count(), 0, 'nothing mail-related to clear');
+    assert.equal(await lowUser.getByRole('button', { name: '清除余额标记', exact: true }).count(), 1, 'a balance-only row still has its own clear action');
+    // Both marks on one row: the balance colour wins, and each clear is a separate action.
+    assert.equal(await bothUser.getAttribute('data-tone'), 'green', 'a live balance flag outranks the mail colour');
+    assert.equal(await bothUser.getByRole('button', { name: '清除标记', exact: true }).count(), 1, 'the mail clear stays when mail is also marked');
+    assert.equal(await bothUser.getByRole('button', { name: '清除余额标记', exact: true }).count(), 1);
     assert.equal(await manualUser.getAttribute('data-tone'), null, 'free-form manual mail leaves the row plain');
-    // 清除标记: only rows that carry a mark offer it, and it returns that one row to normal.
+    // 清除标记: only rows that carry a mail mark offer it, and it returns that one row's mail state to normal.
     const clearButton = row => row.getByRole('button', { name: '清除标记', exact: true });
     assert.equal(await clearButton(secondUser).count(), 0, 'an unmarked user has nothing to clear');
     assert.equal(await clearButton(firstUser).count(), 1); assert.equal(await clearButton(idleUser).count(), 1);
@@ -739,6 +1012,77 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
     assert.equal(await manualUser.locator('td').first().evaluate(td => getComputedStyle(td).backgroundColor), 'rgba(0, 0, 0, 0)', 'a plain row keeps the table background');
     assert.equal(await manualUser.locator('.pill.amber').count(), 0, 'manual-only pill is neutral gray, not amber');
     assert.equal(await secondUser.locator('.pill.amber').count(), 0);
+    // 清除余额标记 posts only this episode's id and re-reads the list in place; the row untints
+    // without the page being reopened, and nothing but the combined endpoint answers the refresh.
+    const balanceClear = row => row.getByRole('button', { name: '清除余额标记', exact: true });
+    const dismissWrites = () => writes.filter(w => w.path.includes('balance-flag'));
+    let readBack = nextCombinedRead();
+    failCombined = true; // POST succeeds, but the listing immediately after it does not.
+    await balanceClear(lowUser).click();
+    assert.equal((await readBack).status(), 503);
+    failCombined = false;
+    await page.getByText('余额标记已清除', { exact: true }).waitFor();
+    assert.deepEqual(dismissWrites().map(w => [w.method, w.path, w.body]), [['POST', '/_helper/api/admin/users/6/balance-flag/dismiss', { balance_flag_id: 'flag-6-a' }]]);
+    await untilDom(async () => (await lowUser.getAttribute('data-tone')) === null
+      && await lowUser.locator('.user-marks .pill').count() === 0
+      && await balanceClear(lowUser).count() === 0, 'a successful dismiss untints the row, drops its badge and its clear without reopening the page');
+    assert.equal(await lowUser.getByRole('button', { name: '测试提醒' }).count(), 1, 'the other row actions stay');
+    assert.equal(requests.filter(r => /^\/users\/\d+$/.test(r.path)).length, 0, 'no per-user API read for the refresh either');
+    // A new episode on the server returns through a foreground refresh, without reloading anything.
+    assert.equal(balanceFlags[6], undefined, 'the first dismiss consumed the episode');
+    balanceFlags[6] = { tone: 'green', balance: '1', spent: '3', flag: 'flag-6-b' };
+    readBack = nextCombinedRead();
+    await page.evaluate(() => { window.__setHidden(true); window.__setHidden(false); });
+    await readBack;
+    await untilDom(async () => (await lowUser.getAttribute('data-tone')) === 'green', 'the new episode tints the row again');
+    assert.deepEqual(balanceFlags[6].flag, 'flag-6-b');
+    // The episode moves on behind the row's back: the click quotes the id the list last showed, the
+    // server refuses it, the error is stated, the list re-reads itself, and a retry succeeds.
+    balanceFlags[6].flag = 'flag-6-c';
+    readBack = nextCombinedRead();
+    await balanceClear(lowUser).click();
+    await page.getByText('余额标记已变化或已解除，请刷新后重试', { exact: true }).waitFor();
+    await readBack;
+    assert.deepEqual(dismissWrites().map(w => w.body), [{ balance_flag_id: 'flag-6-a' }, { balance_flag_id: 'flag-6-b' }], 'the refused attempt quoted the episode the row was drawn with');
+    assert.equal(await lowUser.getAttribute('data-tone'), 'green', 'a refused dismiss keeps the mark');
+    assert.equal(await balanceClear(lowUser).count(), 1, 'a failed clear can be retried');
+    readBack = nextCombinedRead();
+    await balanceClear(lowUser).click();
+    await readBack;
+    await page.getByText('余额标记已清除', { exact: true }).waitFor();
+    assert.deepEqual(dismissWrites().at(-1).body, { balance_flag_id: 'flag-6-c' }, 'the retry quotes the episode the list shows now');
+    await untilDom(async () => (await lowUser.getAttribute('data-tone')) === null
+      && await lowUser.locator('.user-marks .pill').count() === 0
+      && await balanceClear(lowUser).count() === 0, 'the retried clear untints the row, drops its badge and its clear');
+    // Clearing the balance half of a row that has both marks restores the mail colour underneath it;
+    // clearing the mail half afterwards drops the row to plain.
+    readBack = nextCombinedRead();
+    await balanceClear(bothUser).click();
+    await readBack;
+    assert.deepEqual(dismissWrites().at(-1).body, { balance_flag_id: 'flag-7-a' });
+    await untilDom(async () => (await bothUser.getAttribute('data-tone')) === 'yellow'
+      && await clearButton(bothUser).count() === 1
+      && await balanceClear(bothUser).count() === 0, 'with the balance mark gone the independent mail colour returns, keeping only the mail clear');
+    await clearButton(bothUser).click();
+    await bothUser.locator('.user-marks .pill').waitFor({ state: 'detached' });
+    assert.equal(await bothUser.getAttribute('data-tone'), null, 'after both clears the row is plain');
+    assert.equal(await clearButton(bothUser).count(), 0);
+    assert.equal(await bothUser.locator('.pill.amber').count(), 0, 'mail marks on a cleared row are gone');
+    // A foreground refresh repaints only the rows: the search filter, its results and an open dialog survive.
+    await page.locator('#main input[name=search]').fill('idle');
+    assert.equal(await page.locator('#main tbody tr').count(), 1, 'the filter narrows the list to the idle user');
+    await idleUser.getByRole('button', { name: '测试提醒' }).click();
+    await dialog.getByText('您好 idle-user', { exact: true }).waitFor();
+    readBack = nextCombinedRead();
+    await page.evaluate(() => { window.__setHidden(true); window.__setHidden(false); });
+    await readBack;
+    assert.equal(await dialog.locator('h2').textContent(), '测试提醒', 'a refresh never interrupts an open dialog');
+    assert.equal(await dialog.getByText('您好 idle-user', { exact: true }).count(), 1, 'the dialog keeps its preview content');
+    assert.equal(await page.locator('#main input[name=search]').inputValue(), 'idle', 'a refresh never resets the search filter');
+    assert.equal(await page.locator('#main tbody tr').count(), 1, 'the filtered rows survive a refresh');
+    await dialog.getByRole('button', { name: '取消', exact: true }).click();
+    await page.locator('#main input[name=search]').fill('');
+    assert.equal(await page.locator('#main tbody tr').count(), 7);
     await checkPhoneWidth('用户维护');
     // Hold the first preview while a different rule is selected. The late token must never replace the one being confirmed.
     let releaseReminder;
@@ -888,6 +1232,7 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
     assert.equal(await dialog.locator('select[name="color"]').inputValue(), 'green', 'the balance rule defaults to green');
     assert.deepEqual(await dialog.locator('select[name="color"] option').allTextContents(), ['灰色', '黄色', '绿色', '红色', '蓝色']);
     await dialog.getByText('不发邮件、不改余额、不改用户状态', { exact: false }).waitFor();
+    await dialog.getByText('余额充值后通常一分钟内恢复、无需重开页面', { exact: false }).waitFor();
     await dialog.locator('select[name="color"]').selectOption('red');
     await dialog.getByRole('button', { name: '保存', exact: true }).click();
     await page.getByText('自动化规则已保存', { exact: true }).waitFor();
@@ -900,6 +1245,23 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
     await page.getByText('规则已启用', { exact: true }).waitFor();
     assert.deepEqual(writes.filter(w => w.method === 'PUT' && w.path.startsWith('/_helper/api/admin/automations/')).at(-1).body,
       { name: '余额低于今日消耗标色', type: 'balance_below_usage', timezone: 'America/New_York', enabled: true, color: 'red' });
+    // The toast can still be the previous one: count rows only once this row's own switch settled.
+    await automationsSection.getByRole('row').filter({ hasText: '余额低于今日消耗标色' }).getByRole('checkbox', { name: '已启用' }).waitFor();
+    // A rule named exactly after its type (both default names here) shows that text once: no
+    // secondary line repeating it. A distinct custom name keeps the type as its secondary. The row
+    // match anchors on the first cell's own name span, so a repeated type caption never confuses it.
+    const automationRow = name => automationsSection.getByRole('row').filter({ has: page.locator('td:first-child .name').filter({ hasText: new RegExp(`^${name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`) }) });
+    const balanceAutomationRow = automationRow('余额低于今日消耗标色');
+    assert.equal(await balanceAutomationRow.count(), 1, 'exactly one row carries the balance rule name');
+    assert.equal(await balanceAutomationRow.locator('td:first-child').textContent(), '余额低于今日消耗标色', 'a rule named after its type reads once');
+    assert.equal(await balanceAutomationRow.locator('td:first-child .secondary').count(), 0, 'no repeated type caption underneath');
+    const monthlyRows = automationRow('月度用量排名奖励');
+    assert.equal(await monthlyRows.count(), 1);
+    assert.equal(await monthlyRows.locator('td:first-child').textContent(), '月度用量排名奖励', 'the default monthly name reads once too');
+    assert.equal(await monthlyRows.locator('td:first-child .secondary').count(), 0);
+    const customAutomationRow = automationRow('旧月度奖励规则');
+    assert.equal(await customAutomationRow.count(), 1);
+    assert.equal(await customAutomationRow.locator('td:first-child').textContent(), '旧月度奖励规则月度用量排名奖励', 'a custom name keeps the type label underneath it');
     // Rules keep rule configuration only: no settlement history request or card.
     const statisticsRequests = () => requests.map(r => r.path).filter(path => /^\/(analytics|settlements|benchmark)/.test(path));
     requests.length = 0; await page.goto(origin + '/_helper/setup#rules'); await reminderRulesCard.getByText('旧闲置提醒规则', { exact: true }).waitFor(); await page.waitForLoadState('networkidle');
@@ -940,7 +1302,11 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
     assert((await rowText(3)).includes('已跳过') && (await rowText(3)).includes('规则 #removed-rule'), 'records of deleted rules keep the rule ID fallback');
     await records.getByText('存在待核对的发放记录，这些记录不会自动重试。请先在 sub2api 核查余额变更记录，确认结果后再处理，避免重复奖励。', { exact: true }).waitFor();
     assert.equal(pendingMetrics.length, 2);
-    const [modelsResponse, rankingResponse] = pendingMetrics.splice(0);
+    // Requests are concurrent; the first socket to reach the fixture may be the ranking one.
+    const metricResponse = path => pendingMetrics.find(res => new URL(res.req.url, origin).pathname === '/_helper/api/admin' + path);
+    const modelsResponse = metricResponse('/analytics/models'), rankingResponse = metricResponse('/analytics/ranking');
+    assert(modelsResponse && rankingResponse, 'both distinct metric endpoints are pending');
+    pendingMetrics.length = 0;
     modelsResponse.writeHead(403, { 'Content-Type': 'application/json' }); modelsResponse.end(JSON.stringify({ detail: '此统计暂不可用' }));
     rankingResponse.writeHead(200, { 'Content-Type': 'application/json' }); rankingResponse.end(JSON.stringify(metricReply('/analytics/ranking')));
     holdMetrics = false;
@@ -1421,6 +1787,85 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
     assert.equal(await page.locator('#connection-url').evaluate(node => node.readOnly), true, 'bound-unverified locks URL input');
     assert.equal(await page.locator('#connect').textContent(), '验证管理员身份');
     unverified = false;
+
+    // The minute reader and the balance deadline, observed on a page with a controlled clock: about
+    // one combined read per minute while visible, none while hidden, a recharge lifts the tint on
+    // the next read without any manual clear, and an expired mark still ends at its own server-given
+    // deadline even while every re-read is failing.
+    await page.close();
+    requests.length = 0;
+    resetMarkState();
+    const clockPage = await browser.newPage({ viewport: { width: 1280, height: 1000 }, locale: 'zh-CN' });
+    clockPage.on('pageerror', error => errors.push(error.message));
+    clockPage.on('console', item => { if (item.type() === 'error' && !/Failed to load resource/.test(item.text())) errors.push(item.text()); });
+    await clockPage.clock.install();
+    await clockPage.addInitScript(() => {
+      sessionStorage.setItem('helper_setup_session', 'fixture-only');
+      let hidden = false;
+      Object.defineProperty(document, 'hidden', { configurable: true, get: () => hidden });
+      window.__setHidden = value => { hidden = Boolean(value); document.dispatchEvent(new Event('visibilitychange')); };
+    });
+    await clockPage.goto(origin + '/_helper/setup#users');
+    const clockLow = clockPage.locator('#main tbody tr').filter({ has: clockPage.getByText('low@example.test', { exact: true }) });
+    const clockReads = () => requests.filter(r => r.method === 'GET' && r.path === '/users' && r.search.includes('with_marks=true'));
+    // In-page polling timers are frozen by the fake clock, so assertions poll from Node in real time.
+    const until = async (check, message) => {
+      for (let tries = 0; tries < 100; tries++) { if (await check()) return; await new Promise(resolve => setTimeout(resolve, 25)); }
+      assert.fail(message);
+    };
+    await until(async () => (await clockLow.getAttribute('data-tone')) === 'green', 'the low-balance row loads tinted green');
+    assert.equal(clockReads().length, 1, 'the clock page loads the list in one combined read');
+    // Each step of 61 seconds contains exactly one minute-boundary: one read per minute, no more.
+    for (let minute = 0; minute < 3; minute++) {
+      const minuteRead = clockPage.waitForResponse(response => response.url().includes('/users?with_marks=true'));
+      await clockPage.clock.runFor(61000);
+      await minuteRead;
+    }
+    assert.equal(clockReads().length, 4, 'about one combined read per minute while the list is visible');
+    await clockPage.evaluate(() => window.__setHidden(true));
+    await clockPage.clock.runFor(3 * 61000);
+    await new Promise(resolve => setTimeout(resolve, 200));
+    assert.equal(clockReads().length, 4, 'a backgrounded tab never re-reads the list');
+    // A recharge lifts the tint on the next read: the server simply stops flagging the user, and the
+    // row follows without a manual clear and without reopening the page.
+    delete balanceFlags[6];
+    const rechargeRead = clockPage.waitForResponse(response => response.url().includes('/users?with_marks=true'));
+    await clockPage.evaluate(() => window.__setHidden(false));
+    await rechargeRead;
+    await until(async () => (await clockLow.getAttribute('data-tone')) === null, 'a recharged user loses the tint on the next read');
+    assert.equal(await clockLow.locator('.user-marks .pill').count(), 0);
+    // The condition returning flags the user again. The served expiry is pinned against the page's
+    // own clock before the adopting read, so the deadline below is exact: two failing minutes stay
+    // inside it (61 + 59 + 59 = 179 < 200), and the last step crosses it.
+    balanceFlags[6] = { tone: 'green', balance: '1', spent: '3', flag: 'flag-6-z' };
+    balanceExpiryAt = new Date(await clockPage.evaluate(() => Date.now()) + 200000).toISOString();
+    const relapseRead = clockPage.waitForResponse(response => response.url().includes('/users?with_marks=true'));
+    await clockPage.clock.runFor(61000);
+    await relapseRead;
+    await until(async () => (await clockLow.getAttribute('data-tone')) === 'green', 'a later read flags the user again');
+    // Re-reads now fail for the whole of the mark's remaining life: the tint outlives every one of
+    // them — but not the line. Past the server-given deadline the row goes plain while reads still fail.
+    failCombined = true;
+    await clockPage.clock.runFor(59000);
+    await new Promise(resolve => setTimeout(resolve, 200));
+    assert.equal(await clockLow.getAttribute('data-tone'), 'green', 'one failing minute never untints a live mark');
+    await clockPage.clock.runFor(59000);
+    await new Promise(resolve => setTimeout(resolve, 200));
+    assert.equal(await clockLow.getAttribute('data-tone'), 'green', 'failing re-reads never untint a live mark');
+    await clockPage.clock.runFor(61000);
+    await until(async () => (await clockLow.getAttribute('data-tone')) === null
+      && await clockLow.getByRole('button', { name: '清除余额标记', exact: true }).count() === 0, 'an expired mark ends at its deadline even while re-reads fail, offering no clear');
+    balanceExpiryAt = null;
+    // Reads recovering brings the live episode back exactly as the server states it.
+    failCombined = false;
+    balanceExpiryAt = new Date(await clockPage.evaluate(() => Date.now()) + 3 * 60000).toISOString();
+    const recoveryRead = clockPage.waitForResponse(response => response.url().includes('/users?with_marks=true'));
+    await clockPage.clock.runFor(61000);
+    await recoveryRead;
+    balanceExpiryAt = null;
+    await until(async () => (await clockLow.getAttribute('data-tone')) === 'green', 'a recovered read restores the live mark');
+    await clockPage.close();
+
     assert(resources.length >= 9 && resources.every(item => item.status === 200)); assert.deepEqual(errors, []);
     assert(writes.some(item => item.path.endsWith('/menu-settings') && item.method === 'PUT')); assert(writes.some(item => item.path.endsWith('/menu-settings/sync')));
     console.log(JSON.stringify({ passed: true, screenshots: directory, nativeButton: reference, nativeInput, tableStyle, checks: ['horizontal switches at320/390', 'native iframe typography and zoom', 'table and modal metrics', 'local SVG assets', 'origin draft/save/autodetect', 'explicit verified sync/errors', 'user/admin placement per page with unconfirmed-save restore', 'official reference-price switch', 'slow, denied and failed cards stay independent', 'pinned first column, fixed column order and per-card paging for metric tables', 'rules and 智商检测 request no history or metrics', 'legacy #settlements and #automations hashes', 'embedded #rewards console', 'native controls remain interactive'] }, null, 2));

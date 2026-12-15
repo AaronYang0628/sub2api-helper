@@ -2,11 +2,16 @@
 
 首次审阅记录为 [Wei-Shaw/sub2api](https://github.com/Wei-Shaw/sub2api) 的 `0.2.22`，正式标签 `v0.2.22` 的提交 `b0fa9f3e6eeab1968a53e1289b69daa4bb40ca2b`，检查日期为 2026-11-17。当前版本的精确基线以 [upstream-baseline.json](upstream-baseline.json) 及本次 Release 证据为准。源代码审阅和本地契约测试不等于已在生产实例验证；更新后的接口必须重新检查。
 
+## v0.2.29 跟版核对
+
+- 上游固定提交 `b0d97176144fddc6e860a011bb43e10397650165`。Codex 模型清单的 `default_reasoning_level` 兼容字符串和 `{effort}` 两种形式，且只展示网关明确列出的有效默认档。`max` 保留原值，不把 Codex 专用的 `ultra`、`persistent` 当作普通画廊请求的思考档位。
+- 随包的公开价格快照已核验到 `model-price-repo` 的 `8994b45430f8944bf4ca735c322a1f069f3727e5`，包含 `gpt-6.3-astra` 的标准参考价和输入模态。参考价仍按四类 Token 的基准单价计算，不从汇总用量猜测 Fast、Ultrafast 或长上下文附加费；站内消费使用上游记录的 `actual_cost`。11 个支付契约文件与 v0.2.28 的哈希相同。
+
 ## 已使用的接口
 
 管理请求使用 `x-api-key`，普通用户请求使用 `Authorization: Bearer <JWT>`。模型请求使用普通用户 API Key；管理员 API Key 不能用来代替模型密钥。成功响应要求 `code: 0` 与 `data`。列表响应要求 `data.items`、`total`、`page`，助手完整读取所有页，检测重复对象、数量变化和提前结束，避免悄悄遗漏对象。
 
-原生列表增强依赖 `frontend/src/components/common/DataTable.vue` 的 `tr[data-row-id]`，以及 `views/admin/UsersView.vue`、`AccountsView.vue` 的 `row-key="id"` 和操作单元格。脚本在 `/admin/users`、`/admin/accounts` 和 `/admin/groups` 添加管理按钮；在 `/keys` 识别官方「使用密钥」按钮和 `UseKeyModal.vue` 的教程区域。点击时重新读取当前行的数字 ID，不读取或替换原站密钥。移动端没有可靠 ID 时不添加操作，不按姓名或顺序推断。上游目前没有可用的全局自定义脚本或行扩展接口，所以通过同源网页代理注入外部脚本与样式，保留上游 CSP，不修改官方镜像。
+原生列表增强依赖 `frontend/src/components/common/DataTable.vue` 的 `tr[data-row-id]`，以及 `views/admin/UsersView.vue`、`AccountsView.vue` 的 `row-key="id"` 和操作单元格。脚本在 `/admin/users`、`/admin/accounts` 和 `/admin/groups` 添加管理按钮；在 `/keys` 识别官方「使用密钥」按钮和 `UseKeyModal.vue` 的教程区域。点击时重新读取当前行的数字 ID，不从页面或弹窗提取密钥，不修改原站示例。移动端没有可靠 ID 时不添加操作，不按姓名或顺序推断。上游目前没有可用的全局自定义脚本或行扩展接口，所以通过同源网页代理注入外部脚本与样式，保留上游 CSP，不修改官方镜像。
 
 默认接入只将 `/_helper/` 交给 Helper。原站 API、模型网关、SSE、WebSocket 及静态文件继续由入口直接转发到 sub2api。试点开启注入后，Helper 只接收网页导航 GET，核实返回内容是 SPA 入口后才注入脚本。网页代理独立于管理 API 客户端，使用配置的公网地址重写同源重定向，管理 Key 仅用于 Helper 自身的管理请求。原生身份验证要求 `session_binding_enabled` 明确为 `false`，并逐次核实启用中的管理员身份。入口排除清单已对照 v0.2.24 的 `backend/internal/server/routes/gateway.go` 复核（2026-11-30）：其全部 GET 路由均被排除。
 
@@ -20,7 +25,9 @@
 | 订单同步 | `GET /api/v1/admin/settings`、`GET /api/v1/admin/payment/orders` | 先读 `payment_enabled`，再按页读订单；受限 Key 读订单需 `payment.read`。设置开关不可读不代表关闭，仍可尝试读订单。不需要取消、重新履约或退款权限。见[支付订单契约](#支付订单契约)。 |
 | 更新菜单 | `PUT /api/v1/admin/settings` | 仅 `custom_menu_items` |
 | 用户身份 | `GET /api/v1/user/profile` | 使用用户 JWT，验证真实 `id` 和 `role` |
-| 本人密钥的分组接入指南 | `GET /api/v1/keys/:id` | 用户 JWT；核对返回的 `id,user_id,group_id`，不接受前端指定的分组，不把上游返回的密钥传入指南、日志或响应。管理员编辑前用 `GET /api/v1/admin/groups/:id` 核实分组。 |
+| 本人密钥的分组接入指南 | `GET /api/v1/keys/:id` | Helper 用用户 JWT 核对 `id,user_id,group_id`，不接受前端指定的分组，不把上游返回的密钥写入模板、日志或响应。含密钥变量的代码显示时，浏览器直接用同一 JWT 请求同源用户接口，校验身份与分组后只在当前弹窗展开。管理员编辑前用 `GET /api/v1/admin/groups/:id` 核实分组。 |
+| 使用前必读（登录菜单） | `GET /api/v1/auth/me`、`GET /api/v1/admin/settings` | 本人 JWT 核实 `id,run_mode`；仅使用已读取的设置判断用户侧入口是否开放，不向门户返回设置。教程不读取真实错误列表、订单或支付信息；内置截图为演示数据。 |
+| 使用前必读（独立公开链接） | 无上游请求 | `/_helper/guide` 和 `GET /_helper/api/public/guide` 及其图片子路由每次核实本站的公开授权、启用状态与用户端位置，只提供当前文档和引用图片。登录链接仅取可信公开站点源加 `/login`，不使用请求头或查询参数。不新增上游菜单，也不改变已登录门户的鉴权。 |
 | 作品画廊分组可见性 | `GET /api/v1/groups/available` | 使用当前用户 JWT，取有效分组 `id`，详情也重新验证；可用模型页与价格页同样以它限定普通用户可见的分组。带 `Accept-Language: <界面语言>`，上游据此返回该语言的分组名称并清空 `i18n` |
 | 管理模型统计 | `GET /api/v1/admin/dashboard/models` | `data.models` |
 | 本人模型统计 | `GET /api/v1/keys`、`GET /api/v1/groups/available`、`GET /api/v1/usage/dashboard/models` | 每次用本人 JWT 分页取 Key 归属，只保留核实的 `user_id,group_id`，与可见的公开按量分组取交集，以分组名展示。同组 Key 合并；统计按用量记录的 `group_id` 过滤，不按单把 Key 或其当前归属重分历史。管理员仍按全站公开按量分组查看 |
@@ -36,7 +43,7 @@
 | 管理员模型密钥 | `GET /api/v1/admin/users/:id/api-keys` | 分页，包含原始 `key`、`user_id`、`group_id`、状态与额度，只在服务端使用 |
 | 分组列表/详情 | `GET /api/v1/admin/groups`、`GET /api/v1/admin/groups/:id` | 完整分页；`rate_multiplier` 和日/周/月额度上限；可用模型页取 active 分组的 `id,name,platform` |
 | 完整用户月消费 | `GET /api/v1/admin/usage/stats?user_id=...` | 显式月起止日期、时区、`nocache=true`；`total_actual_cost,total_requests,total_tokens` |
-| 今日余额扣费（标色规则） | `GET /api/v1/admin/usage/stats?user_id=...&billing_type=0` | 「余额低于今日消耗标色」规则先用 `user-breakdown` 当日总额作上界筛选候选，再以 `billing_type=0`（余额扣费）确认。已核实上游 v0.2.28 的 `UsageHandler.Stats` 将 `billing_type` 传给 `GetStatsWithFilters`，由查询按 `billing_type` 过滤（`0` 为钱包余额，`1` 为订阅）。Helper 保留三路比较，以防其他版本忽略过滤参数；若三者相等且大于零，规则报错且不写入新标记 |
+| 今日余额扣费（标色规则） | `GET /api/v1/admin/usage/stats?user_id=...&billing_type=0` | 「余额低于今日消耗标色」规则先用 `user-breakdown` 当日总额作上界筛选候选，再以 `billing_type=0`（余额扣费）确认。已核实上游 v0.2.29 的 `UsageHandler.Stats` 将 `billing_type` 传给 `GetStatsWithFilters`，由查询按 `billing_type` 过滤（`0` 为钱包余额，`1` 为订阅）。Helper 保留三路比较，以防其他版本忽略过滤参数；若三者相等且大于零，规则报错且不写入新标记 |
 | 余额奖励 | `POST /api/v1/admin/users/:id/balance` | `balance` 为增加额、`operation:add`、月结快照中的备注 `notes`（年月、名次、奖励金额）和 `Idempotency-Key` |
 
 统计日期为 `start_date`、`end_date`，格式 `YYYY-MM-DD`，结束日期含当天。显式传递 `timezone=Asia/Shanghai`（门户排名页传规则时区，未启用规则时为配置时区）。模型统计的 `cost` 为标准计费，`actual_cost` 为实际扣除，`account_cost` 为管理端成本；普通用户页面不应暴露管理端成本。默认模型定价为每 token，换算每百万 token 需乘以一百万，不能直接将累计消费称为单价。

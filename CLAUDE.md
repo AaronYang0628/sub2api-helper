@@ -52,7 +52,7 @@ python3 tests/ingress_smoke.py sub2api-helper:test
 调度与三类自动化规则：
 - **账号时段（`_schedules`）**：仅按 `in_window()` 比对并切换上游账号 `schedulable`（一致则跳过写入，不碰账号 `status` 或凭据；跨午夜窗口归属开始日，如周五 23:00–周六 09:00 属周五）；冲突计划 fail-closed，显式保存“全天运行”会开启调度并清理该账号由行按钮创建的计划。
 - **闲置提醒（`_rules`）**：通过 `store.ledger` 追踪状态，仅处理 `status=active`、`role=user` 且 `last_used_at` 明确的用户；SMTP 结果不确定（如 `DATA` 之后连接中断）记为待人工核对，绝不自动重发或禁用；发信前与可选禁用前均重新回读上游用户状态。发信前按「sub2api 的 SMTP 设置 + Helper 加密保存的密码」实时解析配置：主机、端口、账号、发件人、TLS 每次从上游读取，只有密码由管理员在 Helper 管理台「运行与系统 → 邮件服务」填写一次，加密保存并与主机和账号绑定；上游设置读取失败视为未配置，不回退环境变量；上游未配置（或旧版上游没有这些字段）时才整体回退到 Helper 环境变量；始终校验证书并要求 TLS（`smtp_use_tls=true` 且 465 端口走隐式 TLS，其余强制 STARTTLS）。解析失败属于确定未发送：规则级预检不写用户台账，发信时失败记为 `mail_failed` 并退避 15 分钟，绝不进入待核对。管理台「用户维护」的「测试提醒」与规则行的「测试邮件」打开同一对话框：按已保存的规则（与引擎同一个 `reminder_mail`）渲染并可发送一封真实邮件；`reminder-preview` 只预览，`reminder-test` 发送时校验预览令牌。两者都不读写 `rule:` 台账、不改用户状态，成功后只在 `reminder-test:` 前缀记一条标记供用户行标黄。
-- **行标色与余额标色**：用户行颜色只由服务端给出色调名（gray/yellow/green/red/blue），样式表持有颜色，浏览器不能指定。闲置提醒与测试提醒恒为黄；手动邮件由 `template_id` 经 `email_templates.resolve_template` 取模板颜色（内置「长期未使用提醒」黄、「服务维护通知」灰，自定义模板默认灰），自定义内容不上色也不擦除原有颜色（`mail_user_tones` 表，随清除标记一并删除）。`balance_below_usage` 规则（同时只允许一条启用，仅普通启用用户，只标注不写上游）每约 5 分钟用 `user_breakdown` 当日总额作上界、`usage/stats?billing_type=0` 确认余额扣费，结果存 `settings["user_flags"]`；读取时要求规则启用、同站点、不超过 15 分钟，颜色取自当前规则；余额标记优先于邮件色。已在上游 v0.2.28 核实 `billing_type` 过滤；仍保留三路比较，以防其他版本忽略该参数（fail closed）。
+- **行标色与余额标色**：用户行颜色只由服务端给出色调名（gray/yellow/green/red/blue），样式表持有颜色，浏览器不能指定。闲置提醒与测试提醒恒为黄；手动邮件由 `template_id` 经 `email_templates.resolve_template` 取模板颜色（内置「长期未使用提醒」黄、「服务维护通知」灰，自定义模板默认灰），自定义内容不上色也不擦除原有颜色（`mail_user_tones` 表，随清除标记一并删除）。`balance_below_usage` 规则（同时只允许一条启用，仅普通启用用户，只标注不写上游）每约 5 分钟用 `user_breakdown` 当日总额作上界、`usage/stats?billing_type=0` 确认余额扣费，结果存 `settings["user_flags"]`；读取时要求规则启用、同站点、规则时区的同一天、不超过 15 分钟，并用当前普通启用用户余额对照已确认用量，颜色取自当前规则。余额标记优先于邮件色；余额恢复时应露出原邮件色。清除余额标记仅忽略本次连续命中，不影响发信历史、台账或邮件标记。原生用户列表在充值后及时复核，前台定时批量更新，不读 DOM 中的金额，不拦截上游请求。已在上游 v0.2.29 核实 `billing_type` 过滤；仍保留三路比较，以防其他版本忽略该参数（fail closed）。
 - **月度奖励（`AutomationEngine`）**：依赖 `store.ledger` 保证幂等。`monthly_rewards` 按规则时区结算上个完整自然月，逐用户汇总 `/api/v1/admin/usage/stats` 的 `actual_cost` 排名前三（候选是启用中的普通用户，`Modules.ranking_admins` 开启时——默认——还包括启用中的管理员，管理员同等发奖；该开关的取值随名单一起冻结进快照，发奖前按冻结时的取值复查，中途关闭不影响已冻结的结算），首次调用 `add_balance`（带 `Idempotency-Key`）前在 `ledger` 冻结名单、金额与备注（年月、名次、奖励金额）快照，结果不确定时保留待核对记录，绝不重放入账。已移除的「订阅到期倍率调整」规则类型：存量行保留在数据库中但完全惰性——调度器跳过、列表隐藏、所有操作返回 404，引擎不再执行或恢复它写入过的倍率，需要管理员在 sub2api 人工核对历史倍率。
 
 三种鉴权路径，session 均为内存态：
@@ -64,7 +64,9 @@ python3 tests/ingress_smoke.py sub2api-helper:test
 
 用户门户里的分组名称跟随访客的界面语言，与 sub2api 自己显示的一致：嵌入页 URL 的 `lang`（上游按其界面语言构造）由 `feature.js` 经 `X-Locale` 传给接口，`named_groups()` 对普通用户给上游带 `Accept-Language`，对管理员则用 `upstream.localized_group_name()` 按上游 `GroupI18n.Lookup` 的同一规则从 `i18n` 取名；只接受单个语言代码，译文表不透出。
 
-菜单同步（app.py `sync_menu_modules`）只管理 ID 为 `sub2api-helper-<key>` 的 custom_menu_items 项，保留其他菜单，写后回读确认；已有项在原位置就地更新（保留数组位置、`sort_order` 与未知字段，不打乱操作者在 sub2api 中排好的顺序），新启用的页面追加到末尾，下线的项删除且不重新编号，只有 Helper 自有字段与上游不一致时才写入。每个功能页可独立选择显示在**用户端**还是**管理员端**（`Modules.visibility`，写入菜单项的 `visibility`；上游是单值，用户端项目同时出现在管理员「我的账户」区）。`module_access(module, identity)` 是全部 portal 数据路由（含画廊作品详情与旧路由别名）的唯一闸门：未启用 404，管理员端页面对已登录普通用户 403，切换对现有会话的下一次请求立即生效。`PUT /modules` 对原有三个开关保持整体替换（`{}` 即全部下线），请求未提交的 `catalog`、`catalog_prices`、`ranking_admins`、`operations`、`visibility` 保持原值，旧控制台不会重置它们；`ranking_admins` 不是模块开关，改动它不写上游菜单。
+菜单同步（app.py `sync_menu_modules`）只管理 ID 为 `sub2api-helper-<key>` 的 custom_menu_items 项，保留其他菜单，写后回读确认；已有项在原位置就地更新（保留数组位置、`sort_order` 与未知字段，不打乱操作者在 sub2api 中排好的顺序），新启用的页面追加到末尾，下线的项删除且不重新编号，只有 Helper 自有字段与上游不一致时才写入。每个功能页可独立选择显示在**用户端**还是**管理员端**（`Modules.visibility`，写入菜单项的 `visibility`；上游是单值，用户端项目同时出现在管理员「我的账户」区）。`module_access(module, identity)` 是全部 portal 数据路由（含画廊作品详情与旧路由别名）的唯一闸门：未启用 404，管理员端页面对已登录普通用户 403，切换对现有会话的下一次请求立即生效。`PUT /modules` 对原有三个开关保持整体替换（`{}` 即全部下线），请求未提交的 `catalog`、`catalog_prices`、`ranking_admins`、`operations`、`guide`、`visibility` 保持原值，旧控制台不会重置它们；`ranking_admins` 不是模块开关，改动它不写上游菜单。
+
+「使用前必读」的公开授权 `guide_public` 默认关闭，不是新的菜单项。管理端 `PUT /modules` 只传 `{"guide_public": true/false}` 时仅切换本站公开许可，开启时须带 `GET /guide` 的 ETag 作为 `If-Match`，撤销不依赖版本，不重置其他开关、不同步菜单；普通写入不携带这一字段，下线或移到管理员端会撤销许可，移回不恢复。只有指南已启用、在用户端且本站明确授权时才允许 `GET /_helper/guide`、`GET /_helper/api/public/guide` 及当前文档引用的自定义图片；否则 404。公开读者不走门户会话、不访问上游、无 JWT 或个人快捷入口；管理端编辑 ETag 包含公开状态，防止旧草稿意外发布。独立 HTML 在 `helper/public-guide.html`，不能放到直接可读的静态目录。
 
 ### 运营流水（人民币现金，不是用量或利润估算）
 
@@ -92,7 +94,7 @@ native_proxy.py 只代理“SPA 文档导航 GET”：`is_document_request` 要�
 
 账号列表的定时标识只表示存在有效、已启用的计划，与当前 `schedulable` 无关。`GET /_helper/api/accounts/schedule-summaries` 每次验证管理员身份，只按批查询当前可访问账号的窄摘要，无写入、无逐行上游请求。闹钟紧跟能唯一确认的原站同步按钮；没有锚点时仅强调「定时」按钮。
 
-分组接入指南不改官方主站：管理员在 `/admin/groups` 分组行按客户端、系统、命令或文件块编辑，用户在 `/keys` 原「使用密钥」弹窗的教程区域查看。按分组补充或替换，未配置、鉴权失败或弹窗不匹配时保留官方内容；不读取弹窗里的密钥或代码块。查看时只接受密钥 ID，每次用本人 JWT 验证归属和当前分组；不能直接凭浏览器传来的组 ID 读取指南，也不能为此放宽管理员接口。正文不要写入日志，不执行其中的命令或 HTML。
+分组接入指南不改官方主站：管理员在 `/admin/groups` 分组行按客户端、系统、命令或文件块编辑，用户在 `/keys` 原「使用密钥」弹窗的教程区域查看。按分组补充或替换，未配置、鉴权失败或弹窗不匹配时保留官方内容；不读取弹窗里的密钥或代码块。查看时只接受密钥 ID，每次用本人 JWT 验证归属和当前分组；不能直接凭浏览器传来的组 ID 读取指南，也不能为此放宽管理员接口。正文不要写入日志，不执行其中的命令或 HTML。成员实际打开指南时，浏览器仅对有密钥变量的代码用本人 JWT 直读同源 `/api/v1/keys/:id`，核实 ID、归属与分组后在当前弹窗展开；预览、存储、日志和 Helper 响应均不含此密钥。`guide`「使用前必读」是独立门户菜单，不依赖注入。两处共用图文步骤；自定义图片受对应文档的鉴权和引用范围约束，禁止仅凭图片 ID 读取。
 
 ### 上游契约与安全边界（`helper/upstream.py`、`helper/schemas.py`）
 
@@ -110,7 +112,7 @@ Upstream 集中适配 sub2api 的管理与用户 API（含分页读取与菜单�
 ### 前端资源与 Pages 演示构建（`ui/build.mjs`、`site/build.mjs`）
 
 - `helper/static/` 下除 `style.css` 外均为手写源码（直接编辑并提交）。`helper/static/style.css` 是唯一生成文件：由 `ui/build.mjs` 拼接 `ui/upstream.css`（vendored 自上游 `frontend/src/style.css`）与 `ui/adapters.css`，经 Tailwind CLI 编译产出。修改 `ui/` 或静态页面中的 Tailwind 类名后必须运行 `npm --prefix ui run build` 并提交更新后的 `helper/static/style.css`。
-- `site/build.mjs` 从生产 `helper/static/*` 构建静态演示站 `_site/`（模拟 sub2api 外壳，注入生产 `native.js` 的分组、账号、用户、密钥页，以及价格与画廊功能页；Pages 在仓库子路径下，构建时给 `native.js` 套路径作用域），组件脚本与样式原样拷贝；注入 `site/demo-adapter.js`（拦截 `window.fetch` 返回纯内存示例数据，配合 CSP `connect-src 'none'`）。演示站不包含管理台页面。重构这些前端文件时需同步验证 `node site/build.mjs`。
+- `site/build.mjs` 从生产 `helper/static/*` 构建静态演示站 `_site/`（模拟 sub2api 外壳，注入生产 `native.js` 的分组、账号、用户、密钥页，以及使用前必读、可用模型、价格与画廊功能页；Pages 在仓库子路径下，构建时给 `native.js` 套路径作用域），组件脚本与样式原样拷贝；注入 `site/demo-adapter.js`（拦截 `window.fetch` 返回纯内存示例数据，配合 CSP `connect-src 'none'`）。演示站不包含管理台页面。重构这些前端文件时需同步验证 `node site/build.mjs` 和 `node tests/pages_ui/test.cjs`（同一浏览器环境，离线模拟仓库子路径）。
 
 ### 发布与跟版（`scripts/sync_upstream_release.py`、`scripts/version.py`）
 

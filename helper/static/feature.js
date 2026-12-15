@@ -10,7 +10,7 @@ history.replaceState(null, '', location.pathname);
 let portalSession = '';
 const featureMain = document.querySelector('#feature-main');
 const feature = location.pathname.split('/').filter(Boolean).pop();
-const titles = { benchmark: '智商检测', pricing: '模型价格统计', ranking: '用户用量排名', catalog: '可用模型', operations: '站点收支公开' };
+const titles = { benchmark: '智商检测', pricing: '模型价格统计', ranking: '用户用量排名', catalog: '可用模型', operations: '站点收支公开', guide: '使用前必读' };
 function node(tag, attrs = {}, ...children) {
   const result = document.createElement(tag);
   for (const [key, value] of Object.entries(attrs)) {
@@ -731,6 +731,10 @@ async function initialize() {
     const modules = await request('/modules');
     if (!modules[feature]) throw new Error('此功能尚未上线，或已被管理员关闭。');
     if (feature === 'benchmark') { featureMain.replaceChildren(); await benchmark(session.role); return; }
+    if (feature === 'guide') {
+      featureMain.replaceChildren(helperOnboarding.render(await request('/guide'), request));
+      return;
+    }
     if (feature === 'operations') {
       const container = node('div'); featureMain.replaceChildren(container);
       const admin = session.role === 'admin';

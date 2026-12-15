@@ -272,6 +272,15 @@
 .demo-site .ds-toast-text { margin: 0; font-size: .875rem; line-height: 1.625rem; color: #111827; }
 .dark .demo-site .ds-toast-text { color: #fff; }
 
+/* The More menu of a user row (UsersView.vue): teleported to <body>, placed near its trigger.
+ * Its items and dividers are upstream classes; only the panel's frame and position are demo styles. */
+.ds-menu { position: fixed; z-index: 9999; width: 12rem; overflow: hidden; border-radius: .75rem; background: #fff; box-shadow: 0 10px 15px -3px rgba(0, 0, 0, .1), 0 4px 6px -4px rgba(0, 0, 0, .1); }
+.ds-menu { outline: 1px solid rgba(0, 0, 0, .05); }
+.dark .ds-menu { background: #1e293b; outline-color: rgba(255, 255, 255, .1); }
+.ds-menu > .py-1 > button svg { width: 1rem; height: 1rem; flex-shrink: 0; color: #9ca3af; stroke-width: 2; }
+.dark .ds-menu > .py-1 > button svg { color: #64748b; }
+.ds-balance-panel { max-width: 24rem; }
+
 /* ---- Accents: what the Helper added ----------------------------------------------------------- */
 /* Only the Helper's additions receive a colour in this demo, so they can be told from the site's
  * own controls: teal for 定时, indigo for 邮件, amber for the key guide. A deployment keeps the

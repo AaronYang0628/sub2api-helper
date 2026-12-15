@@ -29,6 +29,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from . import __version__
 from .automation import reward_amount_text
+from .balance_marks import BalanceFlagDismiss, WalletDirectory, project_user, project_users
 from .benchmark import run_benchmark
 from .config import Config
 from .credentials import CredentialVault, SMTP_SETTING
@@ -38,7 +39,9 @@ from .engine import Engine, eligible_user, reminder_mail
 from .gallery import Gallery, GalleryError
 from .gallery_api import install_gallery_api
 from .gallery_generation import LEGACY_OUTPUT_TOKENS, GenerationFailure, generate_artwork
+from .guide_images import GuideImages
 from .key_guides import install_key_guide_api
+from .onboarding import guide_options, handbook_scope, install_onboarding_api, read_handbook, revision as handbook_revision
 from .mailer import MailConfigurationError, Mailer, PROBLEM_TEXT, SEND_FAILED
 from .model_catalog import (MAX_GROUPS, ModelCatalog, catalog_entry, effort_options, model_profile,
                             official_missing_fields, prune_custom_with_official)
@@ -54,11 +57,11 @@ from .upstream import Upstream, UpstreamError, USER_BREAKDOWN_LIMIT, localized_g
 BASELINE = json.loads((Path(__file__).resolve().parent.parent / "docs/upstream-baseline.json").read_text())["reviewed_commit"]
 STATIC = Path(__file__).parent / "static"
 MODULE_NAMES = {"benchmark": "智商检测", "pricing": "模型价格统计", "ranking": "用户用量排名", "catalog": "可用模型",
-                "operations": "站点收支公开"}
+                "operations": "站点收支公开", "guide": "使用前必读"}
 ACCOUNT_FIELDS = {"id", "name", "platform", "type", "status", "schedulable", "group_ids"}
 USER_FIELDS = {"id", "username", "email", "role", "status", "last_used_at", "last_active_at", "created_at"}
 HELPER_API_ROOTS = {"status", "connection", "accounts", "schedules", "users", "rules", "reminder-marks", "mail-history", "mail-summaries", "email-templates", "modules", "audit", "groups",
-                    "automations", "settlements", "analytics", "benchmark", "gallery", "portal", "compatibility", "menu-settings", "smtp-settings", "pricing-settings", "pricing-models", "price-comparison", "operations"}
+                    "automations", "settlements", "analytics", "benchmark", "gallery", "portal", "compatibility", "menu-settings", "smtp-settings", "pricing-settings", "pricing-models", "price-comparison", "operations", "guide"}
 ADMIN_SESSION_COOKIE = "helper_admin_session"
 ADMIN_SESSION_TTL = 7 * 24 * 3600
 _REAL_WALL_TIME = time.time
@@ -189,6 +192,7 @@ def create_app(config=None, upstream=None, store=None, mailer=None, background=T
     if config.sub2api_url:
         store.bind_mail_scope(config.sub2api_url)
     engine = Engine(store, upstream, mailer, site=lambda: config.sub2api_url)
+    wallet_directory = WalletDirectory(upstream, lambda: config.sub2api_url)
     native_proxy = native_proxy or NativeProxy(lambda: config.sub2api_url,
                                               public_url_provider=lambda: config.sub2api_public_url or config.public_url)
     sessions = {}
@@ -291,7 +295,10 @@ def create_app(config=None, upstream=None, store=None, mailer=None, background=T
             pricing_paths = {"/_helper/api/admin/pricing-settings", "/api/pricing-settings"}
             max_body = 65536
             path = request.url.path.rstrip("/")
-            if request.method == "PUT" and path in pricing_paths:
+            if request.method == "POST" and (path in {"/_helper/api/admin/guide/images", "/api/guide/images"}
+                                             or re.fullmatch(r"/_helper/api/native/groups/[0-9]+/key-guide/images", path)):
+                max_body = 2 * 1024 * 1024
+            elif request.method == "PUT" and path in pricing_paths:
                 max_body = 2 * 1024 * 1024
             elif request.method == "POST" and path in {"/_helper/api/admin/operations/import/preview", "/api/operations/import/preview"}:
                 max_body = 4 * 1024 * 1024
@@ -455,7 +462,20 @@ def create_app(config=None, upstream=None, store=None, mailer=None, background=T
         if settings.get("session_binding_enabled") is not False:
             raise HTTPException(409, "上游会话绑定已启用或状态未知，暂不支持通过助手验证用户身份")
         profile = validate_profile(await upstream.profile(entry["token"]))
-        return {"profile": profile, "token": entry["token"]}
+        return {"profile": profile, "token": entry["token"], "guide_options": guide_options(settings, profile['role'])}
+
+    def current_modules():
+        flags = Modules(**store.get_setting("modules", {}))
+        if flags.guide_public:
+            # A shared data directory must never publish another site's saved handbook.
+            site = handbook_scope(config.sub2api_url)
+            flags.guide_public = (flags.guide and flags.visibility.guide == "user" and bool(site)
+                                  and store.get_setting("guide_public_scope") == site)
+        return flags
+
+    def save_modules(flags):
+        scope = handbook_scope(config.sub2api_url) if flags["guide_public"] else None
+        store.set_settings({"modules": flags, "guide_public_scope": scope})
 
     def enabled(module):
         if not store.get_setting("modules", {}).get(module, False):
@@ -526,6 +546,14 @@ def create_app(config=None, upstream=None, store=None, mailer=None, background=T
             raise ValueError("sub2api 使用 HTTPS，菜单公开地址也必须使用 HTTPS")
         return origin
 
+    def public_guide_url(request):
+        # Validate the saved root locally. A menu sync or upstream availability problem
+        # does not change the address of the standalone reader.
+        try:
+            return menu_origin(config.public_url, request) + "/_helper/guide"
+        except ValueError:
+            return ""
+
     def menu_previews(flags, origin):
         return [{"key": key, "id": "sub2api-helper-" + key, "label": label, "icon_svg": MENU_ICONS[key],
                  "url": origin + "/_helper/features/" + key if origin else "", "enabled": bool(flags[key]),
@@ -557,7 +585,7 @@ def create_app(config=None, upstream=None, store=None, mailer=None, background=T
 
     async def menu_settings_view(request, settings=None):
         settings = settings if settings is not None else await upstream.settings()
-        flags = Modules(**store.get_setting("modules", {})).model_dump()
+        flags = current_modules().model_dump()
         problems = []
         try:
             origin = menu_origin(config.public_url, request)
@@ -580,7 +608,7 @@ def create_app(config=None, upstream=None, store=None, mailer=None, background=T
         except HTTPException as exc:
             problems.append(str(exc.detail)); in_sync = False
         return {"public_origin": config.public_url, "origin_source": "saved" if store.get_setting("public_url", "") else "environment" if environment_public_origin else "sub2api" if config.public_url else "unset",
-                "sub2api_public_origin": menu_parent_origin(), "modules": flags,
+                "sub2api_public_origin": menu_parent_origin(), "guide_public_url": public_guide_url(request), "modules": flags,
                 "menus": previews, "ready": not problems, "problems": problems, "in_sync": in_sync}
 
     async def sync_menu_modules(value, request):
@@ -604,7 +632,7 @@ def create_app(config=None, upstream=None, store=None, mailer=None, background=T
                 raise HTTPException(502, "菜单写入结果尚未确认，请刷新后重试；本地功能状态未更改") from None
             if settings.get("custom_menu_items") != merged:
                 raise HTTPException(502, "菜单写入未确认，请刷新后重试；本地功能状态未更改")
-        store.set_setting("modules", flags)
+        save_modules(flags)
         store.audit("modules.sync", "menus", detail=str(flags))
         return settings, changed
 
@@ -660,15 +688,19 @@ def create_app(config=None, upstream=None, store=None, mailer=None, background=T
     # One same-origin deferred script, covered by the upstream document's existing CSP nonce.
     @cache
     def native_bundle():
-        return b"\n;\n".join((STATIC / name).read_bytes() for name in ("key-guide-ui.js", "native.js"))
+        return b"\n;\n".join((STATIC / name).read_bytes() for name in ("guide-steps.js", "key-guide-ui.js", "native.js"))
 
     @app.get("/_helper/native.js")
     def native_script():
         return Response(native_bundle(), media_type="application/javascript")
 
+    @cache
+    def native_stylesheet():
+        return b"\n".join((STATIC / name).read_bytes() for name in ("guide-steps.css", "native.css"))
+
     @app.get("/_helper/native.css")
-    async def native_styles():
-        return FileResponse(STATIC / "native.css", media_type="text/css")
+    def native_styles():
+        return Response(native_stylesheet(), media_type="text/css")
 
     @app.post("/_helper/api/session")
     async def native_session(request: Request, profile=Depends(native_admin)):
@@ -709,12 +741,12 @@ def create_app(config=None, upstream=None, store=None, mailer=None, background=T
         return FileResponse(STATIC / "feature.html")
 
     @admin_api.get("/status", dependencies=[Depends(admin)])
-    async def status():
+    async def status(request: Request):
         mail = await engine.mail_status()
         return {"upstream_url": config.sub2api_url, "timezone": config.timezone,
                 "mail_configured": mail["configured"], "mail_source": mail["source"],
                 "mail_problem": mail["problem"], "mail_problem_text": mail["problem_text"],
-                "public_url": config.public_url,
+                "public_url": config.public_url, "guide_public_url": public_guide_url(request),
                 "version": __version__, "engine": engine.status}
 
     @admin_api.get("/smtp-settings", dependencies=[Depends(admin)])
@@ -822,6 +854,7 @@ def create_app(config=None, upstream=None, store=None, mailer=None, background=T
                 upstream.admin_key = value.admin_key
                 # Listings belong to the previous instance and administrator; never reuse them.
                 model_catalog.clear()
+                wallet_directory.invalidate()
                 # Counted even when the same address and key are entered again: a read held
                 # across A, B and back to A still holds a key read from B.
                 binding_generation[0] += 1
@@ -915,8 +948,15 @@ def create_app(config=None, upstream=None, store=None, mailer=None, background=T
             return {"ok": True}
 
     @admin_api.get("/users", dependencies=[Depends(admin)])
-    async def users():
-        return [{k: v for k, v in item.items() if k in USER_FIELDS} for item in await upstream.list_users()]
+    async def users(with_marks: bool = False):
+        rows = await upstream.list_users()
+        listing = [{k: v for k, v in item.items() if k in USER_FIELDS} for item in rows]
+        if not with_marks:
+            return listing
+        # One listing feeds the rows and the live balance check; marks are the legacy reminder-test marks.
+        states = store.row_states(scope=config.sub2api_url, wallets=project_users(rows))
+        return {"users": listing, "summaries": {str(uid): item for uid, item in states.items()},
+                "marks": store.reminder_test_marks(scope=config.sub2api_url)}
 
     @admin_api.post("/users/{user_id}/email", dependencies=[Depends(admin)])
     async def user_email(value: Email, request: Request, user_id: int = ApiPath(gt=0)):
@@ -1046,7 +1086,24 @@ def create_app(config=None, upstream=None, store=None, mailer=None, background=T
 
     @admin_api.get("/mail-summaries", dependencies=[Depends(admin)])
     async def mail_summaries():
-        return {"summaries": {str(uid): item for uid, item in store.row_states(scope=config.sub2api_url).items()}}
+        # The shared snapshot is only read when some balance mark could be showing at all.
+        wallets = await wallet_directory.snapshot() if store.balance_flags(scope=config.sub2api_url, include_dismissed=True) else None
+        return {"summaries": {str(uid): item for uid, item in store.row_states(scope=config.sub2api_url, wallets=wallets).items()}}
+
+    @admin_api.post("/users/{user_id}/balance-flag/dismiss", dependencies=[Depends(admin)])
+    async def dismiss_balance_flag(value: BalanceFlagDismiss, request: Request, user_id: int = ApiPath(gt=0, le=2**53 - 1)):
+        limit(request, "balance.flag_dismiss", 60)
+        row = await upstream.get_user(user_id)
+        projected = project_user(row)
+        if projected is None or row["id"] != user_id:
+            raise HTTPException(502, "上游用户身份响应不完整，已停止操作")
+        async with mutations:
+            done = store.dismiss_balance_flag(scope=config.sub2api_url, user_id=user_id,
+                                              balance_flag_id=value.balance_flag_id, wallet=projected)
+        if not done:
+            raise HTTPException(409, "余额标记已变化或已解除，请刷新后重试")
+        store.audit("balance.flag_dismiss", str(user_id))
+        return {"ok": True}
 
     @admin_api.post("/users/{user_id}/mail-marks/clear", dependencies=[Depends(admin)])
     async def clear_mail_marks(request: Request, user_id: int = ApiPath(gt=0, le=2**53 - 1)):
@@ -1133,7 +1190,7 @@ def create_app(config=None, upstream=None, store=None, mailer=None, background=T
 
     @admin_api.get("/modules", dependencies=[Depends(admin)])
     async def modules():
-        return Modules(**store.get_setting("modules", {})).model_dump()
+        return current_modules().model_dump()
 
     def pricing_settings():
         return costs.read()
@@ -1315,28 +1372,47 @@ def create_app(config=None, upstream=None, store=None, mailer=None, background=T
     async def resync_menu_settings(request: Request):
         limit(request, "menu.sync", 10)
         async with mutations:
-            settings, changed = await sync_menu_modules(Modules(**store.get_setting("modules", {})), request)
+            settings, changed = await sync_menu_modules(current_modules(), request)
             return {**await menu_settings_view(request, settings), "sync_status": "verified", "changed": changed}
 
     @admin_api.put("/modules", dependencies=[Depends(admin)])
     async def module_update(value: Modules, request: Request):
         async with mutations:
-            # The three original switches keep their contract: the request states all of them,
-            # so {} still takes every original module offline. Settings an older client cannot
-            # know about change only when the request mentions them.
             submitted = value.model_dump(exclude_unset=True)
-            previous = Modules(**store.get_setting("modules", {}))
+            previous = current_modules()
             stored = previous.model_dump()
+            # Only this explicit local action may grant access. An old console can echo a
+            # stale full settings object after another administrator has revoked access.
+            if submitted.keys() == {"guide_public"}:
+                if value.guide_public and not previous.guide_public:
+                    key = handbook_scope(config.sub2api_url)
+                    if not (previous.guide and previous.visibility.guide == "user" and key):
+                        raise HTTPException(409, "请先启用「使用前必读」并将显示位置设为用户端")
+                    # A second editor may have saved new screenshots during the confirmation prompt.
+                    if request.headers.get("if-match") != handbook_revision(key, read_handbook(store, key), False):
+                        raise HTTPException(409, "教程版本未确认或内容已更改，请检查最新图文后再公开")
+                if previous.guide_public != value.guide_public:
+                    stored["guide_public"] = value.guide_public
+                    save_modules(stored)
+                    store.audit("modules.update", "guide_public", detail=str(value.guide_public))
+                return stored
+
+            # The three original switches keep their contract: {} still takes all three
+            # offline. A normal menu edit can revoke a grant but never create one.
             for key in ("benchmark", "pricing", "ranking"):
                 stored[key] = submitted.get(key, False)
-            for key in ("catalog", "catalog_prices", "ranking_admins", "operations"):
+            for key in ("catalog", "catalog_prices", "ranking_admins", "operations", "guide"):
                 if key in submitted:
                     stored[key] = submitted[key]
             stored["visibility"].update(submitted.get("visibility") or {})
+            if not stored["guide"] or stored["visibility"]["guide"] != "user":
+                stored["guide_public"] = False
+            elif "guide_public" in submitted and value.guide_public != previous.guide_public:
+                raise HTTPException(409, "请单独设置免登录访问，刷新后重试")
             merged = Modules(**stored)
             if previous.ranking_admins != merged.ranking_admins and previous.model_copy(update={"ranking_admins": merged.ranking_admins}) == merged:
                 # A local eligibility switch must not rewrite even a drifted upstream menu.
-                store.set_setting("modules", stored)
+                save_modules(stored)
                 store.audit("modules.update", "ranking_admins", detail=str(merged.ranking_admins))
             else:
                 await sync_menu_modules(merged, request)
@@ -1852,8 +1928,12 @@ def create_app(config=None, upstream=None, store=None, mailer=None, background=T
         limit(request, "compatibility", 2)
         return await check_compatibility()
 
-    install_native_api(app, store, upstream, mailer, engine, lambda: config, native_admin, limit)
-    install_key_guide_api(app, store, upstream, lambda: config.sub2api_url, native_admin, native_user, limit)
+    install_native_api(app, store, upstream, mailer, engine, lambda: config, native_admin, limit, wallet_directory)
+    guide_images = GuideImages(store)
+    install_key_guide_api(app, store, upstream, lambda: config.sub2api_url, native_admin, native_user, limit,
+                          images=guide_images, generation=lambda: binding_generation[0])
+    install_onboarding_api(app, admin_api, portal_api, store, guide_images, upstream, lambda: config.sub2api_url,
+                           menu_parent_origin, admin, portal, module_access, current_modules, limit)
 
     rebinded = "上游连接已变更，请刷新后重试"
 

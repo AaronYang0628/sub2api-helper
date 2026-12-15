@@ -79,19 +79,23 @@
       ['admin/dashboard', '仪表盘', 'grid'], ['admin/ops', '运维监控', 'chart'], ['admin/users', '用户管理', 'users'],
       ['admin/groups', '分组管理', 'folder'], ['admin/accounts', '账号管理', 'globe'], ['admin/settings', '系统设置', 'cog'],
     ],
-    // The two last entries are the Helper's items in the custom menu, each with its own green icon.
+    // The last entries are the Helper's items in the custom menu, each with its own green icon.
     personal: [['keys', 'API 密钥', 'key'], ['usage', '使用记录', 'chart'], ['redeem', '兑换', 'gift'], ['profile', '个人资料', 'user'],
-      ['custom/pricing', '模型价格统计', 'pricing'], ['custom/benchmark', '智商检测', 'benchmark']],
+      ['custom/guide', '使用前必读', 'guide'], ['custom/catalog', '可用模型', 'catalog'], ['custom/pricing', '模型价格统计', 'pricing'], ['custom/benchmark', '智商检测', 'benchmark']],
   };
   const PAGES = {
     'admin/accounts': { title: '账号管理', description: '管理 AI 平台账号和 Cookie', draw: drawAccounts,
       note: '账号行末的「定时」由 Helper 添加：设置运行时段，只改动本页的示例数据。有有效时段的账号，名称旁多一个闹钟，悬停可看时段。' },
     'admin/users': { title: '用户管理', description: '管理用户账户和权限', draw: drawUsers,
-      note: '用户行末的「邮件」由 Helper 添加：选模板、预览、发信都在本页模拟，不会真的发送。' },
+      note: '用户行末的「邮件」由 Helper 添加。打开「更多」可以模拟充值：示例用户 B 余额低于今日消耗而标绿，充值到不低于消耗后绿色自动退去；示例用户 C 同时带着提醒标记，在「更多」里清除余额标记后，黄色的提醒颜色会重新露出来。' },
     'admin/groups': { title: '分组管理', description: '管理 API 密钥分组和费率配置', draw: drawGroups,
       note: '分组行末的「编辑接入指南」由 Helper 添加：保存后到「API 密钥」点「使用密钥」，就能在原站弹窗里看到它。' },
     'keys': { title: 'API 密钥', description: '管理您的 API 密钥和访问令牌', draw: drawKeys,
-      note: '「使用密钥」打开的是原站弹窗；其中带虚线框的「接入指南」来自该密钥所属的分组，由 Helper 加进去。' },
+      note: '「使用密钥」打开的是原站弹窗；其中带虚线框的「接入指南」来自该密钥所属的分组，由 Helper 加进去，代码里的占位符会就地换成该密钥的演示值。' },
+    'custom/guide': { title: '使用前必读', description: '', draw: () => embed('guide'),
+      note: '这里展示内置图文，截图使用示例数据。试试从「查找可用模型」进入模型页。' },
+    'custom/catalog': { title: '可用模型', description: '', draw: () => embed('catalog'),
+      note: '在「团队分组」中复制模型名，再到「API 密钥 → 团队共用 → 使用密钥」查看配置。所有数据均为示例。' },
     'custom/pricing': { title: '模型价格统计', description: '', draw: () => embed('pricing'),
       note: '这一页由 Helper 提供，嵌在原站页面里；分组、用量和价格都是示例。' },
     'custom/benchmark': { title: '智商检测', description: '', draw: () => embed('benchmark'),
@@ -115,7 +119,7 @@
     toastTimer = setTimeout(() => toast.remove(), 3200);
   }
   const original = () => notify('这是 sub2api 原有的操作，演示里没有模拟');
-  const absent = () => notify('演示站只包含分组管理、账号管理、用户管理、API 密钥和两个 Helper 页面');
+  const absent = () => notify('演示站只包含分组管理、账号管理、用户管理、API 密钥和四个 Helper 页面');
 
   // ---- Shell: side panel, header, content -------------------------------------------------------------
   function navItem([route, label, glyph]) {
@@ -223,6 +227,86 @@
       ],
     });
   }
+  // formatBalance() of the site: full precision without trailing zeros, at least two decimals.
+  function fmtBalance(value) {
+    if (!value) return '0.00';
+    const formatted = value.toFixed(8).replace(/\.?0+$/, '');
+    const parts = formatted.split('.');
+    if (parts.length === 1) return formatted + '.00';
+    if (parts[1].length === 1) return formatted + '0';
+    return formatted;
+  }
+  // ---- The More menu of a user row and the official balance form (UsersView.vue, UserBalanceModal.vue) --
+  const MENU_ITEM = 'flex w-full items-center gap-2 px-4 py-2 text-sm text-gray-700 hover:bg-gray-100 dark:text-gray-300 dark:hover:bg-dark-700';
+  const MENU_DANGER = 'flex w-full items-center gap-2 px-4 py-2 text-sm text-red-600 hover:bg-red-50 dark:text-red-400 dark:hover:bg-red-900/20';
+  let userMenu = null;
+  function closeUserMenu() { userMenu?.remove(); userMenu = null; }
+  document.addEventListener('click', event => { if (userMenu && !userMenu.contains(event.target)) closeUserMenu(); });
+  document.addEventListener('keydown', event => { if (event.key === 'Escape') { closeUserMenu(); closeBalanceDialog(); } });
+  function openUserMenu(user, button) {
+    if (userMenu?.dataset.user === String(user.id)) { closeUserMenu(); return; }
+    closeUserMenu();
+    // No .stop here: the click reaches the document, as it does upstream, and that is how the bridge
+    // learns which user the balance form belongs to.
+    const item = (label, glyph, cls = MENU_ITEM, onclick = original) => {
+      const entry = node('button', { type: 'button', class: cls, onclick: () => { closeUserMenu(); onclick(); } }, icon(glyph, 'sm'), label);
+      return entry;
+    };
+    const divider = () => node('div', { class: 'my-1 border-t border-gray-100 dark:border-dark-700' });
+    const entries = [item('API密钥', 'key'), item('分组', 'users'), divider(), item('充值', 'plus', MENU_ITEM, () => openBalanceModal(user)), item('退款', 'ban'), item('平台限额', 'chart'), item('充值记录', 'dollar'), divider()];
+    if (user.role !== 'admin') entries.push(item('删除', 'trash', MENU_DANGER));
+    // Teleported next to the trigger, as the upstream menu is: the bridge recognizes this shape.
+    const list = node('div', { class: 'py-1' }, entries);
+    userMenu = node('div', { class: 'ds-menu', 'data-user': user.id }, list);
+    document.body.append(userMenu);
+    const rect = button.getBoundingClientRect();
+    const width = userMenu.offsetWidth, height = userMenu.offsetHeight;
+    userMenu.style.top = Math.max(8, Math.min(rect.bottom + 4, window.innerHeight - height - 8)) + 'px';
+    userMenu.style.left = Math.max(8, Math.min(rect.right - width, window.innerWidth - width - 8)) + 'px';
+  }
+  // The official recharge dialog: its form#balance-form is what the bridge watches. Only the submit is
+  // real here; the amount lands in the page's memory and the list's own refresh takes it from there.
+  let balanceDialog = null;
+  function closeBalanceDialog() { balanceDialog?.remove(); balanceDialog = null; }
+  function openBalanceModal(user) {
+    closeBalanceDialog();
+    const amount = node('input', { type: 'number', class: 'input pl-8', min: '0', step: 'any', required: true, 'aria-label': '充值金额' });
+    const preview = node('span', { class: 'font-bold text-gray-900 dark:text-gray-100' }, '$' + fmtBalance(user.balance));
+    amount.addEventListener('input', () => {
+      const next = user.balance + (Number(amount.value) || 0);
+      preview.textContent = '$' + fmtBalance(Math.abs(next) < 1e-10 ? 0 : next);
+    });
+    const form = node('form', { id: 'balance-form', class: 'space-y-5' },
+      node('div', { class: 'flex items-center gap-3 rounded-xl bg-gray-50 p-4 dark:bg-dark-700' },
+        node('div', { class: 'flex h-10 w-10 items-center justify-center rounded-full bg-primary-100' }, node('span', { class: 'text-lg font-medium text-primary-700' }, user.email.charAt(0).toUpperCase())),
+        node('div', { class: 'flex-1' }, node('p', { class: 'font-medium text-gray-900 dark:text-gray-100' }, user.email),
+          node('p', { class: 'text-sm text-gray-500 dark:text-gray-400' }, `当前余额: $${fmtBalance(user.balance)}`))),
+      node('div', {}, node('label', { class: 'input-label' }, '充值金额'),
+        node('div', { class: 'relative flex-1' }, node('div', { class: 'absolute left-3 top-1/2 -translate-y-1/2 font-medium text-gray-500' }, '$'), amount)),
+      node('div', { class: 'rounded-xl border border-blue-200 bg-blue-50 p-4 dark:border-blue-800 dark:bg-blue-950' },
+        node('div', { class: 'flex items-center justify-between text-sm' }, node('span', { class: 'text-gray-700 dark:text-gray-300' }, '新余额:'), preview)));
+    form.addEventListener('submit', event => {
+      event.preventDefault();
+      const value = Number(amount.value);
+      if (!Number.isFinite(value) || value <= 0) { notify('请输入有效的充值金额'); return; }
+      if (demo.deposit(user.id, value)) notify(`已为 ${user.username} 充值 $${fmtBalance(value)}（示例）`);
+      closeBalanceDialog();
+    });
+    const id = `balance-title-${++dialogCounter}`;
+    const overlay = node('div', { class: 'modal-overlay ds-overlay', role: 'dialog', 'aria-modal': 'true', 'aria-labelledby': id });
+    overlay.append(node('div', { class: 'modal-content ds-balance-panel' },
+      node('div', { class: 'modal-header' }, node('h3', { id, class: 'modal-title' }, '充值'),
+        node('button', { type: 'button', class: 'ds-close', 'aria-label': 'Close modal', onclick: closeBalanceDialog }, icon('x'))),
+      node('div', { class: 'modal-body' }, form),
+      node('div', { class: 'modal-footer' }, node('div', { class: 'flex justify-end gap-3' },
+        node('button', { type: 'button', class: 'btn btn-secondary', onclick: closeBalanceDialog }, '取消'),
+        node('button', { type: 'submit', form: 'balance-form', class: 'btn bg-emerald-600 text-white' }, '确认')))));
+    balanceDialog = overlay;
+    document.body.append(overlay);
+    overlay.classList.add('is-enter');
+    requestAnimationFrame(() => requestAnimationFrame(() => overlay.classList.remove('is-enter')));
+    setTimeout(() => amount.focus(), 0);
+  }
   function drawUsers() {
     return listPage({
       placeholder: '搜索用户...', action: '创建用户', search: user => `${user.email} ${user.username}`, rows: () => data.users, pin: [1],
@@ -231,9 +315,11 @@
         ['邮箱', user => node('span', { class: TEXT_NAME }, user.email)],
         ['用户名', user => user.username],
         ['角色', user => badge(user.role === 'admin' ? 'purple' : 'gray', user.role === 'admin' ? '管理员' : '用户')],
+        ['余额', user => node('span', { class: 'ds-balance-cell', 'data-demo-balance': user.id }, '$' + fmtBalance(user.balance))],
         ['状态', user => badge(user.status === 'active' ? 'success' : 'gray', user.status === 'active' ? '启用' : '禁用')],
         ['操作', user => node('div', { class: 'flex items-center gap-1' }, act('编辑', 'edit'),
-          user.role === 'admin' ? null : act(user.status === 'active' ? '禁用' : '启用', user.status === 'active' ? 'ban' : 'checkCircle'), act('更多', 'more', 'is-more'))],
+          user.role === 'admin' ? null : act(user.status === 'active' ? '禁用' : '启用', user.status === 'active' ? 'ban' : 'checkCircle'),
+          act('更多', 'more', 'is-more', { onclick: event => { event.stopPropagation(); openUserMenu(user, event.currentTarget); } }))],
       ],
     });
   }
@@ -336,6 +422,11 @@
       const account = data.accounts.find(item => item.id === Number(cell.dataset.demoAccountStatus));
       cell.textContent = account.schedulable ? '可调度' : '暂停调度';
       cell.className = account.schedulable ? BADGE.success : BADGE.gray;
+    }
+    // A recharge is the site's own update of the row: only the balance cell is redrawn here.
+    for (const cell of document.querySelectorAll('[data-demo-balance]')) {
+      const user = data.users.find(item => item.id === Number(cell.dataset.demoBalance));
+      if (user) cell.textContent = '$' + fmtBalance(user.balance);
     }
   }
 

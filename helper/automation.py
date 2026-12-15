@@ -16,6 +16,7 @@ import asyncio
 import hashlib
 from zoneinfo import ZoneInfo
 
+from .balance_marks import exact as _exact, money as _money
 from .engine import parse_time
 from .store import BALANCE_RULE_TYPE
 from .upstream import USER_BREAKDOWN_LIMIT
@@ -40,22 +41,6 @@ def _number(value, *, minimum=Decimal("0"), positive=False):
     if not number.is_finite() or number < minimum or (positive and number <= 0):
         raise ValueError("Invalid numeric value")
     return number
-
-
-def _money(value):
-    """A wallet balance as Decimal, None when upstream did not send a plain finite number."""
-    if isinstance(value, bool) or not isinstance(value, (int, float, str)):
-        return None
-    try:
-        number = Decimal(str(value))
-    except InvalidOperation:
-        return None
-    return number if number.is_finite() else None
-
-
-def _plain(number):
-    text = format(Decimal(number).quantize(Decimal("0.000001")).normalize(), "f")
-    return text if "." not in text else text.rstrip("0").rstrip(".")
 
 
 def _id(value):
@@ -142,11 +127,17 @@ class AutomationEngine:
         return last is None or (now - last).total_seconds() >= BALANCE_REFRESH_SECONDS
 
     async def _balance_flags(self, rule, now):
+        scan = await self._balance_scan(rule, now)
+        return scan["flagged"], scan["truncated"]
+
+    async def _balance_scan(self, rule, now):
         """Ordinary active users whose wallet balance is below what the wallet paid out today.
 
         Today's total usage (any billing type) is only an upper bound found in one request; a user it does
         not exceed cannot qualify. The survivors are confirmed against balance-billed usage alone, because
         subscription usage never touches the balance and must not make a zero-balance subscriber look short.
+        ``cleared`` lists the users this scan could positively judge as not short; a user missing from a
+        truncated daily list is neither flagged nor cleared.
         """
         zone = rule.get("timezone") or "Asia/Shanghai"
         day = now.astimezone(ZoneInfo(zone)).date().isoformat()
@@ -166,8 +157,9 @@ class AutomationEngine:
             seen.add(uid)
             if uid in wallets and Decimal(str(row["actual_cost"])) > wallets[uid][1]:
                 candidates.append(uid)
+        cleared = {uid for uid in wallets if uid not in candidates and (uid in seen or not truncated)}
         if not candidates:
-            return [], truncated
+            return {"flagged": [], "truncated": truncated, "cleared": cleared, "day": day, "zone": zone}
         gate = asyncio.Semaphore(4)
 
         async def spend(uid, billing_type):
@@ -182,17 +174,19 @@ class AutomationEngine:
         spent_all = await asyncio.gather(*(spend(uid, 0) for uid in candidates))
         flagged = []
         for uid, paid in zip(candidates, spent_all):
-            balance = wallets[uid][1]
-            if paid > 0 and Decimal(str(paid)) > balance:
+            balance, paid = wallets[uid][1], Decimal(str(paid))
+            if paid > 0 and paid > balance:
                 flagged.append({"user_id": uid, "email": str(wallets[uid][0].get("email") or ""),
-                                "balance": _plain(balance), "spent": _plain(Decimal(str(paid)))})
-        return flagged, truncated
+                                "balance": _exact(balance), "spent": _exact(paid)})
+            else:
+                cleared.add(uid)
+        return {"flagged": flagged, "truncated": truncated, "cleared": cleared, "day": day, "zone": zone}
 
     async def _run_balance(self, rule, now):
-        flagged, truncated = await self._balance_flags(rule, now)
-        self.store.set_setting("user_flags", {
-            "rule_id": rule["id"], "site": self._site(), "computed_at": now.isoformat(), "truncated": truncated,
-            "users": {str(item["user_id"]): {"balance": item["balance"], "spent": item["spent"]} for item in flagged}})
+        scan = await self._balance_scan(rule, now)
+        flagged, truncated = scan["flagged"], scan["truncated"]
+        self.store.record_balance_scan(rule_id=rule["id"], site=self._site(), zone=scan["zone"], day=scan["day"], now=now,
+                                       flagged=flagged, cleared=scan["cleared"], truncated=truncated)
         return {"type": BALANCE_RULE_TYPE, "rule_id": rule["id"], "actions": flagged, "skipped": [], "errors": [],
                 "executed": len(flagged), "truncated": truncated}
 

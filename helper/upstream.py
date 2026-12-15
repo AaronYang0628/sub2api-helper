@@ -394,6 +394,12 @@ class Upstream:
     async def profile(self, token: str) -> dict[str, Any]:
         return await self.request("GET", "/api/v1/user/profile", token=token)
 
+    async def standard_user_mode(self, token: str, owner_id: int) -> bool:
+        """Only the current-user endpoint includes the sidebar's run_mode, not /user/profile."""
+        data = await self.request("GET", "/api/v1/auth/me", token=token)
+        return (isinstance(data, dict) and type(data.get("id")) is int and data["id"] == owner_id
+                and data.get("run_mode") == "standard")
+
     async def user_key_group_ids(self, token: str, owner_id: int) -> set[int]:
         """Bindings from the viewer's API Keys page, not the names (or secrets) of the keys.
         Inactive keys can have billable history too. Never cache bindings or use a management key."""
@@ -495,8 +501,11 @@ class Upstream:
                 default = next((item.get(field) for item in options if isinstance(item, dict) and item.get("default") is True), None)
                 break
         manifest_default = row.get("default_reasoning_level")
-        if default is None and isinstance(manifest_default, dict):
-            default = manifest_default.get("effort")
+        if default is None:
+            if isinstance(manifest_default, dict):
+                default = manifest_default.get("effort")
+            elif isinstance(manifest_default, str):
+                default = manifest_default  # Codex manifests also use a bare level, e.g. v0.2.29.
         if not isinstance(levels, list):
             return {}
         known = {level for level in levels if isinstance(level, str)}

@@ -1311,7 +1311,7 @@
     "supports_web_search": true
   },
   "deepseek-flash-latest": {
-    "alias_of": "deepseek-v4-flash"
+    "alias_of": "deepseek-flash"
   },
   "deepseek-pro-latest": {
     "alias_of": "deepseek-v4-pro"
@@ -1401,6 +1401,8 @@
   "deepseek-v4-flash": {
     "cache_creation_input_token_cost": 0.0,
     "cache_read_input_token_cost": 6e-09,
+    "deprecation_date": "2026-09-10",
+    "deprecation_source": "https://api-docs.deepseek.com/updates#deepseek-v41-flash-release",
     "input_cost_per_token": 3e-07,
     "input_cost_per_token_cache_hit": 6e-09,
     "litellm_provider": "deepseek",
@@ -1437,6 +1439,7 @@
     },
     "output_cost_per_token": 1.2e-06,
     "source": "https://api-docs.deepseek.com/quick_start/pricing",
+    "successor_model": "deepseek-flash",
     "supported_endpoints": [
       "/v1/chat/completions"
     ],
@@ -1455,6 +1458,8 @@
   "deepseek-v4-flash-vision-exp": {
     "cache_creation_input_token_cost": 0.0,
     "cache_read_input_token_cost": 6e-09,
+    "deprecation_date": "2026-09-10",
+    "deprecation_source": "https://api-docs.deepseek.com/updates#deepseek-v41-flash-release",
     "input_cost_per_token": 3e-07,
     "input_cost_per_token_cache_hit": 6e-09,
     "litellm_provider": "deepseek",
@@ -1491,6 +1496,7 @@
     },
     "output_cost_per_token": 1.2e-06,
     "source": "https://api-docs.deepseek.com/quick_start/pricing",
+    "successor_model": "deepseek-flash",
     "supported_endpoints": [
       "/v1/chat/completions"
     ],
@@ -2052,6 +2058,7 @@
     "supports_audio_input": false,
     "supports_function_calling": false,
     "supports_response_schema": false,
+    "supports_speech_metadata": false,
     "supports_web_search": false
   },
   "gemini-2.5-flash-tts": {
@@ -2061,7 +2068,8 @@
     "mode": "audio_speech",
     "output_cost_per_audio_token": 1e-05,
     "output_cost_per_token": 1e-05,
-    "source": "https://cloud.google.com/gemini-enterprise-agent-platform/generative-ai/pricing"
+    "source": "https://cloud.google.com/gemini-enterprise-agent-platform/generative-ai/pricing",
+    "supports_speech_metadata": true
   },
   "gemini-2.5-pro": {
     "cache_creation_input_token_cost": 1.25e-06,
@@ -2162,6 +2170,7 @@
     "supports_parallel_function_calling": true,
     "supports_prompt_caching": true,
     "supports_response_schema": true,
+    "supports_speech_metadata": true,
     "supports_system_messages": true,
     "supports_tool_choice": true,
     "supports_vision": true,
@@ -2174,7 +2183,8 @@
     "mode": "audio_speech",
     "output_cost_per_audio_token": 2e-05,
     "output_cost_per_token": 2e-05,
-    "source": "https://cloud.google.com/gemini-enterprise-agent-platform/generative-ai/pricing"
+    "source": "https://cloud.google.com/gemini-enterprise-agent-platform/generative-ai/pricing",
+    "supports_speech_metadata": true
   },
   "gemini-3-flash": {
     "cache_read_input_audio_token_cost": 1e-07,
@@ -2826,6 +2836,7 @@
     ],
     "supports_function_calling": false,
     "supports_response_schema": false,
+    "supports_speech_metadata": false,
     "supports_web_search": false,
     "tpm": 4000000
   },
@@ -3357,6 +3368,7 @@
     "output_cost_per_token": 1.2e-05,
     "rpm": 2000,
     "source": "https://ai.google.dev/gemini-api/docs/pricing",
+    "successor_model": "gemini/gemini-transcribe-1",
     "supported_endpoints": [
       "/v1/audio/transcriptions"
     ],
@@ -3381,6 +3393,7 @@
     "output_cost_per_token": 2.1e-05,
     "rpm": 10,
     "source": "https://ai.google.dev/gemini-api/docs/pricing",
+    "successor_model": "gemini/gemini-transcribe-live-1",
     "supported_endpoints": [
       "/v1/realtime"
     ],
@@ -3714,7 +3727,8 @@
     "supported_endpoints": [
       "/v1/audio/speech"
     ],
-    "supports_prompt_caching": false
+    "supports_prompt_caching": false,
+    "supports_speech_metadata": true
   },
   "gemini-3.8-flash-tts": {
     "input_cost_per_token": 5e-07,
@@ -3734,7 +3748,8 @@
     "supported_endpoints": [
       "/v1/audio/speech"
     ],
-    "supports_prompt_caching": false
+    "supports_prompt_caching": false,
+    "supports_speech_metadata": true
   },
   "gemini-3.8-live": {
     "gemini_audio_only_live": true,
@@ -4826,8 +4841,66 @@
     "supports_web_search": true,
     "web_search_billing_unit": "per_query"
   },
+  "gemini-nano-banana-3": {
+    "cache_read_input_token_cost": 1.5e-07,
+    "cache_read_input_token_cost_batches": 7.5e-08,
+    "cache_read_input_token_cost_priority": 2.7e-07,
+    "input_cost_per_image": 0.00168,
+    "input_cost_per_token": 1.5e-06,
+    "input_cost_per_token_batches": 7.5e-07,
+    "input_cost_per_token_priority": 2.7e-06,
+    "litellm_provider": "vertex_ai-language-models",
+    "max_input_tokens": 131072,
+    "max_output_tokens": 65536,
+    "mode": "image_generation",
+    "output_cost_per_image": 0.0336,
+    "output_cost_per_image_token": 3e-05,
+    "output_cost_per_image_token_batches": 1.5e-05,
+    "output_cost_per_image_token_priority": 5.4e-05,
+    "output_cost_per_token": 7.5e-06,
+    "output_cost_per_token_batches": 3.75e-06,
+    "output_cost_per_token_priority": 1.35e-05,
+    "reasoning_effort_levels": [
+      "none",
+      "minimal",
+      "medium",
+      "high"
+    ],
+    "search_context_cost_per_query": {
+      "search_context_size_high": 0.014,
+      "search_context_size_low": 0.014,
+      "search_context_size_medium": 0.014
+    },
+    "source": "https://cloud.google.com/gemini-enterprise-agent-platform/generative-ai/pricing",
+    "supported_endpoints": [
+      "/v1/chat/completions",
+      "/v1/images/generations",
+      "/v1/images/edits",
+      "/v1/batch"
+    ],
+    "supported_modalities": [
+      "text",
+      "image",
+      "video"
+    ],
+    "supported_output_modalities": [
+      "text",
+      "image"
+    ],
+    "supports_function_calling": false,
+    "supports_minimal_reasoning_effort": true,
+    "supports_pdf_input": true,
+    "supports_prompt_caching": true,
+    "supports_reasoning": true,
+    "supports_response_schema": false,
+    "supports_system_messages": true,
+    "supports_video_input": true,
+    "supports_vision": true,
+    "supports_web_search": true,
+    "web_search_billing_unit": "per_query"
+  },
   "gemini-omni-1.1-flash": {
-    "deprecation_date": "2026-12-03",
+    "deprecation_date": "2026-12-10",
     "deprecation_source": "https://ai.google.dev/gemini-api/docs/deprecations",
     "input_cost_per_audio_token": 1.5e-06,
     "input_cost_per_token": 1.5e-06,
@@ -5139,6 +5212,54 @@
     "supports_vision": true,
     "supports_web_search": true,
     "web_search_billing_unit": "per_query"
+  },
+  "gemini-transcribe-1": {
+    "input_cost_per_audio_token": 1.25e-06,
+    "input_cost_per_token": 1.25e-06,
+    "litellm_provider": "gemini",
+    "max_input_tokens": 1048576,
+    "max_output_tokens": 262144,
+    "mode": "audio_transcription",
+    "output_cost_per_token": 7.5e-06,
+    "rpm": 150,
+    "source": "https://ai.google.dev/gemini-api/docs/pricing#gemini-transcribe-1",
+    "supported_endpoints": [
+      "/v1/audio/transcriptions"
+    ],
+    "supported_modalities": [
+      "text",
+      "audio"
+    ],
+    "supported_output_modalities": [
+      "text"
+    ],
+    "supports_audio_input": true,
+    "supports_function_calling": false,
+    "supports_prompt_caching": false,
+    "tpm": 1000000
+  },
+  "gemini-transcribe-live-1": {
+    "input_cost_per_audio_token": 2.5e-06,
+    "input_cost_per_token": 2.5e-06,
+    "litellm_provider": "gemini",
+    "max_input_tokens": 32768,
+    "max_output_tokens": 8192,
+    "mode": "audio_transcription",
+    "output_cost_per_token": 1.5e-05,
+    "source": "https://ai.google.dev/gemini-api/docs/pricing#gemini-transcribe-live-1",
+    "supported_endpoints": [
+      "/v1/realtime"
+    ],
+    "supported_modalities": [
+      "audio"
+    ],
+    "supported_output_modalities": [
+      "text"
+    ],
+    "supports_audio_input": true,
+    "supports_function_calling": false,
+    "supports_prompt_caching": false,
+    "tpm": 200000
   },
   "glm-4-32b-0414-128k": {
     "input_cost_per_token": 1e-07,
@@ -5460,6 +5581,29 @@
     "supports_reasoning": true,
     "supports_response_schema": true,
     "supports_tool_choice": true,
+    "supports_vision": true
+  },
+  "glm-5.4": {
+    "cache_creation_input_token_cost": 0,
+    "cache_read_input_token_cost": 2.6e-07,
+    "input_cost_per_token": 1.4e-06,
+    "litellm_provider": "zai",
+    "max_input_tokens": 1000000,
+    "max_output_tokens": 128000,
+    "mode": "chat",
+    "output_cost_per_token": 4.4e-06,
+    "reasoning_effort_levels": [
+      "low",
+      "high",
+      "max"
+    ],
+    "source": "https://docs.z.ai/guides/overview/pricing",
+    "supports_function_calling": true,
+    "supports_prompt_caching": true,
+    "supports_reasoning": true,
+    "supports_response_schema": true,
+    "supports_tool_choice": true,
+    "supports_video_input": true,
     "supports_vision": true
   },
   "glm-5v-turbo": {
@@ -10126,8 +10270,93 @@
     "supports_web_search": true,
     "supports_xhigh_reasoning_effort": true
   },
+  "gpt-6.3-astra": {
+    "cache_creation_input_token_cost": 1e-05,
+    "cache_creation_input_token_cost_above_12hr": 2e-05,
+    "cache_creation_input_token_cost_above_12hr_above_272k_tokens": 4e-05,
+    "cache_creation_input_token_cost_above_12hr_above_272k_tokens_batches": 2e-05,
+    "cache_creation_input_token_cost_above_12hr_above_272k_tokens_priority": 8e-05,
+    "cache_creation_input_token_cost_above_12hr_batches": 1e-05,
+    "cache_creation_input_token_cost_above_12hr_priority": 4e-05,
+    "cache_creation_input_token_cost_above_272k_tokens": 2e-05,
+    "cache_creation_input_token_cost_above_272k_tokens_batches": 1e-05,
+    "cache_creation_input_token_cost_above_272k_tokens_priority": 4e-05,
+    "cache_creation_input_token_cost_batches": 5e-06,
+    "cache_creation_input_token_cost_priority": 2e-05,
+    "cache_read_input_token_cost": 4e-07,
+    "cache_read_input_token_cost_above_272k_tokens": 8e-07,
+    "cache_read_input_token_cost_above_272k_tokens_batches": 4e-07,
+    "cache_read_input_token_cost_above_272k_tokens_priority": 1.6e-06,
+    "cache_read_input_token_cost_batches": 2e-07,
+    "cache_read_input_token_cost_priority": 8e-07,
+    "fedramp_uplift_multiplier": 1.1,
+    "input_cost_per_token": 8e-06,
+    "input_cost_per_token_above_272k_tokens": 1.6e-05,
+    "input_cost_per_token_above_272k_tokens_batches": 8e-06,
+    "input_cost_per_token_above_272k_tokens_priority": 3.2e-05,
+    "input_cost_per_token_batches": 4e-06,
+    "input_cost_per_token_priority": 1.6e-05,
+    "litellm_provider": "openai",
+    "max_input_tokens": 922000,
+    "max_output_tokens": 128000,
+    "mode": "chat",
+    "output_cost_per_token": 4e-05,
+    "output_cost_per_token_above_272k_tokens": 6e-05,
+    "output_cost_per_token_above_272k_tokens_batches": 3e-05,
+    "output_cost_per_token_above_272k_tokens_priority": 0.00012,
+    "output_cost_per_token_batches": 2e-05,
+    "output_cost_per_token_priority": 8e-05,
+    "reasoning_contexts": [
+      "auto",
+      "current_turn",
+      "all_turns"
+    ],
+    "reasoning_modes": [
+      "standard"
+    ],
+    "regional_processing_uplift_multiplier_eu": 1.1,
+    "regional_processing_uplift_multiplier_us": 1.1,
+    "search_context_cost_per_query": {
+      "search_context_size_high": 0.01,
+      "search_context_size_low": 0.01,
+      "search_context_size_medium": 0.01
+    },
+    "source": "https://developers.openai.com/api/docs/pricing",
+    "supported_endpoints": [
+      "/v1/chat/completions",
+      "/v1/batch",
+      "/v1/responses"
+    ],
+    "supported_modalities": [
+      "text",
+      "image",
+      "audio"
+    ],
+    "supported_output_modalities": [
+      "text"
+    ],
+    "supports_audio_input": true,
+    "supports_computer_use": true,
+    "supports_function_calling": true,
+    "supports_max_reasoning_effort": true,
+    "supports_minimal_reasoning_effort": false,
+    "supports_native_streaming": true,
+    "supports_none_reasoning_effort": false,
+    "supports_parallel_function_calling": true,
+    "supports_pdf_input": true,
+    "supports_prompt_cache_breakpoint": true,
+    "supports_prompt_caching": true,
+    "supports_reasoning": true,
+    "supports_response_schema": true,
+    "supports_system_messages": true,
+    "supports_tool_choice": true,
+    "supports_tool_search": true,
+    "supports_vision": true,
+    "supports_web_search": true,
+    "supports_xhigh_reasoning_effort": true
+  },
   "gpt-astra-latest": {
-    "alias_of": "gpt-6.2-astra"
+    "alias_of": "gpt-6.3-astra"
   },
   "gpt-audio": {
     "deprecation_date": "2027-01-20",
@@ -10898,7 +11127,8 @@
     "supports_prompt_caching": true,
     "supports_reasoning": true,
     "supports_system_messages": true,
-    "supports_tool_choice": true
+    "supports_tool_choice": true,
+    "supports_vision": true
   },
   "gpt-realtime-2.1-mini": {
     "cache_creation_input_audio_token_cost": 3e-07,
@@ -10936,7 +11166,8 @@
     "supports_prompt_caching": true,
     "supports_reasoning": true,
     "supports_system_messages": true,
-    "supports_tool_choice": true
+    "supports_tool_choice": true,
+    "supports_vision": true
   },
   "gpt-realtime-2025-08-28": {
     "cache_creation_input_audio_token_cost": 4e-07,
@@ -11161,7 +11392,10 @@
     "supports_response_schema": true,
     "supports_tool_choice": true,
     "supports_vision": true,
-    "supports_web_search": true
+    "supports_web_search": true,
+    "token_count_framing": 179,
+    "token_count_tool_framing": 209,
+    "token_count_tool_template": "grok-4.3"
   },
   "grok-4.20-0309": {
     "cache_read_input_token_cost": 2e-07,
@@ -11192,7 +11426,10 @@
     "supports_response_schema": true,
     "supports_tool_choice": true,
     "supports_vision": true,
-    "supports_web_search": true
+    "supports_web_search": true,
+    "token_count_framing": 179,
+    "token_count_tool_framing": 209,
+    "token_count_tool_template": "grok-4.3"
   },
   "grok-4.20-0309-non-reasoning": {
     "cache_read_input_token_cost": 2e-07,
@@ -11223,7 +11460,10 @@
     "supports_response_schema": true,
     "supports_tool_choice": true,
     "supports_vision": true,
-    "supports_web_search": true
+    "supports_web_search": true,
+    "token_count_framing": 177,
+    "token_count_tool_framing": 207,
+    "token_count_tool_template": "grok-4.3"
   },
   "grok-4.20-0309-reasoning": {
     "cache_read_input_token_cost": 2e-07,
@@ -11255,20 +11495,29 @@
     "supports_response_schema": true,
     "supports_tool_choice": true,
     "supports_vision": true,
-    "supports_web_search": true
+    "supports_web_search": true,
+    "token_count_framing": 179,
+    "token_count_tool_framing": 209,
+    "token_count_tool_template": "grok-4.3"
   },
   "grok-4.20-beta": {
     "cache_read_input_token_cost": 2e-07,
     "cache_read_input_token_cost_above_200k_tokens": 4e-07,
+    "cache_read_input_token_cost_above_200k_tokens_batches": 3.2e-07,
+    "cache_read_input_token_cost_batches": 1.6e-07,
     "input_cost_per_image_token": 1.25e-06,
     "input_cost_per_token": 1.25e-06,
     "input_cost_per_token_above_200k_tokens": 2.5e-06,
+    "input_cost_per_token_above_200k_tokens_batches": 2e-06,
+    "input_cost_per_token_batches": 1e-06,
     "litellm_provider": "xai",
     "max_input_tokens": 1000000,
     "max_output_tokens": 1000000,
     "mode": "chat",
     "output_cost_per_token": 2.5e-06,
     "output_cost_per_token_above_200k_tokens": 5e-06,
+    "output_cost_per_token_above_200k_tokens_batches": 4e-06,
+    "output_cost_per_token_batches": 2e-06,
     "source": "https://api.x.ai/v1/language-models",
     "supported_modalities": [
       "text",
@@ -11280,20 +11529,29 @@
     "supports_response_schema": true,
     "supports_tool_choice": true,
     "supports_vision": true,
-    "supports_web_search": true
+    "supports_web_search": true,
+    "token_count_framing": 179,
+    "token_count_tool_framing": 209,
+    "token_count_tool_template": "grok-4.3"
   },
   "grok-4.20-beta-0309": {
     "cache_read_input_token_cost": 2e-07,
     "cache_read_input_token_cost_above_200k_tokens": 4e-07,
+    "cache_read_input_token_cost_above_200k_tokens_batches": 3.2e-07,
+    "cache_read_input_token_cost_batches": 1.6e-07,
     "input_cost_per_image_token": 1.25e-06,
     "input_cost_per_token": 1.25e-06,
     "input_cost_per_token_above_200k_tokens": 2.5e-06,
+    "input_cost_per_token_above_200k_tokens_batches": 2e-06,
+    "input_cost_per_token_batches": 1e-06,
     "litellm_provider": "xai",
     "max_input_tokens": 1000000,
     "max_output_tokens": 1000000,
     "mode": "chat",
     "output_cost_per_token": 2.5e-06,
     "output_cost_per_token_above_200k_tokens": 5e-06,
+    "output_cost_per_token_above_200k_tokens_batches": 4e-06,
+    "output_cost_per_token_batches": 2e-06,
     "source": "https://api.x.ai/v1/language-models",
     "supported_modalities": [
       "text",
@@ -11305,20 +11563,29 @@
     "supports_response_schema": true,
     "supports_tool_choice": true,
     "supports_vision": true,
-    "supports_web_search": true
+    "supports_web_search": true,
+    "token_count_framing": 179,
+    "token_count_tool_framing": 209,
+    "token_count_tool_template": "grok-4.3"
   },
   "grok-4.20-beta-0309-non-reasoning": {
     "cache_read_input_token_cost": 2e-07,
     "cache_read_input_token_cost_above_200k_tokens": 4e-07,
+    "cache_read_input_token_cost_above_200k_tokens_batches": 3.2e-07,
+    "cache_read_input_token_cost_batches": 1.6e-07,
     "input_cost_per_image_token": 1.25e-06,
     "input_cost_per_token": 1.25e-06,
     "input_cost_per_token_above_200k_tokens": 2.5e-06,
+    "input_cost_per_token_above_200k_tokens_batches": 2e-06,
+    "input_cost_per_token_batches": 1e-06,
     "litellm_provider": "xai",
     "max_input_tokens": 1000000,
     "max_output_tokens": 1000000,
     "mode": "chat",
     "output_cost_per_token": 2.5e-06,
     "output_cost_per_token_above_200k_tokens": 5e-06,
+    "output_cost_per_token_above_200k_tokens_batches": 4e-06,
+    "output_cost_per_token_batches": 2e-06,
     "source": "https://api.x.ai/v1/language-models",
     "supported_modalities": [
       "text",
@@ -11329,20 +11596,29 @@
     "supports_response_schema": true,
     "supports_tool_choice": true,
     "supports_vision": true,
-    "supports_web_search": true
+    "supports_web_search": true,
+    "token_count_framing": 177,
+    "token_count_tool_framing": 207,
+    "token_count_tool_template": "grok-4.3"
   },
   "grok-4.20-beta-0309-reasoning": {
     "cache_read_input_token_cost": 2e-07,
     "cache_read_input_token_cost_above_200k_tokens": 4e-07,
+    "cache_read_input_token_cost_above_200k_tokens_batches": 3.2e-07,
+    "cache_read_input_token_cost_batches": 1.6e-07,
     "input_cost_per_image_token": 1.25e-06,
     "input_cost_per_token": 1.25e-06,
     "input_cost_per_token_above_200k_tokens": 2.5e-06,
+    "input_cost_per_token_above_200k_tokens_batches": 2e-06,
+    "input_cost_per_token_batches": 1e-06,
     "litellm_provider": "xai",
     "max_input_tokens": 1000000,
     "max_output_tokens": 1000000,
     "mode": "chat",
     "output_cost_per_token": 2.5e-06,
     "output_cost_per_token_above_200k_tokens": 5e-06,
+    "output_cost_per_token_above_200k_tokens_batches": 4e-06,
+    "output_cost_per_token_batches": 2e-06,
     "source": "https://api.x.ai/v1/language-models",
     "supported_modalities": [
       "text",
@@ -11354,20 +11630,29 @@
     "supports_response_schema": true,
     "supports_tool_choice": true,
     "supports_vision": true,
-    "supports_web_search": true
+    "supports_web_search": true,
+    "token_count_framing": 179,
+    "token_count_tool_framing": 209,
+    "token_count_tool_template": "grok-4.3"
   },
   "grok-4.20-beta-latest": {
     "cache_read_input_token_cost": 2e-07,
     "cache_read_input_token_cost_above_200k_tokens": 4e-07,
+    "cache_read_input_token_cost_above_200k_tokens_batches": 3.2e-07,
+    "cache_read_input_token_cost_batches": 1.6e-07,
     "input_cost_per_image_token": 1.25e-06,
     "input_cost_per_token": 1.25e-06,
     "input_cost_per_token_above_200k_tokens": 2.5e-06,
+    "input_cost_per_token_above_200k_tokens_batches": 2e-06,
+    "input_cost_per_token_batches": 1e-06,
     "litellm_provider": "xai",
     "max_input_tokens": 1000000,
     "max_output_tokens": 1000000,
     "mode": "chat",
     "output_cost_per_token": 2.5e-06,
     "output_cost_per_token_above_200k_tokens": 5e-06,
+    "output_cost_per_token_above_200k_tokens_batches": 4e-06,
+    "output_cost_per_token_batches": 2e-06,
     "source": "https://api.x.ai/v1/language-models",
     "supported_modalities": [
       "text",
@@ -11379,20 +11664,29 @@
     "supports_response_schema": true,
     "supports_tool_choice": true,
     "supports_vision": true,
-    "supports_web_search": true
+    "supports_web_search": true,
+    "token_count_framing": 179,
+    "token_count_tool_framing": 209,
+    "token_count_tool_template": "grok-4.3"
   },
   "grok-4.20-beta-latest-non-reasoning": {
     "cache_read_input_token_cost": 2e-07,
     "cache_read_input_token_cost_above_200k_tokens": 4e-07,
+    "cache_read_input_token_cost_above_200k_tokens_batches": 3.2e-07,
+    "cache_read_input_token_cost_batches": 1.6e-07,
     "input_cost_per_image_token": 1.25e-06,
     "input_cost_per_token": 1.25e-06,
     "input_cost_per_token_above_200k_tokens": 2.5e-06,
+    "input_cost_per_token_above_200k_tokens_batches": 2e-06,
+    "input_cost_per_token_batches": 1e-06,
     "litellm_provider": "xai",
     "max_input_tokens": 1000000,
     "max_output_tokens": 1000000,
     "mode": "chat",
     "output_cost_per_token": 2.5e-06,
     "output_cost_per_token_above_200k_tokens": 5e-06,
+    "output_cost_per_token_above_200k_tokens_batches": 4e-06,
+    "output_cost_per_token_batches": 2e-06,
     "source": "https://api.x.ai/v1/language-models",
     "supported_modalities": [
       "text",
@@ -11403,20 +11697,29 @@
     "supports_response_schema": true,
     "supports_tool_choice": true,
     "supports_vision": true,
-    "supports_web_search": true
+    "supports_web_search": true,
+    "token_count_framing": 177,
+    "token_count_tool_framing": 207,
+    "token_count_tool_template": "grok-4.3"
   },
   "grok-4.20-beta-latest-reasoning": {
     "cache_read_input_token_cost": 2e-07,
     "cache_read_input_token_cost_above_200k_tokens": 4e-07,
+    "cache_read_input_token_cost_above_200k_tokens_batches": 3.2e-07,
+    "cache_read_input_token_cost_batches": 1.6e-07,
     "input_cost_per_image_token": 1.25e-06,
     "input_cost_per_token": 1.25e-06,
     "input_cost_per_token_above_200k_tokens": 2.5e-06,
+    "input_cost_per_token_above_200k_tokens_batches": 2e-06,
+    "input_cost_per_token_batches": 1e-06,
     "litellm_provider": "xai",
     "max_input_tokens": 1000000,
     "max_output_tokens": 1000000,
     "mode": "chat",
     "output_cost_per_token": 2.5e-06,
     "output_cost_per_token_above_200k_tokens": 5e-06,
+    "output_cost_per_token_above_200k_tokens_batches": 4e-06,
+    "output_cost_per_token_batches": 2e-06,
     "source": "https://api.x.ai/v1/language-models",
     "supported_modalities": [
       "text",
@@ -11428,20 +11731,29 @@
     "supports_response_schema": true,
     "supports_tool_choice": true,
     "supports_vision": true,
-    "supports_web_search": true
+    "supports_web_search": true,
+    "token_count_framing": 179,
+    "token_count_tool_framing": 209,
+    "token_count_tool_template": "grok-4.3"
   },
   "grok-4.20-beta-non-reasoning": {
     "cache_read_input_token_cost": 2e-07,
     "cache_read_input_token_cost_above_200k_tokens": 4e-07,
+    "cache_read_input_token_cost_above_200k_tokens_batches": 3.2e-07,
+    "cache_read_input_token_cost_batches": 1.6e-07,
     "input_cost_per_image_token": 1.25e-06,
     "input_cost_per_token": 1.25e-06,
     "input_cost_per_token_above_200k_tokens": 2.5e-06,
+    "input_cost_per_token_above_200k_tokens_batches": 2e-06,
+    "input_cost_per_token_batches": 1e-06,
     "litellm_provider": "xai",
     "max_input_tokens": 1000000,
     "max_output_tokens": 1000000,
     "mode": "chat",
     "output_cost_per_token": 2.5e-06,
     "output_cost_per_token_above_200k_tokens": 5e-06,
+    "output_cost_per_token_above_200k_tokens_batches": 4e-06,
+    "output_cost_per_token_batches": 2e-06,
     "source": "https://api.x.ai/v1/language-models",
     "supported_modalities": [
       "text",
@@ -11452,20 +11764,29 @@
     "supports_response_schema": true,
     "supports_tool_choice": true,
     "supports_vision": true,
-    "supports_web_search": true
+    "supports_web_search": true,
+    "token_count_framing": 177,
+    "token_count_tool_framing": 207,
+    "token_count_tool_template": "grok-4.3"
   },
   "grok-4.20-beta-reasoning": {
     "cache_read_input_token_cost": 2e-07,
     "cache_read_input_token_cost_above_200k_tokens": 4e-07,
+    "cache_read_input_token_cost_above_200k_tokens_batches": 3.2e-07,
+    "cache_read_input_token_cost_batches": 1.6e-07,
     "input_cost_per_image_token": 1.25e-06,
     "input_cost_per_token": 1.25e-06,
     "input_cost_per_token_above_200k_tokens": 2.5e-06,
+    "input_cost_per_token_above_200k_tokens_batches": 2e-06,
+    "input_cost_per_token_batches": 1e-06,
     "litellm_provider": "xai",
     "max_input_tokens": 1000000,
     "max_output_tokens": 1000000,
     "mode": "chat",
     "output_cost_per_token": 2.5e-06,
     "output_cost_per_token_above_200k_tokens": 5e-06,
+    "output_cost_per_token_above_200k_tokens_batches": 4e-06,
+    "output_cost_per_token_batches": 2e-06,
     "source": "https://api.x.ai/v1/language-models",
     "supported_modalities": [
       "text",
@@ -11477,20 +11798,29 @@
     "supports_response_schema": true,
     "supports_tool_choice": true,
     "supports_vision": true,
-    "supports_web_search": true
+    "supports_web_search": true,
+    "token_count_framing": 179,
+    "token_count_tool_framing": 209,
+    "token_count_tool_template": "grok-4.3"
   },
   "grok-4.20-experimental-beta-0304": {
     "cache_read_input_token_cost": 2e-07,
     "cache_read_input_token_cost_above_200k_tokens": 4e-07,
+    "cache_read_input_token_cost_above_200k_tokens_batches": 3.2e-07,
+    "cache_read_input_token_cost_batches": 1.6e-07,
     "input_cost_per_image_token": 1.25e-06,
     "input_cost_per_token": 1.25e-06,
     "input_cost_per_token_above_200k_tokens": 2.5e-06,
+    "input_cost_per_token_above_200k_tokens_batches": 2e-06,
+    "input_cost_per_token_batches": 1e-06,
     "litellm_provider": "xai",
     "max_input_tokens": 1000000,
     "max_output_tokens": 1000000,
     "mode": "chat",
     "output_cost_per_token": 2.5e-06,
     "output_cost_per_token_above_200k_tokens": 5e-06,
+    "output_cost_per_token_above_200k_tokens_batches": 4e-06,
+    "output_cost_per_token_batches": 2e-06,
     "source": "https://api.x.ai/v1/language-models",
     "supported_modalities": [
       "text",
@@ -11502,20 +11832,29 @@
     "supports_response_schema": true,
     "supports_tool_choice": true,
     "supports_vision": true,
-    "supports_web_search": true
+    "supports_web_search": true,
+    "token_count_framing": 179,
+    "token_count_tool_framing": 209,
+    "token_count_tool_template": "grok-4.3"
   },
   "grok-4.20-experimental-beta-0304-non-reasoning": {
     "cache_read_input_token_cost": 2e-07,
     "cache_read_input_token_cost_above_200k_tokens": 4e-07,
+    "cache_read_input_token_cost_above_200k_tokens_batches": 3.2e-07,
+    "cache_read_input_token_cost_batches": 1.6e-07,
     "input_cost_per_image_token": 1.25e-06,
     "input_cost_per_token": 1.25e-06,
     "input_cost_per_token_above_200k_tokens": 2.5e-06,
+    "input_cost_per_token_above_200k_tokens_batches": 2e-06,
+    "input_cost_per_token_batches": 1e-06,
     "litellm_provider": "xai",
     "max_input_tokens": 1000000,
     "max_output_tokens": 1000000,
     "mode": "chat",
     "output_cost_per_token": 2.5e-06,
     "output_cost_per_token_above_200k_tokens": 5e-06,
+    "output_cost_per_token_above_200k_tokens_batches": 4e-06,
+    "output_cost_per_token_batches": 2e-06,
     "source": "https://api.x.ai/v1/language-models",
     "supported_modalities": [
       "text",
@@ -11526,20 +11865,29 @@
     "supports_response_schema": true,
     "supports_tool_choice": true,
     "supports_vision": true,
-    "supports_web_search": true
+    "supports_web_search": true,
+    "token_count_framing": 177,
+    "token_count_tool_framing": 207,
+    "token_count_tool_template": "grok-4.3"
   },
   "grok-4.20-experimental-beta-0304-reasoning": {
     "cache_read_input_token_cost": 2e-07,
     "cache_read_input_token_cost_above_200k_tokens": 4e-07,
+    "cache_read_input_token_cost_above_200k_tokens_batches": 3.2e-07,
+    "cache_read_input_token_cost_batches": 1.6e-07,
     "input_cost_per_image_token": 1.25e-06,
     "input_cost_per_token": 1.25e-06,
     "input_cost_per_token_above_200k_tokens": 2.5e-06,
+    "input_cost_per_token_above_200k_tokens_batches": 2e-06,
+    "input_cost_per_token_batches": 1e-06,
     "litellm_provider": "xai",
     "max_input_tokens": 1000000,
     "max_output_tokens": 1000000,
     "mode": "chat",
     "output_cost_per_token": 2.5e-06,
     "output_cost_per_token_above_200k_tokens": 5e-06,
+    "output_cost_per_token_above_200k_tokens_batches": 4e-06,
+    "output_cost_per_token_batches": 2e-06,
     "source": "https://api.x.ai/v1/language-models",
     "supported_modalities": [
       "text",
@@ -11551,20 +11899,29 @@
     "supports_response_schema": true,
     "supports_tool_choice": true,
     "supports_vision": true,
-    "supports_web_search": true
+    "supports_web_search": true,
+    "token_count_framing": 179,
+    "token_count_tool_framing": 209,
+    "token_count_tool_template": "grok-4.3"
   },
   "grok-4.20-experimental-beta-latest": {
     "cache_read_input_token_cost": 2e-07,
     "cache_read_input_token_cost_above_200k_tokens": 4e-07,
+    "cache_read_input_token_cost_above_200k_tokens_batches": 3.2e-07,
+    "cache_read_input_token_cost_batches": 1.6e-07,
     "input_cost_per_image_token": 1.25e-06,
     "input_cost_per_token": 1.25e-06,
     "input_cost_per_token_above_200k_tokens": 2.5e-06,
+    "input_cost_per_token_above_200k_tokens_batches": 2e-06,
+    "input_cost_per_token_batches": 1e-06,
     "litellm_provider": "xai",
     "max_input_tokens": 1000000,
     "max_output_tokens": 1000000,
     "mode": "chat",
     "output_cost_per_token": 2.5e-06,
     "output_cost_per_token_above_200k_tokens": 5e-06,
+    "output_cost_per_token_above_200k_tokens_batches": 4e-06,
+    "output_cost_per_token_batches": 2e-06,
     "source": "https://api.x.ai/v1/language-models",
     "supported_modalities": [
       "text",
@@ -11576,20 +11933,29 @@
     "supports_response_schema": true,
     "supports_tool_choice": true,
     "supports_vision": true,
-    "supports_web_search": true
+    "supports_web_search": true,
+    "token_count_framing": 179,
+    "token_count_tool_framing": 209,
+    "token_count_tool_template": "grok-4.3"
   },
   "grok-4.20-experimental-beta-non-reasoning-latest": {
     "cache_read_input_token_cost": 2e-07,
     "cache_read_input_token_cost_above_200k_tokens": 4e-07,
+    "cache_read_input_token_cost_above_200k_tokens_batches": 3.2e-07,
+    "cache_read_input_token_cost_batches": 1.6e-07,
     "input_cost_per_image_token": 1.25e-06,
     "input_cost_per_token": 1.25e-06,
     "input_cost_per_token_above_200k_tokens": 2.5e-06,
+    "input_cost_per_token_above_200k_tokens_batches": 2e-06,
+    "input_cost_per_token_batches": 1e-06,
     "litellm_provider": "xai",
     "max_input_tokens": 1000000,
     "max_output_tokens": 1000000,
     "mode": "chat",
     "output_cost_per_token": 2.5e-06,
     "output_cost_per_token_above_200k_tokens": 5e-06,
+    "output_cost_per_token_above_200k_tokens_batches": 4e-06,
+    "output_cost_per_token_batches": 2e-06,
     "source": "https://api.x.ai/v1/language-models",
     "supported_modalities": [
       "text",
@@ -11600,20 +11966,29 @@
     "supports_response_schema": true,
     "supports_tool_choice": true,
     "supports_vision": true,
-    "supports_web_search": true
+    "supports_web_search": true,
+    "token_count_framing": 177,
+    "token_count_tool_framing": 207,
+    "token_count_tool_template": "grok-4.3"
   },
   "grok-4.20-experimental-beta-reasoning-latest": {
     "cache_read_input_token_cost": 2e-07,
     "cache_read_input_token_cost_above_200k_tokens": 4e-07,
+    "cache_read_input_token_cost_above_200k_tokens_batches": 3.2e-07,
+    "cache_read_input_token_cost_batches": 1.6e-07,
     "input_cost_per_image_token": 1.25e-06,
     "input_cost_per_token": 1.25e-06,
     "input_cost_per_token_above_200k_tokens": 2.5e-06,
+    "input_cost_per_token_above_200k_tokens_batches": 2e-06,
+    "input_cost_per_token_batches": 1e-06,
     "litellm_provider": "xai",
     "max_input_tokens": 1000000,
     "max_output_tokens": 1000000,
     "mode": "chat",
     "output_cost_per_token": 2.5e-06,
     "output_cost_per_token_above_200k_tokens": 5e-06,
+    "output_cost_per_token_above_200k_tokens_batches": 4e-06,
+    "output_cost_per_token_batches": 2e-06,
     "source": "https://api.x.ai/v1/language-models",
     "supported_modalities": [
       "text",
@@ -11625,7 +12000,10 @@
     "supports_response_schema": true,
     "supports_tool_choice": true,
     "supports_vision": true,
-    "supports_web_search": true
+    "supports_web_search": true,
+    "token_count_framing": 179,
+    "token_count_tool_framing": 209,
+    "token_count_tool_template": "grok-4.3"
   },
   "grok-4.20-multi-agent": {
     "cache_read_input_token_cost": 2e-07,
@@ -11659,7 +12037,8 @@
     "supports_response_schema": true,
     "supports_tool_choice": false,
     "supports_vision": true,
-    "supports_web_search": true
+    "supports_web_search": true,
+    "token_count_tool_template": "grok-4.3"
   },
   "grok-4.20-multi-agent-0309": {
     "cache_read_input_token_cost": 2e-07,
@@ -11694,20 +12073,27 @@
     "supports_response_schema": true,
     "supports_tool_choice": false,
     "supports_vision": true,
-    "supports_web_search": true
+    "supports_web_search": true,
+    "token_count_tool_template": "grok-4.3"
   },
   "grok-4.20-multi-agent-beta-0309": {
     "cache_read_input_token_cost": 2e-07,
     "cache_read_input_token_cost_above_200k_tokens": 4e-07,
+    "cache_read_input_token_cost_above_200k_tokens_batches": 3.2e-07,
+    "cache_read_input_token_cost_batches": 1.6e-07,
     "input_cost_per_image_token": 1.25e-06,
     "input_cost_per_token": 1.25e-06,
     "input_cost_per_token_above_200k_tokens": 2.5e-06,
+    "input_cost_per_token_above_200k_tokens_batches": 2e-06,
+    "input_cost_per_token_batches": 1e-06,
     "litellm_provider": "xai",
     "max_input_tokens": 1000000,
     "max_output_tokens": 1000000,
     "mode": "responses",
     "output_cost_per_token": 2.5e-06,
     "output_cost_per_token_above_200k_tokens": 5e-06,
+    "output_cost_per_token_above_200k_tokens_batches": 4e-06,
+    "output_cost_per_token_batches": 2e-06,
     "source": "https://api.x.ai/v1/language-models",
     "supported_endpoints": [
       "/v1/responses"
@@ -11722,20 +12108,27 @@
     "supports_response_schema": true,
     "supports_tool_choice": true,
     "supports_vision": true,
-    "supports_web_search": true
+    "supports_web_search": true,
+    "token_count_tool_template": "grok-4.3"
   },
   "grok-4.20-multi-agent-beta-latest": {
     "cache_read_input_token_cost": 2e-07,
     "cache_read_input_token_cost_above_200k_tokens": 4e-07,
+    "cache_read_input_token_cost_above_200k_tokens_batches": 3.2e-07,
+    "cache_read_input_token_cost_batches": 1.6e-07,
     "input_cost_per_image_token": 1.25e-06,
     "input_cost_per_token": 1.25e-06,
     "input_cost_per_token_above_200k_tokens": 2.5e-06,
+    "input_cost_per_token_above_200k_tokens_batches": 2e-06,
+    "input_cost_per_token_batches": 1e-06,
     "litellm_provider": "xai",
     "max_input_tokens": 1000000,
     "max_output_tokens": 1000000,
     "mode": "responses",
     "output_cost_per_token": 2.5e-06,
     "output_cost_per_token_above_200k_tokens": 5e-06,
+    "output_cost_per_token_above_200k_tokens_batches": 4e-06,
+    "output_cost_per_token_batches": 2e-06,
     "source": "https://api.x.ai/v1/language-models",
     "supported_endpoints": [
       "/v1/responses"
@@ -11750,20 +12143,27 @@
     "supports_response_schema": true,
     "supports_tool_choice": false,
     "supports_vision": true,
-    "supports_web_search": true
+    "supports_web_search": true,
+    "token_count_tool_template": "grok-4.3"
   },
   "grok-4.20-multi-agent-experimental-beta-0304": {
     "cache_read_input_token_cost": 2e-07,
     "cache_read_input_token_cost_above_200k_tokens": 4e-07,
+    "cache_read_input_token_cost_above_200k_tokens_batches": 3.2e-07,
+    "cache_read_input_token_cost_batches": 1.6e-07,
     "input_cost_per_image_token": 1.25e-06,
     "input_cost_per_token": 1.25e-06,
     "input_cost_per_token_above_200k_tokens": 2.5e-06,
+    "input_cost_per_token_above_200k_tokens_batches": 2e-06,
+    "input_cost_per_token_batches": 1e-06,
     "litellm_provider": "xai",
     "max_input_tokens": 1000000,
     "max_output_tokens": 1000000,
     "mode": "responses",
     "output_cost_per_token": 2.5e-06,
     "output_cost_per_token_above_200k_tokens": 5e-06,
+    "output_cost_per_token_above_200k_tokens_batches": 4e-06,
+    "output_cost_per_token_batches": 2e-06,
     "source": "https://api.x.ai/v1/language-models",
     "supported_endpoints": [
       "/v1/responses"
@@ -11778,20 +12178,27 @@
     "supports_response_schema": true,
     "supports_tool_choice": false,
     "supports_vision": true,
-    "supports_web_search": true
+    "supports_web_search": true,
+    "token_count_tool_template": "grok-4.3"
   },
   "grok-4.20-multi-agent-experimental-beta-latest": {
     "cache_read_input_token_cost": 2e-07,
     "cache_read_input_token_cost_above_200k_tokens": 4e-07,
+    "cache_read_input_token_cost_above_200k_tokens_batches": 3.2e-07,
+    "cache_read_input_token_cost_batches": 1.6e-07,
     "input_cost_per_image_token": 1.25e-06,
     "input_cost_per_token": 1.25e-06,
     "input_cost_per_token_above_200k_tokens": 2.5e-06,
+    "input_cost_per_token_above_200k_tokens_batches": 2e-06,
+    "input_cost_per_token_batches": 1e-06,
     "litellm_provider": "xai",
     "max_input_tokens": 1000000,
     "max_output_tokens": 1000000,
     "mode": "responses",
     "output_cost_per_token": 2.5e-06,
     "output_cost_per_token_above_200k_tokens": 5e-06,
+    "output_cost_per_token_above_200k_tokens_batches": 4e-06,
+    "output_cost_per_token_batches": 2e-06,
     "source": "https://api.x.ai/v1/language-models",
     "supported_endpoints": [
       "/v1/responses"
@@ -11806,7 +12213,8 @@
     "supports_response_schema": true,
     "supports_tool_choice": false,
     "supports_vision": true,
-    "supports_web_search": true
+    "supports_web_search": true,
+    "token_count_tool_template": "grok-4.3"
   },
   "grok-4.20-multi-agent-latest": {
     "cache_read_input_token_cost": 2e-07,
@@ -11840,7 +12248,8 @@
     "supports_response_schema": true,
     "supports_tool_choice": false,
     "supports_vision": true,
-    "supports_web_search": true
+    "supports_web_search": true,
+    "token_count_tool_template": "grok-4.3"
   },
   "grok-4.20-non-reasoning": {
     "cache_read_input_token_cost": 2e-07,
@@ -11870,20 +12279,29 @@
     "supports_response_schema": true,
     "supports_tool_choice": true,
     "supports_vision": true,
-    "supports_web_search": true
+    "supports_web_search": true,
+    "token_count_framing": 177,
+    "token_count_tool_framing": 207,
+    "token_count_tool_template": "grok-4.3"
   },
   "grok-4.20-non-reasoning-gv2": {
     "cache_read_input_token_cost": 2e-07,
     "cache_read_input_token_cost_above_200k_tokens": 4e-07,
+    "cache_read_input_token_cost_above_200k_tokens_batches": 3.2e-07,
+    "cache_read_input_token_cost_batches": 1.6e-07,
     "input_cost_per_image_token": 1.25e-06,
     "input_cost_per_token": 1.25e-06,
     "input_cost_per_token_above_200k_tokens": 2.5e-06,
+    "input_cost_per_token_above_200k_tokens_batches": 2e-06,
+    "input_cost_per_token_batches": 1e-06,
     "litellm_provider": "xai",
     "max_input_tokens": 1000000,
     "max_output_tokens": 1000000,
     "mode": "chat",
     "output_cost_per_token": 2.5e-06,
     "output_cost_per_token_above_200k_tokens": 5e-06,
+    "output_cost_per_token_above_200k_tokens_batches": 4e-06,
+    "output_cost_per_token_batches": 2e-06,
     "source": "https://api.x.ai/v1/language-models",
     "supported_modalities": [
       "text",
@@ -11894,7 +12312,10 @@
     "supports_response_schema": true,
     "supports_tool_choice": true,
     "supports_vision": true,
-    "supports_web_search": true
+    "supports_web_search": true,
+    "token_count_framing": 177,
+    "token_count_tool_framing": 207,
+    "token_count_tool_template": "grok-4.3"
   },
   "grok-4.20-non-reasoning-latest": {
     "cache_read_input_token_cost": 2e-07,
@@ -11924,7 +12345,10 @@
     "supports_response_schema": true,
     "supports_tool_choice": true,
     "supports_vision": true,
-    "supports_web_search": true
+    "supports_web_search": true,
+    "token_count_framing": 177,
+    "token_count_tool_framing": 207,
+    "token_count_tool_template": "grok-4.3"
   },
   "grok-4.20-reasoning": {
     "cache_read_input_token_cost": 2e-07,
@@ -11955,20 +12379,29 @@
     "supports_response_schema": true,
     "supports_tool_choice": true,
     "supports_vision": true,
-    "supports_web_search": true
+    "supports_web_search": true,
+    "token_count_framing": 179,
+    "token_count_tool_framing": 209,
+    "token_count_tool_template": "grok-4.3"
   },
   "grok-4.20-reasoning-gv2": {
     "cache_read_input_token_cost": 2e-07,
     "cache_read_input_token_cost_above_200k_tokens": 4e-07,
+    "cache_read_input_token_cost_above_200k_tokens_batches": 3.2e-07,
+    "cache_read_input_token_cost_batches": 1.6e-07,
     "input_cost_per_image_token": 1.25e-06,
     "input_cost_per_token": 1.25e-06,
     "input_cost_per_token_above_200k_tokens": 2.5e-06,
+    "input_cost_per_token_above_200k_tokens_batches": 2e-06,
+    "input_cost_per_token_batches": 1e-06,
     "litellm_provider": "xai",
     "max_input_tokens": 1000000,
     "max_output_tokens": 1000000,
     "mode": "chat",
     "output_cost_per_token": 2.5e-06,
     "output_cost_per_token_above_200k_tokens": 5e-06,
+    "output_cost_per_token_above_200k_tokens_batches": 4e-06,
+    "output_cost_per_token_batches": 2e-06,
     "source": "https://api.x.ai/v1/language-models",
     "supported_modalities": [
       "text",
@@ -11980,7 +12413,10 @@
     "supports_response_schema": true,
     "supports_tool_choice": true,
     "supports_vision": true,
-    "supports_web_search": true
+    "supports_web_search": true,
+    "token_count_framing": 179,
+    "token_count_tool_framing": 209,
+    "token_count_tool_template": "grok-4.3"
   },
   "grok-4.20-reasoning-latest": {
     "cache_read_input_token_cost": 2e-07,
@@ -12011,7 +12447,10 @@
     "supports_response_schema": true,
     "supports_tool_choice": true,
     "supports_vision": true,
-    "supports_web_search": true
+    "supports_web_search": true,
+    "token_count_framing": 179,
+    "token_count_tool_framing": 209,
+    "token_count_tool_template": "grok-4.3"
   },
   "grok-4.3": {
     "cache_read_input_token_cost": 2e-07,
@@ -12045,7 +12484,8 @@
     "supports_vision": true,
     "supports_web_search": true,
     "token_count_framing": 185,
-    "token_count_tool_framing": 214
+    "token_count_tool_framing": 214,
+    "token_count_tool_template": "grok-4.3"
   },
   "grok-4.3-latest": {
     "cache_read_input_token_cost": 2e-07,
@@ -12078,15 +12518,20 @@
     "supports_vision": true,
     "supports_web_search": true,
     "token_count_framing": 185,
-    "token_count_tool_framing": 214
+    "token_count_tool_framing": 214,
+    "token_count_tool_template": "grok-4.3"
   },
   "grok-4.5": {
     "_comment": "Per docs.x.ai/developers/models/grok-4.5: <200k $2.00 / cached $0.30 / $6.00; >=200k $4.00 / $0.60 / $12.00. 'Requests whose prompt reaches 200k tokens are billed at the higher rate for all tokens in the request.' (xAI moves to the higher tier as soon as the threshold is reached.) The three above_200k fields match LiteLLM's xai/grok-* entries;",
     "cache_read_input_token_cost": 3e-07,
     "cache_read_input_token_cost_above_200k_tokens": 6e-07,
+    "cache_read_input_token_cost_above_200k_tokens_batches": 4.8e-07,
+    "cache_read_input_token_cost_batches": 2.4e-07,
     "input_cost_per_image_token": 2e-06,
     "input_cost_per_token": 2e-06,
     "input_cost_per_token_above_200k_tokens": 4e-06,
+    "input_cost_per_token_above_200k_tokens_batches": 3.2e-06,
+    "input_cost_per_token_batches": 1.6e-06,
     "litellm_provider": "xai",
     "max_input_tokens": 500000,
     "max_output_tokens": 500000,
@@ -12094,6 +12539,8 @@
     "mode": "chat",
     "output_cost_per_token": 6e-06,
     "output_cost_per_token_above_200k_tokens": 1.2e-05,
+    "output_cost_per_token_above_200k_tokens_batches": 9.6e-06,
+    "output_cost_per_token_batches": 4.8e-06,
     "source": "https://api.x.ai/v1/language-models",
     "supported_modalities": [
       "text",
@@ -12105,20 +12552,29 @@
     "supports_response_schema": true,
     "supports_tool_choice": true,
     "supports_vision": true,
-    "supports_web_search": true
+    "supports_web_search": true,
+    "token_count_framing": 1208,
+    "token_count_tool_framing": 1236,
+    "token_count_tool_template": "grok-4.3"
   },
   "grok-4.5-latest": {
     "cache_read_input_token_cost": 3e-07,
     "cache_read_input_token_cost_above_200k_tokens": 6e-07,
+    "cache_read_input_token_cost_above_200k_tokens_batches": 4.8e-07,
+    "cache_read_input_token_cost_batches": 2.4e-07,
     "input_cost_per_image_token": 2e-06,
     "input_cost_per_token": 2e-06,
     "input_cost_per_token_above_200k_tokens": 4e-06,
+    "input_cost_per_token_above_200k_tokens_batches": 3.2e-06,
+    "input_cost_per_token_batches": 1.6e-06,
     "litellm_provider": "xai",
     "max_input_tokens": 500000,
     "max_output_tokens": 500000,
     "mode": "chat",
     "output_cost_per_token": 6e-06,
     "output_cost_per_token_above_200k_tokens": 1.2e-05,
+    "output_cost_per_token_above_200k_tokens_batches": 9.6e-06,
+    "output_cost_per_token_batches": 4.8e-06,
     "source": "https://api.x.ai/v1/language-models",
     "supported_modalities": [
       "text",
@@ -12130,7 +12586,10 @@
     "supports_response_schema": true,
     "supports_tool_choice": true,
     "supports_vision": true,
-    "supports_web_search": true
+    "supports_web_search": true,
+    "token_count_framing": 1208,
+    "token_count_tool_framing": 1236,
+    "token_count_tool_template": "grok-4.3"
   },
   "grok-4.6": {
     "cache_read_input_token_cost": 5e-07,
@@ -12162,7 +12621,10 @@
     "supports_response_schema": true,
     "supports_tool_choice": true,
     "supports_vision": true,
-    "supports_web_search": true
+    "supports_web_search": true,
+    "token_count_framing": 1208,
+    "token_count_tool_framing": 1236,
+    "token_count_tool_template": "grok-4.3"
   },
   "grok-4.6-latest": {
     "cache_read_input_token_cost": 5e-07,
@@ -12193,7 +12655,10 @@
     "supports_response_schema": true,
     "supports_tool_choice": true,
     "supports_vision": true,
-    "supports_web_search": true
+    "supports_web_search": true,
+    "token_count_framing": 1208,
+    "token_count_tool_framing": 1236,
+    "token_count_tool_template": "grok-4.3"
   },
   "grok-4.7": {
     "cache_read_input_token_cost": 5e-07,
@@ -12224,7 +12689,10 @@
     "supports_response_schema": true,
     "supports_tool_choice": true,
     "supports_vision": true,
-    "supports_web_search": true
+    "supports_web_search": true,
+    "token_count_framing": 1208,
+    "token_count_tool_framing": 1236,
+    "token_count_tool_template": "grok-4.3"
   },
   "grok-4.7-latest": {
     "cache_read_input_token_cost": 5e-07,
@@ -12255,7 +12723,10 @@
     "supports_response_schema": true,
     "supports_tool_choice": true,
     "supports_vision": true,
-    "supports_web_search": true
+    "supports_web_search": true,
+    "token_count_framing": 1208,
+    "token_count_tool_framing": 1236,
+    "token_count_tool_template": "grok-4.3"
   },
   "grok-build-0.1": {
     "cache_read_input_token_cost": 2e-07,
@@ -12282,20 +12753,27 @@
     "supports_reasoning": true,
     "supports_response_schema": true,
     "supports_tool_choice": true,
-    "supports_vision": true
+    "supports_vision": true,
+    "token_count_tool_template": "grok-4.3"
   },
   "grok-build-latest": {
     "cache_read_input_token_cost": 3e-07,
     "cache_read_input_token_cost_above_200k_tokens": 6e-07,
+    "cache_read_input_token_cost_above_200k_tokens_batches": 4.8e-07,
+    "cache_read_input_token_cost_batches": 2.4e-07,
     "input_cost_per_image_token": 2e-06,
     "input_cost_per_token": 2e-06,
     "input_cost_per_token_above_200k_tokens": 4e-06,
+    "input_cost_per_token_above_200k_tokens_batches": 3.2e-06,
+    "input_cost_per_token_batches": 1.6e-06,
     "litellm_provider": "xai",
     "max_input_tokens": 500000,
     "max_output_tokens": 500000,
     "mode": "chat",
     "output_cost_per_token": 6e-06,
     "output_cost_per_token_above_200k_tokens": 1.2e-05,
+    "output_cost_per_token_above_200k_tokens_batches": 9.6e-06,
+    "output_cost_per_token_batches": 4.8e-06,
     "source": "https://api.x.ai/v1/language-models",
     "supported_modalities": [
       "text",
@@ -12307,7 +12785,10 @@
     "supports_response_schema": true,
     "supports_tool_choice": true,
     "supports_vision": true,
-    "supports_web_search": true
+    "supports_web_search": true,
+    "token_count_framing": 1208,
+    "token_count_tool_framing": 1236,
+    "token_count_tool_template": "grok-4.3"
   },
   "grok-code-fast": {
     "cache_read_input_token_cost": 2e-07,

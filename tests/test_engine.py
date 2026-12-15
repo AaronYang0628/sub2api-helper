@@ -1,5 +1,6 @@
 import asyncio
 from copy import deepcopy
+from decimal import Decimal
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 import tempfile
@@ -559,8 +560,9 @@ class EngineTests(unittest.IsolatedAsyncioTestCase):
         try:
             rule = store.create("automations", {"name": "余额", "type": "balance_below_usage", "enabled": True, "color": "red", "timezone": "Asia/Shanghai"})
             now = datetime(2026, 12, 11, 4, 0, tzinfo=timezone.utc)
-            store.set_setting("user_flags", {"rule_id": rule["id"], "site": site, "computed_at": now.isoformat(), "truncated": False,
-                                             "users": {"40": {"balance": "1.2", "spent": "3.4"}}})
+            store.set_setting("user_flags", {"rule_id": rule["id"], "site": site, "timezone": "Asia/Shanghai", "day": "2026-12-11",
+                                             "computed_at": now.isoformat(), "truncated": False,
+                                             "users": {"40": {"balance": "1.2", "spent": "3.4", "episode": "ep40"}}})
             flags = store.balance_flags(scope=site, now=now)
             self.assertEqual(flags[40]["tone"], "red", "the rule's colour as saved now")
             self.assertEqual(flags[40]["label"], "余额 $1.2 低于今日已消耗 $3.4")
@@ -581,8 +583,55 @@ class EngineTests(unittest.IsolatedAsyncioTestCase):
             store.update("automations", rule["id"], {"enabled": False})
             self.assertEqual(store.balance_flags(scope=site, now=now), {})
             store.update("automations", rule["id"], {"enabled": True})
-            store.set_setting("user_flags", {"rule_id": rule["id"] + 1, "site": site, "computed_at": now.isoformat(), "users": {"40": {"balance": "1", "spent": "2"}}})
+            store.set_setting("user_flags", {"rule_id": rule["id"] + 1, "site": site, "timezone": "Asia/Shanghai", "day": "2026-12-11",
+                                             "computed_at": now.isoformat(), "users": {"40": {"balance": "1", "spent": "2", "episode": "ep40"}}})
             self.assertEqual(store.balance_flags(scope=site, now=now), {})
+        finally:
+            store.close()
+
+    async def test_balance_flag_expiry_live_recheck_day_and_dismissal(self):
+        site = "https://home.test"
+        store = Store(":memory:")
+        try:
+            rule = store.create("automations", {"name": "余额", "type": "balance_below_usage", "enabled": True, "color": "green", "timezone": "Asia/Shanghai"})
+            now = datetime(2026, 12, 11, 15, 50, tzinfo=timezone.utc)  # 23:50 Shanghai
+            scan = dict(rule_id=rule["id"], site=site, zone="Asia/Shanghai", day="2026-12-11", now=now, truncated=False)
+            store.record_balance_scan(flagged=[{"user_id": 40, "balance": "1.005", "spent": "3"}], cleared=set(), **scan)
+            flag = store.balance_flags(scope=site, now=now)[40]
+            # Expiry is the earlier of local midnight and fifteen minutes after the scan.
+            self.assertEqual(flag["expires_at"], datetime(2026, 12, 11, 16, 0, tzinfo=timezone.utc).isoformat())
+            self.assertEqual(store.balance_flags(scope=site, now=now)[40]["balance"], "1.005")
+            self.assertEqual(store.balance_flags(scope=site, now=now + timedelta(minutes=11)), {}, "a new local day")
+            store.update('automations', rule['id'], {'timezone': 'UTC'})
+            self.assertEqual(store.balance_flags(scope=site, now=now), {}, 'the rule changed timezone')
+            store.update('automations', rule['id'], {'timezone': 'Asia/Shanghai'})
+            live = lambda balance, **kw: {40: {"role": "user", "status": "active", "balance": balance} | kw}
+            self.assertEqual(store.balance_flags(scope=site, now=now, wallets=live(Decimal("2")))[40]["label"], "余额 $2 低于今日已消耗 $3")
+            for wallets in (live(Decimal("3")), live(Decimal("9")), live(None), live(Decimal("1"), status="disabled"),
+                            live(Decimal("1"), role="admin"), {}):
+                self.assertEqual(store.balance_flags(scope=site, now=now, wallets=wallets), {})
+            # Dismissal: stale ids fail, the right one hides the episode, and a rescan keeps it hidden.
+            ok = live(Decimal("1"))[40]
+            self.assertFalse(store.dismiss_balance_flag(scope=site, user_id=40, balance_flag_id="nope", wallet=ok, now=now))
+            self.assertFalse(store.dismiss_balance_flag(scope=site, user_id=40, balance_flag_id=flag["balance_flag_id"], wallet={**ok, "balance": Decimal("5")}, now=now))
+            self.assertTrue(store.dismiss_balance_flag(scope=site, user_id=40, balance_flag_id=flag["balance_flag_id"], wallet=ok, now=now))
+            self.assertEqual(store.row_states(scope=site, now=now), {})
+            store.record_balance_scan(flagged=[{"user_id": 40, "balance": "1", "spent": "3.5"}], cleared=set(), **scan)
+            self.assertEqual(store.row_states(scope=site, now=now), {}, "same episode stays dismissed")
+            # A scan that could not judge the user (truncated list) neither clears nor re-arms.
+            store.record_balance_scan(flagged=[], cleared=set(), **(scan | {"truncated": True}))
+            store.record_balance_scan(flagged=[{"user_id": 40, "balance": "1", "spent": "4"}], cleared=set(), **scan)
+            self.assertEqual(store.balance_flags(scope=site, now=now), {})
+            # Confirmed recovery, then a new shortfall is a new episode and shows again.
+            store.record_balance_scan(flagged=[], cleared={40}, **scan)
+            store.record_balance_scan(flagged=[{"user_id": 40, "balance": "1", "spent": "4"}], cleared=set(), **scan)
+            again = store.balance_flags(scope=site, now=now)[40]
+            self.assertNotEqual(again["balance_flag_id"], flag["balance_flag_id"])
+            # Dismissal never crosses a rule, site, timezone or day.
+            self.assertTrue(store.dismiss_balance_flag(scope=site, user_id=40, balance_flag_id=again["balance_flag_id"], wallet=ok, now=now))
+            store.record_balance_scan(flagged=[{"user_id": 40, "balance": "1", "spent": "4"}], cleared=set(), **(scan | {"day": "2026-12-12"}))
+            self.assertIn(40, store.balance_flags(scope=site, now=now + timedelta(minutes=11)))
+            self.assertFalse(store.dismiss_balance_flag(scope="https://other.test", user_id=40, balance_flag_id=again["balance_flag_id"], now=now))
         finally:
             store.close()
 

@@ -11,10 +11,12 @@ from typing import Annotated, Literal
 from fastapi import Depends, HTTPException, Path, Query, Request
 from pydantic import Field, ValidationError, field_validator, model_validator
 
+from .balance_marks import BalanceFlagDismiss, WalletDirectory, project_user
 from .email_templates import BUILTIN_EMAIL_TEMPLATES, resolve_template, template_color
 from .engine import in_window
 from .mailer import SEND_FAILED
 from .schemas import Email, Input, Schedule
+from .upstream import UpstreamError
 
 
 MAX_SAFE_INTEGER = 2 ** 53 - 1
@@ -91,7 +93,7 @@ class NativeSchedule(Input):
         return self
 
 
-def install_native_api(app, store, upstream, mailer, engine, config_provider, native_admin, limit):
+def install_native_api(app, store, upstream, mailer, engine, config_provider, native_admin, limit, wallets=None):
     """Install authenticated native row actions without creating default rules."""
     prefix = "/_helper/api"
 
@@ -360,21 +362,40 @@ def install_native_api(app, store, upstream, mailer, engine, config_provider, na
                 or getattr(upstream, "url", "")
                 or "")
 
+    directory = wallets or WalletDirectory(upstream, lambda: mail_scope())
+
     @app.get(prefix + "/users/mail-summaries")
-    async def get_user_mail_summaries(user_id: UserSummaryBatch, actor=Depends(native_admin)):
-        # No tick lock: read-only batch summary for visible users. Zero writes, zero audits.
-        visible = {row["id"] for row in await upstream.list_users()
-                   if isinstance(row, dict) and type(row.get("id")) is int}
-        requested = [uid for uid in dict.fromkeys(user_id) if uid in visible]
+    async def get_user_mail_summaries(user_id: UserSummaryBatch, refresh: bool = False, actor=Depends(native_admin)):
+        # No tick lock: read-only batch summary for visible users. Zero writes, zero audits. Visibility and the
+        # live wallet check come from one shared, seconds-old user listing; ``refresh`` (one user only, right after
+        # a balance form) drops it and reads that user fresh instead.
+        ids = list(dict.fromkeys(user_id))
+        if refresh:
+            if len(ids) != 1:
+                raise HTTPException(422, "refresh 仅支持单个用户")
+            directory.invalidate()
+            try:
+                row = await upstream.get_user(ids[0])
+            except UpstreamError as exc:
+                if exc.status == 404:
+                    return {"items": []}
+                raise
+            projected = project_user(row)
+            if projected is None or row["id"] != ids[0]:
+                return {"items": []}
+            live = {ids[0]: projected}
+        else:
+            live = await directory.snapshot()
+        requested = [uid for uid in ids if uid in live]
         if not requested:
             return {"items": []}
-        summaries = store.row_states(scope=mail_scope(), user_ids=requested)
+        summaries = store.row_states(scope=mail_scope(), user_ids=requested, wallets=live)
         items = []
         for uid in requested:
             info = summaries.get(uid)
             if info is None:
                 continue
-            items.append({
+            item = {
                 "user_id": uid,
                 "reminded": info["reminded"],
                 "kind": info["last_kind"],
@@ -387,8 +408,25 @@ def install_native_api(app, store, upstream, mailer, engine, config_provider, na
                 "tone_at": info["tone_at"],
                 "source": info["source"],
                 "has_mail": info["has_mail"],
-            })
+            }
+            if info["source"] == "balance":
+                item["balance_expires_at"] = info["balance_expires_at"]
+                item["balance_flag_id"] = info["balance_flag_id"]
+            items.append(item)
         return {"items": items}
+
+    @app.post(prefix + "/users/{user_id}/balance-flag/dismiss")
+    async def dismiss_balance_flag(value: BalanceFlagDismiss, request: Request, user_id: int = Path(gt=0), actor=Depends(native_admin)):
+        # Local only: no upstream write, no balance, rule, mail mark or ledger change.
+        limit(request, "native.balance_flag_dismiss", 60)
+        row = await user(user_id)
+        async with engine._tick_lock:
+            done = store.dismiss_balance_flag(scope=mail_scope(), user_id=user_id, balance_flag_id=value.balance_flag_id,
+                                              wallet=project_user(row))
+        if not done:
+            raise HTTPException(409, "余额标记已变化或已解除，请刷新后重试")
+        store.audit("native.user.balance_flag_dismiss", user_id, detail=f"actor={actor['id']}")
+        return {"ok": True}
 
     @app.post(prefix + "/users/{user_id}/mail-marks/clear")
     async def clear_mail_marks(request: Request, user_id: int = Path(gt=0), actor=Depends(native_admin)):
