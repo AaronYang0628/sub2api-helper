@@ -23,12 +23,42 @@ function node(tag, attrs = {}, ...children) {
   children.flat(Infinity).forEach(child => { if (child !== undefined && child !== null && child !== false) result.append(child instanceof Node ? child : document.createTextNode(String(child))); });
   return result;
 }
-async function request(endpoint, method = 'GET', data) {
-  const response = await fetch(`/_helper/api/portal${endpoint}`, { method, credentials: 'omit', redirect: 'error', headers: { ...(portalSession ? { 'X-Portal-Session': portalSession } : {}), ...(requestedLocale ? { 'X-Locale': requestedLocale } : {}), ...(data !== undefined ? { 'Content-Type': 'application/json' } : {}) }, ...(data !== undefined ? { body: JSON.stringify(data) } : {}) });
-  let body; try { body = await response.json(); } catch (_) { body = null; }
+const quickerFeature = feature === 'benchmark' || feature === 'catalog';
+let lifetime = new AbortController(), portalRole = '';
+const openingLabels = { benchmark: '正在加载作品…', catalog: '正在加载可用模型…' };
+function portalError(message, status = 0) { return Object.assign(new Error(message), { status }); }
+function accessStopped(error) { return [401, 403, 404, 409].includes(error?.status); }
+function loadingStatus(text) {
+  return node('div', { class: 'loading', role: 'status' }, node('span', { class: 'spinner', 'aria-hidden': 'true' }), text);
+}
+async function request(endpoint, method = 'GET', data, { signal } = {}) {
+  // Only these feature pages use the bounded read policy; the shared request helper
+  // also serves operations other than these read-only screens.
+  const timeout = quickerFeature ? AbortSignal.timeout(endpoint === '/catalog' || endpoint === '/catalog?view=quick' ? 45000 : 30000) : null;
+  const requestSignal = AbortSignal.any([lifetime.signal, ...(signal ? [signal] : []), ...(timeout ? [timeout] : [])]);
+  function readFailed() {
+    if (lifetime.signal.aborted || signal?.aborted) return new DOMException('读取已取消', 'AbortError');
+    if (timeout?.aborted) return portalError('读取超时，请稍后重试。');
+    return portalError('连接中断，未能读取完整数据，请重试。');
+  }
+  let response;
+  try {
+    response = await fetch(`/_helper/api/portal${endpoint}`, { method, credentials: 'omit', redirect: 'error', cache: 'no-store', signal: requestSignal, headers: { ...(portalSession ? { 'X-Portal-Session': portalSession } : {}), ...(requestedLocale ? { 'X-Locale': requestedLocale } : {}), ...(data !== undefined ? { 'Content-Type': 'application/json' } : {}) }, ...(data !== undefined ? { body: JSON.stringify(data) } : {}) });
+  } catch (_) { throw readFailed(); }
+  if (!response.ok && quickerFeature) {
+    const messages = { 401: '登录身份已失效，请从 sub2api 的自定义菜单重新打开。', 403: '当前账号无权查看此内容。', 404: '内容已移除、尚未开放或没有查看权限。', 409: '站点连接或会话设置已变更，请从 sub2api 的自定义菜单重新打开。', 429: '请求过于频繁，请稍后重试。' };
+    throw portalError(messages[response.status] || `暂时无法读取，请稍后重试（HTTP ${response.status}）。`, response.status);
+  }
+  let body;
+  try { body = await response.json(); }
+  catch (error) {
+    if (requestSignal.aborted || !(error instanceof SyntaxError)) throw readFailed();
+    if (response.ok) throw portalError('服务器未返回有效 JSON，数据可能不完整，请重试。', response.status);
+    body = null;
+  }
   if (!response.ok) {
     const detail = body?.detail || body?.message || `请求失败 (${response.status})`;
-    throw new Error(typeof detail === 'string' ? detail : JSON.stringify(detail));
+    throw portalError(typeof detail === 'string' ? detail : `请求失败 (${response.status})`, response.status);
   }
   return body;
 }
@@ -654,17 +684,19 @@ function catalogGroup(item, data) {
     copyAll.disabled = false;
   });
   const listed = item.status === 'ok' || item.status === 'empty';
+  const pending = item.status === 'pending';
   // An unreadable listing has no count: "0 个模型" would read as an empty group.
   const count = node('span', { class: 'fv-muted fv-cat-count' }, !listed ? '' : item.status === 'empty' ? '当前未公布可用模型' : `${rows.length} 个模型`);
   // Why a listing is stale or missing is sent to administrators only.
   const card = node('article', { class: 'card fv-cat-group' },
     node('header', { class: 'fv-cat-head' }, groupBadge(item), count, listed && rows.length ? copyAll : null),
     item.stale ? node('p', { class: 'fv-muted fv-cat-stale' }, '暂时无法更新，以下为上次读取的清单', item.note ? `：${item.note}` : null) : null,
-    listed ? null : node('p', { class: 'fv-muted fv-cat-state' }, '暂时无法读取该分组的模型清单，请稍后再试', item.note ? node('span', { class: 'fv-cat-note' }, item.note) : null),
+    pending ? node('p', { class: 'fv-muted fv-cat-state', role: 'status' }, node('span', { class: 'spinner', 'aria-hidden': 'true' }), '正在读取该分组…')
+      : listed ? null : node('p', { class: 'fv-muted fv-cat-state' }, '暂时无法读取该分组的模型清单，请稍后再试', item.note ? node('span', { class: 'fv-cat-note' }, item.note) : null),
     rows.length ? node('div', { class: 'table-wrap' }, node('table', { class: 'table fv-table fv-cat-table' },
       node('thead', {}, node('tr', {}, columns.map(([key, label, hint, align]) => node('th', { class: `fv-cat-th${align === 'right' ? ' fv-num' : ''}`, scope: 'col', title: hint }, label)))),
       node('tbody', {}, rows.map(row => row.element)))) : null);
-  return { name: String(item.name || '').toLowerCase(), element: card, rows, count, total: rows.length };
+  return { id: String(item.id), name: String(item.name || '').toLowerCase(), element: card, rows, count, total: rows.length };
 }
 const localTime = value => { try { return new Intl.DateTimeFormat('zh-CN', { hour: '2-digit', minute: '2-digit', hour12: false }).format(new Date(value)); } catch (_) { return ''; } };
 async function catalog() {
@@ -672,9 +704,15 @@ async function catalog() {
   const search = node('input', { type: 'search', class: 'fv-input fv-cat-search', placeholder: '搜索模型或分组', 'aria-label': '搜索模型或分组', autocomplete: 'off' });
   const summary = node('span', { class: 'fv-muted' });
   const groups = node('div', { class: 'fv-cat-groups' });
-  const none = node('div', { class: 'fv-muted fv-cat-none' }, '没有匹配的模型或分组');
-  featureMain.replaceChildren(node('section', { class: 'fv fv-cat' }, node('div', { class: 'fv-toolbar fv-cat-toolbar' }, search, summary), live, groups, none));
-  let cards = [];
+  const none = node('div', { class: 'fv-muted fv-cat-none', hidden: true }, '没有匹配的模型或分组');
+  const toolbar = node('div', { class: 'fv-toolbar fv-cat-toolbar', hidden: true }, search, summary);
+  const progress = loadingStatus(openingLabels.catalog);
+  const report = node('div', { class: 'feature-context', hidden: true });
+  const foot = node('p', { class: 'fv-muted fv-foot fv-cat-foot' });
+  featureMain.replaceChildren(node('section', { class: 'fv fv-cat' }, toolbar, live, progress, report, groups, none, foot));
+  foot.hidden = true;
+  let cards = [], inFlight = false, pending = false;
+  const snapshots = new Map();
   const filter = () => {
     const query = search.value.trim().toLowerCase();
     let visible = 0;
@@ -687,63 +725,157 @@ async function catalog() {
       if (card.total) card.count.textContent = !query || shown === card.total ? `${card.total} 个模型` : `${shown} / ${card.total} 个模型`;
       visible += card.element.hidden ? 0 : shown;
     }
-    none.hidden = !(query && visible === 0);
+    none.hidden = !toolbar.hidden && !pending ? !(query && visible === 0) : true;
   };
   search.addEventListener('input', filter);
-  const data = await request('/catalog');
-  data.live = live;
-  cards = data.groups.map(item => catalogGroup(item, data));
-  const total = cards.reduce((sum, card) => sum + card.total, 0);
-  summary.textContent = `${cards.length} 个分组 · ${total} 个模型` + (data.updated_at ? ` · 更新于 ${localTime(data.updated_at)}` : '');
-  const notes = ['清单为各分组网关当前公布的模型，不保证每个模型此刻都可调用。'];
-  // The supplement provenance is only mentioned where a supplement actually renders:
-  // with the price switch off the page must not even name what a price would come from.
-  const allModels = (data.groups || []).flatMap(item => item.models || []);
-  const hasSupplementedFacts = allModels.some(model => model.provenance && typeof model.provenance === 'object' && Object.keys(model.provenance).length);
-  notes.push(data.catalog
-    ? (hasSupplementedFacts
-      ? '输入/输出模态、思考强度与 Token 上限优先来自公开模型库；标「补录」的为管理员补录，仅供参考。'
-      : '输入/输出模态与思考强度来自公开模型库，仅供参考。')
-    : (catalogHasCapability(data)
-      ? '公开模型库暂不可用：模型能力仅展示管理员补录的信息（未核验），公开参考价暂无法展示。'
-      : '公开模型库暂不可用，暂无法展示模型能力与公开参考价。'));
-  if (data.catalog_bundled) notes.push(`使用${data.prices ? '内置参考价' : '内置模型目录'} · 公开目录快照 ${stamp(data.catalog_verified_at)} UTC（非实时）。`);
-  else if (data.catalog_stale && data.catalog_verified_at) notes.push(`当前使用公开模型库缓存，上次核验于 ${stamp(data.catalog_verified_at)} UTC。`);
-  if (data.prices && data.catalog) notes.push('参考价优先为公开模型库的厂商公开价（USD / 百万 Token）；标「管理员补录」的为管理员补录的参考价，未核验为官方价。均不是本站售价。');
-  else if (catalogHasPrice(data)) notes.push('标「管理员补录」的参考价为管理员补录，未核验为官方价，不是本站售价。');
-  groups.replaceChildren(...cards.map(card => card.element), node('p', { class: 'fv-muted fv-foot fv-cat-foot' }, notes.join(' ')));
-  filter();
+  function paint(data, complete) {
+    if (!Array.isArray(data?.groups) || data.groups.some(item => !item || !Array.isArray(item.models) ||
+        item.models.some(model => !model || typeof model.name !== 'string')) ||
+        (complete ? data.groups.some(item => item.status === 'pending')
+                  : Boolean(data.pending) !== data.groups.some(item => item.status === 'pending'))) {
+      throw portalError('可用模型响应格式不完整，请重试。');
+    }
+    pending = data.groups.some(item => item.status === 'pending');
+    const display = [catalogHasPrice(data), catalogHasCapability(data)];
+    data.live = live;
+    const retained = new Set();
+    cards = data.groups.map(item => {
+      const id = String(item.id);
+      retained.add(id);
+      const key = JSON.stringify([display, item]);
+      let entry = snapshots.get(id);
+      if (!entry || entry.key !== key) {
+        entry?.card.element.remove();
+        snapshots.set(id, entry = { key, card: catalogGroup(item, data) });
+      }
+      return entry.card;
+    });
+    for (const [id, entry] of snapshots) if (!retained.has(id)) { entry.card.element.remove(); snapshots.delete(id); }
+    cards.forEach((card, index) => {
+      if (groups.children[index] !== card.element) groups.insertBefore(card.element, groups.children[index] || null);
+    });
+    toolbar.hidden = false;
+    progress.hidden = true;
+    const total = cards.reduce((sum, card) => sum + card.total, 0);
+    summary.textContent = `${cards.length} 个分组 · ${total} 个模型` + (data.updated_at ? ` · 更新于 ${localTime(data.updated_at)}` : '');
+    const notes = ['清单为各分组网关当前公布的模型，不保证每个模型此刻都可调用。'];
+    // A disabled price switch must not even name a price source.
+    const hasSupplementedFacts = data.groups.some(item => item.models.some(model => model.provenance && typeof model.provenance === 'object' && Object.keys(model.provenance).length));
+    notes.push(data.catalog
+      ? (hasSupplementedFacts
+        ? '输入/输出模态、思考强度与 Token 上限优先来自公开模型库；标「补录」的为管理员补录，仅供参考。'
+        : '输入/输出模态与思考强度来自公开模型库，仅供参考。')
+      : (catalogHasCapability(data)
+        ? '公开模型库暂不可用：模型能力仅展示管理员补录的信息（未核验），公开参考价暂无法展示。'
+        : '公开模型库暂不可用，暂无法展示模型能力与公开参考价。'));
+    if (data.catalog_bundled) notes.push(`使用${data.prices ? '内置参考价' : '内置模型目录'} · 公开目录快照 ${stamp(data.catalog_verified_at)} UTC（非实时）。`);
+    else if (data.catalog_stale && data.catalog_verified_at) notes.push(`当前使用公开模型库缓存，上次核验于 ${stamp(data.catalog_verified_at)} UTC。`);
+    if (data.prices && data.catalog) notes.push('参考价优先为公开模型库的厂商公开价（USD / 百万 Token）；标「管理员补录」的为管理员补录的参考价，未核验为官方价。均不是本站售价。');
+    else if (catalogHasPrice(data)) notes.push('标「管理员补录」的参考价为管理员补录，未核验为官方价，不是本站售价。');
+    foot.textContent = notes.join(' ');
+    foot.hidden = false;
+    filter();
+  }
+  async function load() {
+    if (inFlight) return;
+    inFlight = true;
+    const signal = lifetime.signal;
+    report.hidden = true;
+    report.replaceChildren();
+    if (!cards.length) progress.hidden = false;
+    try {
+      const data = await request('/catalog?view=quick');
+      if (signal.aborted) return;
+      paint(data, false);
+      if (pending) {
+        const full = await request('/catalog');
+        if (!signal.aborted) paint(full, true);
+      }
+    } catch (error) {
+      if (signal.aborted) return;
+      const denied = accessStopped(error);
+      if (denied) {
+        cards = []; snapshots.clear(); groups.replaceChildren();
+        toolbar.hidden = none.hidden = foot.hidden = true;
+      } else {
+        // A partial success stays usable; mark only the unfinished groups as failed.
+        for (const card of cards) {
+          const state = card.element.querySelector('.fv-cat-state[role="status"]');
+          if (state) {
+            state.removeAttribute('role');
+            state.textContent = '暂时无法读取该分组的模型清单';
+            // The same pending response on retry must restore this group's spinner.
+            snapshots.get(card.id).key = null;
+          }
+        }
+      }
+      progress.hidden = true;
+      showReadError(report, error, denied ? null : load);
+    } finally { inFlight = false; }
+  }
+  await load();
 }
 async function benchmark(role) {
   const gallery = node('div'); featureMain.append(gallery);
   const controller = helperGallery(gallery, { request, settingsUrl: role === 'admin' ? '/_helper/setup#analytics' : undefined });
   await controller.ready;
 }
+function showReadError(container, error, retry) {
+  container.replaceChildren(node('p', { role: 'alert' }, error.message || '暂时无法读取，请稍后再试。'),
+    retry ? node('button', { type: 'button', class: 'btn btn-secondary btn-sm', onclick: retry }, '重新加载') : null);
+  container.hidden = false;
+}
 async function initialize() {
   document.title = `${titles[feature] || '用户工具'} · sub2api Helper`;
   featureMain.setAttribute('aria-label', titles[feature] || '用户工具');
+  const signal = lifetime.signal;
+  if (quickerFeature) featureMain.replaceChildren(loadingStatus(openingLabels[feature]));
   try {
     if (!titles[feature]) throw new Error('此功能页面不存在。');
-    if (!loginToken) throw new Error('请从 sub2api 的自定义菜单进入此页面，以验证你的登录身份。');
-    const session = await request('/session', 'POST', { token: loginToken }); loginToken = '';
-    portalSession = session.session;
-    if (!portalSession) throw new Error('登录身份验证失败，请从 sub2api 菜单重新打开。');
+    if (!portalSession) {
+      if (!loginToken) throw portalError('请从 sub2api 的自定义菜单进入此页面，以验证你的登录身份。', 401);
+      const session = await request('/session', 'POST', { token: loginToken });
+      if (signal.aborted) return;
+      loginToken = '';
+      portalSession = session?.session;
+      portalRole = session?.role;
+      if (!portalSession) throw portalError('登录身份验证失败，请从 sub2api 菜单重新打开。', 401);
+    }
+    // These endpoints gate the module themselves. A redundant /modules call costs two more upstream reads.
+    if (feature === 'benchmark') { featureMain.replaceChildren(); await benchmark(portalRole); return; }
+    if (feature === 'catalog') { await catalog(); return; }
     const modules = await request('/modules');
+    if (signal.aborted) return;
     if (!modules[feature]) throw new Error('此功能尚未上线，或已被管理员关闭。');
-    if (feature === 'benchmark') { featureMain.replaceChildren(); await benchmark(session.role); return; }
     if (feature === 'guide') {
       featureMain.replaceChildren(helperOnboarding.render(await request('/guide'), request));
       return;
     }
     if (feature === 'operations') {
       const container = node('div'); featureMain.replaceChildren(container);
-      const admin = session.role === 'admin';
+      const admin = portalRole === 'admin';
       await helperOperationsView(container, { request: query => request(`/operations?${query}`), publicPage: true, admin,
         actions: admin ? { console: '/_helper/setup#operations' } : {} }).ready;
-    } else if (feature === 'pricing') await pricing(session.role === 'admin'); else if (feature === 'catalog') await catalog(); else await ranking();
+    } else if (feature === 'pricing') await pricing(portalRole === 'admin'); else await ranking();
   } catch (err) {
+    if (signal.aborted) return;
+    const retry = quickerFeature && !accessStopped(err) && portalSession ? initialize : null;
     loginToken = '';
-    featureMain.replaceChildren(node('div', { class: 'feature-context', role: 'alert' }, node('p', {}, err.message)));
+    const failure = node('div', { class: 'feature-context' });
+    showReadError(failure, err, retry);
+    featureMain.replaceChildren(failure);
   }
+}
+if (quickerFeature) {
+  window.addEventListener('pagehide', () => {
+    lifetime.abort();
+    loginToken = '';
+    featureMain.replaceChildren();
+  });
+  window.addEventListener('pageshow', event => {
+    if (!event.persisted) return;
+    lifetime = new AbortController();
+    initialize();
+  });
 }
 initialize();

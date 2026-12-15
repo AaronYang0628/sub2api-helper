@@ -1,15 +1,17 @@
 """Administrator configuration and access to generated works in a user's groups."""
 
 import asyncio
-from typing import Literal
+import hashlib
+import json
+from typing import Annotated, Literal
 
-from fastapi import Depends, Header, HTTPException, Path, Query, Request
+from fastapi import Depends, Header, HTTPException, Path, Query, Request, Response
 from pydantic import Field, field_validator
 
 from .gallery import GalleryError
 from .gallery_generation import MAX_OUTPUT_TOKENS
 from .schemas import Input
-from .upstream import UpstreamError
+from .upstream import UpstreamError, safe_locale
 
 
 class GalleryJob(Input):
@@ -56,10 +58,62 @@ class GalleryComparison(Input):
         return values
 
 
+class PreviewPair(Input):
+    config_id: int = Field(strict=True, gt=0, lt=2**63)
+    work_id: int = Field(strict=True, gt=0, lt=2**63)
+
+
+class PreviewBatch(Input):
+    works: list[PreviewPair] = Field(min_length=1, max_length=16)
+
+    def pairs(self):
+        return [(work.config_id, work.work_id) for work in self.works]
+
+
+Revision = Annotated[str | None, Query(min_length=64, max_length=64, pattern=r"^[a-fA-F0-9]{64}$")]
+MAX_PREVIEW_RESPONSE_BYTES = 256 * 1024
+
+
+def _json(value):
+    return json.dumps(value, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode("utf-8")
+
+
+def preview_response(works):
+    # Measure the exact response we send, including UTF-8, JSON escapes, the
+    # envelope and all deferred references. Never split markup or send a client
+    # back for an item that cannot fit even in an otherwise empty response.
+    prefix, middle, suffix = b'{"items":[', b'],"deferred":[', b']}'
+    envelope = len(prefix) + len(middle) + len(suffix)
+    candidates = []
+    for work in works:
+        item = _json(work)
+        if envelope + len(item) <= MAX_PREVIEW_RESPONSE_BYTES:
+            ref = _json({"config_id": work["config_id"], "work_id": work["id"]})
+            candidates.append((ref, item))
+
+    # Reserve all references first, then replace each with its body if it fits.
+    # In the edge case where each body fits only alone, return all their refs:
+    # the caller can split the batch or fall back to the existing detail route.
+    count = len(candidates)
+    size = envelope + sum(len(ref) for ref, _ in candidates) + max(0, count - 1)
+    items, deferred = [], []
+    for ref, item in candidates:
+        promoted = size - len(ref) - int(count > 1) + len(item) + int(bool(items))
+        if promoted <= MAX_PREVIEW_RESPONSE_BYTES:
+            items.append(item)
+            size, count = promoted, count - 1
+        else:
+            deferred.append(ref)
+    body = prefix + b','.join(items) + middle + b','.join(deferred) + suffix
+    return Response(body, media_type="application/json")
+
+
 PUBLIC_GROUP = ("config_id", "group_id", "name", "model", "reasoning_effort", "enabled", "interval_minutes", "next_at", "running",
                 "comparison_member", "comparison_enabled", "comparison_next_at")
-PUBLIC_WORK = ("id", "config_id", "group_id", "round_id", "title", "model", "reasoning_effort", "created_at", "finished_at", "latency_ms",
-               "status", "kind", "preview", "content", "mime", "error")
+WORK_METADATA = ("id", "config_id", "group_id", "round_id", "title", "model", "reasoning_effort", "created_at", "finished_at",
+                 "latency_ms", "status", "kind", "mime", "error")
+PUBLIC_WORK = (*WORK_METADATA, "preview", "content")
+SUMMARY_WORK = (*WORK_METADATA, "has_preview")
 
 
 def project_group(group):
@@ -76,7 +130,10 @@ def belongs_to(work, item):
             and work.get("group_id") == item["group_id"])
 
 
-def project_feed(data, allowed=None, directory=None):
+def project_feed(data, allowed=None, directory=None, *, summary=False):
+    def nested(work):
+        return {key: work[key] for key in SUMMARY_WORK if key in work} if summary else project_work(work)
+
     fields = ("config_id", "group_id", "name", "model", "reasoning_effort", "status", "created_at", "round_id")
     items = []
     for item in data["items"]:
@@ -88,11 +145,11 @@ def project_feed(data, allowed=None, directory=None):
         safe["group_name"] = group.get("name") or item.get("name")
         safe["platform"] = group.get("platform")
         if belongs_to(item.get("work"), item):
-            safe["work"] = project_work(item["work"])
+            safe["work"] = nested(item["work"])
         history = []
         for entry in item.get("history") or ():
             if belongs_to(entry, item):
-                history.append(project_work(entry))
+                history.append(nested(entry))
                 if len(history) >= 4:
                     break
         safe["history"] = history
@@ -140,12 +197,34 @@ def project_comparison(data, allowed, visible_ids):
     return {"config": visible_config, "round": visible_round}
 
 
-def install_gallery_api(admin_api, portal_api, gallery, upstream, config_provider, admin, portal, module_access, limit, named_groups):
+def install_gallery_api(admin_api, portal_api, gallery, upstream, config_provider, admin, portal, module_access, limit,
+                        named_groups, binding_generation=lambda: 0):
+    async def binding():
+        # Capture before the auth dependency awaits its upstream checks.
+        return config_provider().sub2api_url, binding_generation()
+
+    def check_binding(stamp):
+        if stamp != (config_provider().sub2api_url, binding_generation()):
+            raise HTTPException(409, "上游连接已变更，请重新打开页面")
+
+    def feed_response(allowed, directory, view, revision, stamp, locale=None):
+        check_binding(stamp)
+        summary = view == "summary"
+        snapshot = gallery.feed(allowed=allowed, summary=True) if summary else gallery.feed(allowed=allowed)
+        data = project_feed(snapshot, allowed, directory, summary=summary) | {"timezone": config_provider().timezone}
+        if not summary:
+            return data
+        version = hashlib.sha256(_json([stamp, safe_locale(locale), data])).hexdigest()
+        if revision and revision.lower() == version:
+            return {"unchanged": True, "revision": version}
+        return data | {"revision": version}
+
     async def visible(identity, locale=None):
         """Return (allowed ids or None for admins, id -> public name/platform)."""
         # The single module gate for every portal gallery route, artwork details included.
         module_access("benchmark", identity)
         rows = await named_groups(identity, locale)
+        module_access("benchmark", identity)  # Access may have changed during the directory read.
         directory = {row["id"]: row for row in rows}
         if identity["profile"]["role"] == "admin":
             return None, directory
@@ -200,13 +279,18 @@ def install_gallery_api(admin_api, portal_api, gallery, upstream, config_provide
         return {"groups": [{key: row.get(key) for key in ("id", "name", "platform", "status")} for row in groups],
                 "keys": keys, "group_error": group_error, "key_error": key_error}
 
-    @admin_api.get("/gallery/feed", dependencies=[Depends(admin)])
-    async def admin_gallery_feed():
+    @admin_api.get("/gallery/feed", dependencies=[Depends(binding), Depends(admin)])
+    async def admin_gallery_feed(view: Literal["summary"] | None = None, revision: Revision = None, stamp=Depends(binding)):
         try:
             directory = {row["id"]: row for row in await upstream.list_groups() if isinstance(row, dict) and type(row.get("id")) is int}
         except UpstreamError:
             directory = {}
-        return {**project_feed(gallery.feed(), None, directory), "timezone": config_provider().timezone}
+        return feed_response(None, directory, view, revision, stamp)
+
+    @admin_api.post("/gallery/previews", dependencies=[Depends(binding), Depends(admin)])
+    async def admin_gallery_previews(value: PreviewBatch, stamp=Depends(binding)):
+        check_binding(stamp)
+        return preview_response(gallery.previews(value.pairs()))
 
     @admin_api.get("/gallery/comparison", dependencies=[Depends(admin)])
     async def get_comparison():
@@ -297,11 +381,21 @@ def install_gallery_api(admin_api, portal_api, gallery, upstream, config_provide
                 "timezone": config_provider().timezone}
 
     @portal_api.get("/gallery/feed")
-    async def portal_gallery_feed(identity=Depends(portal), x_locale: str | None = Header(default=None, alias="X-Locale")):
-        # Resolve current group access once before any artwork or scheduling
-        # reads, so hidden groups cannot affect even the returned next time.
+    async def portal_gallery_feed(view: Literal["summary"] | None = None, revision: Revision = None,
+                                  stamp=Depends(binding), identity=Depends(portal), x_locale: str | None = Header(default=None, alias="X-Locale")):
+        check_binding(stamp)
         allowed, directory = await visible(identity, x_locale)
-        return {**project_feed(gallery.feed(allowed=allowed), allowed, directory), "timezone": config_provider().timezone}
+        module_access("benchmark", identity)  # The module can change during named_groups().
+        return feed_response(allowed, directory, view, revision, stamp, x_locale)
+
+    @portal_api.post("/gallery/previews")
+    async def portal_gallery_previews(value: PreviewBatch, stamp=Depends(binding), identity=Depends(portal),
+                                      x_locale: str | None = Header(default=None, alias="X-Locale")):
+        check_binding(stamp)
+        allowed = await visible_groups(identity, x_locale)
+        check_binding(stamp)
+        module_access("benchmark", identity)
+        return preview_response(gallery.previews(value.pairs(), allowed=allowed))
 
     @portal_api.get("/gallery/comparison")
     async def portal_comparison(identity=Depends(portal), x_locale: str | None = Header(default=None, alias="X-Locale")):

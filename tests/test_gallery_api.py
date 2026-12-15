@@ -1117,6 +1117,182 @@ class GalleryApiTests(unittest.TestCase):
         self.assertEqual(recovered["conflicts"], [])
         self.assertIsNotNone(recovered["next_at"])
 
+    def seed_work(self, cid, content, *, kind='html', model='fixture-model'):
+        # Large read-only fixtures without starting or counting model calls.
+        gid = self.app.state.gallery.group_id_for(cid)
+        body_size = len(content.encode())
+        with self.store._lock, self.store._db:
+            wid = self.store._db.execute('''INSERT INTO gallery_runs
+                (config_id,group_id,title,model,prompt,created_at,status,kind,mime,content,storage_bytes,body_bytes)
+                VALUES(?,?,'Fixture',?,'private','2026-11-01T00:00:00Z','success',?,'text/html',?,?,?)''',
+                (cid, gid, model, kind, content, body_size + 7, body_size)).lastrowid
+        return {'config_id': cid, 'work_id': wid}
+
+    def test_summary_and_unchanged_bound_payload_for_both_readers(self):
+        cids = [self.create_config(3, model=f'model-{i}')['group']['config_id'] for i in range(2)]
+        for cid in cids:
+            for _ in range(4):
+                self.seed_work(cid, 'x' * (128 * 1024), model=f'model-{cid}')
+        for audience, headers in [('portal', self.portal()), ('admin', self.auth)]:
+            path = f'/_helper/api/{audience}/gallery/feed'
+            legacy = self.client.get(path, headers=headers)
+            summary = self.client.get(path, headers=headers, params={'view': 'summary'})
+            self.assertEqual((legacy.status_code, summary.status_code), (200, 200))
+            data = summary.json()
+            self.assertEqual(set(data), {'items', 'next_at', 'timezone', 'revision'})
+            self.assertRegex(data['revision'], r'^[a-f0-9]{64}$')
+            self.assertGreater(len(legacy.content), 1024 * 1024)
+            self.assertLess(len(summary.content), len(legacy.content) // 10)
+            for item, before in zip(data['items'], legacy.json()['items'], strict=True):
+                for work, original in zip([item['work'], *item['history']], [before['work'], *before['history']], strict=True):
+                    self.assertIs(work.pop('has_preview'), True)
+                    self.assertIn('preview', original)
+                    self.assertEqual(work, {k: v for k, v in original.items() if k != 'preview'})
+            saved = self.client.get(path, headers=headers, params={'view': 'summary', 'revision': data['revision']})
+            self.assertEqual(saved.json(), {'unchanged': True, 'revision': data['revision']})
+            self.assertLess(len(saved.content), 1024)
+            self.assertEqual(self.client.get(path, headers=headers, params={'view': 'summary', 'revision': 'a' * 63}).status_code, 422)
+        self.generator.assert_not_awaited()
+
+    def test_summary_revision_tracks_only_visible_metadata_locale_and_live_deadline(self):
+        cid = self.configure(enabled=True)['group']['config_id']
+        self.seed_work(cid, 'visible')
+        headers = self.portal() | {'X-Locale': 'zh'}
+        path = '/_helper/api/portal/gallery/feed?view=summary'
+        first = self.client.get(path, headers=headers).json()
+        self.assertIsNotNone(first['next_at'])
+        rev = first['revision']
+        hidden = self.configure(4, enabled=True)['group']['config_id']
+        self.seed_work(hidden, 'hidden')
+        self.upstream.available_calls.clear()
+        self.assertEqual(self.client.get(path, headers=headers, params={'view': 'summary', 'revision': rev}).json(),
+                         {'unchanged': True, 'revision': rev})
+        self.assertEqual(self.upstream.available_calls, ['user-jwt'])
+        self.assertNotEqual(self.client.get(path, headers=headers | {'X-Locale': 'en'}).json()['revision'], rev)
+        async def renamed(token, accept_language=None):
+            return [{'id': 3, 'status': 'active', 'platform': 'openai', 'name': '新名称'}]
+        with patch.object(self.upstream, 'available_group_rows', side_effect=renamed):
+            self.assertNotEqual(self.client.get(path, headers=headers).json()['revision'], rev)
+        with self.store._db:
+            self.store._db.execute('UPDATE gallery_jobs SET next_at=0 WHERE config_id=?', (cid,))
+        due = self.client.get(path, headers=headers).json()
+        self.assertIsNone(due['next_at'])
+        self.assertNotEqual(due['revision'], rev)
+        self.upstream.allowed['user-jwt'] = []
+        revoked = self.client.get(path + '&revision=' + due['revision'], headers=headers).json()
+        self.assertEqual((revoked['items'], revoked['next_at']), ([], None))
+        self.assertNotEqual(revoked['revision'], due['revision'])
+
+    def test_rebind_during_acl_read_refuses_old_snapshot_and_invalidates_revision(self):
+        pair = self.seed_work(self.configure()['group']['config_id'], 'same work')
+        headers = self.portal()
+        base = '/_helper/api/portal/gallery'
+        feed = base + '/feed?view=summary'
+        rev = self.client.get(feed, headers=headers).json()['revision']
+        original = self.upstream.available_group_rows
+
+        async def rebind(token, accept_language=None):
+            rows = await original(token, accept_language)
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=self.app), base_url='http://helper.test') as client:
+                response = await client.post('/_helper/api/admin/connection', json={
+                    'url': self.config.sub2api_url, 'admin_key': self.config.sub2api_admin_key})
+                self.assertEqual(response.status_code, 200)
+            return rows
+
+        candidate = AsyncMock()
+        candidate.request.return_value = {'required': False}
+        with patch('helper.app.Upstream', return_value=candidate), patch.object(self.upstream, 'available_group_rows', rebind):
+            for response in (self.client.get(feed + '&revision=' + rev, headers=headers),
+                             self.client.post(base + '/previews', headers=headers, json={'works': [pair]})):
+                self.assertEqual(response.status_code, 409, response.text)
+                self.assertEqual(set(response.json()), {'detail'})
+        renewed = self.client.get(feed + '&revision=' + rev, headers=headers).json()
+        self.assertNotEqual(rev, renewed['revision'])
+        self.assertEqual(renewed['items'][0]['work']['id'], pair['work_id'])
+
+    def test_batch_reads_only_requested_visible_feed_pairs_once_and_rechecks_access(self):
+        cid = self.configure()['group']['config_id']
+        sibling = self.create_config(3, model='other')['group']['config_id']
+        foreign = self.configure(4)['group']['config_id']
+        pairs = [self.seed_work(cid, f'body {i}') for i in range(6)]
+        big = self.seed_work(sibling, 'x' * (128 * 1024 + 1), kind='image')
+        hidden = self.seed_work(foreign, 'hidden')
+        query = {'works': [pairs[1], pairs[0], pairs[-1], pairs[1], hidden, big,
+                            pairs[-1] | {'config_id': sibling}, pairs[-1] | {'work_id': 9999}]}
+        portal, admin = '/_helper/api/portal/gallery/previews', '/_helper/api/admin/gallery/previews'
+        headers = self.portal()
+        self.assertEqual(self.client.post(admin, headers=headers, json=query).status_code, 401)
+        self.assertEqual(self.client.post(portal, headers=self.auth, json=query).status_code, 401)
+        self.upstream.available_calls.clear()
+        reply = self.client.post(portal, headers=headers, json=query)
+        self.assertEqual(reply.status_code, 200)
+        self.assertEqual(reply.json(), {'items': [
+            {'config_id': cid, 'group_id': 3, 'id': pairs[i]['work_id'], 'kind': 'html', 'mime': 'text/html', 'preview': f'body {i}'}
+            for i in (1, 5)], 'deferred': []})
+        self.assertEqual(self.upstream.available_calls, ['user-jwt'])
+        self.assertEqual([w['id'] for w in self.client.post(admin, headers=self.auth, json=query).json()['items']],
+                         [pairs[1]['work_id'], pairs[-1]['work_id'], hidden['work_id']])
+        self.assertEqual(self.client.delete(f'/_helper/api/admin/gallery/configs/{cid}', headers=self.auth).status_code, 200)
+        self.assertEqual(self.client.post(portal, headers=headers, json=query).json(), {'items': [], 'deferred': []})
+        self.upstream.allowed['user-jwt'] = [4]
+        self.assertEqual([w['id'] for w in self.client.post(portal, headers=headers, json=query).json()['items']], [hidden['work_id']])
+        self.store.set_setting('modules', {'benchmark': True, 'visibility': {'benchmark': 'admin'}})
+        self.assertEqual(self.client.post(portal, headers=headers, json=query).status_code, 403)
+        self.store.set_setting('modules', {'benchmark': False})
+        self.assertEqual(self.client.post(portal, headers=headers, json=query).status_code, 404)
+        self.generator.assert_not_awaited()
+
+    def test_batch_strict_shape_and_bounds(self):
+        pair = {'config_id': 1, 'work_id': 1}
+        path = '/_helper/api/admin/gallery/previews'
+        for invalid in ([], [pair] * 17, [pair | {'group_id': 1}], [pair | {'config_id': 0}],
+                        *([pair | {'work_id': n}] for n in (False, 2**63, '2', 3.4, -1))):
+            with self.subTest(invalid=invalid):
+                self.assertEqual(self.client.post(path, headers=self.auth, json={'works': invalid}).status_code, 422)
+        self.assertEqual(self.client.post(path, headers=self.auth, json={'works': [pair] * 16}).status_code, 200)
+
+    def test_batch_budget_includes_json_escaping_metadata_delimiters_and_deferred(self):
+        path = '/_helper/api/portal/gallery/previews'
+        headers = self.portal()
+        cid = self.configure()['group']['config_id']
+        one = self.seed_work(cid, '汉"\\\n' * 8000)
+        two = self.seed_work(cid, 'y')
+        three = self.seed_work(cid, '"' * (128 * 1024))  # Cannot fit even alone once escaped.
+        def post(*pairs):
+            return self.client.post(path, headers=headers, json={'works': pairs})
+        tiny = post(one, two)
+        self.assertEqual(tiny.status_code, 200)
+        # Pad the second HTML preview to hit precisely 256 KiB after encoding.
+        # A quote adds two bytes to JSON but is only one byte of stored content.
+        extra = 256 * 1024 - len(tiny.content)
+        content = 'y' + '"' * (extra // 2) + 'a' * (extra % 2)
+        self.assertLess(len(content), 128 * 1024)
+        def replace_body(text):
+            with self.store._db:
+                self.store._db.execute('UPDATE gallery_runs SET content=?,body_bytes=?,storage_bytes=? WHERE id=?',
+                                       (text, len(text), len(text) + 7, two['work_id']))
+        replace_body(content)
+        exact = post(one, two, three)
+        self.assertEqual(len(exact.content), 256 * 1024)
+        self.assertEqual([w['id'] for w in exact.json()['items']], [one['work_id'], two['work_id']])
+        self.assertEqual(exact.json()['deferred'], [])
+        replace_body(content + 'a')
+        over = post(one, two, three)
+        self.assertLessEqual(len(over.content), 256 * 1024)
+        self.assertEqual([w['id'] for w in over.json()['items']], [one['work_id']])
+        self.assertEqual(over.json()['deferred'], [two])
+        self.assertEqual(post(two).json()['items'][0]['preview'], content + 'a')
+        self.assertEqual(post(three).json(), {'items': [], 'deferred': []})
+
+        # Two previews can each require the entire envelope. Preserve both
+        # references instead of exceeding the cap or silently dropping either.
+        empty_item = self.seed_work(cid, 'z')
+        needed = 256 * 1024 - len(post(empty_item).content)
+        full = 'z' + '"' * (needed // 2) + 'a' * (needed % 2)
+        a, b = self.seed_work(cid, full), self.seed_work(cid, full)
+        self.assertEqual(post(a, b).json(), {'items': [], 'deferred': [a, b]})
+        self.assertEqual(len(post(b).content), 256 * 1024)
+
     def test_feed_literal_routes_require_their_own_auth_and_return_an_empty_snapshot(self):
         ordinary = self.portal()
         self.assertEqual(self.client.get("/_helper/api/admin/gallery/feed").status_code, 401)

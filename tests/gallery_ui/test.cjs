@@ -270,7 +270,13 @@ async function checkPublicGuide(browser, backendOrigin, siteOrigin, guideAuth, h
   const compiled = spawnSync(process.execPath, [path.join(root, 'ui/node_modules/tailwindcss/lib/cli.js'), '-i', cssInput, '-c', path.join(root, 'ui/tailwind.config.js'), '-o', cssFile, '--minify'], { encoding: 'utf8' });
   assert.equal(compiled.status, 0, compiled.stderr);
   let empty = false, noWorks = false, fail = false, onlyFirst = false, rankingCutoff = 0, leaks = 0, pricingEmpty = false;
-  const calls = [], portalLocales = [], modelQueries = [];
+  const calls = [], callQueries = [], portalLocales = [], modelQueries = [], catalogViews = [], feedQueries = [], previewBatches = [], feedAnswers = [];
+  let feedProblem = '', nextAt = null, taskStatus = 'queued', manyRows = false, newFirst = false;
+  let quickCatalog = null;
+  const feedPath = '/_helper/api/portal/gallery/feed';
+  const revisionOf = data => require('node:crypto').createHash('sha256').update(JSON.stringify(data)).digest('hex');
+  const positiveId = id => Number.isSafeInteger(id) && id > 0;
+  const revisionOKQuery = value => typeof value === 'string' && /^[a-f0-9]{64}$/i.test(value);
   let realBackendOrigin = '', liveIngress = false, realBackend;
   const fixtureCreatedAt = Date.now();
   const configs = [
@@ -278,6 +284,7 @@ async function checkPublicGuide(browser, backendOrigin, siteOrigin, guideAuth, h
     { config_id: 2, group_id: 11, name: '月夜纸船', model: 'fixture-svg', reasoning_effort: 'low' },
     { config_id: 3, group_id: 12, name: '失败示例', model: 'fixture-failed', reasoning_effort: 'default' },
     { config_id: 4, group_id: 13, name: '等待参与', model: 'fixture-queued', reasoning_effort: 'medium' },
+    ...Array.from({length: 32}, (_, i) => ({ config_id: 5 + i, group_id: 11, name: `屏外作品 ${i}`, model: `extra-${i}`, reasoning_effort: 'default' })),
   ];
   const sharedPrompt = '请用 HTML 或 SVG 生成一幅自然主题作品。\n<img src=x onerror=alert(1)> 仅为同轮提示词文本';
   const validInlineImage = 'data:image/gif;base64,' + Buffer.from('47494638396101000100800000000000ffffff21ff0b4e45545343415045322e30030100000021f904000a0000002c000000000100010000020244010021f904000a0000002c00000000010001000002024c01003b', 'hex').toString('base64');
@@ -290,31 +297,54 @@ async function checkPublicGuide(browser, backendOrigin, siteOrigin, guideAuth, h
   function work(configId, n) {
     const { config_id, group_id, name, model, reasoning_effort } = configs[configId - 1];
     const failed = configId === 3;
-    return { id: `${['html', 'svg', 'failed'][configId - 1]}-${n}`, config_id, group_id, round_id: n ? `past-round-${n}` : 'latest-round',
-      title: failed ? '失败作品' : `${name} ${n + 1}`, model, reasoning_effort, status: failed ? 'failed' : 'success',
-      created_at: new Date(fixtureCreatedAt - n * 60000).toISOString(), latency_ms: failed ? null : 1200 + n, kind: 'html',
+    return { id: configId * 100 + n, config_id, group_id, round_id: 50 - n,
+      title: failed ? '失败作品' : n === -1 ? '新完成的作品' : `${name} ${n + 1}`, model, reasoning_effort, status: failed ? 'failed' : 'success',
+      created_at: new Date(fixtureCreatedAt - n * 60000).toISOString(), latency_ms: failed ? null : 1200 + n, kind: 'html', mime: 'text/html',
       ...(failed ? { error: 'Fixture generation failed.' } : { content: configId === 1 ? n === 0 ? html : n === 4 ? oldEmptyArtwork : '<style>body{background:#ccfbf1}</style><h2>静态作品</h2>' : svg }) };
   }
-  function previewWork(configId, n) {
-    const item = work(configId, n);
-    item.preview = item.content;
-    delete item.content;
-    return item;
+  function summaryWork(configId, n) {
+    const {content, ...item} = work(configId, n);
+    return {...item, has_preview: !!content};
   }
-  function feedItem(configId) {
+  const visibleConfigs = () => empty || noWorks ? [] : onlyFirst ? [1] : manyRows ? configs.map(c => c.config_id) : [1, 2, 3, 4];
+  function visibleWork(configId, workId) {
+    const n = workId - configId * 100;
+    if (!visibleConfigs().includes(configId) || n < (configId === 1 && newFirst ? -1 : 0) || n > (configId === 1 ? 4 : configId === 2 ? 3 : 0) ||
+        (configId === 4 && taskStatus !== 'success')) return null;
+    return work(configId, n);
+  }
+  function feedItem(configId, summary = true) {
     const config = configs[configId - 1];
+    const build = summary ? summaryWork : (cid, n) => {
+      const full = work(cid, n);
+      return { ...full, ...(full.content !== undefined ? { preview: full.content } : {}) };
+    };
     const item = {
       ...config,
-      status: configId === 4 ? 'queued' : configId === 3 ? 'failed' : 'success',
-      created_at: new Date(fixtureCreatedAt).toISOString(), round_id: 'latest-round',
+      status: configId === 4 ? taskStatus : configId === 3 ? 'failed' : 'success',
+      created_at: new Date(fixtureCreatedAt).toISOString(), round_id: 50,
       group_name: ['OpenAI 主力', 'Gemini 备用', 'Antigravity'][config.group_id - 11],
       platform: ['openai', 'gemini', 'antigravity'][config.group_id - 11],
-      history: configId === 1 ? Array.from({ length: 6 }, (_, n) => previewWork(1, n + 1)) : configId === 2 ? Array.from({ length: 3 }, (_, n) => previewWork(2, n + 1)) : [],
+      history: configId === 1 ? Array.from({ length: 6 }, (_, n) => build(1, n + 1)) : configId === 2 ? Array.from({ length: 3 }, (_, n) => build(2, n + 1)) : [],
     };
-    if (configId !== 4) item.work = previewWork(configId, 0);
+    if (configId !== 4 || taskStatus === 'success') item.work = build(configId, configId === 1 && newFirst ? -1 : 0);
+    if (configId === 1 && newFirst) item.history.unshift(build(configId, 0));
     // Even a malformed feed cannot splice a same-group sibling's work into this history.
-    if (configId === 2) item.history.unshift(previewWork(1, 1));
+    if (configId === 2) item.history.unshift(build(1, 1));
     return item;
+  }
+  // A feed summary states only metadata plus a preview flag; its revision covers exactly what a
+  // reader may see, so identical snapshots keep it stable and hidden or changed rows move it.
+  function feedPayload(summary) {
+    const ids = visibleConfigs();
+    const deadline = nextAt && Date.parse(nextAt) > Date.now() ? nextAt : null;
+    const items = ids.map(id => feedItem(id, summary));
+    const revision = revisionOf({ items, next_at: deadline });
+    return { items, deadline, revision };
+  }
+  function summaryResponse() {
+    const { items, deadline, revision } = feedPayload(true);
+    return { body: { items, next_at: deadline, timezone: 'Asia/Shanghai', revision }, revision };
   }
   // The portal ranking contract: the current calendar month in the rule timezone. Rows 21-25 request
   // most but spend least, so a column sort has to happen over the whole list before the page is cut.
@@ -492,12 +522,18 @@ async function checkPublicGuide(browser, backendOrigin, siteOrigin, guideAuth, h
     if (url.pathname === '/favicon.ico') { res.writeHead(204); res.end(); return; }
     if (url.pathname.startsWith('/_helper/api/portal/')) {
       calls.push(url.pathname);
+      callQueries.push(url.search);
       portalLocales.push([url.pathname, req.headers['x-locale']]);
       let body = ''; for await (const chunk of req) body += chunk; const input = body ? JSON.parse(body) : {};
       let value;
       if (url.pathname.endsWith('/session')) value = input.token === 'fixture-admin-jwt' ? { session: 'fixture-admin-session', role: 'admin' } : { session: 'fixture-session', role: 'user' };
       else if (url.pathname.endsWith('/modules')) value = { benchmark: true, ranking: true, catalog: true, pricing: true };
-      else if (url.pathname === '/_helper/api/portal/catalog') value = catalogBody;
+      else if (url.pathname === '/_helper/api/portal/catalog') {
+        const view = url.searchParams.get('view'); catalogViews.push(view);
+        value = view === 'quick' && quickCatalog ? quickCatalog : catalogBody;
+        if (feedProblem === 'catalog-nonjson') { res.writeHead(200, { 'Content-Type': 'application/json' }); res.end('<p>not json</p>'); return; }
+        if (feedProblem === 'catalog-truncated') { res.writeHead(200, { 'Content-Type': 'application/json', 'Content-Length': '99999' }); res.end(JSON.stringify(value).slice(0, 20)); return; }
+      }
       else if (url.pathname === '/_helper/api/portal/models') {
         modelQueries.push(url.search);
         const group = url.searchParams.get('group_id') ?? '1'; // The backend selects the first eligible group on initial load.
@@ -514,16 +550,57 @@ async function checkPublicGuide(browser, backendOrigin, siteOrigin, guideAuth, h
       }
       else if (url.pathname === '/_helper/api/portal/gallery/feed') {
         if (fail) { res.writeHead(503, { 'Content-Type': 'application/json' }); res.end(JSON.stringify({ detail: '示例服务暂时不可用' })); return; }
-        const available = empty || noWorks ? [] : onlyFirst ? [1] : [1, 2, 3, 4];
-        const latest = available.map(feedItem);
-        value = { items: latest, next_at: empty ? null : new Date(Date.now() + 3600000).toISOString(), timezone: 'Asia/Shanghai' };
+        if (feedProblem === 'nonjson') { res.writeHead(200, { 'Content-Type': 'application/json' }); res.end('<p>upstream html error page</p>'); return; }
+        if (feedProblem === 'truncated') {
+          const { body } = summaryResponse();
+          res.writeHead(200, { 'Content-Type': 'application/json', 'Content-Length': String(2 * 1024 * 1024) });
+          res.end(JSON.stringify(body).slice(0, 64)); return;
+        }
+        if (feedProblem === 'missing') {
+          const { body } = summaryResponse();
+          res.writeHead(200, { 'Content-Type': 'application/json' }); res.end(JSON.stringify({ revision: body.revision })); return;
+        }
+        const summary = url.searchParams.get('view') === 'summary';
+        const want = url.searchParams.get('revision');
+        feedQueries.push([url.searchParams.get('view'), want]);
+        if (summary) {
+          const { body, revision } = summaryResponse();
+          // Unchanged is only ever an answer to a valid current revision, never to a stale or missing one.
+          const same = revisionOKQuery(want) && want === revision;
+          value = same ? { unchanged: true, revision } : body;
+          feedAnswers.push(same ? 'unchanged' : 'full');
+        } else {
+          const { items, deadline } = feedPayload(false);
+          value = { items, next_at: deadline, timezone: 'Asia/Shanghai' };
+          feedAnswers.push('legacy');
+        }
+      }
+      else if (url.pathname === '/_helper/api/portal/gallery/previews' && req.method === 'POST') {
+        // The batch contract: positive numeric ids, at most sixteen entries, each work matched to the
+        // configuration the summary listed it under. Hidden, revoked or unknown works are deferred,
+        // never served by id alone.
+        previewBatches.push(Array.isArray(input.works) ? input.works.map(entry => [entry?.config_id, entry?.work_id]) : input.works);
+        const malformed = !Array.isArray(input.works) || input.works.length > 16
+          || input.works.some(entry => !positiveId(entry?.config_id) || !positiveId(entry?.work_id));
+        if (malformed) { res.writeHead(422, { 'Content-Type': 'application/json' }); res.end(JSON.stringify({ detail: '批量预览请求无效' })); return; }
+        const items = [], deferred = [];
+        const seen = new Set();
+        for (const entry of input.works) {
+          const key = `${entry.config_id}:${entry.work_id}`;
+          if (seen.has(key)) continue;
+          seen.add(key);
+          const full = visibleWork(entry.config_id, entry.work_id);
+          if (full && full.content !== undefined && full.content.length <= 128 * 1024) {
+            items.push({ config_id: entry.config_id, group_id: full.group_id, id: full.id, kind: full.kind, mime: full.mime ?? null, preview: full.content });
+          } else deferred.push({ config_id: entry.config_id, work_id: entry.work_id });
+        }
+        res.writeHead(200, { 'Content-Type': 'application/json' }); res.end(JSON.stringify({ items, deferred })); return;
       }
       else {
-        const match = url.pathname.match(/\/gallery\/configs\/(\d+)\/works\/([\w-]+)$/), configId = Number(match?.[1]);
-        if (!match || !configs[configId - 1] || (onlyFirst && configId !== 1)) { res.writeHead(404); res.end(); return; }
-        const detail = work(configId, Number(match[2].split('-').at(-1)));
-        if (match[2] !== detail.id) { res.writeHead(404); res.end(); return; }
-        value = { ...detail, prompt: sharedPrompt };
+        const match = url.pathname.match(/\/gallery\/configs\/(\d+)\/works\/(\d+)$/), configId = Number(match?.[1]);
+        const full = match && configs[configId - 1] ? visibleWork(configId, Number(match[2])) : null;
+        if (!full) { res.writeHead(404); res.end(); return; }
+        value = { ...full, prompt: sharedPrompt };
       }
       res.writeHead(200, { 'Content-Type': 'application/json' }); res.end(JSON.stringify(value)); return;
     }
@@ -537,9 +614,25 @@ async function checkPublicGuide(browser, backendOrigin, siteOrigin, guideAuth, h
     const page = await browser.newPage({ viewport: { width: 1440, height: 1100 }, locale: 'zh-CN' }), errors = [];
     page.on('pageerror', error => errors.push(error.message));
     page.on('console', item => { if (item.type() === 'error' && !/Blocked script execution|Content Security Policy|Failed to load resource|Refused to|violates the following/.test(item.text())) errors.push(item.text()); });
+    // Feed reads and preview batches, as observed by the fixture. ``calls`` records pathnames only.
+    const feeds = () => calls.map((value, index) => [value, new URLSearchParams(callQueries[index] || '')]).filter(([value]) => value === feedPath);
+    const previewRequests = () => previewBatches.filter(batch => Array.isArray(batch));
+    const settle = async (steps = 3) => { for (let step = 0; step < steps; step++) { await page.waitForTimeout(90); await page.evaluate(() => new Promise(requestAnimationFrame)); } };
+    // The browser-side mock clock is what the view's timers observe; the fixture server uses real
+    // time. Deadline scenarios anchor the next run to the mock clock so both sides agree.
+    const mockNow = () => page.evaluate(() => Date.now());
     await page.clock.install();
+    // The first paint must show the loading state and never flash the empty gallery before data arrives.
+    let releaseFirst;
+    const firstHeld = new Promise(resolve => { releaseFirst = resolve; });
+    await page.route(url => url.pathname === feedPath, async route => { await firstHeld; await route.continue(); }, { times: 1 });
     await page.goto(origin + '/_helper/features/benchmark?token=fixture-jwt&theme=light');
+    await page.getByText('正在加载作品…', { exact: true }).waitFor();
+    assert.equal(await page.locator('.helper-gallery-empty:visible').count(), 0, 'the loading state never flashes the empty gallery');
+    assert.equal(await page.getByText('暂无参测结果', { exact: true }).isVisible(), false);
+    releaseFirst();
     await page.getByRole('button', { name: '查看作品：白鹭单车 1', exact: true }).waitFor();
+    assert.equal(await page.getByText('正在加载作品…', { exact: true }).count(), 0, 'the spinner ends with the first paint');
     assert.equal(await page.locator('#feature-main h1,.page-head,select,[role="tab"],[role="tablist"]').count(), 0, 'embedded feed has no duplicate title, source picker or tabs');
     assert.equal(await page.locator('.helper-gallery-stat,.helper-gallery-shared-prompt').count(), 0, 'the feed contains works and a next-run line, without summary blocks');
     assert.equal(await page.locator('.helper-gallery-work').count(), 4, 'compact feed renders one row per participant');
@@ -569,7 +662,14 @@ async function checkPublicGuide(browser, backendOrigin, siteOrigin, guideAuth, h
     const queued = page.locator('.helper-gallery-work[data-config-id="4"]');
     assert.match(await queued.textContent(), /等待|排队/);
     assert.equal(await queued.locator('button').count(), 0, 'an intended participant without a work has no clickable thumb button');
-    assert.equal(calls.filter(value => value === '/_helper/api/portal/gallery/feed').length, 1, 'initial gallery uses one aggregate feed request');
+    assert.equal(feeds().length, 1, 'initial gallery uses one aggregate feed request');
+    assert.deepEqual(feeds().map(([, query]) => query.get('view')), ['summary'], 'the built-in reader asks for the summary view');
+    assert.equal(feeds()[0][1].get('revision'), null, 'the first read has no revision to compare against');
+    const initialWorks = previewRequests().flatMap(batch => batch.map(([, workId]) => workId));
+    assert(previewRequests().length >= 1 && previewRequests().every(batch => batch.length <= 16), 'previews arrive in bounded batches');
+    assert.equal(new Set(initialWorks).size, initialWorks.length, 'no work is requested twice');
+    for (const id of [100, 101, 102, 103, 104, 200, 201, 202, 203]) assert(initialWorks.includes(id), `initial batch covers the displayed work ${id}`);
+    assert(!initialWorks.includes(101 + 5) && !initialWorks.includes(101 + 6) && !initialWorks.includes(400), 'undisplayed history and queued placeholders are not requested');
     assert.equal(calls.filter(value => value.includes('/works/')).length, 0, 'previews do not prefetch private work details');
     assert.equal(calls.filter(value => value === '/_helper/api/portal/gallery' || value.endsWith('/gallery/comparison') || /\/gallery\/(?:configs\/)?\d+$/.test(value)).length, 0, 'flat feed does not fan out into per-config group/comparison reads');
     assert.equal(await page.locator('header,aside,.brand,.benchmark-form').count(), 0);
@@ -598,10 +698,10 @@ async function checkPublicGuide(browser, backendOrigin, siteOrigin, guideAuth, h
     assert.equal(await page.locator('.helper-gallery-switcher button').count(), 4, 'detail modal exposes latest plus history switcher');
     assert.equal(await page.locator('.helper-gallery-dialog .helper-gallery-prompt').textContent(), sharedPrompt);
     assert.equal(await page.locator('.helper-gallery-prompt img').count(), 0);
-    assert.equal(calls.filter(value => value.endsWith('/gallery/configs/2/works/svg-0')).length, 1);
+    assert.equal(calls.filter(value => value.endsWith('/gallery/configs/2/works/200')).length, 1);
     await page.locator('.helper-gallery-switcher button').nth(1).click();
     await page.waitForFunction(() => document.querySelector('.helper-gallery-dialog .modal-title')?.textContent?.includes('月夜纸船 2'));
-    assert.equal(calls.filter(value => value.endsWith('/gallery/configs/2/works/svg-1')).length, 1, 'history switcher loads previous work on demand');
+    assert.equal(calls.filter(value => value.endsWith('/gallery/configs/2/works/201')).length, 1, 'history switcher loads previous work on demand');
     const box = await page.locator('.helper-gallery-dialog').boundingBox(); assert(box.width <= 1152 && box.height <= 1012 && box.y >= 0); await page.screenshot({ path: path.join(directory, 'gallery-detail.png'), fullPage: true }); await page.getByRole('button', { name: '关闭', exact: true }).click();
     const oldBlank = firstWork.locator('.helper-gallery-thumb-mini').nth(3);
     await oldBlank.getByText('该作品没有可安全展示的内容', {exact:true}).waitFor();
@@ -609,25 +709,101 @@ async function checkPublicGuide(browser, backendOrigin, siteOrigin, guideAuth, h
     await oldBlank.click();
     await page.getByRole('dialog').getByText('该作品没有可安全展示的内容', {exact:true}).waitFor();
     await page.getByRole('button', { name: '关闭', exact: true }).click();
-    const beforePoll = calls.filter(value => value === '/_helper/api/portal/gallery/feed').length;
-    await page.clock.fastForward(30000); await page.waitForTimeout(100);
-    assert(calls.filter(value => value === '/_helper/api/portal/gallery/feed').length > beforePoll, 'one aggregate feed refresh replaces per-group polling');
+    // No fixed polling: an unchanged summary answer carries only the revision, the live thumbnails
+    // are not rebuilt, and nothing refetches previews while a queued task is still pending.
+    const beforeRecheck = feeds().length, beforeBatches = previewRequests().length;
+    // Step the clock in settled chunks: a poll armed from frozen time during a jump would sit
+    // in the jump's past and never fire, which is a test artifact, not production behaviour.
+    const recheckDeadline = Date.now() + 15000;
+    while (feeds().length === beforeRecheck && Date.now() < recheckDeadline) {
+      await page.clock.fastForward(15000); await settle(2);
+    }
+    assert(feeds().length > beforeRecheck, 'a visible queued task is rechecked within its backoff');
+    assert(feedAnswers.slice(beforeRecheck).some(answer => answer === 'unchanged'), 'an identical snapshot answers unchanged instead of the full summary');
+    assert.equal(await artworkHandle.evaluate(node => node.isConnected), true, 'an unchanged recheck preserves the live preview iframes');
+    assert.equal(previewRequests().length, beforeBatches, 'an unchanged recheck never refetches previews');
     assert.equal(await page.locator('.helper-gallery-work').count(), 4);
-    assert.equal(await artworkHandle.evaluate(node => node.isConnected), true, 'unchanged aggregate refresh preserves iframe animation instead of rebuilding thumbnails');
+    // The task finishes: the very next recheck notices, the placeholder becomes a work, and the
+    // reader then goes idle. Five minutes of wall time without a task or a deadline cause no read.
+    const beforeFlip = feeds().length;
+    taskStatus = 'success';
+    // Poll intervals chain in real time while the mock clock only moves in jumps: the backoff
+    // timer a finished poll schedules counts from the frozen moment its response landed. Step
+    // forward until one of the rechecks has actually observed the flip, never a fixed window.
+    const flipDeadline = Date.now() + 15000;
+    while (!(await page.getByRole('button', { name: '查看作品：等待参与 1', exact: true }).count()) && Date.now() < flipDeadline) {
+      await page.clock.fastForward(15000); await settle(2);
+    }
+    await page.getByRole('button', { name: '查看作品：等待参与 1', exact: true }).waitFor();
+    assert(feeds().length > beforeFlip, 'the completion is noticed without a manual reload');
+    await page.clock.fastForward(5 * 60 * 1000 + 1000); await settle(2);
+    const quiet = feeds().length, quietBatches = previewRequests().length, quietDetails = calls.filter(value => value.includes('/works/')).length;
+    await page.clock.fastForward(5 * 60 * 1000); await settle(2);
+    assert.equal(feeds().length - quiet, 0, 'a settled gallery does not poll while idle');
+    assert.equal(previewRequests().length, quietBatches, 'idle time refetches no previews');
+    assert.equal(calls.filter(value => value.includes('/works/')).length, quietDetails, 'idle time fetches no work details');
+    // A page hidden in the background stops reading; coming back merges one recheck.
+    const beforeHide = feeds().length;
+    await page.evaluate(() => { Object.defineProperty(document, 'hidden', { configurable: true, get: () => true }); document.dispatchEvent(new Event('visibilitychange')); });
+    await page.clock.fastForward(5 * 60 * 1000); await settle(2);
+    assert.equal(feeds().length, beforeHide, 'a hidden page makes no automatic reads');
+    await page.evaluate(() => { Object.defineProperty(document, 'hidden', { configurable: true, get: () => false }); document.dispatchEvent(new Event('visibilitychange')); });
+    await settle(3);
+    assert.equal(feeds().length - beforeHide, 1, 'returning to the tab merges exactly one recheck');
+    assert(feedAnswers.slice(beforeHide).every(answer => answer === 'unchanged'), 'the merged recheck changed nothing');
+    assert.equal(await artworkHandle.evaluate(node => node.isConnected), true, 'the merged unchanged recheck preserves the live preview');
+    // A deadline is learned at load time; passing it triggers the due check, and at most two
+    // supplementary reads when the scheduler has not started the task yet. Then: silence again.
+    nextAt = new Date((await mockNow()) + 30000).toISOString();
+    await page.goto(origin + '/_helper/features/benchmark?token=fixture-jwt&theme=light');
+    await page.getByRole('button', { name: '查看作品：白鹭单车 1', exact: true }).waitFor();
+    const deadlineAt = feeds().length;
+    await page.clock.fastForward(31000); await settle(3);
+    assert(feeds().length > deadlineAt, 'passing the next-run time triggers the due check');
+    nextAt = null;
+    // The supplementary re-checks chain in real time while the mock clock only moves in jumps:
+    // each retry is scheduled from the frozen time its predecessor finished processing. Step
+    // forward so the chain is observed as it happens, count every extra read it makes, and only
+    // then demand silence — the bound is two supplementary reads whatever their spacing.
+    let supplementary = 0;
+    for (let step = 0; step < 4; step++) {
+      const beforeStep = feeds().length;
+      await page.clock.fastForward(30000); await settle(2);
+      supplementary += feeds().length - beforeStep;
+    }
+    assert(supplementary <= 2, `at most two supplementary checks while the scheduler has not started, saw ${supplementary}`);
+    const dueQuiet = feeds().length;
+    await page.clock.fastForward(60000); await settle(2);
+    await page.clock.fastForward(60000); await settle(2);
+    assert.equal(feeds().length, dueQuiet, 'the supplementary checks stop once nothing is running');
+    assert.equal(await page.locator('.helper-gallery-work').count(), 4);
+    assert.equal(await page.locator('.helper-gallery-work[data-config-id="1"] iframe').first().evaluate(node => node.isConnected), true, 'unchanged deadline answers keep the live previews');
     await page.setViewportSize({ width: 390, height: 844 }); await page.evaluate(() => document.documentElement.classList.add('dark')); await page.waitForTimeout(350);
     assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), 'flat feed fits a narrow embedded page');
     await page.screenshot({ path: path.join(directory, 'gallery-mobile-dark.png'), fullPage: true });
     await page.getByRole('button', { name: '查看作品：月夜纸船 1', exact: true }).click(); await page.getByText('生成提示词', { exact: true }).waitFor();
-    onlyFirst = true; await page.clock.fastForward(30000);
+    // An idle gallery does not poll, so access loss is noticed on the next deliberate or scheduled
+    // read. The summary ACL decides per response: rows outside it vanish with their open detail.
+    const revokedAt = feeds().length;
+    onlyFirst = true;
+    await page.clock.fastForward(60000); await settle(2);
+    assert.equal(feeds().length, revokedAt, 'an idle gallery does not notice revocation by polling');
+    // The open detail is a modal over the toolbar: the deliberate recheck is triggered
+    // programmatically here, exactly what a click on 刷新作品 does.
+    await page.getByRole('button', { name: '刷新作品', exact: true }).evaluate(node => node.click());
     await page.waitForFunction(() => document.querySelectorAll('.helper-gallery-work').length === 1);
+    assert.equal(feeds().length, revokedAt + 1, 'one explicit recheck applies the current visibility');
     assert.equal(await page.locator('.helper-gallery-work[data-config-id="2"],.helper-gallery-work[data-config-id="3"],.helper-gallery-work[data-config-id="4"]').count(), 0);
     assert.equal(await page.locator('dialog').count(), 0, 'removing a configuration closes its detail even while a same-group sibling remains');
-    assert.equal(await artworkHandle.evaluate(node => node.isConnected), true, 'removing one configuration preserves the sibling preview');
+    assert.equal(await page.locator('.helper-gallery-work[data-config-id="1"] iframe').first().evaluate(node => node.isConnected), true, 'removing one configuration preserves the sibling preview');
     await firstWork.locator('.helper-gallery-thumb-mini').first().click();
     await page.getByText('生成提示词', { exact: true }).waitFor();
-    assert.equal(calls.at(-1), '/_helper/api/portal/gallery/configs/1/works/html-1', 'remaining sibling loads its own history');
-    empty = true; await page.clock.fastForward(30000);
+    assert.equal(calls.filter(value => value.endsWith('/gallery/configs/1/works/101')).length, 1, 'remaining sibling loads its own history');
+    const beforeEmpty = feeds().length;
+    empty = true;
+    await page.getByRole('button', { name: '刷新作品', exact: true }).evaluate(node => node.click());
     await page.locator('.helper-gallery-empty', { hasText: '暂无参测结果' }).waitFor();
+    assert.equal(feeds().length, beforeEmpty + 1, 'losing every group is applied by one recheck, never assumed');
     assert.equal(await page.locator('dialog,.helper-gallery-work').count(), 0, 'loss of group access removes the remaining row and its open detail');
     await page.evaluate(() => document.querySelector('.helper-gallery').parentElement.remove()); const afterDetach = calls.length; await page.clock.fastForward(60000); await page.waitForTimeout(80); assert.equal(calls.length, afterDetach, 'detached view stops timers/requests');
 
@@ -640,11 +816,94 @@ async function checkPublicGuide(browser, backendOrigin, siteOrigin, guideAuth, h
     await page.goto(origin + '/_helper/features/benchmark?token=fixture-admin-jwt');
     await page.getByRole('link', { name: '配置参测来源', exact: true }).waitFor();
     assert.equal(await page.getByRole('link', { name: '配置参测来源', exact: true }).getAttribute('href'), '/_helper/setup#analytics', 'fresh admin can enter setup with a visible connection form');
-    empty = false; fail = true; await page.goto(origin + '/_helper/features/benchmark?token=fixture-jwt'); await page.getByText('示例服务暂时不可用', { exact: true }).waitFor(); fail = false; await page.goto(origin + '/_helper/features/benchmark?token=fixture-jwt'); await page.getByRole('button', { name: '查看作品：白鹭单车 1', exact: true }).waitFor();
-    onlyFirst = false; noWorks = true; await page.goto(origin + '/_helper/features/benchmark?token=fixture-jwt'); await page.locator('.helper-gallery-empty', { hasText: '暂无参测结果' }).waitFor();
+    // A transient failure reads as a bounded error with a retry, never as an empty gallery, and
+    // never floods the server by itself: recovery comes from the explicit retry.
+    empty = false; fail = true; await page.goto(origin + '/_helper/features/benchmark?token=fixture-jwt');
+    await page.getByRole('alert').waitFor();
+    assert.equal(await page.locator('.helper-gallery-empty:visible').count(), 0, 'a failed load must not flash the empty state');
+    assert.equal(await page.locator('.helper-gallery-empty:visible, .helper-gallery-work').count(), 0);
+    const failedReads = feeds().length;
+    await page.clock.fastForward(90000); await settle(2);
+    assert.equal(feeds().length, failedReads, 'a refused load does not retry on its own');
+    fail = false;
+    await page.getByRole('button', { name: '重新加载', exact: true }).click();
+    await page.getByRole('button', { name: '查看作品：白鹭单车 1', exact: true }).waitFor();
+    assert.equal(await page.getByRole('alert').count(), 0, 'the explicit retry recovers without reloading the page');
+    onlyFirst = false; noWorks = true; taskStatus = 'success'; await page.goto(origin + '/_helper/features/benchmark?token=fixture-jwt'); await page.locator('.helper-gallery-empty', { hasText: '暂无参测结果' }).waitFor();
     assert.equal(await page.locator('.helper-gallery-work,.helper-gallery-stat,select').count(), 0, 'configured sources without work do not become invented participants or metric blocks');
     assert((await page.locator('.helper-gallery-empty').boundingBox()).height <= 120);
     noWorks = false;
+    // A held read meets its client-side deadline even though the server never answers: the view
+    // reports it, does not retry in a loop, and the explicit retry recovers. Page time is mocked,
+    // so the wait stays fast.
+    await page.route(url => url.pathname === feedPath, () => new Promise(() => {}), { times: 1 });
+    await page.goto(origin + '/_helper/features/benchmark?token=fixture-jwt&theme=light');
+    await page.getByText('正在加载作品…', { exact: true }).waitFor();
+    await page.clock.fastForward(32000); await settle(2);
+    await page.getByRole('alert').waitFor();
+    assert.equal(await page.locator('.helper-gallery-work').count(), 0, 'an unanswered read paints nothing');
+    const heldReads = feeds().length;
+    await page.clock.fastForward(60000); await settle(2);
+    assert.equal(feeds().length, heldReads, 'a timed-out load does not retry by itself');
+    await page.getByRole('button', { name: '重新加载', exact: true }).click();
+    await page.getByRole('button', { name: '查看作品：白鹭单车 1', exact: true }).waitFor();
+    // Malformed answers are rejected as a group: a non-JSON error page, a truncated body and a
+    // structurally incomplete summary all surface one readable error, and none flashes empty rows.
+    for (const problem of ['nonjson', 'truncated', 'missing']) {
+      feedProblem = problem;
+      await page.goto(origin + '/_helper/features/benchmark?token=fixture-jwt&theme=light');
+      await page.getByRole('alert').waitFor();
+      assert((await page.getByRole('alert').textContent()).trim(), `${problem}: the error is readable`);
+      assert.equal(await page.locator('.helper-gallery-empty:visible,.helper-gallery-work').count(), 0, `${problem}: a malformed feed paints neither rows nor the empty state`);
+    }
+    // Transition directly from the malformed feed, which cannot have a preview batch
+    // in flight. Count only this new reader's batches.
+    feedProblem = '';
+    manyRows = true;
+    const lazyBatches = previewRequests().length, lazyDetails = calls.filter(value => value.includes('/works/')).length, lazyFeedCount = feeds().length;
+    await page.goto(origin + '/_helper/features/benchmark?token=fixture-jwt&theme=light');
+    await page.locator('.helper-gallery-work[data-config-id="36"]').waitFor();
+    assert.equal(await page.locator('.helper-gallery-work').count(), 36, 'every configured row renders without waiting for previews');
+    await settle(3);
+    const lazyEntries = () => previewRequests().slice(lazyBatches).flatMap(batch => batch.map(([, workId]) => workId));
+    const seenIds = () => [...new Set(lazyEntries())];
+    assert(seenIds().length < 20, `the initial batches cover only visible rows, not ${seenIds().length} works`);
+    assert(!seenIds().includes(3600), 'the last row is not prefetched offscreen');
+    assert.equal(calls.filter(value => value.includes('/works/')).length, lazyDetails, 'the lazy reader never fans out into per-work detail reads');
+    const shown = () => page.evaluate(() => document.querySelectorAll('.helper-gallery-work iframe').length);
+    const beforeScroll = await shown(), initialIds = seenIds();
+    await page.locator('.helper-gallery-work[data-config-id="36"]').scrollIntoViewIfNeeded();
+    const deadline3600 = Date.now() + 4000;
+    while (!seenIds().includes(3600) && Date.now() < deadline3600) await page.waitForTimeout(100);
+    assert(seenIds().includes(3600), 'scrolling to a row fetches its preview');
+    assert(seenIds().length > initialIds.length, 'new rows join the batches as they enter the viewport');
+    await page.locator('.helper-gallery-work[data-config-id="36"] iframe').first().waitFor();
+    assert(await shown() > beforeScroll, 'the newly visible rows render their previews');
+    await page.locator('.helper-gallery-work[data-config-id="5"]').scrollIntoViewIfNeeded();
+    await settle(2);
+    const afterReturn = previewRequests().slice(lazyBatches).flatMap(batch => batch.map(([configId, workId]) => `${configId}:${workId}`));
+    const counts = afterReturn.reduce((tally, pair) => tally.set(pair, (tally.get(pair) || 0) + 1), new Map());
+    const repeated = [...counts].filter(([, times]) => times > 1);
+    const lazyBatchLog = previewRequests().slice(lazyBatches).map(batch => batch.map(([c, w]) => `${c}:${w}`).join(','));
+    assert.equal(repeated.length, 0, `no preview is fetched twice for the same work, repeated: ${JSON.stringify(repeated)}, batches: ${JSON.stringify(lazyBatchLog)}, feeds since lazy: ${feeds().length - lazyFeedCount}`);
+    assert(!previewRequests().some(batch => batch.some(([configId, workId]) => configId !== 1 && workId === 101)), 'a work spliced into another configuration’s history is never requested');
+    assert.equal(calls.filter(value => value.includes('/works/')).length, lazyDetails, 'lazy previews never turn into detail reads');
+    await page.locator('.helper-gallery-work[data-config-id="5"] iframe').first().waitFor();
+    await page.screenshot({ path: path.join(directory, 'gallery-many-rows.png'), fullPage: true });
+    await firstWork.scrollIntoViewIfNeeded();
+    await firstWork.locator('.helper-gallery-thumb-primary iframe').waitFor();
+    const originalReads = () => lazyEntries().filter(id => id === 100).length;
+    assert.equal(originalReads(), 1);
+    newFirst = true;
+    await page.getByRole('button', { name: '刷新作品', exact: true }).click();
+    await firstWork.getByRole('button', { name: '查看历史作品：白鹭单车 1', exact: true }).locator('iframe').waitFor();
+    await firstWork.getByRole('button', { name: '查看作品：新完成的作品', exact: true }).locator('iframe').waitFor();
+    assert.equal(originalReads(), 1, 'moving a loaded primary into history does not download its preview again');
+    await page.route(url => url.pathname === '/_helper/api/portal/gallery/previews', route => route.fulfill({ status: 404, json: {} }), { times: 1 });
+    await page.locator('.helper-gallery-work[data-config-id="20"]').scrollIntoViewIfNeeded();
+    await page.getByRole('alert').waitFor();
+    assert.equal(await page.locator('.helper-gallery-work,dialog').count(), 0, 'the batch endpoint disappearing clears the gallery');
+    newFirst = manyRows = false;
     // Ranking page against the portal contract: upstream's usage table plus one 预计奖励 column, with the
     // # and 用户 columns pinned and the list paged instead of cut to a Top N.
     const rankingUrl = theme => origin + `/_helper/features/ranking?token=x&theme=${theme}`;
@@ -1136,6 +1395,19 @@ async function checkPublicGuide(browser, backendOrigin, siteOrigin, guideAuth, h
       await models.goto(origin + `/_helper/features/catalog?token=fixture-jwt&theme=${theme}`);
       await models.locator(body.groups.some(group => group.models.length) ? '.fv-cat-row' : '.fv-cat-group').first().waitFor();
     };
+    // The catalog opening keeps a visible spinner and never flashes the no-match state while the
+    // first read is in flight.
+    let releaseCatalog;
+    const catalogHeld = new Promise(resolve => { releaseCatalog = resolve; });
+    await models.route(url => url.pathname === '/_helper/api/portal/catalog', async route => { await catalogHeld; await route.continue(); }, { times: 1 });
+    catalogBody = catalogContract();
+    await models.goto(origin + '/_helper/features/catalog?token=fixture-jwt&theme=light');
+    await models.getByText('正在加载可用模型…', { exact: true }).waitFor();
+    assert.equal(await models.locator('.fv-cat-none').isVisible(), false, 'the loading state never flashes the no-match line');
+    assert.equal(await models.locator('.fv-cat-group').count(), 0, 'the loading state paints no half-filled group');
+    releaseCatalog();
+    await models.locator('.fv-cat-row').first().waitFor();
+    assert.equal(await models.getByText('正在加载可用模型…', { exact: true }).evaluateAll(nodes => nodes.filter(node => node.offsetParent !== null).length), 0, 'the opening spinner ends with the first paint');
     await openCatalog(catalogContract());
     assert.equal(new URL(models.url()).search, '');
     assert((await models.title()).includes('可用模型'));
@@ -1282,6 +1554,67 @@ async function checkPublicGuide(browser, backendOrigin, siteOrigin, guideAuth, h
     assert.equal(await rows.nth(2).locator('.fv-cat-price').evaluate(node => getComputedStyle(node, '::before').content), '"参考价"');
     assert(await models.evaluate(() => document.documentElement.scrollWidth <= innerWidth), 'the catalog fits a narrow embedded page');
     await models.screenshot({ path: path.join(directory, 'catalog-mobile-dark.png'), fullPage: true });
+    // A mixed cache state shows the fresh groups at once with per-group spinners on the pending
+    // ones, then exactly one full read completes them. Rows that were usable stay usable and
+    // searchable through the whole update.
+    quickCatalog = { ...catalogContract(), pending: true, groups: catalogContract().groups.map(group =>
+      group.id === 5 ? { ...group, status: 'pending', models: [] } : group) };
+    catalogBody = catalogContract();
+    // Hold the full follow-up read before the page opens: the quick answer passes (its query is
+    // not empty), the bare full read waits, so the in-flight state is deterministic.
+    let releaseFull, fullIntercepts = 0;
+    const fullHeld = new Promise(resolve => { releaseFull = resolve; });
+    // The intercept sees the bare full read before the fixture does: counting at the intercept
+    // is how the in-flight follow-up is observed while it is still held.
+    await models.route(url => url.pathname === '/_helper/api/portal/catalog' && url.search === '', async route => { fullIntercepts++; await fullHeld; await route.continue(); }, { times: 1 });
+    const mixedAt = catalogViews.length;
+    await models.goto(origin + '/_helper/features/catalog?token=fixture-jwt&theme=light');
+    await models.locator('.fv-cat-row').first().waitFor();
+    assert.equal(catalogViews[mixedAt], 'quick', 'the first catalog read asks for the quick view');
+    await models.locator('.fv-cat-group').nth(1).locator('.spinner').waitFor();
+    assert((await text(models.locator('.fv-cat-group').nth(1))).includes('正在读取'), 'a pending group spins in place');
+    assert.equal(await models.locator('.fv-cat-group').nth(0).locator('.fv-cat-row').count(), 4, 'a fresh group is fully usable while another is pending');
+    await search.fill('gpt');
+    assert.equal(await models.locator('.fv-cat-row:not([hidden])').count(), 1, 'search applies to the rows already shown');
+    const followUpDeadline = Date.now() + 4000;
+    while (fullIntercepts < 1 && Date.now() < followUpDeadline) await models.waitForTimeout(80);
+    assert.equal(fullIntercepts, 1, 'exactly one full read follows the mixed quick answer');
+    assert.equal(catalogViews.slice(mixedAt + 1).filter(value => value === 'quick').length, 0, 'the quick view is never re-asked');
+    assert.equal(await models.locator('.fv-cat-row:not([hidden])').count(), 1, 'the search and its rows survive the wait for the full read');
+    assert.equal(await models.locator('.fv-cat-none').isVisible(), false, 'a mixed state never flashes the no-match line');
+    assert((await text(models.locator('.fv-cat-group').nth(1))).includes('正在读取'), 'the pending group keeps spinning while the full read is in flight');
+    releaseFull();
+    await models.locator('.fv-cat-group').nth(1).locator('.spinner').waitFor({ state: 'detached' });
+    assert((await text(models.locator('.fv-cat-group').nth(1))).includes('当前未公布可用模型'), 'the completed group replaces its spinner with the real state');
+    assert.equal(await models.getByRole('searchbox', { name: '搜索模型或分组' }).inputValue(), 'gpt', 'the full completion keeps the search text');
+    assert.equal(await models.locator('.fv-cat-row:not([hidden])').count(), 1, 'and keeps the filtered rows usable');
+    assert(catalogViews.slice(mixedAt + 1).filter(value => value === null).length === 1, 'completion does not start another read');
+    await search.fill('');
+    // If the first completion failed, the same pending group must spin again on retry.
+    const fullCatalogURL = url => url.pathname === '/_helper/api/portal/catalog' && url.search === '';
+    await models.route(fullCatalogURL, route => route.fulfill({ status: 503, json: {} }), { times: 1 });
+    // The page removes the menu token from its URL after opening; reload would not sign in.
+    await models.goto(origin + '/_helper/features/catalog?token=fixture-jwt&theme=light');
+    await models.getByRole('alert').waitFor();
+    assert.equal(await models.locator('.fv-cat-group').nth(0).locator('.fv-cat-row').count(), 4);
+    let releaseRetry;
+    const retryHeld = new Promise(resolve => { releaseRetry = resolve; });
+    await models.route(fullCatalogURL, async route => { await retryHeld; await route.continue(); }, { times: 1 });
+    await models.getByRole('button', { name: '重新加载', exact: true }).click();
+    await models.locator('.fv-cat-group').nth(1).locator('.spinner').waitFor();
+    releaseRetry();
+    await models.getByText('当前未公布可用模型', { exact: true }).first().waitFor();
+    quickCatalog = null;
+    // A malformed catalog read fails into the report with a retry instead of silent emptiness.
+    feedProblem = 'catalog-nonjson';
+    await models.goto(origin + '/_helper/features/catalog?token=fixture-jwt&theme=light');
+    await models.getByRole('alert').waitFor();
+    assert((await models.getByRole('alert').textContent()).trim(), 'a non-JSON catalog is a readable error');
+    assert.equal(await models.locator('.fv-cat-row').count(), 0, 'and paints no invented rows');
+    feedProblem = '';
+    await models.getByRole('button', { name: '重新加载', exact: true }).click();
+    await models.locator('.fv-cat-row').first().waitFor();
+    assert.equal(await models.locator('[role="alert"]').count(), 0, 'the retry recovers the catalog');
     assert.deepEqual(errors, []);
     await models.close();
 
@@ -1571,7 +1904,7 @@ async function checkPublicGuide(browser, backendOrigin, siteOrigin, guideAuth, h
     assert.equal(await menu().locator('#feature-main').count(), 0);
     assert.deepEqual(liveErrors, []);
     await livePage.close();
-    console.log(JSON.stringify({ passed: true, screenshots: directory, checks: ['single aggregate flat feed without selectors/tabs', 'latest participants ahead of bounded recent history', 'source/model/thought on each card', 'actual queued participant placeholders', 'executed prompt plaintext in on-demand detail', 'HTML CSS renders/animates in sandbox', 'legacy broken images become notes without requests; valid inline GIF remains', 'raw SVG visible', 'scripts/network blocked', 'no detail prefetch or group fanout', 'one aggregate poll with immediate ACL revocation cleanup', 'compact empty state without invented participants', 'gallery/pricing/ranking frames have no duplicate titles or intro', 'price page: usage, deducted credits, 本站折算价, the server comparison (cheap, dear, level, zero reference, labelled entered price, excluded rows with their reason), official unit prices and official standard total in the settled order, with a neutral summary of the server totals, basis line and explanation; scope, no-basis and legacy answers; no paid unit prices; sticky columns, pagination, dark', 'real pricing data', 'upstream-style ranking table with official ranks and reward badges (empty, error, sticky columns, pagination, sort, capped)', 'anonymous and admin ranking through the real portal API', 'display-only catalog: names, catalog facts, public and entered reference prices with their provenance, copy (Clipboard API, selection fallback, manual), copyable raw effort levels and no none', 'catalog search and 复制全部', 'catalog price switch, public catalog outage with and without an entered price, stale state, narrow grid', 'real catalog through the portal API with group ACL and no key material', 'copy inside the real menu frame', 'group names in the viewer\'s interface language (page header, admin translation, user localisation)', 'empty user/admin configuration entry', 'actual same-origin and loopback cross-origin menu iframe', 'real JWT rejection and current group ACL', 'real CSP rejects unauthorized ancestor', 'all real feature assets load without JWT referrer', 'detached cleanup', 'mobile/dark/no key storage'] }, null, 2));
+    console.log(JSON.stringify({ passed: true, screenshots: directory, checks: ['single aggregate flat feed without selectors/tabs', 'latest participants ahead of bounded recent history', 'source/model/thought on each card', 'actual queued participant placeholders', 'executed prompt plaintext in on-demand detail', 'HTML CSS renders/animates in sandbox', 'legacy broken images become notes without requests; valid inline GIF remains', 'raw SVG visible', 'scripts/network blocked', 'no detail prefetch or group fanout', 'summary feed with revision unchanged answers and lazy batched previews without prefetch', 'no polling while idle; queued/running backoff stops after completion', 'deadline arms one due check with at most two supplementary reads', 'hidden page reads nothing, resume merges one recheck', 'revocation applied on deliberate recheck, closing rows and details', 'held reads time out, malformed answers fail readable, explicit retry recovers without reloading', 'offscreen previews fill only on scroll and never refetch', 'catalog opens behind a spinner; mixed quick state spins per group with exactly one full follow-up keeping search and rows', 'compact empty state without invented participants', 'gallery/pricing/ranking frames have no duplicate titles or intro', 'price page: usage, deducted credits, 本站折算价, the server comparison (cheap, dear, level, zero reference, labelled entered price, excluded rows with their reason), official unit prices and official standard total in the settled order, with a neutral summary of the server totals, basis line and explanation; scope, no-basis and legacy answers; no paid unit prices; sticky columns, pagination, dark', 'real pricing data', 'upstream-style ranking table with official ranks and reward badges (empty, error, sticky columns, pagination, sort, capped)', 'anonymous and admin ranking through the real portal API', 'display-only catalog: names, catalog facts, public and entered reference prices with their provenance, copy (Clipboard API, selection fallback, manual), copyable raw effort levels and no none', 'catalog search and 复制全部', 'catalog price switch, public catalog outage with and without an entered price, stale state, narrow grid', 'real catalog through the portal API with group ACL and no key material', 'copy inside the real menu frame', 'group names in the viewer\'s interface language (page header, admin translation, user localisation)', 'empty user/admin configuration entry', 'actual same-origin and loopback cross-origin menu iframe', 'real JWT rejection and current group ACL', 'real CSP rejects unauthorized ancestor', 'all real feature assets load without JWT referrer', 'detached cleanup', 'mobile/dark/no key storage'] }, null, 2));
   } finally {
     if (realBackend) {
       realBackend.child.kill('SIGTERM');

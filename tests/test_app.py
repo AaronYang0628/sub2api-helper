@@ -1923,6 +1923,97 @@ class AppTests(unittest.TestCase):
                 self.assertEqual(self.client.put(path, headers=self.auth, json={"model_prices": {"m": bad}}).status_code, 422)
 
 
+class PortalReadConcurrencyTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.store, self.upstream = Store(':memory:'), FakeUpstream()
+        self.prices = PriceCatalog('')
+        self.config = Config(sub2api_url='https://sub2api.example.test', sub2api_admin_key='fixture-key',
+                             admin_token='fixture-token', db_path=':memory:')
+        candidate = AsyncMock()
+        candidate.request.return_value = {'required': False}
+        self.app = create_app(self.config, store=self.store, upstream=self.upstream, mailer=FakeMailer(),
+                              connector=lambda _: candidate, price_catalog=self.prices, background=False)
+        await self.enterAsyncContext(self.app.router.lifespan_context(self.app))
+        self.client = await self.enterAsyncContext(httpx.AsyncClient(transport=httpx.ASGITransport(app=self.app),
+                                                                    base_url='http://helper.test'))
+
+    async def login(self):
+        return await self.client.post('/_helper/api/portal/session', json={'token': 'other-user-jwt'})
+
+    async def rebind(self):
+        response = await self.client.post('/_helper/api/admin/connection',
+                                          json={'url': self.config.sub2api_url, 'admin_key': self.config.sub2api_admin_key})
+        self.assertEqual(response.status_code, 200)
+
+    async def test_rebind_during_settings_or_profile_stops_session_exchange_and_reuse(self):
+        url = '/_helper/api/portal/modules'
+        for reuse in (False, True):
+            for method in ('settings', 'profile'):
+                with self.subTest(reuse=reuse, method=method):
+                    headers = {'X-Portal-Session': (await self.login()).json()['session']} if reuse else {}
+                    before = len(self.upstream.profile_tokens)
+                    started, resume = asyncio.Event(), asyncio.Event()
+                    original = getattr(self.upstream, method)
+
+                    async def delayed(*args):
+                        result = await original(*args)
+                        started.set()
+                        await resume.wait()
+                        return result
+
+                    with patch.object(self.upstream, method, delayed):
+                        request = asyncio.create_task(self.client.get(url, headers=headers) if reuse else self.login())
+                        try:
+                            await asyncio.wait_for(started.wait(), 2)
+                            await self.rebind()
+                        finally:
+                            resume.set()
+                        response = await asyncio.wait_for(request, 2)
+                    self.assertEqual(response.status_code, 409)
+                    self.assertEqual(set(response.json()), {'detail'})
+                    self.assertEqual(len(self.upstream.profile_tokens) - before, int(method == 'profile'))
+
+    async def test_catalog_overlaps_independent_reads_and_projects_current_access(self):
+        headers = {'X-Portal-Session': (await self.login()).json()['session']}
+        self.upstream.admin_model_keys = AsyncMock(return_value=[{'id': 3, 'group_id': 3, 'key': 'fixture-key'}])
+        for change, status in [('prices', 200), ('hide', 403), ('disable', 404), ('rebind', 409)]:
+            with self.subTest(change=change):
+                self.store.set_setting('modules', {'catalog': True})
+                await self.rebind()  # cold directory and cold group for every case
+                gateway, prices, resume = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+                async def listing(key):
+                    gateway.set()
+                    await prices.wait()
+                    return [{'name': 'fixture-model'}]
+
+                async def ensure():
+                    prices.set()
+                    await resume.wait()
+                    return False
+
+                self.prices.ensure, self.upstream.list_models = ensure, listing
+                request = asyncio.create_task(self.client.get('/_helper/api/portal/catalog?view=quick', headers=headers))
+                try:
+                    await asyncio.wait_for(asyncio.gather(gateway.wait(), prices.wait()), 2)
+                    if change == 'rebind':
+                        await self.rebind()
+                    else:
+                        self.store.set_setting('modules', {'catalog': change != 'disable', 'catalog_prices': False,
+                                                           'visibility': {'catalog': 'admin' if change == 'hide' else 'user'}})
+                finally:
+                    resume.set()
+                response = await asyncio.wait_for(request, 2)
+                self.assertEqual(response.status_code, status)
+                if status == 200:
+                    body = response.json()
+                    self.assertIs(body['prices'], False)
+                    self.assertIs(body['pending'], False)
+                    self.assertNotIn('price', body['groups'][0]['models'][0])
+                else:
+                    self.assertEqual(set(response.json()), {'detail'})
+
+
 class SchedulerConcurrencyTests(unittest.IsolatedAsyncioTestCase):
     async def test_reminder_test_and_tick_are_independent_in_either_send_order(self):
         for first in ("tick", "test"):

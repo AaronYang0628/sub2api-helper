@@ -3,7 +3,7 @@
 const assert = require('node:assert/strict');
 const fs = require('node:fs/promises');
 const http = require('node:http');
-const { randomBytes } = require('node:crypto');
+const { randomBytes, createHash } = require('node:crypto');
 const os = require('node:os');
 const path = require('node:path');
 const { createRequire } = require('node:module');
@@ -81,8 +81,9 @@ const passed = new Set(); let requireTestOnChange = false;
 const setupOf = value => ['group_id', 'model', 'key_id', 'api_format', 'reasoning_effort'].map(key => String(value[key])).join('|') + `|${value.timeout_seconds ?? ''}|${value.max_output_tokens ?? ''}`;
 const member = configID => comparisonConfig?.config_ids.includes(configID) || false;
 const TEST_PROMPT = '请生成一个精美、有创意、可交互的独立 HTML 或 SVG 作品。只输出完整代码，不使用外部资源。';
-const feedWork = () => { const config = configs.get(1); return config && { id: 'html-0', config_id: 1, group_id: config.group_id, round_id: null, title: '最近作品', model: config.model, reasoning_effort: effortOf(config),
-  created_at: '2026-11-19T05:00:00Z', finished_at: '2026-11-19T05:00:01Z', latency_ms: 1200, status: 'success', kind: 'html', preview: '<h1>作品</h1>' }; };
+const feedWork = () => { const config = configs.get(1); return config && { id: 100, config_id: 1, group_id: config.group_id, round_id: null, title: '最近作品', model: config.model, reasoning_effort: effortOf(config),
+  created_at: '2026-11-19T05:00:00Z', finished_at: '2026-11-19T05:00:01Z', latency_ms: 1200, status: 'success', kind: 'html', mime: 'text/html' }; };
+const FEED_PREVIEW = '<h1>作品</h1>';
 function detail(configID) { return { group: { ...servedGroup(configs.get(configID)), comparison_member: member(configID) }, stats: { success_24h: 1, failed_24h: 0, total: 1 }, works: configID === 2 ? [failedLog] : [] }; }
 // Like the real API: ``none`` is refused before the Key is read, and setups are compared after conversion.
 const noneSubmitted = body => body.reasoning_effort === 'none';
@@ -207,9 +208,20 @@ window.controller=helperGalleryAdmin(document.getElementById('admin'),{request})
         else { testRun = { id: randomBytes(16).toString('hex'), reads: 0, body }; output = { id: testRun.id, status: 'running' }; }
       } else if (url.pathname === '/_helper/api/admin/gallery/feed') {
         const work = feedWork(), config = configs.get(1);
-        output = { items: work ? [{ config_id: 1, group_id: config.group_id, name: config.name, model: config.model, reasoning_effort: effortOf(config), status: 'success', created_at: work.created_at, round_id: null, group_name: '第一组', platform: 'openai', history: [], work }] : [], next_at: null, timezone: 'Asia/Shanghai' };
-      } else if (url.pathname === '/_helper/api/admin/gallery/configs/1/works/html-0') {
-        output = feedWork() && { ...feedWork(), content: '<h1>作品</h1>', prompt: '最近一轮的提示词' };
+        const items = work ? [{ config_id: 1, group_id: config.group_id, name: config.name, model: config.model, reasoning_effort: effortOf(config), status: 'success', created_at: work.created_at, round_id: null, group_name: '第一组', platform: 'openai', history: [],
+          work: url.searchParams.get('view') === 'summary' ? { ...work, has_preview: true } : { ...work, preview: FEED_PREVIEW } }] : [];
+        const revision = createHash('sha256').update(JSON.stringify([items, null])).digest('hex');
+        output = url.searchParams.get('view') === 'summary'
+          ? (url.searchParams.get('revision') === revision ? { unchanged: true, revision } : { items, next_at: null, timezone: 'Asia/Shanghai', revision })
+          : { items, next_at: null, timezone: 'Asia/Shanghai' };
+      } else if (url.pathname === '/_helper/api/admin/gallery/previews' && req.method === 'POST') {
+        const works = Array.isArray(body?.works) ? body.works : [];
+        output = works.length && works.every(entry => Number.isSafeInteger(entry?.config_id) && entry.config_id > 0 && Number.isSafeInteger(entry?.work_id) && entry.work_id > 0)
+          ? { items: works.filter(entry => entry.config_id === 1 && entry.work_id === 100 && configs.has(1)).map(entry => ({ config_id: entry.config_id, group_id: configs.get(1).group_id, id: entry.work_id, kind: 'html', mime: 'text/html', preview: FEED_PREVIEW })),
+              deferred: works.filter(entry => !(entry.config_id === 1 && entry.work_id === 100 && configs.has(1))).map(entry => ({ config_id: entry.config_id, work_id: entry.work_id })) }
+          : { items: [], deferred: [] };
+      } else if (url.pathname === '/_helper/api/admin/gallery/configs/1/works/100') {
+        output = feedWork() && { ...feedWork(), content: FEED_PREVIEW, prompt: '最近一轮的提示词' };
       } else if ((testMatch = url.pathname.match(/^\/_helper\/api\/admin\/gallery\/test\/([a-f0-9]{32})$/)) && req.method === 'GET') {
         if (!testRun || testRun.id !== testMatch[1]) { status = 404; output = { detail: '测试结果已失效或不存在' }; }
         else if (failTestReads > 0) { failTestReads--; status = 503; output = { detail: '状态暂不可用' }; }

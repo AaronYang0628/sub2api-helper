@@ -347,6 +347,11 @@ def effort_options(entry: Any, listed: dict[str, Any] | None) -> dict[str, Any]:
     return {"efforts": efforts, "default": default if default in efforts else None, "source": source}
 
 
+# Immutable per-group directory snapshots; a refresh may only use and publish against
+# the exact snapshot it started with (including when a key moves away and back).
+GroupKeys = tuple[tuple[int, str], ...]
+
+
 class ModelCatalog:
     """Per-group gateway listings, cached in memory and refreshed lazily.
 
@@ -362,7 +367,7 @@ class ModelCatalog:
         self.upstream = upstream
         self.ttl, self.keys_ttl, self.failure_ttl, self.timeout = ttl, keys_ttl, failure_ttl, timeout
         self.clock = clock
-        self._keys: list[dict[str, Any]] = []
+        self._keys: dict[int, GroupKeys] = {}
         self._keys_at: float | None = None
         self._keys_error: str | None = None
         self._entries: dict[int, dict[str, Any]] = {}  # group id -> {key_id, models, fetched_at, updated_at}
@@ -376,32 +381,47 @@ class ModelCatalog:
         """Forget everything; call when the bound upstream or its credential changes. Answers
         still in flight belong to the previous binding and are dropped when they arrive."""
         self._generation += 1
-        self._keys, self._keys_at, self._keys_error = [], None, None
+        self._keys, self._keys_at, self._keys_error = {}, None, None
         self._entries.clear()
         self._failures.clear()
 
-    async def listings(self, groups: list[dict[str, Any]]) -> dict[int, dict[str, Any]]:
-        """Listings for the given (already authorised) groups: group id -> status, models, stale, note."""
+    async def listings(self, groups: list[dict[str, Any]], *, quick=False, check_binding=None) -> dict[int, dict[str, Any]]:
+        """Only a mixed quick read defers its cold groups; it starts no background work."""
+        if not groups:
+            return {}
         if len(groups) > MAX_GROUPS:
             raise UpstreamError("分组数量超出助手处理上限")
-        for _ in range(2):  # a re-bind during a read costs one more round
-            await self._load_keys()
-            self._forget_moved_keys()
+        for attempt in range(3):  # reconcile again after refresh, with at most one retry for directory changes
+            if check_binding:
+                check_binding()  # portal group authorisation belongs to the original binding
+            generation = self._generation
+            await self._load_keys(generation)
+            if generation != self._generation:
+                continue
             results, pending = self._partition(groups)
             if not pending:
                 return results
-            await asyncio.gather(*(self._refresh(group_id, candidates) for group_id, candidates in pending))
+            if quick and attempt == 0 and any(row["status"] in ("ok", "empty") and not row["stale"] for row in results.values()):
+                for gid, _ in pending:
+                    results[gid] = {"status": "pending", "models": [], "stale": False, "updated_at": None, "note": None}
+                return results
+            if attempt == 2:
+                break
+            await asyncio.gather(*(self._refresh(gid, candidates, generation) for gid, candidates in pending))
+        if check_binding:
+            check_binding()
+        # Repeated churn: keep only results verified against the current directory.
         results, pending = self._partition(groups)
-        for group_id, _ in pending:  # re-bound twice in a row: say so instead of raising
-            results[group_id] = {"status": "unavailable", "models": [], "stale": False, "updated_at": None,
-                                 "note": "上游连接已变更，正在重新读取，请稍后重试"}
+        for gid, _ in pending:
+            results[gid] = {"status": "unavailable", "models": [], "stale": False, "updated_at": None,
+                            "note": "上游连接已变更，正在重新读取，请稍后重试"}
         return results
 
-    def _partition(self, groups: list[dict[str, Any]]) -> tuple[dict[int, dict[str, Any]], list[tuple[int, list[dict[str, Any]]]]]:
+    def _partition(self, groups: list[dict[str, Any]]) -> tuple[dict[int, dict[str, Any]], list[tuple[int, GroupKeys]]]:
         results: dict[int, dict[str, Any]] = {}
-        pending: list[tuple[int, list[dict[str, Any]]]] = []
+        pending: list[tuple[int, GroupKeys]] = []
         for group in groups:
-            candidates = [key for key in self._keys if key["group_id"] == group["id"]]
+            candidates = self._keys.get(group["id"], ())
             current = self._current(group["id"]) if candidates else None
             if not candidates:
                 results[group["id"]] = {"status": "unavailable", "models": [], "stale": False,
@@ -423,65 +443,77 @@ class ModelCatalog:
             return failure["result"]
         return None
 
-    def _forget_moved_keys(self) -> None:
-        """A listing belongs to the group its key was serving when it was read. A key that was
-        replaced, revoked or moved to another group takes the listing with it, together with
-        any remembered stale copy of it."""
-        owners = {key["id"]: key["group_id"] for key in self._keys}
-        for group_id, entry in list(self._entries.items()):
-            if owners.get(entry["key_id"]) != group_id:
-                self._entries.pop(group_id, None)
-                self._failures.pop(group_id, None)
+    def _set_keys(self, rows: list[dict[str, Any]]) -> None:
+        grouped: dict[int, list[tuple[int, str]]] = {}
+        for key in rows:
+            grouped.setdefault(key["group_id"], []).append((key["id"], key["key"]))
+        current = {gid: tuple(keys) for gid, keys in grouped.items()}
+        for gid, previous in self._keys.items():
+            members = set(current.get(gid, ()))
+            if members == set(previous):
+                current[gid] = previous  # directory order alone cannot invalidate an in-flight read
+            else:
+                self._failures.pop(gid, None)
+                entry = self._entries.get(gid)
+                # A fresh success survives an unrelated key change. An expired listing may
+                # already have a refusal in flight against the superseded snapshot.
+                if entry and (self.clock() - entry["fetched_at"] >= self.ttl or
+                              not any(kid == entry["key_id"] and (kid, key) in members for kid, key in previous)):
+                    self._entries.pop(gid)
+        self._keys = current
 
-    async def _load_keys(self) -> None:
-        if self._keys_at is not None and self.clock() - self._keys_at < self.keys_ttl:
-            return
+    async def _load_keys(self, generation: int) -> None:
         async with self._keys_lock:
-            while self._keys_at is None or self.clock() - self._keys_at >= self.keys_ttl:
-                generation, self._keys_at = self._generation, self.clock()
-                try:
-                    keys, error = await self.upstream.admin_model_keys(), None
-                except UpstreamError as exc:
-                    keys, error = [], exc.detail
-                if generation == self._generation:
-                    self._keys, self._keys_error = keys, error
-                # Otherwise the upstream was re-bound while reading: read again for the new one.
+            if generation != self._generation or (self._keys_at is not None and self.clock() - self._keys_at < self.keys_ttl):
+                return
+            try:
+                keys, error = await self.upstream.admin_model_keys(), None
+            except UpstreamError as exc:
+                keys, error = [], exc.detail
+            if generation == self._generation:
+                self._set_keys(keys)
+                self._keys_error, self._keys_at = error, self.clock()
 
-    async def _refresh(self, group_id: int, candidates: list[dict[str, Any]]) -> None:
+    async def _refresh(self, group_id: int, candidates: GroupKeys, generation: int) -> None:
         lock = self._locks.setdefault(group_id, asyncio.Lock())
         async with lock:  # one refresh per group; later callers reuse its result
             if self._current(group_id) is not None:
                 return
-            generation = self._generation
-            refused, error, timed_out, answer = False, None, False, None
+            error, answer = None, None
             for key in candidates:
                 try:
                     async with self._gate:
-                        answer = await asyncio.wait_for(self.upstream.list_models(key["key"]), self.timeout)
+                        await self._load_keys(generation)  # the directory can expire while queued
+                        if generation != self._generation or self._keys.get(group_id) is not candidates:
+                            return  # directory changed while queued on either lock
+                        async with asyncio.timeout(self.timeout):
+                            answer = await self.upstream.list_models(key[1])
                 except UpstreamError as exc:
                     # 401/403 are the gateway's current answer about this administrator, not a hiccup.
-                    refused, error = refused or exc.status in (401, 403), error or exc
+                    if exc.status in (401, 403):
+                        if self._keys.get(group_id) is not candidates:
+                            return
+                        # Immediate eviction: cancellation during the next candidate's read
+                        # must not leave this listing available as a future stale fallback.
+                        self._entries.pop(group_id, None)
+                        self._failures.pop(group_id, None)
+                        error = exc
+                    elif error is None:
+                        error = exc
                     continue
                 except asyncio.TimeoutError:
-                    timed_out = True
                     continue
                 break
-            if generation != self._generation:
-                # Re-bound while reading: this answer belongs to the previous upstream.
-                self._entries.pop(group_id, None)
-                self._failures.pop(group_id, None)
-                return
+            if generation != self._generation or self._keys.get(group_id) is not candidates:
+                return  # don't write even a failure against a different directory
             if answer is not None:
-                self._entries[group_id] = {"key_id": key["id"], "models": answer, "fetched_at": self.clock(),
+                self._entries[group_id] = {"key_id": key[0], "models": answer, "fetched_at": self.clock(),
                                            "updated_at": datetime.now(timezone.utc).isoformat(timespec="seconds")}
                 self._failures.pop(group_id, None)
                 return
-            if refused:
-                # Never answer a refusal with an older listing.
-                self._entries.pop(group_id, None)
             entry = self._entries.get(group_id)
             # A transient failure may keep serving the last listing of one of these same keys.
-            stale = entry is not None and any(key["id"] == entry["key_id"] for key in candidates)
+            stale = entry is not None  # _set_keys retained it only if the producing key still belongs here
             result: dict[str, Any] = {"status": "unavailable", "models": [], "stale": False, "updated_at": None,
                                       "note": (REFUSALS.get(error.status, error.detail) if isinstance(error, UpstreamError)
                                                else "读取模型清单超时，请稍后重试")}

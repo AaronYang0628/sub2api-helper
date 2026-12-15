@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 import hashlib
 import json
@@ -36,8 +37,11 @@ SETUP_FIELDS = ("model", "key_id", "api_format", "reasoning_effort")
 CONFLICT = "旧的「关闭」思考强度现按「默认」使用，与同分组配置 {others} 的模型、Key、接口格式和档位重复；请为其中一个配置选择不同思考强度后再生成"
 ROUND_CONFLICT = "同题对比中的配置 {config} 因旧的「关闭」思考强度按「默认」使用而与同分组配置重复；请调整参测配置，或为其选择不同思考强度后再生成"
 # ``diagnostic`` and ``summary`` are management-only: the portal projects works through PUBLIC_WORK.
-METADATA_COLUMNS = "id,config_id,group_id,round_id,title,model,reasoning_effort,created_at,finished_at,latency_ms,status,kind,mime,error,diagnostic,storage_bytes-length(CAST(prompt AS BLOB)) AS content_bytes"
-PREVIEW_COLUMNS = METADATA_COLUMNS + ",CASE WHEN storage_bytes-length(CAST(prompt AS BLOB))<=131072 THEN content ELSE NULL END AS content"
+WORK_FIELDS = ("id", "config_id", "group_id", "round_id", "title", "model", "reasoning_effort", "created_at", "finished_at",
+               "latency_ms", "status", "kind", "mime", "error")
+FEED_COLUMNS = ",".join((*WORK_FIELDS, "body_bytes"))
+METADATA_COLUMNS = FEED_COLUMNS + ",diagnostic"
+PREVIEW_COLUMNS = METADATA_COLUMNS + ",CASE WHEN body_bytes<=131072 THEN content ELSE NULL END AS content"
 
 
 def _effort_hint(value):
@@ -232,7 +236,7 @@ class Gallery:
             if row["config_id"] != except_id and all(other.get(field) == cfg[field] for field in SETUP_FIELDS):
                 raise GalleryError("该分组已有相同模型、Key、接口格式和思考力度的配置", 409)
 
-    def _conflicts(self):
+    def _conflicts(self, setup_rows=None):
         """Blocked config ID -> the siblings whose setup equals its converted legacy ``none``.
 
         Such a config keeps its record and history but never sends a request, alone or in
@@ -240,7 +244,9 @@ class Gallery:
         The sibling it equals is not affected.
         """
         setups = {}
-        for row in self._db.execute("SELECT config_id,group_id,config FROM gallery_jobs ORDER BY config_id"):
+        if setup_rows is None:
+            setup_rows = self._db.execute("SELECT config_id,group_id,config FROM gallery_jobs ORDER BY config_id")
+        for row in setup_rows:
             stored = json.loads(row["config"])
             cfg = effective_config(stored)
             key = (row["group_id"],) + tuple(cfg.get(field) for field in SETUP_FIELDS)
@@ -312,8 +318,10 @@ class Gallery:
             return {"deleted": True}
 
     def _metadata(self, row):
-        content_bytes = row["content_bytes"] if "content_bytes" in row.keys() else len((row["content"] or "").encode("utf-8"))
-        return {key: row[key] for key in ("id", "config_id", "group_id", "round_id", "title", "model", "reasoning_effort", "created_at", "finished_at", "latency_ms", "status", "kind", "mime", "error")} | {"content_bytes": content_bytes} | _diagnostics(row)
+        work = {key: row[key] for key in WORK_FIELDS} | {"content_bytes": row["body_bytes"]}
+        if "diagnostic" in row.keys():
+            work.update(_diagnostics(row))
+        return work
 
     def log(self, config_id=None, *, failures=True, limit=50, before_id=None):
         """Management-only run history; never load artwork or prompts to list diagnostics."""
@@ -408,43 +416,86 @@ class Gallery:
                 raise GalleryError("找不到该分组的作品", 404)
             return self._metadata(row) | {"content": row["content"], "prompt": row["prompt"]}
 
-    def feed(self, allowed=None):
-        """One local snapshot, latest per participant first, without credentials."""
-        if allowed is not None:
-            allowed = {value for value in allowed if type(value) is int and 0 < value < 2**63}
-            if not allowed:
-                return {"items": [], "next_at": None}
+    @contextmanager
+    def _feed_read(self):
+        # Keep selection, eligibility and any body reads in the same snapshot,
+        # even if a separate SQLite connection changes history concurrently.
         with self._lock:
-            # A read savepoint also keeps separate SQLite connections from
-            # changing the visible round halfway through this response.
             self._db.execute("SAVEPOINT gallery_feed")
             try:
-                return self._feed_snapshot(allowed, self._now())
+                yield
             finally:
                 self._db.execute("RELEASE gallery_feed")
 
-    def _feed_snapshot(self, allowed, now):
+    def feed(self, allowed=None, *, summary=False):
+        if allowed is not None and not allowed:
+            return {"items": [], "next_at": None}
+        with self._feed_read():
+            latest, ids = self._feed_items(allowed, diagnostics=not summary)
+            targets = self._preview_targets(latest)
+            if not summary:
+                bodies = self._read_previews(work for work in targets if work.pop("has_preview"))
+                for work in targets:
+                    if work["id"] in bodies:
+                        work["preview"] = bodies[work["id"]]
+            return {"items": latest, "next_at": self._feed_deadline(ids, self._now())}
+
+    def previews(self, requested, allowed=None):
+        """Only fetch bodies requested by exact pair and still eligible in this viewer's feed."""
+        if allowed is not None and not allowed:
+            return []
+        with self._feed_read():
+            latest, _ = self._feed_items(allowed, diagnostics=False)
+            eligible = {(w["config_id"], w["id"]): w for w in self._preview_targets(latest) if w["has_preview"]}
+            works = [eligible[key] for key in dict.fromkeys(requested) if key in eligible]
+            bodies = self._read_previews(works)
+            return [{key: w[key] for key in ("config_id", "group_id", "id", "kind", "mime")} | {"preview": bodies[w["id"]]}
+                    for w in works if bodies.get(w["id"])]
+
+    def _read_previews(self, works):
+        ids = [work["id"] for work in works]
+        if not ids:
+            return {}
+        marks = ",".join("?" for _ in ids)
+        return dict(self._db.execute(f"SELECT id,CASE WHEN kind='text' THEN substr(content,1,2000) ELSE content END "
+                                     f"FROM gallery_runs WHERE id IN ({marks})", ids))
+
+    def _feed_items(self, allowed, *, diagnostics):
         # The caller's ACL is always upstream group IDs. Only after applying it
         # do we use local config IDs for all history, ranking and deadlines.
-        ids = {row["config_id"] for row in self._db.execute("SELECT config_id,group_id FROM gallery_jobs")
-               if allowed is None or row["group_id"] in allowed}
+        if allowed is not None:
+            allowed = {value for value in allowed if type(value) is int and 0 < value < 2**63}
+        jobs = {row['config_id']: row for row in self._db.execute(
+            "SELECT config_id,group_id,json_extract(config,'$.name') AS name FROM gallery_jobs")
+            if allowed is None or row['group_id'] in allowed}
+        ids = jobs.keys()
         if not ids:
-            return {"items": [], "next_at": None}
+            return [], ids
         placeholders = ",".join("?" for _ in ids)
-        job_rows = self._db.execute(f"SELECT * FROM gallery_jobs WHERE config_id IN ({placeholders})", tuple(ids)).fetchall()
-        jobs = {row["config_id"]: json.loads(row["config"]) for row in job_rows}
         # Rank IDs before projecting metadata, so old prompts and large artwork
         # bodies never cross SQLite/Python just to select twelve recent rows.
         rows = self._db.execute(f"""WITH recent AS (
             SELECT id AS work_id,ROW_NUMBER() OVER(PARTITION BY config_id ORDER BY id DESC) AS position
             FROM gallery_runs WHERE config_id IN ({placeholders}))
-            SELECT {METADATA_COLUMNS} FROM gallery_runs JOIN recent ON id=recent.work_id WHERE recent.position<=12""", tuple(ids)).fetchall()
-        current = self._db.execute("SELECT id,items,created_at FROM gallery_rounds ORDER BY id DESC LIMIT 1").fetchone()
-        round_items = [item for item in json.loads(current["items"]) if item["config_id"] in ids] if current else []
-        by_work = {item["work_id"]: item for item in round_items if item.get("work_id") is not None}
+            SELECT {METADATA_COLUMNS if diagnostics else FEED_COLUMNS} FROM gallery_runs JOIN recent ON id=recent.work_id WHERE recent.position<=12""", tuple(ids)).fetchall()
+        # Old rounds may still carry a prompt inside a participant's frozen config.
+        # Read only its display fields, never that config or the round's prompt.
+        current = self._db.execute('SELECT id,created_at FROM gallery_rounds ORDER BY id DESC LIMIT 1').fetchone()
+        round_items = []
+        if current:
+            parts = self._db.execute('''SELECT value->>'$.config_id' AS config_id,value->>'$.group_id' AS group_id,
+                value->>'$.name' AS name,value->>'$.model' AS model,value->>'$.work_id' AS work_id,value->>'$.status' AS status,
+                coalesce(value->>'$.reasoning_effort',value->>'$.config.reasoning_effort','default') AS reasoning_effort
+                FROM gallery_rounds,json_each(items) WHERE gallery_rounds.id=?''', (current['id'],))
+            round_items = [dict(item) for item in parts if item['config_id'] in jobs and jobs[item['config_id']]['group_id'] == item['group_id']]
+        by_work = {item["work_id"]: item for item in round_items if item["work_id"] is not None}
         candidates, seen = [], set()
         for row in rows:
+            if jobs[row["config_id"]]["group_id"] != row["group_id"]:
+                continue
             shared = by_work.get(row["id"], {}) if current and row["round_id"] == current["id"] else {}
+            if shared.get("config_id") != row["config_id"]:
+                shared = {}
             item = {"group_id": row["group_id"], "config_id": row["config_id"], "name": shared.get("name", jobs[row["config_id"]]["name"]),
                     "model": row["model"], "reasoning_effort": row["reasoning_effort"], "status": row["status"],
                     "created_at": row["created_at"], "round_id": row["round_id"], "work": self._metadata(row)}
@@ -456,8 +507,8 @@ class Gallery:
             if item.get("work_id") in seen or item["status"] == "success":
                 continue
             candidates.append({"group_id": item["group_id"], "config_id": item["config_id"], "name": item["name"], "model": item["model"],
-                               "reasoning_effort": item.get("reasoning_effort", item.get("config", {}).get("reasoning_effort", "default")),
-                               "status": item["status"], "created_at": current["created_at"], "round_id": current["id"]})
+                               "reasoning_effort": item["reasoning_effort"], "status": item["status"],
+                               "created_at": current["created_at"], "round_id": current["id"]})
         candidates.sort(key=lambda item: (item["created_at"], "work" not in item, item.get("work", {}).get("id", 0), item["config_id"]), reverse=True)
         latest, history_by_config, latest_model, participants = [], {}, {}, set()
         for item in candidates:
@@ -473,41 +524,45 @@ class Gallery:
                 participants.add(gid)
         for item in latest:
             item["history"] = history_by_config.get(item["config_id"], [])
-        preview_ids, budget = [], MAX_PREVIEW_BYTES
-        preview_targets = [item.get("work") for item in latest]
-        for item in latest:
-            preview_targets.extend(item["history"])
-        for work in preview_targets:
-            if not work or work["status"] != "success" or work["kind"] not in {"html", "text", "image"}:
-                continue
+        return latest, ids
+
+    @staticmethod
+    def _preview_targets(latest):
+        # Allocate the same per-feed budget in every mode: newest works first,
+        # then still-visible history. No body is read to establish eligibility.
+        budget = MAX_PREVIEW_BYTES
+        targets = [item["work"] for item in latest if "work" in item]
+        targets.extend(w for item in latest for w in item["history"])
+        for work in targets:
             # SQLite substr counts characters; four bytes per codepoint bounds
             # the existing 2000-character text preview without loading it yet.
             size = min(work["content_bytes"], 8000) if work["kind"] == "text" else work["content_bytes"]
-            if 0 < size <= min(128 * 1024, budget):
-                preview_ids.append(work["id"])
+            work["has_preview"] = (work["status"] == "success" and work["kind"] in {"html", "text", "image"}
+                                   and 0 < size <= min(128 * 1024, budget))
+            if work["has_preview"]:
                 budget -= size
-        if preview_ids:
-            marks = ",".join("?" for _ in preview_ids)
-            previews = {row["id"]: row["preview"] for row in self._db.execute(
-                f"SELECT id,CASE WHEN kind='text' THEN substr(content,1,2000) ELSE content END AS preview FROM gallery_runs WHERE id IN ({marks})", preview_ids)}
-            for work in preview_targets:
-                if work and work["id"] in previews:
-                    work["preview"] = previews[work["id"]]
-        items = latest
+        return targets
+
+    def _feed_deadline(self, ids, now):
+        if not ids or self.store.get_setting("modules", {}).get("benchmark") is not True:
+            return None
+        # Setup hashes / conflict checks need the frozen scheduling fields, not
+        # creative prompts. At most MAX_CONFIGS rows, shared among both checks.
+        rows = self._db.execute("SELECT config_id,group_id,next_at,requires_test,json_remove(config,'$.prompt') AS config "
+                                "FROM gallery_jobs ORDER BY config_id").fetchall()
+        shared = self._db.execute("SELECT json_extract(config,'$.config_ids') AS members,json_extract(config,'$.enabled') AS enabled,"
+                                  "next_at FROM gallery_comparison WHERE id=1").fetchone()
+        members = set(json.loads(shared['members'])) if shared else set()
+        conflicts = self._conflicts(rows)
         deadlines = []
-        if self.store.get_setting("modules", {}).get("benchmark") is True:
-            shared = self._comparison_schedule()
-            members = set(shared["config_ids"]) if shared else set()
-            # Blocked legacy configs never run, so they advertise no deadline, nor does a round
-            # that holds one: it is refused until an administrator changes the participants.
-            conflicts = self._conflicts()
-            if (shared and shared["enabled"] and (ids & members) and shared["next_at"] > now.timestamp()
-                    and not set(shared["config_ids"]).intersection(conflicts) and not self._untested_members(shared)):
-                deadlines.append(shared["next_at"])
-            deadlines.extend(row['next_at'] for row in job_rows
-                             if (cfg := jobs[row['config_id']])["enabled"] and row['config_id'] not in members
-                             and row['config_id'] not in conflicts and row['next_at'] > now.timestamp() and not self._needs_test(row, cfg))
-        return {"items": items, "next_at": datetime.fromtimestamp(min(deadlines), timezone.utc).isoformat() if deadlines else None}
+        if (shared and shared['enabled'] and (ids & members) and shared['next_at'] > now.timestamp()
+                and not members.intersection(conflicts) and not any(self._needs_test(row, json.loads(row['config']))
+                                                                    for row in rows if row['config_id'] in members)):
+            deadlines.append(shared['next_at'])
+        deadlines.extend(row['next_at'] for row in rows
+                         if row['config_id'] in ids and row['config_id'] not in members and row['config_id'] not in conflicts
+                         and row['next_at'] > now.timestamp() and (cfg := json.loads(row['config']))['enabled'] and not self._needs_test(row, cfg))
+        return datetime.fromtimestamp(min(deadlines), timezone.utc).isoformat() if deadlines else None
 
     def _record_stat(self, config_id, now, status):
         second = int(now.timestamp())
@@ -567,10 +622,11 @@ class Gallery:
             return
         result = result or {}
         content = result.get("content")
-        size = len(row["prompt"].encode("utf-8")) + (len(content.encode("utf-8")) if content else 0)
+        body_bytes = len(content.encode("utf-8")) if content else 0
+        size = len(row["prompt"].encode("utf-8")) + body_bytes
         record = _encode_diagnostic(diagnostic, summary, hint) if status == "failed" else None
-        self._db.execute("UPDATE gallery_runs SET status=?,kind=?,mime=?,content=?,error=?,diagnostic=?,finished_at=?,latency_ms=?,storage_bytes=?,title=? WHERE id=? AND status='running'",
-                         (status, result.get("kind"), result.get("mime"), content, error, record, now.isoformat(), latency_ms, size, result.get("title") or row["title"], work_id))
+        self._db.execute("UPDATE gallery_runs SET status=?,kind=?,mime=?,content=?,error=?,diagnostic=?,finished_at=?,latency_ms=?,storage_bytes=?,body_bytes=?,title=? WHERE id=? AND status='running'",
+                         (status, result.get("kind"), result.get("mime"), content, error, record, now.isoformat(), latency_ms, size, body_bytes, result.get("title") or row["title"], work_id))
         self._record_stat(config_id, now, status)
         job = self._job(config_id)
         cfg = json.loads(job["config"])
@@ -583,7 +639,7 @@ class Gallery:
     def _begin_work(self, config_id, cfg, now, round_id=None):
         self._prune(now)
         title = cfg["name"] + " · 作品"
-        cur = self._db.execute("INSERT INTO gallery_runs(config_id,group_id,round_id,title,model,reasoning_effort,prompt,created_at,status,storage_bytes) VALUES (?,?,?,?,?,?,?,?,'running',?)",
+        cur = self._db.execute("INSERT INTO gallery_runs(config_id,group_id,round_id,title,model,reasoning_effort,prompt,created_at,status,storage_bytes,body_bytes) VALUES (?,?,?,?,?,?,?,?,'running',?,0)",
                                (config_id, self._job(config_id)["group_id"], round_id, title, cfg["model"], cfg.get("reasoning_effort", "default"), cfg["prompt"], now.isoformat(), len(cfg["prompt"].encode("utf-8"))))
         work_id = cur.lastrowid
         self._db.execute("UPDATE gallery_runs SET title=? WHERE id=?", (f"{title} #{work_id}", work_id))

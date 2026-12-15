@@ -53,6 +53,11 @@ def prepare_schema(db):
     for name, definition in [('round_id', 'INTEGER'), ('reasoning_effort', "TEXT NOT NULL DEFAULT 'default'"), ('diagnostic', 'TEXT')]:
         if name not in columns:
             db.execute(f'ALTER TABLE gallery_runs ADD COLUMN {name} {definition}')
+    # Feed summaries must not open the prompt or artwork to determine preview size.
+    # The sentinel also picks up rows an older release inserted after a downgrade.
+    if 'body_bytes' not in columns:
+        db.execute('ALTER TABLE gallery_runs ADD COLUMN body_bytes INTEGER NOT NULL DEFAULT -1')
+    db.execute('UPDATE gallery_runs SET body_bytes=coalesce(length(CAST(content AS BLOB)),0) WHERE body_bytes=-1')
     db.execute('DROP INDEX IF EXISTS gallery_group_history')
     db.execute('CREATE INDEX IF NOT EXISTS gallery_config_history ON gallery_runs(config_id,id DESC)')
     db.execute("CREATE UNIQUE INDEX IF NOT EXISTS gallery_single_running ON gallery_runs((1)) WHERE status='running'")

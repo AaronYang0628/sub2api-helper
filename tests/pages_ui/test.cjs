@@ -76,6 +76,24 @@ const base = 'https://example.invalid/sub2api-helper/';
     await catalogPage.keyboard.press('Escape');
     assert(!(await catalogPage.locator('body').innerText()).includes('sk-demo_0003-'));
 
+    await page.goto(base + 'custom/benchmark/');
+    const galleryFrame = page.frameLocator('iframe');
+    const gallery = galleryFrame.locator('.helper-gallery');
+    const firstWork = gallery.locator('.helper-gallery-work').first();
+    await firstWork.waitFor();
+    await firstWork.locator('.helper-gallery-thumb-primary').scrollIntoViewIfNeeded();
+    await firstWork.locator('.helper-gallery-thumb-primary iframe').waitFor();
+    const galleryCalls = () => gallery.evaluate(() => window.__DEMO_REQUESTS__.filter(call => call.path.includes('/gallery/')));
+    let galleryReads = await galleryCalls();
+    assert.equal(galleryReads.filter(call => call.path.endsWith('/gallery/feed?view=summary')).length, 1);
+    assert(galleryReads.some(call => call.method === 'POST' && call.path.endsWith('/gallery/previews')));
+    assert(!galleryReads.some(call => call.path.includes('/works/')), 'the offline preview still avoids fetching work details');
+    await firstWork.getByRole('button', { name: /^查看作品：/ }).click();
+    await galleryFrame.getByText('生成提示词', { exact: true }).waitFor();
+    galleryReads = await galleryCalls();
+    assert.equal(galleryReads.filter(call => call.path.includes('/works/')).length, 1);
+    await galleryFrame.getByRole('button', { name: '关闭', exact: true }).click();
+
     await page.goto(base + 'admin/users/');
     const user = id => page.locator(`tr[data-row-id="${id}"]`);
     const green = id => page.locator(`tr[data-row-id="${id}"][data-helper-tone="green"]`);

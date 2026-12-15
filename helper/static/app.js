@@ -93,6 +93,7 @@ async function api(path, method = 'GET', body, options = {}) {
     method,
     credentials: isNativeConsole ? 'omit' : 'same-origin',
     redirect: 'error',
+    signal: options.signal,
     headers,
     ...(body !== undefined ? { body: fileUpload ? body : JSON.stringify(body) } : {})
   });
@@ -106,7 +107,7 @@ async function api(path, method = 'GET', body, options = {}) {
       setConnectionState(false);
     }
     const detail = data?.detail || data?.message || `请求失败 (${response.status})`;
-    throw new Error(typeof detail === 'string' ? detail : JSON.stringify(detail));
+    throw Object.assign(new Error(typeof detail === 'string' ? detail : JSON.stringify(detail)), { status: response.status });
   }
   return options.etag ? { data, etag: response.headers.get('etag') } : data;
 }

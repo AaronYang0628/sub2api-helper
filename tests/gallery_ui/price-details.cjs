@@ -82,7 +82,8 @@ module.exports = async function checkPriceDetails(page, origin) {
     await page.goto(origin+'/_helper/features/pricing?token=x');
     assert.match(await page.locator('.fv-cmp-scope').innerText(), /内置[^快照]*快照 2026-12-01 10:17 UTC（非实时）/);
     assert.match(await hover('reference'), /内置\S*（公开目录快照，非实时）/);
-    const catalogRoute = '**/_helper/api/portal/catalog';
+    // The catalog reader opens with the quick view: the intercept must cover its query string too.
+    const catalogRoute = url => url.pathname === '/_helper/api/portal/catalog';
     await page.route(catalogRoute, route => route.fulfill({json:{catalog:true, prices:true, catalog_bundled:true, catalog_verified_at:summary.reference_at,
       groups:[{id:1,name:'公开按量组',status:'ok',models:[{name:'tooltip-example',price:row.official,price_source:'catalog'}]}]}}));
     try {

@@ -452,17 +452,29 @@ def create_app(config=None, upstream=None, store=None, mailer=None, background=T
         profile = await verify_native(token, request.headers.get("user-agent", ""), admin_only=False)
         return {"profile": profile, "token": token}
 
+    def check_portal_binding(generation):
+        if generation != binding_generation[0]:
+            raise HTTPException(409, "上游连接已变更，请从 sub2api 自定义菜单重新打开此页面")
+
+    async def portal_profile(token, generation):
+        # Another binding's settings cannot authorise sending this JWT or minting a session.
+        settings = await upstream.settings()
+        check_portal_binding(generation)
+        if settings.get("session_binding_enabled") is not False:
+            raise HTTPException(409, "上游会话绑定已启用或状态未知，暂不支持通过助手验证用户身份")
+        profile = await upstream.profile(token)
+        check_portal_binding(generation)
+        return validate_profile(profile), settings
+
     async def portal(x_portal_session: str = Header(default="")):
         entry = sessions.get(x_portal_session)
         if not entry or entry["expires"] < time.monotonic():
             sessions.pop(x_portal_session, None)
             raise HTTPException(401, "请从 sub2api 自定义菜单重新打开此页面")
-        # Check session-binding before profile: changing IP/UA could revoke a bound JWT.
-        settings = await upstream.settings()
-        if settings.get("session_binding_enabled") is not False:
-            raise HTTPException(409, "上游会话绑定已启用或状态未知，暂不支持通过助手验证用户身份")
-        profile = validate_profile(await upstream.profile(entry["token"]))
-        return {"profile": profile, "token": entry["token"], "guide_options": guide_options(settings, profile['role'])}
+        generation = binding_generation[0]
+        profile, settings = await portal_profile(entry["token"], generation)
+        return {"profile": profile, "token": entry["token"], "guide_options": guide_options(settings, profile['role']),
+                "generation": generation}
 
     def current_modules():
         flags = Modules(**store.get_setting("modules", {}))
@@ -495,6 +507,7 @@ def create_app(config=None, upstream=None, store=None, mailer=None, background=T
         """The groups the viewer may use, named as sub2api shows them to this viewer. Sub2api
         localises names for its user API by Accept-Language; its admin API returns the names
         with their translations, so those are localised here."""
+        check_portal_binding(identity["generation"])
         if identity["profile"].get("role") == "admin":
             try:
                 rows = await upstream.list_groups()
@@ -502,9 +515,12 @@ def create_app(config=None, upstream=None, store=None, mailer=None, background=T
                 if require_directory:
                     raise
                 rows = []
-            return [{**row, "name": localized_group_name(row, safe_locale(locale))} for row in rows
+            rows = [{**row, "name": localized_group_name(row, safe_locale(locale))} for row in rows
                     if isinstance(row, dict) and type(row.get("id")) is int]
-        return await upstream.available_group_rows(identity["token"], accept_language=safe_locale(locale))
+        else:
+            rows = await upstream.available_group_rows(identity["token"], accept_language=safe_locale(locale))
+        check_portal_binding(identity["generation"])
+        return rows
 
     def menu_parent_origin(candidate=None):
         candidate = candidate or config
@@ -1661,10 +1677,7 @@ def create_app(config=None, upstream=None, store=None, mailer=None, background=T
     @portal_api.post("/session")
     async def portal_session(value: Session, request: Request):
         limit(request, "login", 20)
-        settings = await upstream.settings()
-        if settings.get("session_binding_enabled") is not False:
-            raise HTTPException(409, "上游会话绑定已启用或状态未知，助手不能安全代理验证；请先检查 sub2api 设置")
-        profile = validate_profile(await upstream.profile(value.token))
+        profile, _ = await portal_profile(value.token, binding_generation[0])
         now = time.monotonic()
         for key in list(sessions):
             if sessions[key]["expires"] < now:
@@ -1824,17 +1837,38 @@ def create_app(config=None, upstream=None, store=None, mailer=None, background=T
         return {"keys": await upstream.user_benchmark_keys(identity["token"])}
 
     @portal_api.get("/catalog")
-    async def portal_catalog(identity=Depends(portal), x_locale: str | None = Header(default=None, alias="X-Locale")):
-        flags = module_access("catalog", identity)
+    async def portal_catalog(view: Literal["quick"] | None = None, identity=Depends(portal),
+                             x_locale: str | None = Header(default=None, alias="X-Locale")):
+        module_access("catalog", identity)
         is_admin = identity["profile"].get("role") == "admin"
         # Authorise first, then read: only the visitor's own active pay-as-you-go groups are
         # listed or refreshed — a subscription group's lineup is fixed by the plan, so the
         # page does not publish it at all, for members or administrators.
         groups = [{key: row.get(key) for key in ("id", "name", "platform")} for row in await named_groups(identity, x_locale)
                   if row.get("status") == "active" and row.get("subscription_type") != "subscription"]
-        listings = await model_catalog.listings(groups)
-        has_catalog = await price_catalog.ensure()
-        include_price = flags["catalog_prices"]
+        quick = view == "quick"
+
+        def still_bound():
+            check_portal_binding(identity["generation"])
+
+        async def read_listings():
+            return await model_catalog.listings(groups, quick=quick, check_binding=still_bound)
+
+        prices = asyncio.create_task(price_catalog.ensure())
+        try:
+            listings = await read_listings()
+            waited_for_prices = not prices.done()
+            has_catalog = await prices
+        except BaseException:
+            prices.cancel()
+            await asyncio.gather(prices, return_exceptions=True)
+            raise
+        still_bound()
+        if waited_for_prices:
+            # The directory or a listing may have changed while prices loaded. Hot reads do no I/O.
+            module_access("catalog", identity)
+            listings = await read_listings()
+        include_price = module_access("catalog", identity)["catalog_prices"]
         # The administrator's entered prices and capabilities stand in where the public catalog
         # carries none; reference prices stay omitted when catalog_prices is switched off.
         custom = CustomPrices(pricing_settings()["model_prices"])
@@ -1854,6 +1888,7 @@ def create_app(config=None, upstream=None, store=None, mailer=None, background=T
 
         updated = [listing["updated_at"] for listing in listings.values() if listing["updated_at"]]
         return {"groups": [catalog_group(group) for group in groups],
+                **({"pending": any(row["status"] == "pending" for row in listings.values())} if quick else {}),
                 "catalog": has_catalog, "prices": include_price,
                 "catalog_verified_at": price_catalog.reference_at if has_catalog else None,
                 "catalog_stale": has_catalog and price_catalog.stale,
@@ -1965,7 +2000,8 @@ def create_app(config=None, upstream=None, store=None, mailer=None, background=T
         return {"models": [{"name": model["name"], **effort_options(catalog_entry(price_catalog, model["name"]), model)}
                            for model in models]}
 
-    install_gallery_api(admin_api, portal_api, gallery, upstream, lambda: config, admin, portal, module_access, limit, named_groups)
+    install_gallery_api(admin_api, portal_api, gallery, upstream, lambda: config, admin, portal, module_access, limit,
+                        named_groups, binding_generation=lambda: binding_generation[0])
     book = install_operations_api(admin_api, portal_api, store, upstream, lambda: config, admin, portal, module_access, limit)
     costs = CostSettings(store, book, lambda: config.sub2api_url, price_basis)
     engine.costs = costs

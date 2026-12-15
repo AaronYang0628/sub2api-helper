@@ -297,7 +297,8 @@
   function comparisonDetail() {
     return { config: clone(comparisonConfig), round: clone(comparisonRound), timezone: 'Asia/Shanghai' };
   }
-  function galleryFeed() {
+  function galleryFeed(summary = false) {
+    const project = summary ? ({ content, prompt, ...work }) => ({ ...clone(work), has_preview: Boolean(content) }) : workPreview;
     const latest = galleryConfigs.map(group => {
       const works = galleryWorks.get(group.config_id) || [];
       if (!works.length) return null;
@@ -305,8 +306,8 @@
       return {
         config_id: group.config_id, group_id: group.group_id, name: group.name, model: head.model, reasoning_effort: head.reasoning_effort,
         status: head.status, created_at: head.created_at, round_id: head.round_id ?? null,
-        work: workPreview(head),
-        history: rest.slice(0, 4).map(workPreview),
+        work: project(head),
+        history: rest.slice(0, 4).map(project),
         group_name: galleryDirectory.find(entry => entry.id === group.group_id)?.name || group.name,
         platform: galleryDirectory.find(entry => entry.id === group.group_id)?.platform || null,
       };
@@ -613,8 +614,9 @@
       if (rest === 'modules' && method === 'GET') return Object.fromEntries(['benchmark', 'pricing', 'guide', 'catalog'].map(key => [key, state.modules[key] && state.modules.visibility[key] !== 'admin']));
       if (rest === 'models' && method === 'GET') return pricing(query);
       if (rest === 'guide' && method === 'GET') return { document: window.helperDemoGuideContent, links: guideLinks() };
-      if (rest === 'catalog' && method === 'GET') return demoCatalog();
-      if (/^gallery(?:\/feed|\/comparison|\/configs\/\d+\/works\/\d+)$/.test(rest) && method === 'GET') return galleryApi('/api/' + rest);
+      if (rest === 'catalog' && method === 'GET') return { ...demoCatalog(), ...(query.get('view') === 'quick' ? { pending: false } : {}) };
+      if (rest === 'gallery/previews' && method === 'POST') return previewBatch(data);
+      if (/^gallery(?:\/feed|\/comparison|\/configs\/\d+\/works\/\d+)$/.test(rest) && method === 'GET') return galleryApi('/api/' + rest, query);
       return bad('示例接口不存在。', 404);
     }
     return bad('静态演示不提供此接口；没有向外部服务发送请求。', 404);
@@ -635,8 +637,42 @@
   }
   // What the gallery page reads. It never writes: runs and settings belong to the management console,
   // which this demo does not have.
-  function galleryApi(path) {
-    if (path === '/api/gallery/feed') return galleryFeed();
+  function previewBatch(data) {
+    const works = data?.works;
+    if (!Array.isArray(works) || !works.length || works.length > 16 || works.some(pair =>
+      !Number.isSafeInteger(pair?.config_id) || pair.config_id < 1 || !Number.isSafeInteger(pair.work_id) || pair.work_id < 1)) {
+      return bad('预览请求格式无效。', 422);
+    }
+    const items = [], deferred = [], seen = new Set();
+    const visible = new Set(galleryFeed(true).items.flatMap(item => [item.work, ...item.history]).map(work => `${work.config_id}:${work.id}`));
+    let budget = 240 * 1024;
+    const encoder = new TextEncoder();
+    for (const pair of works) {
+      const { config_id, work_id } = pair, key = `${config_id}:${work_id}`;
+      if (seen.has(key) || !visible.has(key)) continue;
+      seen.add(key);
+      const work = galleryWorks.get(config_id)?.find(w => w.id === work_id);
+      if (!work?.content) continue;
+      const { group_id, id, kind, mime } = work;
+      const preview = kind === 'text' ? work.content.slice(0, 2000) : work.content;
+      const bytes = encoder.encode(preview).length;
+      const item = { config_id, group_id, id, kind, mime, preview };
+      const cost = encoder.encode(JSON.stringify(item)).length + 1;
+      if (bytes > 128 * 1024 || cost > 240 * 1024) continue;
+      if (cost > budget) deferred.push({ config_id, work_id });
+      else { items.push(item); budget -= cost; }
+    }
+    return { items, deferred };
+  }
+  function galleryApi(path, query) {
+    if (path === '/api/gallery/feed') {
+      if (query?.get('view') !== 'summary') return galleryFeed();
+      const feed = galleryFeed(true);
+      // The demo snapshot is immutable and contains no user's data. Match the production
+      // revision format without adding network or crypto dependencies to the offline site.
+      const revision = '1'.repeat(64);
+      return revision === query.get('revision') ? { unchanged: true, revision } : { ...feed, revision };
+    }
     if (path === '/api/gallery/comparison') return comparisonDetail();
     const work = path.match(/^\/api\/gallery\/configs\/(\d+)\/works\/(\d+)$/);
     if (work) {
@@ -680,10 +716,11 @@
     if (theme === 'dark' || theme === 'light') setTheme(theme === 'dark');
     const controller = window.helperGallery(document.getElementById('demo-gallery-main'), {
       timezone: 'Asia/Shanghai',
-      request: async path => {
-        const result = await fetch('/_helper/api/portal' + path, { credentials: 'omit' });
+      request: async (path, method = 'GET', body, { signal } = {}) => {
+        const result = await fetch('/_helper/api/portal' + path, { credentials: 'omit', method, signal,
+          ...(body !== undefined ? { body: JSON.stringify(body) } : {}) });
         const data = await result.json();
-        if (!result.ok) throw new Error(data.detail || '离线示例暂时无法打开。');
+        if (!result.ok) throw Object.assign(new Error(data.detail || '离线示例暂时无法打开。'), { status: result.status });
         return data;
       },
     });

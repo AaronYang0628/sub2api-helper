@@ -173,7 +173,7 @@
     container.replaceChildren(el('section', { class: 'card helper-gallery-admin-catalog' },
       el('div', { class: 'card-header' }, el('div', {}, el('h2', {}, '已配置分组'), groupCount), el('div', { class: 'button-group' }, refresh, add)),
       el('div', { class: 'card-body' }, feedback, optionsFeedback, list)), editor, logPanel, comparisonPanel, previewPanel);
-    list.append(el('p', { class: 'caption' }, '正在读取已保存分组…'));
+    list.append(el('p', { class: 'caption', role: 'status' }, el('span', { class: 'spinner', 'aria-hidden': 'true' }), '正在读取已保存分组…'));
 
     function say(text, kind = '', target = state.editorOpen ? editorFeedback : feedback) {
       target.textContent = text; target.className = `helper-gallery-admin-feedback ${kind}`;

@@ -338,6 +338,116 @@ class CatalogCacheTests(unittest.IsolatedAsyncioTestCase):
         await self.catalog.listings([group(3)])
         self.assertEqual(self.fake.reads, [KEY_THREE, KEY_FOUR, KEY_THREE])
 
+    async def test_expired_directory_is_single_flight_and_its_ttl_starts_on_completion(self):
+        await self.catalog.listings([group(3)])
+        self.fake.now += 60
+        started, release = asyncio.Event(), asyncio.Event()
+        original = self.fake.admin_model_keys
+
+        async def delayed():
+            started.set()
+            await release.wait()
+            return await original()
+
+        self.fake.keys = []
+        self.fake.admin_model_keys = delayed
+        first = asyncio.create_task(self.catalog.listings([group(3)]))
+        await asyncio.wait_for(started.wait(), 1)
+        second = asyncio.create_task(self.catalog.listings([group(3)], quick=True))
+        try:
+            await asyncio.sleep(0)  # let the second caller reach the directory lock
+            self.assertFalse(second.done(), "never serve a cached listing while its key is being rechecked")
+            self.fake.now += 70
+        finally:
+            release.set()
+        for result in await asyncio.gather(first, second):
+            self.assertEqual((result[3]['status'], result[3]['models']), ('unavailable', []))
+        await self.catalog.listings([group(3)])
+        self.assertEqual((self.fake.key_reads, len(self.fake.reads)), (2, 1))
+
+    async def test_queued_and_inflight_reads_cannot_use_a_changed_directory(self):
+        catalog = ModelCatalog(self.fake, clock=self.fake.clock, concurrency=1)
+        started, release = asyncio.Event(), asyncio.Event()
+        original = self.fake.list_models
+        calls = []
+
+        async def delayed(key):
+            calls.append(key)
+            if len(calls) == 1:
+                started.set()
+                await release.wait()
+                return [{'name': 'discarded-model'}]
+            return await original(key)
+
+        self.fake.list_models = delayed
+        request = asyncio.create_task(catalog.listings([group(3), group(4)]))
+        await asyncio.wait_for(started.wait(), 1)
+        try:
+            self.fake.keys[0]['group_id'] = 7  # first key moved while its gateway call was in flight
+            self.fake.keys.pop(1)  # second key revoked while queued
+            self.fake.now += 60
+            await catalog.listings([group(6)])  # publish the changed directory without using the gate
+        finally:
+            release.set()
+        rows = await asyncio.wait_for(request, 1)
+        self.assertEqual(calls, [KEY_THREE])
+        self.assertEqual([row['models'] for row in rows.values()], [[], []])
+        self.assertFalse(catalog._entries)
+        self.assertFalse(catalog._failures)
+
+    async def test_rebind_while_a_group_waits_for_the_gateway_slot(self):
+        catalog = ModelCatalog(self.fake, clock=self.fake.clock, concurrency=1)
+        started, release = asyncio.Event(), asyncio.Event()
+        original = self.fake.list_models
+
+        async def delayed(key):
+            answer = await original(key)
+            if key == KEY_THREE:
+                started.set()
+                await release.wait()
+            return answer
+
+        self.fake.list_models = delayed
+        request = asyncio.create_task(catalog.listings([group(3), group(4)]))
+        await asyncio.wait_for(started.wait(), 1)
+        catalog.clear()
+        self.fake.keys = [{'id': 51, 'group_id': 4, 'key': KEY_FIVE}]
+        release.set()
+        rows = await asyncio.wait_for(request, 1)
+        self.assertEqual(self.fake.reads, [KEY_THREE, KEY_FIVE])
+        self.assertEqual(rows[3]['models'], [])
+        self.assertEqual(rows[4]['models'], LISTINGS[KEY_FIVE])
+
+    async def test_quick_does_not_treat_a_stale_listing_as_a_fresh_hit(self):
+        await self.catalog.listings([group(3)])
+        self.fake.now += 300
+        self.fake.answers[KEY_THREE] = UpstreamError('offline', 502)
+        self.assertTrue((await self.catalog.listings([group(3)]))[3]['stale'])
+        rows = await self.catalog.listings([group(3), group(4)], quick=True)
+        self.assertEqual((rows[3]['stale'], rows[4]['status']), (True, 'empty'))
+        self.assertEqual(self.fake.reads, [KEY_THREE, KEY_THREE, KEY_FOUR])
+
+    async def test_adding_or_reordering_backup_keys_keeps_a_fresh_listing(self):
+        await self.catalog.listings([group(3)])
+        self.fake.keys.insert(0, {'id': 32, 'group_id': 3, 'key': KEY_FOUR})
+        for _ in range(2):
+            self.fake.now += 60
+            rows = await self.catalog.listings([group(3)], quick=True)
+            self.assertEqual(rows[3]['models'], LISTINGS[KEY_THREE])
+            self.fake.keys.reverse()
+        self.assertEqual(self.fake.reads, [KEY_THREE])
+
+    async def test_negative_cache_does_not_outlive_a_replaced_key(self):
+        catalog = ModelCatalog(self.fake, clock=self.fake.clock, keys_ttl=10)
+        self.fake.answers[KEY_THREE] = UpstreamError('refused', 403)
+        self.assertEqual((await catalog.listings([group(3)]))[3]['status'], 'unavailable')
+        # Key material replaced, id retained, refusal still within its 60s TTL.
+        self.fake.keys[0]['key'] = KEY_FIVE
+        self.fake.now += 10
+        rows = await catalog.listings([group(3)])
+        self.assertEqual(rows[3]['models'], LISTINGS[KEY_FIVE])
+        self.assertEqual(self.fake.reads, [KEY_THREE, KEY_FIVE])
+
     async def test_concurrent_views_share_one_refresh_per_group(self):
         self.fake.gate = asyncio.Semaphore(0)
         catalog = ModelCatalog(self.fake, clock=self.fake.clock, timeout=30)
@@ -349,6 +459,28 @@ class CatalogCacheTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(all(result == results[0] for result in results))
         self.assertEqual(len(self.fake.reads), 2)
         self.assertEqual(results[0][3]["status"], "ok")
+
+    async def test_cancel_after_one_key_refuses_cannot_revive_its_stale_listing(self):
+        self.fake.keys.append({'id': 32, 'group_id': 3, 'key': KEY_FOUR})
+        await self.catalog.listings([group(3)])
+        self.fake.now += 300
+        started = asyncio.Event()
+
+        async def list_models(key):
+            if key == KEY_THREE:
+                raise UpstreamError('refused', 403)
+            started.set()
+            await asyncio.Event().wait()
+
+        self.fake.list_models = list_models
+        request = asyncio.create_task(self.catalog.listings([group(3)]))
+        await asyncio.wait_for(started.wait(), 1)
+        request.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await request
+        self.fake.list_models = AsyncMock(side_effect=UpstreamError('offline', 502))
+        row = (await self.catalog.listings([group(3)]))[3]
+        self.assertEqual((row['models'], row['status'], row['stale']), ([], 'unavailable', False))
 
     async def test_a_refusal_never_falls_back_to_an_older_listing_and_is_not_retried_at_once(self):
         await self.catalog.listings([group(3)])
@@ -670,6 +802,53 @@ class CatalogApiTests(unittest.TestCase):
         self.assertEqual(self.client.get("/_helper/api/portal/catalog", headers=self.portal()).status_code, 404)
         self.assertEqual(self.client.get("/_helper/features/catalog").status_code, 404)
         self.assertEqual(self.upstream.fake.reads, [])
+
+    def test_a_warm_listing_is_rechecked_if_its_key_expires_during_price_loading(self):
+        self.store.set_setting('modules', self.modules)
+        self.read()  # both visible groups are now warm
+        fake = self.upstream.fake
+
+        async def prices_after_revocation():
+            fake.now += 60
+            fake.keys = []
+            return True
+
+        self.prices.ensure = prices_after_revocation
+        _, body = self.read()
+        self.assertEqual([(g['status'], g['models']) for g in body['groups']], [('unavailable', []), ('unavailable', [])])
+        self.assertEqual((fake.key_reads, len(fake.reads)), (2, 2))
+
+    def test_quick_catalog_defers_only_mixed_reads_and_rechecks_access_on_completion(self):
+        self.store.set_setting('modules', self.modules)
+        headers = self.portal()
+        url = '/_helper/api/portal/catalog'
+        fake = self.upstream.fake
+        allowed = self.upstream.allowed['user-jwt']
+
+        def read(quick=True):
+            response = self.client.get(url, params={'view': 'quick'} if quick else {}, headers=headers)
+            self.assertEqual(response.status_code, 200)
+            return response.json()
+
+        allowed[:] = [8]  # subscription only: don't even look up model keys
+        self.assertEqual((read()['groups'], fake.key_reads, len(fake.reads)), ([], 0, 0))
+        allowed[:] = [3]
+        cold = read()
+        self.assertIs(cold['pending'], False)
+        self.assertEqual(cold['groups'][0]['status'], 'ok')
+        self.assertEqual(read(), cold)
+        self.assertEqual((fake.key_reads, len(fake.reads)), (1, 1))
+        allowed.append(4)
+        mixed = read()
+        self.assertIs(mixed['pending'], True)
+        self.assertEqual([(row['status'], len(row['models'])) for row in mixed['groups']], [('ok', 3), ('pending', 0)])
+        self.assertEqual(len(fake.reads), 1, 'quick reads do not start a background refresh')
+        allowed[:] = [4]  # the formerly warm group is no longer authorised
+        headers['X-Locale'] = 'en'
+        full = read(quick=False)
+        self.assertNotIn('pending', full)
+        self.assertEqual([(row['id'], row['name'], row['status']) for row in full['groups']], [(4, '空分组@en', 'empty')])
+        self.assertEqual((fake.key_reads, len(fake.reads)), (1, 2))
 
     def test_ordinary_users_see_only_their_active_groups_and_only_those_are_read(self):
         self.store.set_setting("modules", self.modules)

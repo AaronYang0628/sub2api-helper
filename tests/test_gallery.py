@@ -4,6 +4,7 @@ import asyncio
 from datetime import datetime, timedelta, timezone
 import json
 from pathlib import Path
+import sqlite3
 import tempfile
 from types import SimpleNamespace
 import unittest
@@ -1691,6 +1692,39 @@ class GalleryTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(group_work["content_bytes"], len(self.result["content"]))
             self.assertEqual(self.gallery.work(item["config_id"], item["work"]["id"])["content"], self.result["content"])
 
+    async def test_summary_never_reads_run_bodies_prompts_or_diagnostics(self):
+        self.configure(enabled=True)
+        self.configure(2)
+        self.result = {'kind': 'text', 'content': '字' * 3000}
+        first = await self.complete()
+        second = await self.complete()
+        hidden = await self.complete(2)
+        self.store.set_setting('modules', {'benchmark': True})
+        reads = []
+        def authorize(action, table, column, *_):
+            if action == sqlite3.SQLITE_READ:
+                reads.append((table, column))
+                if table == 'gallery_runs' and column in ('prompt', 'content', 'diagnostic'):
+                    return sqlite3.SQLITE_DENY
+            return sqlite3.SQLITE_OK
+        self.store._db.set_authorizer(authorize)
+        try:
+            with patch('helper.gallery.MAX_PREVIEW_BYTES', 8000):
+                summary = self.gallery.feed(allowed={1}, summary=True)
+                self.assertEqual(self.gallery.previews([(2, hidden['id']), (1, first['id'])], allowed={1}), [])
+        finally:
+            self.store._db.set_authorizer(None)
+        self.assertIn(('gallery_runs', 'body_bytes'), reads)
+        self.assertFalse(any(table == 'gallery_rounds' and col == 'prompt' for table, col in reads))
+        item, = summary['items']
+        self.assertEqual(summary['next_at'], (self.clock.now + timedelta(minutes=30)).isoformat())
+        self.assertIs(item['work']['has_preview'], True)
+        self.assertIs(item['history'][0]['has_preview'], False)
+        self.assertEqual(item['work']['content_bytes'], 9000)
+        self.assertNotIn('preview', item['work'])
+        preview, = self.gallery.previews([(1, second['id']), (1, second['id'])], allowed={1})
+        self.assertEqual(preview['preview'], '字' * 2000)
+
     async def test_feed_has_no_untested_placeholders_and_empty_acl_reads_nothing(self):
         self.assertEqual(self.gallery.feed(), {"items": [], "next_at": None})
         self.configure()
@@ -1890,6 +1924,8 @@ class GalleryMigrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(gallery.view(12)["stats"], {"total": 1, "success_24h": 8, "failed_24h": 2})
         self.assertEqual(gallery.view(27)["group"]["next_at"], datetime.fromtimestamp(self.deadline, timezone.utc).isoformat())
         old = gallery.work(12, 75)
+        self.assertTrue(gallery.feed(allowed={12}, summary=True)['items'][0]['work']['has_preview'])
+        self.assertEqual(gallery.previews([(12, 75)], allowed={12})[0]['preview'], 'work')
         self.assertEqual((old["config_id"], old["group_id"], old["content"], old["round_id"], old["diagnostic"], old["reasoning_effort"]),
                          (12, 12, "work", None, None, "default"))
         self.assertEqual([row["name"] for row in self.db.execute('PRAGMA table_info(gallery_stats)') if row["pk"]], ["config_id", "bucket"])

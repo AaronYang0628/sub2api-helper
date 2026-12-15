@@ -77,7 +77,7 @@ TZ=Asia/Shanghai
 | 保存同题成员 | `PUT /gallery/comparison` 使用 `config_ids`，不再使用 `group_ids` |
 | 终止本轮 | 管理端 `POST /gallery/comparison/rounds/{round_id}/stop`；仅针对所选轮次，停止完成后再编辑。不取消未来定时计划。 |
 
-创建、查看及编辑配置仍返回 `{group, stats, works}`。门户以 `/_helper/api/portal` 为前缀，配置和作品详情使用相同的只读路径；`GET /gallery/feed` 仍是作品总览。即使两条配置属于同组，作品也只能通过所属配置的路径读取。旧 `/gallery/{group_id}` 及其子路径不再提供，返回 404。重复的模型配置、删除生成中或仍参与同题对比的配置等冲突返回 409。
+创建、查看及编辑配置仍返回 `{group, stats, works}`。门户以 `/_helper/api/portal` 为前缀，配置和作品详情使用相同的只读路径；`GET /gallery/feed` 仍是作品总览，旧参数与预览格式不变。内置阅读器使用 `GET /gallery/feed?view=summary`（仅元数据），必要时携带上次响应的 `revision` 复核，未变时只返回 `unchanged` 和版本。只有进入视口的作品才通过 `POST /gallery/previews` 按配置与作品 ID 批量读取预览（最多 16 件，JSON 最大 256 KiB）；该 POST 只读，不提交生成任务。门户的每次请求都按当前会话、功能开关和分组权限验证；管理台走管理鉴权。即使两条配置属于同组，作品也只能通过所属配置的路径读取。旧 `/gallery/{group_id}` 及其子路径不再提供，返回 404。重复的模型配置、删除生成中或仍参与同题对比的配置等冲突返回 409。
 
 单条配置不再设置创作提示词；旧客户端提交的 `prompt` 会被忽略。手动或定时单独生成时，即使配置不是同题成员，也使用「同题对比」已保存的统一提示词；未保存或清除同题设置后使用服务端默认提示词。任务启动时就把实际提示词记入作品，之后编辑不会改变进行中或历史作品。
 
