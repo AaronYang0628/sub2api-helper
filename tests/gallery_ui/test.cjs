@@ -612,6 +612,13 @@ async function checkPublicGuide(browser, backendOrigin, siteOrigin, guideAuth, h
   const browser = await chromium.launch({ executablePath: process.env.HELPER_CHROMIUM_PATH || '/usr/bin/chromium', headless: true, args: ['--no-sandbox', '--disable-dev-shm-usage'] });
   try {
     const page = await browser.newPage({ viewport: { width: 1440, height: 1100 }, locale: 'zh-CN' }), errors = [];
+    // Older embedded browsers have AbortController but lack the static helpers.
+    await page.addInitScript(() => {
+      Object.defineProperties(AbortSignal, {
+        any: { configurable: true, value: undefined },
+        timeout: { configurable: true, value: undefined },
+      });
+    });
     page.on('pageerror', error => errors.push(error.message));
     page.on('console', item => { if (item.type() === 'error' && !/Blocked script execution|Content Security Policy|Failed to load resource|Refused to|violates the following/.test(item.text())) errors.push(item.text()); });
     // Feed reads and preview batches, as observed by the fixture. ``calls`` records pathnames only.

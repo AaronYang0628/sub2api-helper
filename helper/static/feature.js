@@ -34,33 +34,51 @@ function loadingStatus(text) {
 async function request(endpoint, method = 'GET', data, { signal } = {}) {
   // Only these feature pages use the bounded read policy; the shared request helper
   // also serves operations other than these read-only screens.
-  const timeout = quickerFeature ? AbortSignal.timeout(endpoint === '/catalog' || endpoint === '/catalog?view=quick' ? 45000 : 30000) : null;
-  const requestSignal = AbortSignal.any([lifetime.signal, ...(signal ? [signal] : []), ...(timeout ? [timeout] : [])]);
+  const signals = signal ? [lifetime.signal, signal] : [lifetime.signal];
+  const controller = new AbortController();
+  const abort = () => controller.abort();
+  let timedOut = false;
+  // Some embedded browsers have AbortController but not AbortSignal.any/timeout.
+  for (const source of signals) {
+    if (source.aborted) abort();
+    else source.addEventListener('abort', abort, { once: true });
+  }
+  const deadline = quickerFeature ? setTimeout(() => {
+    timedOut = true;
+    abort();
+  }, endpoint === '/catalog' || endpoint === '/catalog?view=quick' ? 45000 : 30000) : null;
   function readFailed() {
-    if (lifetime.signal.aborted || signal?.aborted) return new DOMException('读取已取消', 'AbortError');
-    if (timeout?.aborted) return portalError('读取超时，请稍后重试。');
+    if (signals.some(source => source.aborted)) return new DOMException('读取已取消', 'AbortError');
+    if (timedOut) return portalError('读取超时，请稍后重试。');
     return portalError('连接中断，未能读取完整数据，请重试。');
   }
-  let response;
   try {
-    response = await fetch(`/_helper/api/portal${endpoint}`, { method, credentials: 'omit', redirect: 'error', cache: 'no-store', signal: requestSignal, headers: { ...(portalSession ? { 'X-Portal-Session': portalSession } : {}), ...(requestedLocale ? { 'X-Locale': requestedLocale } : {}), ...(data !== undefined ? { 'Content-Type': 'application/json' } : {}) }, ...(data !== undefined ? { body: JSON.stringify(data) } : {}) });
-  } catch (_) { throw readFailed(); }
-  if (!response.ok && quickerFeature) {
-    const messages = { 401: '登录身份已失效，请从 sub2api 的自定义菜单重新打开。', 403: '当前账号无权查看此内容。', 404: '内容已移除、尚未开放或没有查看权限。', 409: '站点连接或会话设置已变更，请从 sub2api 的自定义菜单重新打开。', 429: '请求过于频繁，请稍后重试。' };
-    throw portalError(messages[response.status] || `暂时无法读取，请稍后重试（HTTP ${response.status}）。`, response.status);
+    let response;
+    try {
+      response = await fetch(`/_helper/api/portal${endpoint}`, { method, credentials: 'omit', redirect: 'error', cache: 'no-store', signal: controller.signal, headers: { ...(portalSession ? { 'X-Portal-Session': portalSession } : {}), ...(requestedLocale ? { 'X-Locale': requestedLocale } : {}), ...(data !== undefined ? { 'Content-Type': 'application/json' } : {}) }, ...(data !== undefined ? { body: JSON.stringify(data) } : {}) });
+    } catch (_) { throw readFailed(); }
+    if (controller.signal.aborted) throw readFailed();
+    if (!response.ok && quickerFeature) {
+      const messages = { 401: '登录身份已失效，请从 sub2api 的自定义菜单重新打开。', 403: '当前账号无权查看此内容。', 404: '内容已移除、尚未开放或没有查看权限。', 409: '站点连接或会话设置已变更，请从 sub2api 的自定义菜单重新打开。', 429: '请求过于频繁，请稍后重试。' };
+      throw portalError(messages[response.status] || `暂时无法读取，请稍后重试（HTTP ${response.status}）。`, response.status);
+    }
+    let body;
+    try { body = await response.json(); }
+    catch (error) {
+      if (controller.signal.aborted || !(error instanceof SyntaxError)) throw readFailed();
+      if (response.ok) throw portalError('服务器未返回有效 JSON，数据可能不完整，请重试。', response.status);
+      body = null;
+    }
+    if (controller.signal.aborted) throw readFailed();
+    if (!response.ok) {
+      const detail = body?.detail || body?.message || `请求失败 (${response.status})`;
+      throw portalError(typeof detail === 'string' ? detail : `请求失败 (${response.status})`, response.status);
+    }
+    return body;
+  } finally {
+    clearTimeout(deadline);
+    for (const source of signals) source.removeEventListener('abort', abort);
   }
-  let body;
-  try { body = await response.json(); }
-  catch (error) {
-    if (requestSignal.aborted || !(error instanceof SyntaxError)) throw readFailed();
-    if (response.ok) throw portalError('服务器未返回有效 JSON，数据可能不完整，请重试。', response.status);
-    body = null;
-  }
-  if (!response.ok) {
-    const detail = body?.detail || body?.message || `请求失败 (${response.status})`;
-    throw portalError(typeof detail === 'string' ? detail : `请求失败 (${response.status})`, response.status);
-  }
-  return body;
 }
 const PLATFORMS = new Set(['anthropic', 'openai', 'gemini', 'antigravity', 'grok', 'kimi', 'zhipu', 'deepseek', 'minimax', 'composite']);
 const platformClass = value => PLATFORMS.has(String(value || '').toLowerCase()) ? String(value).toLowerCase() : 'default';
