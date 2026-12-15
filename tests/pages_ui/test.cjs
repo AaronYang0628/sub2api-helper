@@ -21,7 +21,12 @@ const base = 'https://example.invalid/sub2api-helper/';
       errors.push('Unexpected external request or missing asset: ' + url.pathname);
       await route.abort();
     });
-    await context.addInitScript(() => Object.defineProperty(navigator, 'clipboard', { value: { writeText: async text => { window.copied = text; } } }));
+    // Chrome may initialize the same navigator again for a new tab or iframe.
+    await context.addInitScript(() => {
+      Object.defineProperty(navigator, 'clipboard', { configurable: true, value: {
+        writeText: async text => { window.copied = text; },
+      } });
+    });
     const page = await context.newPage();
     await page.goto(base + 'custom/guide/');
     const reader = page.frameLocator('iframe');
