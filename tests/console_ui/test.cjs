@@ -1302,7 +1302,11 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
     assert((await rowText(3)).includes('已跳过') && (await rowText(3)).includes('规则 #removed-rule'), 'records of deleted rules keep the rule ID fallback');
     await records.getByText('存在待核对的发放记录，这些记录不会自动重试。请先在 sub2api 核查余额变更记录，确认结果后再处理，避免重复奖励。', { exact: true }).waitFor();
     assert.equal(pendingMetrics.length, 2);
-    const [modelsResponse, rankingResponse] = pendingMetrics.splice(0);
+    // Requests are concurrent; the first socket to reach the fixture may be the ranking one.
+    const metricResponse = path => pendingMetrics.find(res => new URL(res.req.url, origin).pathname === '/_helper/api/admin' + path);
+    const modelsResponse = metricResponse('/analytics/models'), rankingResponse = metricResponse('/analytics/ranking');
+    assert(modelsResponse && rankingResponse, 'both distinct metric endpoints are pending');
+    pendingMetrics.length = 0;
     modelsResponse.writeHead(403, { 'Content-Type': 'application/json' }); modelsResponse.end(JSON.stringify({ detail: '此统计暂不可用' }));
     rankingResponse.writeHead(200, { 'Content-Type': 'application/json' }); rankingResponse.end(JSON.stringify(metricReply('/analytics/ranking')));
     holdMetrics = false;
