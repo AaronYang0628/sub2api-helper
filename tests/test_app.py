@@ -8,6 +8,7 @@ import logging
 import tempfile
 import unittest
 from unittest.mock import AsyncMock, patch
+from zoneinfo import ZoneInfo
 
 from fastapi.testclient import TestClient
 import httpx
@@ -1819,6 +1820,34 @@ class AppTests(unittest.TestCase):
                 self.assertEqual(client_b.get("/_helper/api/admin/mail-summaries", headers=self.auth).json(), {"summaries": {}})
                 # The legacy ledger row must not leak into a rebound site's marks either.
                 self.assertEqual(client_b.get("/_helper/api/admin/reminder-marks", headers=self.auth).json(), {"marks": {}})
+
+    def test_console_balance_marks_combined_read_live_check_and_dismiss(self):
+        now = datetime.now(timezone.utc)
+        rule = self.store.create("automations", {"name": "余额", "type": "balance_below_usage", "enabled": True, "color": "red", "timezone": "Asia/Shanghai"})
+        self.store.record_balance_scan(rule_id=rule["id"], site=self.config.sub2api_url, zone="Asia/Shanghai", now=now, truncated=False,
+                                       day=now.astimezone(ZoneInfo("Asia/Shanghai")).date().isoformat(), cleared=set(),
+                                       flagged=[{"user_id": 7, "balance": "1", "spent": "3"}])
+        self.upstream.users[0]["balance"] = 1
+        base = "/_helper/api/admin/users"
+        self.assertIsInstance(self.client.get(base, headers=self.auth).json(), list)
+        self.assertNotIn("balance", str(self.client.get(base, headers=self.auth).json()))
+        combined = self.client.get(base + "?with_marks=true", headers=self.auth).json()
+        self.assertEqual(set(combined), {"users", "summaries", "marks"})
+        mark = combined["summaries"]["7"]
+        self.assertEqual((mark["source"], mark["tone"], mark["has_mail"]), ("balance", "red", False))
+        flag_id = mark["balance_flag_id"]
+        # The standalone summaries read checks the wallet live as well.
+        self.upstream.users[0]["balance"] = 3
+        self.assertEqual(self.client.get("/_helper/api/admin/mail-summaries", headers=self.auth).json(), {"summaries": {}})
+        self.assertEqual(self.client.get(base + "?with_marks=true", headers=self.auth).json()["summaries"], {})
+        dismiss = base + "/7/balance-flag/dismiss"
+        self.assertEqual(self.client.post(dismiss, json={"balance_flag_id": flag_id}).status_code, 401)
+        self.assertEqual(self.client.post(dismiss, headers=self.auth, json={"balance_flag_id": flag_id}).status_code, 409, "stale: wallet covers usage")
+        self.upstream.users[0]["balance"] = 1
+        self.assertEqual(self.client.post(dismiss, headers=self.auth, json={"balance_flag_id": "other"}).status_code, 409)
+        self.assertEqual(self.client.post(dismiss, headers=self.auth, json={"balance_flag_id": flag_id}).json(), {"ok": True})
+        self.assertEqual(self.client.get(base + "?with_marks=true", headers=self.auth).json()["summaries"], {})
+        self.assertEqual(self.upstream.writes, [])
 
     def test_model_price_extended_capabilities_validation_and_cost_round_trip(self):
         path = "/_helper/api/admin/pricing-settings"

@@ -147,7 +147,9 @@ class AutomationTests(unittest.IsolatedAsyncioTestCase):
         first = await self.engine.tick(NOW)
         self.assertEqual([r["executed"] for r in first], [1])
         flags = self.store.get_setting("user_flags")
-        self.assertEqual((flags["rule_id"], flags["site"], flags["users"]), (saved["id"], "https://sub2api.example.test", {"1": {"balance": "1", "spent": "3"}}))
+        self.assertEqual((flags["rule_id"], flags["site"], flags["day"], flags["timezone"]), (saved["id"], "https://sub2api.example.test", "2026-11-01", "Asia/Shanghai"))
+        self.assertEqual({k: v for k, v in flags["users"]["1"].items() if k != "episode"}, {"balance": "1", "spent": "3"})
+        first_episode = flags["users"]["1"]["episode"]
         reads = len(self.upstream.breakdown_calls)
         self.assertEqual(await self.engine.tick(NOW + timedelta(seconds=290)), [], "not due yet")
         self.assertEqual(len(self.upstream.breakdown_calls), reads)
@@ -155,10 +157,35 @@ class AutomationTests(unittest.IsolatedAsyncioTestCase):
         again = await self.engine.tick(NOW + timedelta(seconds=301))
         self.assertEqual([r["executed"] for r in again], [0])
         self.assertEqual(self.store.get_setting("user_flags")["users"], {})
+        self.assertEqual(self.store.get_setting("user_flags")["episodes"], {}, "confirmed recovery ends the episode")
+        self.upstream.users[1]["balance"] = 1.0
+        await self.engine.tick(NOW + timedelta(seconds=700))
+        self.assertNotEqual(self.store.get_setting("user_flags")["users"]["1"]["episode"], first_episode)
         self.store.update("automations", saved["id"], {"enabled": False})
         reads = len(self.upstream.breakdown_calls)
         self.assertEqual(await self.engine.tick(NOW + timedelta(hours=1)), [])
         self.assertEqual(len(self.upstream.breakdown_calls), reads, "a disabled rule costs no upstream reads")
+
+    async def test_balance_scan_keeps_exact_amounts_and_judges_only_users_it_saw_when_truncated(self):
+        self.upstream.users[1]["balance"] = 1.005
+        self.upstream.spent[(1, 0)] = 3.125
+        self.upstream.spent[(1, None)] = 3.125
+        self.upstream.today = [{"user_id": 1, "actual_cost": 3.125}]
+        rule = self.store.create("automations", self.balance_rule(id=None))
+        with patch("helper.automation.USER_BREAKDOWN_LIMIT", 1):
+            await self.engine.run(rule, NOW)
+        flags = self.store.get_setting("user_flags")
+        self.assertEqual((flags["users"]["1"]["balance"], flags["users"]["1"]["spent"]), ("1.005", "3.125"))
+        self.assertTrue(flags["truncated"])
+        episode = flags["episodes"]["1"]
+        # User 3 is absent from the truncated list: unjudged, so a carried episode is kept.
+        self.store.set_setting("user_flags", flags | {"episodes": flags["episodes"] | {"3": "keep3"}})
+        with patch("helper.automation.USER_BREAKDOWN_LIMIT", 1):
+            await self.engine.run(rule, NOW)
+        again = self.store.get_setting("user_flags")
+        self.assertEqual(again["episodes"], {"1": episode, "3": "keep3"})
+        await self.engine.run(rule, NOW)
+        self.assertNotIn("3", self.store.get_setting("user_flags")["episodes"], "a complete list confirms user 3 is fine")
 
     async def test_balance_rule_refuses_to_act_when_the_billing_filter_is_ignored(self):
         saved = self.store.create("automations", self.balance_rule(id=None))

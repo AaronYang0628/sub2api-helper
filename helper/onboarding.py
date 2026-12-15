@@ -1,0 +1,191 @@
+"""A site's editable first-use handbook. The reader never needs a model key or usage log."""
+
+import hashlib
+import json
+from pathlib import Path
+from typing import Literal
+
+from fastapi import Depends, Header, HTTPException, Request, Response
+from fastapi.responses import FileResponse
+from pydantic import Field, ValidationError, field_validator, model_validator
+
+from .guide_images import GuideStep, image_references
+from .key_guides import document_bytes, is_base_url, is_label
+from .schemas import Input
+from .upstream import UpstreamError
+
+
+class Chapter(Input):
+    id: Literal['keys', 'topup', 'status', 'models', 'errors']
+    title: str = Field(strict=True)
+    steps: list[GuideStep] = Field(min_length=1, max_length=12)
+
+    @field_validator('title')
+    @classmethod
+    def title_text(cls, value):
+        if not is_label(value, 60):
+            raise ValueError('章节标题须为 1 至 60 个可见字符')
+        return value
+
+
+class Handbook(Input):
+    chapters: list[Chapter] = Field(min_length=5, max_length=5)
+    status_url: str = Field(strict=True)
+
+    @field_validator('status_url')
+    @classmethod
+    def valid_status_page(cls, value):
+        if value and not (value.startswith('https://') and is_base_url(value)):
+            raise ValueError('状态页须为 HTTPS 地址，不含账号、查询参数或片段')
+        return value
+
+    @model_validator(mode='after')
+    def complete(self):
+        if len({c.id for c in self.chapters}) != 5:
+            raise ValueError('每个章节须出现一次')
+        if document_bytes(self.model_dump()) > 60 * 1024:
+            raise ValueError('文字与图片引用合计不能超过 60 KiB')
+        return self
+
+
+DEFAULT = Handbook.model_validate_json(Path(__file__).with_name('guide-content.json').read_bytes()).model_dump()
+
+
+def handbook_scope(site):
+    address = (site or '').strip().rstrip('/')
+    return 'onboarding:' + hashlib.sha256(address.encode()).hexdigest() if address else None
+
+
+def read_handbook(store, key):
+    saved = store.get_setting(key)
+    if saved is None:
+        return DEFAULT
+    try:
+        return Handbook.model_validate(saved).model_dump()
+    except ValidationError:
+        raise HTTPException(409, '已保存的使用前必读格式不兼容，请检查版本') from None
+
+
+def revision(scope, document, public):
+    # A draft opened before publication must not be saved to a now-public audience.
+    body = json.dumps([public, document], ensure_ascii=False, sort_keys=True, separators=(',', ':'))
+    return '"' + hashlib.sha256((scope + ':' + body).encode()).hexdigest() + '"'
+
+
+def site_links(origin, options, standard, catalog):
+    # Never copy links from the enclosing iframe's query or forward its authentication parameters.
+    if not origin:
+        return {}
+    paths = {'keys': '/keys'}
+    if options.get('channel_monitor_enabled') is True:
+        paths['status'] = '/monitor'
+    if catalog and options.get('catalog_menu'):
+        paths['models'] = '/custom/sub2api-helper-catalog'
+    if standard:
+        paths['redeem'] = '/redeem'
+        if options.get('payment_enabled') is True and options.get('payment_balance_disabled') is False:
+            paths['topup'] = '/purchase'
+        if options.get('allow_user_view_error_requests') is True:
+            paths['errors'] = '/usage'
+    return {name: origin + path for name, path in paths.items()}
+
+
+def guide_options(settings, role):
+    """Only boolean availability hints, never administrator settings or menu URLs."""
+    fields = ('channel_monitor_enabled', 'payment_enabled', 'payment_balance_disabled', 'allow_user_view_error_requests')
+    result = {name: settings[name] for name in fields if type(settings.get(name)) is bool}
+    menus = settings.get('custom_menu_items')
+    result['catalog_menu'] = isinstance(menus, list) and any(
+        isinstance(item, dict) and item.get('id') == 'sub2api-helper-catalog'
+        and item.get('visibility') in ('user', role) for item in menus)
+    return result
+
+
+def install_onboarding_api(app, admin_api, portal_api, store, images, upstream, site, origin,
+                           admin, portal, module_access, current_modules, limit):
+    def scope():
+        key = handbook_scope(site())
+        if not key:
+            raise HTTPException(503, '请先连接 sub2api，再编辑使用前必读')
+        return key
+
+    def referenced_image(key, image_id):
+        if image_id not in image_references(read_handbook(store, key)):
+            raise HTTPException(404, '图片不存在')
+        return images.read(key, image_id)
+
+    def public_scope():
+        # This is a separate, local-only reader, not a fallback for an expired portal session.
+        # current_modules checks the grant, the site's binding, and the menu's state and placement.
+        if not current_modules().guide_public:
+            raise HTTPException(404, '本站未开放免登录阅读')
+        return scope()
+
+    @app.get('/_helper/guide')
+    async def public_page():
+        public_scope()
+        return FileResponse(Path(__file__).with_name('public-guide.html'))
+
+    @app.get('/_helper/api/public/guide')
+    async def public_guide():
+        key = public_scope()
+        parent = origin()
+        return {'document': read_handbook(store, key), 'login_url': parent + '/login' if parent else ''}
+
+    @app.get('/_helper/api/public/guide/images/{image_id}')
+    async def public_image(image_id: str):
+        return referenced_image(public_scope(), image_id)
+
+    @admin_api.get('/guide', dependencies=[Depends(admin)])
+    async def edit_guide(response: Response):
+        key = scope()
+        document = read_handbook(store, key)
+        public = current_modules().guide_public
+        response.headers['ETag'] = revision(key, document, public)
+        return {'document': document, 'defaults': DEFAULT, 'guide_public': public}
+
+    @admin_api.put('/guide', dependencies=[Depends(admin)])
+    async def save_guide(value: Handbook, request: Request, response: Response, if_match: str = Header(default='')):
+        limit(request, 'guide.save', 30)
+        key = scope()
+        # No await between the revision check and the atomic update. A previous site's edit cannot apply here.
+        public = current_modules().guide_public
+        if if_match != revision(key, read_handbook(store, key), public):
+            raise HTTPException(409, '教程内容或免登录访问设置已更改，请重新打开编辑器后再保存')
+        document = value.model_dump()
+        images.save(key, None if document == DEFAULT else document)
+        store.audit('guide.save', 'guide', detail=f'steps={sum(len(c.steps) for c in value.chapters)}')
+        response.headers['ETag'] = revision(key, document, public)
+        return {'document': document}
+
+    @admin_api.post('/guide/images', dependencies=[Depends(admin)])
+    async def upload_image(request: Request):
+        limit(request, 'guide.upload', 30)
+        key = scope()
+        result = await images.upload(request, key)
+        stat = images.stat(key, result['id']) or {}
+        store.audit('guide.upload', 'guide', detail=f"width={stat.get('width')}, height={stat.get('height')}, bytes={stat.get('bytes')}")
+        return result
+
+    @admin_api.get('/guide/images/{image_id}', dependencies=[Depends(admin)])
+    async def preview_image(image_id: str):
+        return images.read(scope(), image_id)
+
+    @portal_api.get('/guide')
+    async def get_guide(identity=Depends(portal)):
+        module_access('guide', identity)
+        key = scope()
+        try:
+            standard = await upstream.standard_user_mode(identity['token'], identity['profile']['id'])
+        except UpstreamError:
+            standard = False  # Show the instructions without speculative shortcuts.
+        if key != scope():
+            raise HTTPException(409, '站点已更改，请重新进入')
+        flags = module_access('guide', identity)
+        show_catalog = flags['catalog'] and (flags['visibility']['catalog'] == 'user' or identity['profile']['role'] == 'admin')
+        return {'document': read_handbook(store, key), 'links': site_links(origin(), identity['guide_options'], standard, show_catalog)}
+
+    @portal_api.get('/guide/images/{image_id}')
+    async def get_image(image_id: str, identity=Depends(portal)):
+        module_access('guide', identity)
+        return referenced_image(scope(), image_id)

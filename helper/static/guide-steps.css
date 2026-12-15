@@ -1,0 +1,54 @@
+/* Picture-text guide steps (guide-steps.js). Layout and states only: the controls use the
+ * host page's own .input/.btn classes, and the colours follow the same light/dark tokens as
+ * the native row enhancements. All selectors are prefixed gh-step-. */
+.gh-step { display: grid; gap: .625rem; min-width: 0; }
+.gh-step-title { margin: 0; font-size: .9375rem; font-weight: 600; line-height: 1.4; color: #111827; overflow-wrap: anywhere; }
+.dark .gh-step-title { color: #f3f4f6; }
+.gh-step-text { margin: 0; font-size: .875rem; line-height: 1.625; white-space: pre-wrap; overflow-wrap: anywhere; color: #4b5563; }
+.dark .gh-step-text { color: #9ca3af; }
+.gh-step-empty { margin: 0; font-size: .8125rem; color: #9ca3af; }
+.dark .gh-step-empty { color: #6b7280; }
+.gh-step-icon { flex-shrink: 0; width: 1rem; height: 1rem; }
+.gh-step-note-icon { width: 1.125rem; height: 1.125rem; }
+
+/* The illustration: a bordered card the reader can click to enlarge. Broken or missing
+ * pictures become a note in the same shape, so the text around them keeps its place. */
+.gh-step-figure { display: grid; gap: .375rem; margin: 0; min-width: 0; }
+.gh-step-image-button { display: block; width: fit-content; max-width: 100%; margin: 0; padding: .375rem; border: 1px solid #e5e7eb; border-radius: .75rem; background: #f9fafb; cursor: zoom-in; overflow: hidden; }
+.gh-step-image-button:hover { border-color: #d1d5db; background: #f3f4f6; }
+.gh-step-image-button:disabled { cursor: default; }
+.dark .gh-step-image-button { border-color: #334155; background: rgba(15, 23, 42, .5); }
+.dark .gh-step-image-button:hover { border-color: #475569; background: rgba(30, 41, 59, .5); }
+.gh-step-image-button:focus-visible, .gh-step-zoom-close:focus-visible { outline: 2px solid rgba(20, 184, 166, .5); outline-offset: 2px; }
+.gh-step-image { display: block; max-width: 100%; max-height: 22rem; border-radius: .5rem; object-fit: contain; }
+.gh-step-caption { margin: 0; font-size: .75rem; line-height: 1.5; color: #6b7280; overflow-wrap: anywhere; }
+.dark .gh-step-caption { color: #9ca3af; }
+.gh-step-note { display: inline-flex; align-items: center; gap: .5rem; padding: 1rem 1.25rem; font-size: .8125rem; line-height: 1.5; color: #64748b; }
+.dark .gh-step-note { color: #94a3b8; }
+.gh-step-note[role="status"] { color: #64748b; }
+
+/* Click-to-zoom. The overlay sits inside the modal the step was opened from (or the page
+ * body outside any modal); it covers the viewport, dimming everything else, and closes by
+ * Escape, the backdrop or its own button. */
+.gh-step-zoom { position: fixed; inset: 0; z-index: 99999; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: .75rem; padding: 1.5rem; background: rgba(15, 23, 42, .82); }
+.gh-step-zoom-frame { display: flex; align-items: center; justify-content: center; min-width: 0; min-height: 0; max-width: 100%; max-height: 100%; }
+.gh-step-zoom-image { max-width: calc(100vw - 4rem); max-height: calc(100vh - 9rem); border-radius: .5rem; object-fit: contain; background: #fff; box-shadow: 0 25px 50px -12px rgba(0, 0, 0, .5); }
+.dark .gh-step-zoom-image { background: #0f172a; }
+.gh-step-zoom-caption { margin: 0; max-width: min(44rem, calc(100vw - 4rem)); font-size: .8125rem; line-height: 1.5; text-align: center; color: #e2e8f0; overflow-wrap: anywhere; }
+.gh-step-zoom-failed { margin: 0; padding: 2rem 3rem; border-radius: .75rem; background: rgba(30, 41, 59, .9); font-size: .875rem; color: #cbd5e1; }
+.gh-step-zoom-close { position: absolute; top: 1rem; right: 1rem; display: inline-flex; align-items: center; justify-content: center; width: 2.5rem; height: 2.5rem; margin: 0; padding: 0; border: 0; border-radius: .5rem; background: rgba(30, 41, 59, .9); color: #e2e8f0; cursor: pointer; }
+.gh-step-zoom-close:hover { background: rgba(51, 65, 85, .95); color: #fff; }
+.gh-step-zoom-close > svg { width: 1.25rem; height: 1.25rem; }
+
+/* The editor card: standard inputs plus the picture preview and its actions. */
+.gh-step-edit { display: grid; gap: .875rem; min-width: 0; }
+.gh-step-field { display: grid; gap: .375rem; min-width: 0; }
+.gh-step-field > .input-label { margin-bottom: 0; }
+.gh-step-text-input { white-space: pre-wrap; overflow-wrap: anywhere; }
+.gh-step-preview { min-width: 0; }
+.gh-step-preview-empty { display: flex; align-items: center; gap: .5rem; padding: .875rem 1rem; border: 1px dashed #d1d5db; border-radius: .75rem; color: #9ca3af; }
+.dark .gh-step-preview-empty { border-color: #475569; color: #64748b; }
+.gh-step-preview .gh-step-image { max-height: 12rem; }
+.gh-step-actions { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem; }
+.gh-step-remove-image[data-armed] { color: #b45309; font-weight: 500; }
+.dark .gh-step-remove-image[data-armed] { color: #fcd34d; }

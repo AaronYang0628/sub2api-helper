@@ -6,6 +6,7 @@ on:
     paths:
       - 'site/**'
       - 'helper/static/**'
+      - 'helper/guide-content.json'
       - 'helper/VERSION'
       - '.github/workflows/pages.yaml'
   workflow_dispatch:

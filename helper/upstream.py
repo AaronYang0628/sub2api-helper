@@ -394,6 +394,12 @@ class Upstream:
     async def profile(self, token: str) -> dict[str, Any]:
         return await self.request("GET", "/api/v1/user/profile", token=token)
 
+    async def standard_user_mode(self, token: str, owner_id: int) -> bool:
+        """Only the current-user endpoint includes the sidebar's run_mode, not /user/profile."""
+        data = await self.request("GET", "/api/v1/auth/me", token=token)
+        return (isinstance(data, dict) and type(data.get("id")) is int and data["id"] == owner_id
+                and data.get("run_mode") == "standard")
+
     async def user_key_group_ids(self, token: str, owner_id: int) -> set[int]:
         """Bindings from the viewer's API Keys page, not the names (or secrets) of the keys.
         Inactive keys can have billable history too. Never cache bindings or use a management key."""

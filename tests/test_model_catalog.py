@@ -64,7 +64,7 @@ RAW = {
     KEY_FOUR: {"object": "list", "data": []},
     KEY_FIVE: {"object": "list", "data": [GROK_ITEM, {"id": "unknown-custom-model"}]},
 }
-GROUPS = {"benchmark": False, "pricing": False, "ranking": False, "catalog": False, "operations": False}  # every module off
+GROUPS = {"benchmark": False, "pricing": False, "ranking": False, "catalog": False, "operations": False, "guide": False}  # every module off
 
 
 class ListingTests(unittest.IsolatedAsyncioTestCase):
@@ -897,7 +897,7 @@ class CatalogApiTests(unittest.TestCase):
         self.assertEqual(Modules(**{"benchmark": True}).model_dump()["visibility"], ModuleVisibility().model_dump(),
                          "each page keeps its own default placement; a new money module starts admin-only")
         self.assertEqual(self.client.get("/_helper/api/admin/modules", headers=self.auth).json(),
-                         {**GROUPS, "catalog_prices": True, "ranking_admins": True, "visibility": ModuleVisibility().model_dump()})
+                         {**GROUPS, "catalog_prices": True, "ranking_admins": True, "guide_public": False, "visibility": ModuleVisibility().model_dump()})
 
     def test_an_admin_side_page_refuses_its_data_to_signed_in_users_on_every_portal_route(self):
         self.store.set_setting("modules", self.modules)
@@ -921,7 +921,7 @@ class CatalogApiTests(unittest.TestCase):
         for path in ("/catalog", "/ranking", "/models", "/gallery"):
             with self.subTest(path=path):
                 self.assertEqual(self.client.get("/_helper/api/portal" + path, headers=admin).status_code, 200)
-        self.assertEqual(self.client.get("/_helper/api/portal/modules", headers=admin).json(), {**self.modules, "operations": False})
+        self.assertEqual(self.client.get("/_helper/api/portal/modules", headers=admin).json(), {**self.modules, "operations": False, "guide": False})
         reads = len(self.upstream.fake.reads)
         self.client.get("/_helper/api/portal/catalog", headers=session)
         self.assertEqual(len(self.upstream.fake.reads), reads, "a refused request reads no group listing")
@@ -941,7 +941,7 @@ class CatalogApiTests(unittest.TestCase):
             client.__exit__(None, None, None)
 
     def test_partial_updates_keep_settings_an_older_client_cannot_know(self):
-        moved = {"benchmark": "user", "pricing": "user", "ranking": "admin", "catalog": "admin", "operations": "admin"}
+        moved = {"benchmark": "user", "pricing": "user", "ranking": "admin", "catalog": "admin", "operations": "admin", "guide": "user"}
         self.store.set_setting("modules", {**self.modules, "catalog_prices": False, "ranking_admins": False, "visibility": moved})
         # An older console states the three original switches only.
         response = self.client.put("/_helper/api/admin/modules", json={"benchmark": True, "pricing": True, "ranking": True}, headers=self.auth)
@@ -954,7 +954,7 @@ class CatalogApiTests(unittest.TestCase):
         self.assertEqual((stored["benchmark"], stored["pricing"], stored["ranking"]), (False, False, False))
         self.assertEqual((stored["catalog"], stored["visibility"]["catalog"]), (True, "admin"))
         response = self.client.put("/_helper/api/admin/modules", json={"catalog": True, "visibility": {"catalog": "user"}}, headers=self.auth)
-        self.assertEqual(response.json()["visibility"], {"benchmark": "user", "pricing": "user", "ranking": "admin", "catalog": "user", "operations": "admin"})
+        self.assertEqual(response.json()["visibility"], {"benchmark": "user", "pricing": "user", "ranking": "admin", "catalog": "user", "operations": "admin", "guide": "user"})
         self.assertEqual(response.json()["catalog_prices"], False)
         self.assertIs(response.json()["ranking_admins"], False)
         for body in ({"ranking_admins": "false"}, {"catalog_prices": 2}, {"visibility": {"catalog": "everyone"}}, {"visibility": {"unknown": "admin"}}, {"visibility": []}, {"catalog": None}):

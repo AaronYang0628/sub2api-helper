@@ -1,0 +1,92 @@
+// After node site/build.mjs: the real production scripts must work below a Pages repository prefix.
+const assert = require('node:assert/strict');
+const path = require('node:path');
+const { chromium } = require(process.env.HELPER_PLAYWRIGHT_PATH || 'playwright-core');
+const root = path.resolve(__dirname, '../../_site');
+const base = 'https://example.invalid/sub2api-helper/';
+
+(async () => {
+  const browser = await chromium.launch({ executablePath: process.env.HELPER_CHROMIUM_PATH });
+  try {
+    const context = await browser.newContext({ viewport: { width: 1360, height: 960 } });
+    context.setDefaultTimeout(8000);
+    const errors = [], requested = new Set();
+    context.on('page', page => page.on('pageerror', error => errors.push(error.message)));
+    await context.route('**/*', async route => {
+      const url = new URL(route.request().url());
+      const file = path.resolve(root, url.pathname.slice(new URL(base).pathname.length) + (url.pathname.endsWith('/') ? 'index.html' : ''));
+      if (url.href.startsWith(base) && file.startsWith(root + path.sep)) {
+        try { await route.fulfill({ path: file }); requested.add(url.pathname); return; } catch (_) { /* report below */ }
+      }
+      errors.push('Unexpected external request or missing asset: ' + url.pathname);
+      await route.abort();
+    });
+    await context.addInitScript(() => Object.defineProperty(navigator, 'clipboard', { value: { writeText: async text => { window.copied = text; } } }));
+    const page = await context.newPage();
+    await page.goto(base + 'custom/guide/');
+    const reader = page.frameLocator('iframe');
+    await reader.getByRole('tab', { name: /创建 API 密钥/ }).waitFor();
+    for (const chapter of ['创建 API 密钥', '充值与兑换', '查看站点状态', '请求报错', '查找可用模型']) {
+      await reader.getByRole('tab', { name: new RegExp(chapter) }).click();
+      const images = await reader.locator('.onb-panel:visible img').all();
+      assert(images.length, `No illustration in ${chapter}`);
+      for (const image of images) {
+        await image.scrollIntoViewIfNeeded();
+        await image.evaluate(el => el.decode());
+        assert((await image.getAttribute('src')).startsWith(base + 'assets/guides/'));
+      }
+    }
+    assert.equal([...requested].filter(file => file.endsWith('.webp')).length, 7);
+    const [catalogPage] = await Promise.all([context.waitForEvent('page'), reader.getByRole('link', { name: '可用模型' }).click()]);
+    const catalog = catalogPage.frameLocator('iframe');
+    const search = catalog.getByRole('searchbox');
+    await search.fill('团队');
+    const team = catalog.locator('.fv-cat-group').filter({ hasText: '团队分组' });
+    await team.getByRole('button', { name: '复制 gpt-5.2', exact: true }).click();
+    assert.equal(await search.evaluate(() => window.copied), 'gpt-5.2');
+    await catalogPage.locator('a[data-route="keys"]').click();
+    await catalogPage.locator('tr[data-row-id="3"]').getByText('使用密钥', { exact: true }).click();
+    await catalogPage.locator('[data-helper-guide-tab]').click();
+    const guide = catalogPage.locator('[data-helper-guide-content]');
+    await guide.locator('[data-helper-guide-key-hint="filled"]').waitFor();
+    const image = guide.locator('img').first();
+    await image.scrollIntoViewIfNeeded();
+    await image.evaluate(el => el.decode());
+    assert.equal(await image.getAttribute('src'), base + 'assets/guides/codex.webp');
+    await image.click();
+    await catalogPage.getByRole('dialog', { name: '查看大图' }).waitFor();
+    await catalogPage.keyboard.press('Escape');
+    await catalogPage.getByRole('dialog', { name: '查看大图' }).waitFor({ state: 'hidden' });
+    assert(await guide.isVisible(), 'enlarging an image must not detach the guide from the official dialog');
+    await guide.locator('.helper-guide-copy').first().click();
+    assert.match(await catalogPage.evaluate(() => window.copied), /sk-demo_0003-/);
+    assert.match(await guide.innerText(), /gpt-5\.2/);
+    const official = catalogPage.locator('nav[aria-label="Client"] button').first();
+    await official.click();
+    assert.equal(await guide.textContent(), '', 'switching back removes even hidden plaintext');
+    await catalogPage.locator('[data-helper-guide-tab]').click();
+    await guide.locator('[data-helper-guide-key-hint="filled"]').waitFor();
+    await catalogPage.evaluate(() => window.dispatchEvent(new PageTransitionEvent('pagehide', { persisted: true })));
+    assert.equal(await guide.count(), 0, 'the back-forward cache must not retain an open, filled guide');
+    await catalogPage.keyboard.press('Escape');
+    assert(!(await catalogPage.locator('body').innerText()).includes('sk-demo_0003-'));
+
+    await page.goto(base + 'admin/users/');
+    const user = id => page.locator(`tr[data-row-id="${id}"]`);
+    const green = id => page.locator(`tr[data-row-id="${id}"][data-helper-tone="green"]`);
+    await green(102).waitFor();
+    await user(102).getByText('更多', { exact: true }).click();
+    const clear = page.getByRole('button', { name: '清除余额标记', exact: true });
+    await clear.waitFor();
+    assert.equal(await page.locator('[data-helper-native-menu="clear-marks"]').count(), 0);
+    await page.getByRole('button', { name: '充值', exact: true }).click();
+    await page.getByLabel('充值金额', { exact: true }).fill('2');
+    await page.getByRole('button', { name: '确认', exact: true }).click();
+    await green(102).waitFor({ state: 'detached' });
+    await green(103).getByText('更多', { exact: true }).click();
+    await clear.click();
+    await page.locator('tr[data-row-id="103"][data-helper-tone="yellow"]').waitFor();
+    assert.deepEqual(errors, []);
+    console.log('Pages: five chapters, seven local images, model and key copy, recharge and independent balance dismissal passed.');
+  } finally { await browser.close(); }
+})().catch(error => { console.error(error); process.exitCode = 1; });

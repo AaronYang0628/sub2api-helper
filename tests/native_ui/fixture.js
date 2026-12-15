@@ -90,15 +90,39 @@
   let userMenu = null;
   const MENU_BTN = 'flex w-full items-center gap-2 px-4 py-2 text-sm text-gray-700 hover:bg-gray-100 dark:text-gray-300 dark:hover:bg-dark-700';
   function closeUserMenu() { userMenu?.remove(); userMenu = null; }
-  function openUserMenu(id) {
+  function openUserMenu(id, event) {
     closeUserMenu();
-    const item = (label, cls = MENU_BTN) => { const b = node('button', { class: cls }, label); b.addEventListener('click', e => { e.stopPropagation(); window.fixture.menuClicks.push(label + ':' + id); closeUserMenu(); }); return b; };
+    const item = (label, cls = MENU_BTN) => { const b = node('button', { class: cls }, label); b.addEventListener('click', e => { e.stopPropagation(); window.fixture.menuClicks.push(label + ':' + id); closeUserMenu(); if (label === '充值') openBalanceModal(id); }); return b; };
     const divider = () => node('div', { class: 'my-1 border-t border-gray-100 dark:border-dark-700' });
     const list = node('div', { class: 'py-1' }, item('API密钥'), item('分组'), divider(), item('充值'), item('退款'), item('平台限额'), item('充值记录'), divider(),
       item('删除', 'flex w-full items-center gap-2 px-4 py-2 text-sm text-red-600 hover:bg-red-50 dark:text-red-400 dark:hover:bg-red-900/20'));
     userMenu = node('div', { class: 'action-menu-content fixed z-[9999] w-48 rounded-lg bg-white shadow-lg' }, list);
-    userMenu.style.top = '120px'; userMenu.style.left = '300px'; // CSSOM, not a style attribute: the page's CSP forbids those
+    // UsersView.vue's openActionMenu, verbatim: fixed 240px height estimate whatever the real height is.
+    const menuWidth = 200, menuHeight = 240, padding = 8;
+    const rect = event?.currentTarget?.getBoundingClientRect?.() || { left: 300, top: 120, bottom: 150, width: 40 };
+    let left, top;
+    if (window.innerWidth < 768) {
+      left = Math.max(padding, Math.min(rect.left + rect.width / 2 - menuWidth / 2, window.innerWidth - menuWidth - padding));
+      top = rect.bottom + 4;
+      if (top + menuHeight > window.innerHeight - padding) { top = rect.top - menuHeight - 4; if (top < padding) top = padding; }
+    } else {
+      left = Math.max(padding, Math.min((event?.clientX ?? 450) - menuWidth, window.innerWidth - menuWidth - padding));
+      top = event?.clientY ?? 120;
+      if (top + menuHeight > window.innerHeight - padding) top = window.innerHeight - menuHeight - padding;
+    }
+    userMenu.style.top = `${top}px`; userMenu.style.left = `${left}px`; // CSSOM, not a style attribute: the page's CSP forbids those
     document.body.append(userMenu);
+  }
+  /* UserBalanceModal.vue: a dialog holding the official form#balance-form. A submit is only recorded; the dialog
+   * closes after 30 ms, or stays open while fixture.balanceStay is set (a refused top-up). */
+  function openBalanceModal(id) {
+    const form = node('form', { id: 'balance-form' }, node('input', { type: 'text', name: 'amount', value: '1' }), node('button', { type: 'submit', class: 'btn btn-primary' }, '确认充值'));
+    const overlay = node('div', { class: 'modal-overlay fixture-balance', role: 'dialog', 'aria-modal': 'true' }, node('div', { class: 'modal-content' }, form));
+    form.addEventListener('submit', event => {
+      event.preventDefault(); window.fixture.balanceSubmits.push(id);
+      if (!window.fixture.balanceStay) setTimeout(() => overlay.remove(), 30);
+    });
+    document.body.append(overlay);
   }
   document.addEventListener('click', event => { if (userMenu && !userMenu.contains(event.target)) closeUserMenu(); });
   // #cell-actions of the user and account lists (compact), of GroupsView and of KeysView.
@@ -108,7 +132,7 @@
       for (const label of ['编辑', '更多']) {
         const b = node('button', { type: 'button', class: 'btn btn-ghost btn-sm' }, label);
         b.addEventListener('click', event => {
-          if (kind === 'users' && label === '更多') { event.stopPropagation(); openUserMenu(current()); return; }
+          if (kind === 'users' && label === '更多') { event.stopPropagation(); openUserMenu(current(), event); return; }
           window.fixture.nativeClicks++;
         }); group.append(b);
       }
@@ -393,6 +417,8 @@
   window.fixture = {
     nativeClicks: 0,
     menuClicks: [],
+    balanceSubmits: [],
+    balanceStay: false,
     syncClicks: 0,
     sync(id, count = 1, lang = 'zh') { if (count > 0) synced.set(Number(id), { count, lang }); else synced.delete(Number(id)); render(); },
     decoy: false, // opens an unrelated dialog together with the next Use Key dialog

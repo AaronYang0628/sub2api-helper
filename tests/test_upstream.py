@@ -58,6 +58,20 @@ class UpstreamTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(UpstreamError):
                 await adapter.list_accounts()
 
+    async def test_guide_shortcuts_require_confirmed_standard_mode_of_this_member(self):
+        data = {'id': 7, 'run_mode': 'standard'}
+
+        def handler(request):
+            self.assertEqual(request.url.path, '/api/v1/auth/me')
+            self.assertEqual(request.headers['authorization'], 'Bearer member')
+            self.assertNotIn('x-api-key', request.headers)
+            return success(data)
+
+        adapter = await self.use_adapter(handler, headers={'x-api-key': 'fixture-management-key'})
+        self.assertTrue(await adapter.standard_user_mode('member', 7))
+        for data in ({'id': 8, 'run_mode': 'standard'}, {'id': 7}, {'id': 7, 'run_mode': 'simple'}, None):
+            self.assertFalse(await adapter.standard_user_mode('member', 7))
+
     async def test_user_profile_removes_default_admin_headers_and_cookies(self):
         def handler(request):
             self.assertEqual(request.url.path, "/api/v1/user/profile")

@@ -73,7 +73,7 @@
   function validID(value) { return typeof value === 'string' && /^[1-9][0-9]*$/.test(value) && Number.isSafeInteger(Number(value)) ? value : null; }
   function visible(node) { return node.isConnected && node.getClientRects().length > 0 && !node.closest('[hidden], [aria-hidden="true"]'); }
   function errorMessage(error) { return error?.message || '助手请求未完成，请稍后重试。'; }
-  async function request(path, method = 'GET', body, signal) {
+  async function request(path, method = 'GET', body, signal, out) {
     const credential = token(), kind = currentKind();
     if (!credential) throw new Error('请先登录 sub2api。');
     const controller = new AbortController(), timer = setTimeout(() => controller.abort(), 15000);
@@ -81,10 +81,13 @@
     const abandon = () => controller.abort();
     signal?.addEventListener('abort', abandon);
     if (signal?.aborted) controller.abort();
+    // A Blob or a byte array is the upload itself: no JSON, no content type of ours.
+    const raw = body instanceof Blob || body instanceof ArrayBuffer || ArrayBuffer.isView(body);
     try {
       const response = await fetch(API + path, { method, credentials: 'omit', redirect: 'error', signal: controller.signal,
-        headers: { Authorization: `Bearer ${credential}`, 'X-Admin-UI-Request': '1', ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}) },
-        ...(body !== undefined ? { body: JSON.stringify(body) } : {}) });
+        headers: { Authorization: `Bearer ${credential}`, 'X-Admin-UI-Request': '1', ...(body !== undefined && !raw ? { 'Content-Type': 'application/json' } : {}) },
+        ...(body !== undefined ? { body: raw ? body : JSON.stringify(body) } : {}) });
+      if (out && typeof out === 'object') out.headers = response.headers;
       let data; try { data = await response.json(); } catch (_) { throw new Error('助手响应格式不兼容，请检查代理和版本。'); }
       if (!response.ok) {
         let detail = typeof data?.detail === 'string' ? data.detail : data?.detail?.message || '助手拒绝了此操作。';
@@ -111,6 +114,7 @@
     const credential = token();
     if (state.observedToken !== credential) {
       if (state.observedToken) revokeNativeSession(state.observedToken);
+      if (state.useKey && state.useKey.credential !== credential) clearUseKey();
       closeDialog(); state.observedToken = credential; state.key = ''; state.phase = 'idle';
     }
     if (!currentKind() && state.dialog) closeDialog();
@@ -363,6 +367,20 @@
       view.body.replaceChildren(form); view.footer.replaceChildren(button('取消', closeDialog), submit);
     } catch (error) { if (view.current()) { view.body.replaceChildren(message(errorMessage(error), 'error')); view.footer.replaceChildren(button('关闭', closeDialog)); } }
   }
+  // guide-steps.js resolves built-ins. Cache uploads only within one editor so typing in
+  // the live preview doesn't re-fetch the same screenshot on every keystroke.
+  const HEX_IMAGE = /^[0-9a-f]{32}$/;
+  function guideImageSrc(loadPath, preview = false) {
+    const sources = new Map();
+    return async id => {
+      if (!HEX_IMAGE.test(id)) throw new Error('图片引用无效');
+      if (sources.has(id)) return sources.get(id);
+      const pending = request(`${loadPath}/images/${id}`);
+      if (preview) sources.set(id, pending);
+      try { return await pending; }
+      catch (error) { sources.delete(id); throw error; }
+    };
+  }
   async function guideDialog(id) {
     const credential = token();
     const view = openDialog(`编辑接入指南 · 分组 #${id}`);
@@ -374,17 +392,33 @@
       if (!data || typeof data.text !== 'string') throw new Error('指南响应不完整，请重新打开。');
       const editor = window.helperKeyGuideUI?.edit;
       if (typeof editor !== 'function') throw new Error('接入指南编辑器未能加载，请刷新页面后重试。');
-      let sending = null;
+      let sending = null, imagesBusy = 0;
       // One write at a time. What is resolved is what the server kept; a saved dialog closes as before.
       const save = value => {
         if (sending) return sending;
         if (!current()) return Promise.reject(new Error('对话框已关闭，未保存。'));
+        if (imagesBusy > 0) return Promise.reject(new Error('图片还在上传，请稍后保存。'));
         sending = request(path, 'PUT', value)
           .then(saved => { if (current()) closeDialog(); return saved; })
           .finally(() => { sending = null; });
         return sending;
       };
-      await editor(view, data, save, current);
+      // The picture steps' server side. Uploads go as the file itself; reads answer a data URL,
+      // and every one of them is re-checked against the dialog it started in.
+      const io = {
+        load: guideImageSrc(path, true),
+        upload: async file => {
+          const answer = await request(`${path}/images`, 'POST', file);
+          if (!current()) throw new Error('对话框已关闭，上传未保存。');
+          const image = typeof answer?.id === 'string' && HEX_IMAGE.test(answer.id) ? answer.id : '';
+          if (!image) throw new Error('图片上传响应不完整，请重试。');
+          return { id: image };
+        },
+        busy: delta => { imagesBusy = Math.max(0, imagesBusy + (Number(delta) || 0)); },
+        error: () => {}, // the editor's own area already shows the message text
+        current,
+      };
+      await editor(view, data, save, current, io);
     } catch (error) {
       if (current()) { view.body.replaceChildren(message(errorMessage(error), 'error')); view.footer.replaceChildren(button('关闭', closeDialog)); }
     }
@@ -675,7 +709,13 @@
   const TONES = ['gray', 'yellow', 'green', 'red', 'blue'];
   const TONE = 'helper-native-tone', TONE_BTN = 'helper-native-tone-btn';
   const toneClasses = [TONE, ...TONES.map(name => `${TONE}-${name}`)];
-  const userMails = { key: '', items: new Map(), failed: new Set(), recheck: new Set(), ticket: 0, pending: false, asked: null, controller: null };
+  // refresh names rows to read again while their old answer stays on screen (until its own expiry); fresh
+  // names the one row whose read asks the server for a fresh upstream user; visible is the IDs of the list.
+  const userMails = { key: '', items: new Map(), failed: new Set(), recheck: new Set(), refresh: new Set(), fresh: new Set(), visible: new Set(), ticket: 0, pending: false, asked: null, controller: null };
+  const REFRESH_MS = 60000;
+  const life = { timer: 0, away: false };
+  const expiry = { timer: 0, at: 0 };
+  const balance = { target: null, pending: null };
   function userRowID(row, id) {
     if (!id) return null;
     // Desktop /admin/users renders plain String(id) in the ID column; accept both plain and #id.
@@ -701,18 +741,27 @@
   }
   function userMailSummary(item) {
     if (!item || typeof item !== 'object') return null;
-    const tone = TONES.includes(item.tone) ? item.tone : null;
+    let tone = TONES.includes(item.tone) ? item.tone : null;
     const count = Number.isInteger(item.count) && item.count > 0 ? item.count : 0;
-    // The clear action is only for marks the mail history created; a row tinted by the balance rule alone has none.
+    // Mail marks and the balance mark are cleared apart: hasMail is only the mail history, balanceFlag only the balance rule's episode.
     const hasMail = item.has_mail === true || count > 0;
+    // A balance colour is shown only until the server's own expiry; no valid expiry means no colour.
+    let balanceExpires = 0, balanceFlag = '';
+    if (item.source === 'balance' && tone) {
+      const until = typeof item.balance_expires_at === 'string' ? Date.parse(item.balance_expires_at) : NaN;
+      if (Number.isFinite(until) && until > Date.now()) {
+        balanceExpires = until;
+        if (typeof item.balance_flag_id === 'string' && item.balance_flag_id && item.balance_flag_id.length <= 200) balanceFlag = item.balance_flag_id;
+      } else tone = null;
+    }
     if (!tone && !hasMail) return null;
     if (tone) {
       const label = typeof item.tone_label === 'string' && item.tone_label.trim() ? item.tone_label.trim() : '已标记';
       const at = item.source === 'balance' ? '' : formatMailTime(item.tone_at);
-      return { tone, hasMail, title: `${label}${at ? ` · ${at}` : ''}` };
+      return { tone, hasMail, balanceExpires, balanceFlag, title: `${label}${at ? ` · ${at}` : ''}` };
     }
     const at = formatMailTime(item.at);
-    return { tone: null, hasMail, title: `最近发信${at ? ` · ${at}` : ''}` };
+    return { tone: null, hasMail, balanceExpires: 0, balanceFlag: '', title: `最近发信${at ? ` · ${at}` : ''}` };
   }
   function reconcileUserMails(usable) {
     const live = new Map(usable);
@@ -752,36 +801,83 @@
   function userMailsFor(key) {
     if (userMails.key === key) return;
     userMails.key = key; userMails.items.clear(); userMails.failed.clear(); userMails.recheck.clear();
+    userMails.refresh.clear(); userMails.fresh.clear(); userMails.visible = new Set(); balance.pending = null;
+    balance.target = null; lifecycle(false); armExpiry();
     userMails.ticket++; userMails.pending = false; userMails.asked = null; userMails.controller?.abort(); userMails.controller = null;
   }
   function recheckUserMail(id) {
     userMails.items.delete(id); userMails.failed.delete(id); userMails.recheck.add(id); scheduleScan();
   }
+  // A read whose answer is trusted over what is shown: the one row asks the server for a fresh upstream user, and
+  // keeps its old state on screen until that answers (an old colour still ends at its own expiry).
+  function refreshUserMail(id) { userMails.refresh.add(id); userMails.fresh.add(id); scheduleScan(); }
+  function refreshUsers() {
+    // Everything listed is marked for one newer batch read. A read already out does not serve as
+    // that read: its snapshot predates this moment, so the marks must survive until it settles and
+    // the next read goes out — dropping them here would keep a recovered balance coloured for
+    // another whole minute after a foreground return or the minute timer.
+    if (currentKind() !== 'users' || state.phase !== 'ready') return;
+    for (const id of userMails.visible) userMails.refresh.add(id);
+    scheduleScan();
+  }
+  function expireBalances() {
+    const now = Date.now();
+    for (const [id, summary] of userMails.items) {
+      if (summary?.balanceExpires && summary.balanceExpires <= now) { userMails.items.delete(id); userMails.failed.delete(id); userMails.recheck.add(id); }
+    }
+  }
+  function armExpiry() {
+    let next = 0;
+    for (const summary of userMails.items.values()) if (summary?.balanceExpires && (!next || summary.balanceExpires < next)) next = summary.balanceExpires;
+    if (next === expiry.at) return;
+    clearTimeout(expiry.timer); expiry.timer = 0; expiry.at = next;
+    if (next) expiry.timer = setTimeout(() => { expiry.timer = 0; expiry.at = 0; scheduleScan(); }, Math.min(Math.max(next - Date.now(), 0) + 50, 2147483000));
+  }
+  function lifecycle(on) {
+    // About once a minute while the user list is on screen and the page is shown; nothing otherwise.
+    if (on && !life.timer) life.timer = setInterval(() => { if (!document.hidden) refreshUsers(); }, REFRESH_MS);
+    else if (!on && life.timer) { clearInterval(life.timer); life.timer = 0; }
+  }
+  function flushBalance() {
+    // The official #balance-form was submitted. Once it is gone (or after 30 seconds) the row it was for is read once, freshly.
+    const pending = balance.pending; if (!pending) return;
+    // The form being open past thirty seconds is the deadline, not a reason to forget the watch:
+    // the row is read once even then, because a save that slow may still have committed.
+    if (pending.form.isConnected && Date.now() - pending.at <= 30000) return;
+    balance.pending = null;
+    if (pending.id && userMails.visible.has(pending.id)) refreshUserMail(pending.id); else refreshUsers();
+  }
   function loadUserMails(usable, key) {
     const wanted = new Set(usable.map(([id]) => id));
-    for (const group of [userMails.items, userMails.failed, userMails.recheck, userMails.asked]) {
+    userMails.visible = wanted;
+    for (const group of [userMails.items, userMails.failed, userMails.recheck, userMails.refresh, userMails.fresh, userMails.asked]) {
       for (const id of group?.keys() || []) if (!wanted.has(id)) group.delete(id);
     }
-    const missing = [...wanted].filter(id => userMails.recheck.has(id) || (!userMails.items.has(id) && !userMails.failed.has(id)));
+    const missing = [...wanted].filter(id => userMails.recheck.has(id) || userMails.refresh.has(id) || (!userMails.items.has(id) && !userMails.failed.has(id)));
     if (!missing.length || userMails.pending) return;
-    const ids = missing.slice(0, 100), credential = token(), ticket = ++userMails.ticket, asked = new Set(ids);
-    for (const id of ids) userMails.recheck.delete(id);
+    const target = missing.find(id => userMails.fresh.has(id));
+    const ids = target ? [target] : missing.slice(0, 100), credential = token(), ticket = ++userMails.ticket, asked = new Set(ids);
+    for (const id of ids) { userMails.recheck.delete(id); userMails.refresh.delete(id); userMails.fresh.delete(id); }
     userMails.pending = true;
     userMails.asked = asked;
     userMails.controller = new AbortController();
     const live = () => userMails.ticket === ticket && state.key === key && currentKind() === 'users' && token() === credential;
-    request(`/users/mail-summaries?${ids.map(id => `user_id=${id}`).join('&')}`, 'GET', undefined, userMails.controller.signal)
+    // A row asked for again while this read was out is left to that newer read: its answer is a
+    // snapshot from before the refresh was marked, so it must never overwrite what is shown.
+    const superseded = id => userMails.recheck.has(id) || userMails.refresh.has(id) || userMails.fresh.has(id);
+    request(`/users/mail-summaries?${ids.map(id => `user_id=${id}`).join('&')}${target ? '&refresh=true' : ''}`, 'GET', undefined, userMails.controller.signal)
       .then(data => {
         if (!live()) return;
-        for (const id of asked) if (!userMails.recheck.has(id)) userMails.items.set(id, null);
+        for (const id of asked) if (!superseded(id)) { userMails.items.set(id, null); userMails.failed.delete(id); }
         for (const item of Array.isArray(data?.items) ? data.items : []) {
           const id = item && String(item.user_id);
-          if (!asked.has(id) || userMails.recheck.has(id)) continue;
+          if (!asked.has(id) || superseded(id)) continue;
           const summary = userMailSummary(item);
           if (summary) userMails.items.set(id, summary);
         }
       })
-      .catch(() => { if (live()) for (const id of asked) if (!userMails.recheck.has(id)) userMails.failed.add(id); })
+      // A failed read changes nothing shown: an old colour still ends at its own expiry, never later.
+      .catch(() => { if (live()) for (const id of asked) if (!superseded(id) && !userMails.items.has(id)) userMails.failed.add(id); })
       .finally(() => {
         if (userMails.ticket === ticket) {
           userMails.pending = false; userMails.asked = null; userMails.controller = null; scheduleScan();
@@ -795,34 +891,82 @@
   const moreMenu = { id: null, at: 0 };
   function observeMoreMenu(event) {
     const control = event.target instanceof Element ? event.target.closest('button') : null;
-    if (!control || control.hasAttribute('data-helper-native-action') || currentKind() !== 'users' || !/^(更多|More)$/.test(control.textContent.trim())) return;
-    const id = rowUserID(control);
-    if (id) { moreMenu.id = id; moreMenu.at = Date.now(); }
+    if (!control || control.hasAttribute('data-helper-native-action') || currentKind() !== 'users') return;
+    const label = control.textContent.trim();
+    if (/^(更多|More)$/.test(label)) {
+      const id = rowUserID(control);
+      if (id) { moreMenu.id = id; moreMenu.at = Date.now(); }
+    } else if (/^(充值|退款|Deposit|Withdraw|Refund)$/.test(label)) {
+      // Which user the official balance form is for: the row of the button, or of the menu it was chosen from.
+      const id = rowUserID(control) || (moreMenu.id && Date.now() - moreMenu.at <= 60000 ? moreMenu.id : null);
+      balance.target = { id, at: Date.now() };
+    }
+  }
+  function observeBalanceForm(event) {
+    // Only that the official form was sent: nothing in it is read, and nothing is intercepted.
+    const form = event.target;
+    if (!(form instanceof HTMLFormElement) || form.id !== 'balance-form' || currentKind() !== 'users' || state.phase !== 'ready') return;
+    const target = balance.target && Date.now() - balance.target.at < 1800000 ? balance.target.id : null;
+    balance.pending = { id: target, form, at: Date.now() };
+  }
+  const MENU_ENTRIES = {
+    'clear-marks': ['清除提醒标记', '清除此用户的邮件标记，行恢复正常显示；发信记录保留'],
+    'clear-balance': ['清除余额标记', '清除这次余额标记，行恢复原样；不改余额，条件解除后再次跌破或新的一天会重新标记'],
+  };
+  function menuEntry(kind, id, flag) {
+    const [label, title] = MENU_ENTRIES[kind];
+    const item = element('button', { type: 'button', class: MENU_ITEM, 'data-helper-native-menu': kind, 'data-helper-user': id, ...(flag ? { 'data-helper-flag': flag } : {}), title }, icon('x'), label);
+    item.addEventListener('click', async event => {
+      event.preventDefault(); event.stopPropagation();
+      if (item.disabled || currentKind() !== 'users' || !token() || token() !== state.observedToken) return;
+      const key = state.key;
+      // The balance mark is cleared by the episode it was drawn for: a mark that has moved on is read again, not cleared.
+      if (kind === 'clear-balance' && userMails.items.get(id)?.balanceFlag !== flag) { item.remove(); refreshUserMail(id); return; }
+      item.disabled = true; item.textContent = '正在清除…';
+      try {
+        if (kind === 'clear-balance') await request(`/users/${id}/balance-flag/dismiss`, 'POST', { balance_flag_id: flag });
+        else await request(`/users/${id}/mail-marks/clear`, 'POST', {});
+        if (state.key === key) recheckUserMail(id);
+        item.remove();
+        document.body.click(); // The official menu closes on an outside click.
+      } catch (error) {
+        item.disabled = false; item.textContent = label; item.title = errorMessage(error); item.classList.add('text-red-600');
+        if (kind === 'clear-balance' && state.key === key) refreshUserMail(id); // maybe stale: the row shows what the server says now
+      }
+    });
+    return item;
   }
   function scanMoreMenu() {
     const ready = currentKind() === 'users' && state.phase === 'ready';
     for (const list of document.querySelectorAll('body div.py-1')) {
-      if (list.closest(TABLE) || list.querySelector(':scope > [data-helper-native-menu]')) continue;
-      const items = [...list.querySelectorAll(':scope > button')], remove = items[items.length - 1];
+      if (list.closest(TABLE)) continue;
+      // Entries drawn follow the row's marks as they are now: one the marks no longer back goes.
+      for (const node of list.querySelectorAll(':scope > [data-helper-native-menu]')) {
+        const summary = userMails.items.get(node.dataset.helperUser || '');
+        const backed = ready && node.dataset.helperUser === moreMenu.id && summary
+          && (node.dataset.helperNativeMenu === 'clear-balance' ? summary.balanceFlag && summary.balanceFlag === node.dataset.helperFlag : summary.hasMail);
+        if (!backed && !node.disabled) node.remove();
+      }
+      const items = [...list.querySelectorAll(':scope > button:not([data-helper-native-menu])')], remove = items[items.length - 1];
       if (!ready || items.length < 3 || !remove || !/text-red-/.test(remove.className) || !moreMenu.id || Date.now() - moreMenu.at > 60000) continue;
       const id = moreMenu.id, summary = userMails.items.get(id);
-      if (!summary?.hasMail) continue; // Nothing to clear: a plain or balance-tinted row gets the plain menu.
-      const divider = remove.previousElementSibling;
-      const label = '清除提醒标记', title = '清除此用户的邮件标记，行恢复正常显示；发信记录保留';
-      const item = element('button', { type: 'button', class: MENU_ITEM, 'data-helper-native-menu': 'clear-marks', title }, icon('x'), label);
-      item.addEventListener('click', async event => {
-        event.preventDefault(); event.stopPropagation();
-        if (item.disabled || currentKind() !== 'users' || !token() || token() !== state.observedToken) return;
-        item.disabled = true; item.textContent = '正在清除…';
-        const key = state.key;
-        try {
-          await request(`/users/${id}/mail-marks/clear`, 'POST', {});
-          if (state.key === key) recheckUserMail(id);
-          item.remove();
-          document.body.click(); // The official menu closes on an outside click.
-        } catch (error) { item.disabled = false; item.textContent = label; item.title = errorMessage(error); item.classList.add('text-red-600'); }
-      });
-      list.insertBefore(item, divider && divider.tagName === 'DIV' ? divider : remove);
+      const have = new Set([...list.querySelectorAll(':scope > [data-helper-native-menu]')].map(node => node.dataset.helperNativeMenu));
+      const divider = remove.previousElementSibling, before = divider && divider.tagName === 'DIV' ? divider : remove;
+      // Nothing to clear: a plain row gets the plain menu. The two clears are separate entries.
+      let added = false;
+      if (summary?.hasMail && !have.has('clear-marks')) { list.insertBefore(menuEntry('clear-marks', id, ''), before); added = true; }
+      if (summary?.balanceFlag && !have.has('clear-balance')) { list.insertBefore(menuEntry('clear-balance', id, summary.balanceFlag), before); added = true; }
+      // The entries make the menu taller than upstream's fixed 240px positioning estimate, so near the
+      // viewport bottom the added entries (or even 删除) would be clipped. Once the list changes, slide
+      // the whole menu up into view: a menu that already fits is never moved, upstream positioning included.
+      if (added) {
+        const menu = list.parentElement;
+        if (menu) {
+          const rect = menu.getBoundingClientRect();
+          const bottom = rect.bottom, height = window.innerHeight;
+          if (bottom > height - 4) menu.style.top = `${Math.round(Math.max(4, rect.top - (bottom - (height - 4))))}px`;
+        }
+      }
     }
   }
   // ---- A group's guide inside the official Use Key dialog ---------------------------------------
@@ -846,7 +990,13 @@
     if (!overlay.matches(USE_KEY_MODAL)) return null;
     const panel = overlay.firstElementChild, header = panel?.firstElementChild, body = header?.nextElementSibling;
     const footer = body?.nextElementSibling, root = body?.firstElementChild, title = header?.firstElementChild;
-    if (!panel?.matches('div.modal-content') || panel !== overlay.lastElementChild) return null;
+    // What may follow the panel is helper-owned: this guide's zoom layer, or the textarea of
+    // a copy fallback that must live inside the modal. Anything else the dialog gains is not
+    // the shell this was matched on.
+    if (!panel?.matches('div.modal-content') || panel !== overlay.firstElementChild) return null;
+    for (const extra of overlay.children) {
+      if (extra !== panel && !extra.matches('.gh-step-zoom, textarea.helper-guide-copy-source')) return null;
+    }
     // BaseDialog labels the dialog with the id of its own title, which names this dialog in either language.
     if (!header?.matches('div.modal-header') || !title?.matches('h3.modal-title') || !title.id || overlay.getAttribute('aria-labelledby') !== title.id) return null;
     if (!USE_KEY_TITLES.has(title.textContent.trim())) return null;
@@ -872,7 +1022,7 @@
     const live = state.useKey === use && currentKind() === 'keys' && token() === use.credential && use.overlay.isConnected && !leaving(use.overlay);
     const modal = live ? useKeyModal(use.overlay) : null;
     if (!(modal && modal.root === use.root && modal.tabs === use.tabs && modal.nav === use.nav && useKeyTarget(use.button)?.id === use.id)) {
-      if (state.useKey === use) state.useKey = null; // A newer click owns the state now; this answer is simply late.
+      if (state.useKey === use) clearUseKey(); // Drop any attached host as well as the in-flight read.
       return false;
     }
     return true;
@@ -893,8 +1043,9 @@
     const modal = useKeyModal(opened[0]);
     if (!modal) { state.useKey = null; return; }
     Object.assign(use, modal, { overlay: opened[0] });
-    request(`/native/keys/${use.id}/key-guide`)
-      .then(data => { if (settled(use)) foldGuide(use, data); })
+    const answer = {};
+    request(`/native/keys/${use.id}/key-guide`, 'GET', undefined, undefined, answer)
+      .then(data => { if (settled(use)) foldGuide(use, data, answer.headers || null); })
       .catch(() => { if (state.useKey === use) state.useKey = null; });
   }
   function hasMatter(node) {
@@ -915,12 +1066,56 @@
     }
   }
   function showable(doc) {
-    // A client shows only with a system of its own and a block with content, the least the server accepts.
-    const filled = block => block && typeof block.content === 'string' && block.content.trim();
+    // A client shows only with a system of its own and a block with something in it — code with
+    // content, or a picture step with any of its parts — the least the server accepts.
+    const filled = block => block && (block.kind === 'step'
+      ? [block.title, block.text, block.image, block.caption].some(value => typeof value === 'string' && value.trim())
+      : typeof block.content === 'string' && block.content.trim());
     const system = value => value && Array.isArray(value.blocks) && value.blocks.some(filled);
     return Array.isArray(doc.clients) && doc.clients.some(client => client && typeof client.name === 'string' && Array.isArray(client.systems) && client.systems.some(system));
   }
-  function foldGuide(use, data) {
+  // A picture step's reference: the bundled example or an uploaded ID the member may read back
+  // for the key this very dialog is about. Loads outlive nothing: what they answer is a data URL
+  // painted inside this dialog's own copy of the guide.
+  function memberImageIO(keyID) {
+    return { load: guideImageSrc(`/native/keys/${keyID}/key-guide`) };
+  }
+  // The member's own key, fetched from the site's own key detail endpoint with her own session.
+  // Nothing of it is logged, stored or sent anywhere: it lives in this dialog's closure, and the
+  // dialog's teardown aborts the read. Answers are classified, never trusted: 'ready' carries the
+  // verified plaintext; 'failed' leaves the written placeholders in place; 'withdraw' means the
+  // situation the guide was read for no longer holds, and the whole guide goes back.
+  async function readOwnKey(use, guide) {
+    const controller = new AbortController();
+    guide.keyAbort = controller;
+    const timer = setTimeout(() => controller.abort(), 10000);
+    try {
+      const response = await fetch(`/api/v1/keys/${use.id}`, { method: 'GET', credentials: 'omit', redirect: 'error', cache: 'no-store', signal: controller.signal,
+        headers: { Authorization: `Bearer ${use.credential}`, Accept: 'application/json' } });
+      if (!response.ok) return { outcome: response.status === 401 || response.status === 403 || response.status === 404 ? 'withdraw' : 'failed' };
+      let body;
+      try { body = await response.json(); } catch (_) { return { outcome: 'failed' }; }
+      // An answer whose shape cannot be confirmed is context the guide must not stand on.
+      if (!body || body.code !== 0 || !body.data || typeof body.data !== 'object') return { outcome: 'withdraw' };
+      const data = body.data;
+      const keyValue = typeof data.key === 'string' ? data.key : '';
+      const same = (a, b) => Number.isSafeInteger(a) && a > 0 && String(a) === b;
+      // The key this dialog was read for must still be this member's own key in this group:
+      // anything else is a changed situation the guide must not stand on.
+      if (!same(data.id, use.id) || !same(data.user_id, use.guideUserId) || !same(data.group_id, use.guideGroupId)) return { outcome: 'withdraw' };
+      // Upstream accepts custom keys without an sk- prefix. Never interpolate a mask, whitespace
+      // or shell/JSON metacharacters into a copyable command; fall back to manual entry instead.
+      if (!/^[a-zA-Z0-9_-]{16,512}$/.test(keyValue)) return { outcome: 'failed' };
+      return { outcome: 'ready', key: keyValue };
+    } catch (error) {
+      // A teardown abort is a cancellation; only a genuinely unanswered read degrades to placeholders.
+      return { outcome: state.useKey === use && use.guide === guide ? 'failed' : 'cancelled' };
+    } finally {
+      clearTimeout(timer);
+      if (guide.keyAbort === controller) guide.keyAbort = null;
+    }
+  }
+  function foldGuide(use, data, headers) {
     // {text} alone is the first version's notes, shown inline. With clients the group also chose
     // how they meet the official tutorial: added to its client tabs, or in place of it.
     const doc = data && typeof data === 'object' ? data : {}, notes = typeof doc.text === 'string' ? doc.text : '';
@@ -928,31 +1123,70 @@
     if (!shown && !notes.trim()) return; // No guide for this group: the official tutorial stays as it is.
     // Notes alone, or beside clients that cannot show anything, stay inline: the tutorial's place is taken only by a guide that can be shown.
     const kind = shown ? (doc.mode === 'replace' ? 'replace' : 'tab') : 'note';
-    let content = null;
     const render = window.helperKeyGuideUI?.render;
-    if (typeof render === 'function') {
-      try { const rendered = render.call(window.helperKeyGuideUI, doc, {}); if (rendered instanceof Node) content = rendered; } catch (_) { /* The official tutorial stays as it is. */ }
-    }
-    if (kind === 'note' && !(content && hasMatter(content))) content = element('pre', { class: 'helper-native-guide' }, notes);
-    if (!content || !hasMatter(content)) return; // Replacing waits for a rendered guide.
-    const guide = { kind, active: false, idle: false, demoted: [], prior: new Map(), host: null, tab: null, note: null };
-    if (kind === 'note') guide.note = element('div', { 'data-helper-guide-note': 'true' }, content);
-    else {
-      guide.host = element('div', { 'data-helper-guide-content': kind, role: 'region', 'aria-label': guideLabel() }, content);
-      if (kind === 'tab') {
-        guide.tab = element('button', { type: 'button', class: `${TAB_CLASS} ${TAB_OFF}`, 'data-helper-guide-tab': 'true', 'aria-pressed': 'false' },
-          element('span', { class: 'flex items-center gap-2' }, icon('book'), guideLabel()));
-        guide.tab.addEventListener('click', event => {
-          event.preventDefault(); event.stopPropagation();
-          if (state.useKey === use && use.guide === guide && !guide.active) { guide.active = true; applyGuide(guide); }
-        });
-        // Leaving for an official tab hands the tutorial back before Vue switches that tab.
-        guide.leave = event => {
-          const native = event.target.closest?.('button');
-          if (state.useKey === use && guide.active && native && native !== guide.tab && native.parentElement === use.nav) { guide.active = false; applyGuide(guide); }
-        };
-        use.nav.addEventListener('click', guide.leave, true);
+    // What the server vouched for when it answered this key's guide: filling in the key is only
+    // ever measured against these IDs, never against anything read from the page.
+    use.guideUserId = headers && validID(headers.get('X-Guide-User-Id') || '');
+    use.guideGroupId = headers && validID(headers.get('X-Guide-Group-Id') || '');
+    // Read only for the system being shown, never while the appended tab is hidden. The
+    // promise and plaintext belong to this activation, not to a key ID shared across dialogs.
+    const paint = guide => {
+      const generation = ++guide.generation;
+      const current = () => guide.generation === generation && use.guide === guide && settled(use);
+      let pending;
+      const readKey = () => pending ??= Promise.resolve().then(async () => {
+        if (!current()) return null;
+        const answer = await readOwnKey(use, guide);
+        if (!current() || answer.outcome === 'cancelled') return null;
+        if (answer.outcome === 'withdraw') { clearUseKey(); return null; }
+        return answer.outcome === 'ready' ? answer.key : '';
+      });
+      let content;
+      try {
+        content = render(doc, { client: guide.client, system: guide.system,
+          onSelect: (client, system) => { guide.client = client; guide.system = system; },
+          readKey: use.guideUserId && use.guideGroupId ? readKey : null,
+          io: { ...memberImageIO(use.id), current } });
+      } catch (_) { return false; }
+      if (!(content instanceof Node) || !hasMatter(content)) return false;
+      guide.host.replaceChildren(content);
+      return true;
+    };
+    // Pre-flight before anything is installed: a guide that renders to nothing never folds in.
+    if (kind === 'note') {
+      let content = null;
+      if (typeof render === 'function') {
+        try { content = render(doc, {}); } catch (_) { content = null; }
       }
+      if (!(content instanceof Node) || !hasMatter(content)) content = element('pre', { class: 'helper-native-guide' }, notes);
+      if (!hasMatter(content)) return;
+      const guide = { kind, active: false, idle: false, demoted: [], prior: new Map(), host: null, tab: null, note: element('div', { 'data-helper-guide-note': 'true' }, content), generation: 0 };
+      use.guide = guide;
+      use.overlay.setAttribute('data-helper-guide', kind); use.overlay.setAttribute('data-helper-guide-key', use.id);
+      applyGuide(guide);
+      return;
+    }
+    const guide = { kind, active: false, idle: false, demoted: [], prior: new Map(), host: element('div', { 'data-helper-guide-content': kind, role: 'region', 'aria-label': guideLabel() }), tab: null, note: null, generation: 0, keyAbort: null };
+    if (typeof render !== 'function' || (kind === 'replace' && !paint(guide))) return;
+    if (kind === 'tab') {
+      guide.tab = element('button', { type: 'button', class: `${TAB_CLASS} ${TAB_OFF}`, 'data-helper-guide-tab': 'true', 'aria-pressed': 'false' },
+        element('span', { class: 'flex items-center gap-2' }, icon('book'), guideLabel()));
+      guide.tab.addEventListener('click', event => {
+        event.preventDefault(); event.stopPropagation();
+        if (!guide.active && use.guide === guide && settled(use)) {
+          if (!paint(guide)) { clearUseKey(); return; }
+          guide.active = true; applyGuide(guide);
+        }
+      });
+      // Leaving for an official tab hands the tutorial back before Vue switches that tab.
+      guide.leave = event => {
+        const native = event.target.closest?.('button');
+        if (state.useKey === use && guide.active && native && native !== guide.tab && native.parentElement === use.nav) {
+          guide.active = false; guide.generation++; guide.keyAbort?.abort();
+          guide.host.replaceChildren(); applyGuide(guide);
+        }
+      };
+      use.nav.addEventListener('click', guide.leave, true);
     }
     use.guide = guide;
     use.overlay.setAttribute('data-helper-guide', kind); use.overlay.setAttribute('data-helper-guide-key', use.id);
@@ -993,10 +1227,14 @@
     }
   }
   function clearUseKey() {
-    // Forgets the click and puts the official tutorial back the way it was.
+    // Forgets the click and puts the official tutorial back the way it was. Everything the
+    // guide held — the read of the member's key above all — is cancelled and dropped with it.
     const use = state.useKey; state.useKey = null;
     const guide = use?.guide;
     if (!guide) return;
+    if (guide.keyAbort) { guide.keyAbort.abort(); guide.keyAbort = null; }
+    guide.generation++;
+    guide.host?.replaceChildren();
     use.nav.removeEventListener('click', guide.leave, true);
     for (const node of use.root.querySelectorAll(`:scope > [${OFF}]`)) { node.removeAttribute(OFF); setDisplay(node, false, guide.prior); }
     for (const entry of guide.demoted) if (entry.button.className === entry.off) entry.button.className = entry.on;
@@ -1040,9 +1278,14 @@
     // Reminded-user row highlights follow the same lifecycle on /admin/users.
     const usersReady = kind === 'users' && state.phase === 'ready';
     userMailsFor(usersReady ? key : '');
+    if (usersReady) expireBalances();
     const usableUsers = usersReady ? availableRows.map(info => [userRowID(info.row, info.id), info]).filter(([id]) => id) : [];
     reconcileUserMails(usableUsers);
-    if (usersReady) loadUserMails(usableUsers, key);
+    if (usersReady && !document.hidden) {
+      userMails.visible = new Set(usableUsers.map(([id]) => id));
+      flushBalance(); loadUserMails(usableUsers, key);
+    }
+    armExpiry(); lifecycle(usersReady && !document.hidden);
     scanMoreMenu();
   }
   function scheduleScan() { if (!state.scheduled) { state.scheduled = true; requestAnimationFrame(scan); } }
@@ -1055,6 +1298,7 @@
   document.addEventListener('scroll', tipFollow, true);
   function onNavigation() {
     // Invalidate immediately, even if the router returns to accounts before the next frame.
+    if (state.useKey && currentKind() !== 'keys') clearUseKey();
     if (plans.key && currentKind() !== 'accounts') { plansFor(''); reconcilePlans([]); }
     if (userMails.key && currentKind() !== 'users') { userMailsFor(''); reconcileUserMails([]); }
     closeDialog(); checkIdentity(); scheduleScan();
@@ -1066,8 +1310,15 @@
   window.addEventListener('popstate', onNavigation);
   window.addEventListener('resize', scheduleScan);
   window.addEventListener('storage', event => { if (event.key === 'auth_token' || event.key === null) { closeDialog(); checkIdentity(); scheduleScan(); } });
-  window.addEventListener('pagehide', checkIdentity);
-  window.addEventListener('focus', scheduleScan);
-  document.addEventListener('visibilitychange', scheduleScan);
+  window.addEventListener('pagehide', () => { life.away = true; lifecycle(false); clearUseKey(); checkIdentity(); });
+  document.addEventListener('submit', observeBalanceForm, true);
+  // Coming back to the page reads the list again; being hidden or gone stops the minute timer.
+  window.addEventListener('blur', () => { life.away = true; });
+  window.addEventListener('focus', () => { if (life.away && !document.hidden) { life.away = false; refreshUsers(); } scheduleScan(); });
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) { life.away = true; lifecycle(false); return; }
+    if (life.away) { life.away = false; refreshUsers(); }
+    scheduleScan();
+  });
   scheduleScan();
 })();

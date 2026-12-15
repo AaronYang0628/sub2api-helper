@@ -29,7 +29,14 @@ def main():
         # and zero network access. Never rely on the developer's working-tree catalog here.
         docker('run', '--rm', '--network', 'none', image, 'python', '-c', '''
 import asyncio
+from pathlib import Path
+from PIL import Image
+from helper.guide_images import BUILTIN_SLUGS
 from helper.pricing_catalog import PriceCatalog
+for slug in BUILTIN_SLUGS:
+    with Image.open(Path('helper/static/guides') / (slug + '.webp')) as picture:
+        picture.load()
+        assert picture.format == 'WEBP' and min(picture.size) > 0
 async def test():
     catalog = PriceCatalog(cache_dir='/data')
     assert await catalog.ensure() and catalog.bundled and catalog.lookup('glm-5.3')['input'] > 0
@@ -101,11 +108,29 @@ asyncio.run(test())
         token = request("/_helper/api/admin/connection", "POST", {"url": "http://upstream:8000", "admin_key": "fixture-admin-key"})["session"]
         assert request("/_helper/api/admin/schedules")[0]["id"] == schedule["id"], "SQLite did not survive restart"
         assert request("/_helper/api/admin/accounts")[0]["schedulable"] is True, "Schedule did not reconcile on restart"
-        flags = {"benchmark": True, "pricing": True, "ranking": True, "catalog": True}
+        flags = {"benchmark": True, "pricing": True, "ranking": True, "catalog": True, "guide": True}
         saved = request("/_helper/api/admin/modules", "PUT", flags)
-        assert saved == {**flags, "operations": False, "catalog_prices": True, "ranking_admins": True,
+        assert saved == {**flags, "guide_public": False, "operations": False, "catalog_prices": True, "ranking_admins": True,
                          "visibility": {**{key: "user" for key in flags}, "operations": "admin"}}
         assert b"feature.js" in request("/_helper/features/catalog")
+        assert b"onboarding.js" in request("/_helper/features/guide")
+        editor = urllib.request.Request(base + '/_helper/api/admin/guide', headers={'Authorization': 'Bearer ' + token})
+        with urllib.request.urlopen(editor, timeout=15) as draft:
+            publish_headers = {'If-Match': draft.headers['ETag']}
+        assert request("/_helper/api/admin/modules", "PUT", {"guide_public": True}, headers=publish_headers) == {**saved, "guide_public": True}
+        with urllib.request.urlopen(base + '/_helper/guide') as page:
+            assert b'public-guide.js' in page.read() and page.headers['Cache-Control'] == 'no-store'
+        with urllib.request.urlopen(base + '/_helper/api/public/guide') as response:
+            public = json.load(response)
+            assert public['login_url'] == 'https://sub2api.example.invalid/login'
+        assert request("/_helper/api/admin/modules", "PUT", {"guide_public": False}) == saved
+        for route in ('/_helper/guide', '/_helper/api/public/guide'):
+            try:
+                urllib.request.urlopen(base + route)
+                raise AssertionError('Guest access survived revocation')
+            except urllib.error.HTTPError as exc:
+                assert exc.code == 404
+        assert request("/_helper/static/guides/keys.webp")[8:12] == b"WEBP"
         assert b"feature.js" in request("/_helper/features/ranking?token=fixture-user-jwt")
         assert b"gallery-view.js" in request("/_helper/features/benchmark")
         opts = request("/_helper/api/admin/benchmark/options")
@@ -114,6 +139,10 @@ asyncio.run(test())
         assert result["score"] == 5 and result["completed"] == 5
         session = request("/_helper/api/portal/session", "POST", {"token": "fixture-user-jwt"})["session"]
         headers = {"Authorization": "", "X-Portal-Session": session}
+        handbook = request("/_helper/api/portal/guide", headers=headers)
+        assert [chapter['id'] for chapter in handbook['document']['chapters']] == ['keys', 'topup', 'status', 'models', 'errors']
+        assert 'defaults' not in handbook
+        assert public['document'] == handbook['document']
         ranking = request("/_helper/api/portal/ranking", headers=headers)
         # Public category labels are intentional; the private cost name and unreferenced
         # categories must stay out of this embedded view. Exercise the real container routes.

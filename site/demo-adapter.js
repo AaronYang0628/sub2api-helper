@@ -70,12 +70,18 @@
     { id: 5, name: '测试账号 · 可手动切换', platform: 'openai', type: 'apikey', status: 'active', schedulable: false, group_ids: [3] },
     { id: 6, name: 'Codex 团队账号', platform: 'openai', type: 'apikey', status: 'active', schedulable: true, group_ids: [3] },
   ];
+  // The visitor of the demo: the administrator, whose own keys the keys page lists.
+  const ME = 105;
+  // balance and usage_today stand in for the site's wallet rows. usage_today is the billing-type wallet
+  // consumption of the rule's local day that the balance rule compares against; nothing shows it.
   const users = [
-    { id: 101, username: '示例用户 A', email: 'demo.a@example.invalid', role: 'user', status: 'active', last_used_at: '2026-11-16T21:05:00+08:00', created_at: created },
-    { id: 102, username: '示例用户 B', email: 'demo.b@example.invalid', role: 'user', status: 'active', last_used_at: '2026-11-15T16:20:00+08:00', created_at: created },
-    { id: 103, username: '示例用户 C', email: 'demo.c@example.invalid', role: 'user', status: 'active', last_used_at: '2026-10-01T13:00:00+08:00', created_at: created },
-    { id: 104, username: '示例用户 D', email: 'demo.d@example.invalid', role: 'user', status: 'disabled', last_used_at: '2026-09-20T11:30:00+08:00', created_at: created },
-    { id: 105, username: '示例管理员', email: 'admin@example.invalid', role: 'admin', status: 'active', last_used_at: null, created_at: created },
+    { id: 101, username: '示例用户 A', email: 'demo.a@example.invalid', role: 'user', status: 'active', balance: 52.4, usage_today: 1.12, last_used_at: '2026-11-16T21:05:00+08:00', created_at: created },
+    { id: 102, username: '示例用户 B', email: 'demo.b@example.invalid', role: 'user', status: 'active', balance: 0.8, usage_today: 2.35, last_used_at: '2026-11-15T16:20:00+08:00', created_at: created },
+    // 示例用户 C is marked by both: an idle reminder underneath and, over it, the balance rule —
+    // clearing the balance mark on this row shows the mail colour return, exactly one half at a time.
+    { id: 103, username: '示例用户 C', email: 'demo.c@example.invalid', role: 'user', status: 'active', balance: 0.3, usage_today: 0.4, last_used_at: '2026-10-01T13:00:00+08:00', created_at: created },
+    { id: 104, username: '示例用户 D', email: 'demo.d@example.invalid', role: 'user', status: 'disabled', balance: 0, usage_today: 0, last_used_at: '2026-09-20T11:30:00+08:00', created_at: created },
+    { id: 105, username: '示例管理员', email: 'admin@example.invalid', role: 'admin', status: 'active', balance: 128.5, usage_today: 0, last_used_at: null, created_at: created },
   ];
   // Rows of the simulated groups page. Only public groups billed by usage (standard) enter the price page.
   const groups = [
@@ -85,14 +91,21 @@
     { id: 4, name: 'Kimi 示例分组', platform: 'kimi', status: 'active', subscription_type: 'standard', rate_multiplier: 1, is_exclusive: true, active_account_count: 0, account_count: 0 },
     { id: 5, name: 'Gemini 按量分组', platform: 'gemini', status: 'active', subscription_type: 'standard', rate_multiplier: 0.8, is_exclusive: false, active_account_count: 1, account_count: 1 },
   ];
-  // Rows of the simulated keys page. No key value exists anywhere: the tutorial shows YOUR_API_KEY.
+  // Rows of the simulated keys page, owned by the visitor (the administrator). Each has a value made for
+  // this demo alone: syntactically valid for the auto-fill check, obviously not a credential of any site.
+  // The official tutorial still shows YOUR_API_KEY; only the group's guide pane is filled with it.
+  const demoKeyValue = id => `sk-demo_${String(id).padStart(4, '0')}-this-is-not-a-credential`;
   const keys = [
-    { id: 1, name: 'Codex 桌面', group_id: 1, status: 'active' },
-    { id: 2, name: 'Claude Code', group_id: 2, status: 'active' },
-    { id: 3, name: '团队共用', group_id: 3, status: 'active' },
-    { id: 4, name: 'Kimi 试用', group_id: 4, status: 'active' },
-    { id: 5, name: '脚本自检', group_id: null, status: 'active' },
+    { id: 1, name: 'Codex 桌面', user_id: ME, group_id: 1, status: 'active' },
+    { id: 2, name: 'Claude Code', user_id: ME, group_id: 2, status: 'active' },
+    { id: 3, name: '团队共用', user_id: ME, group_id: 3, status: 'active' },
+    { id: 4, name: 'Kimi 试用', user_id: ME, group_id: 4, status: 'active' },
+    { id: 5, name: '脚本自检', user_id: ME, group_id: null, status: 'active' },
   ];
+  // Built-ins are ordinary site assets. Only the editor's own uploads need a memory store.
+  const images = new Map();
+  let imageSeq = 1;
+  const imageId = n => n.toString(16).padStart(32, '0');
   const galleryStart = Date.now();
   let comparisonSequence = 9000;
   const sharedGalleryPrompt = '创作一幅白鹭与自行车经过河畔的原创场景。可用完整 HTML/CSS 或 SVG，体现白鹭、自行车、河岸与微风。只输出作品源码，不使用脚本、外部资源或字体。';
@@ -139,9 +152,18 @@
   }))]));
   let comparisonConfig = { config_ids: galleryConfigs.filter(config => config.comparison_member).map(config => config.config_id), prompt: sharedGalleryPrompt, enabled: true, interval_minutes: 60, next_at: new Date(galleryStart + 42 * 60000).toISOString(), running: false };
   let comparisonRound = savedComparisonRound(comparisonSequence);
-  // Group key guides, as the Helper keeps them: the notes alone (a string, all the first version had) or a
-  // whole document {text, mode, base_url, model, clients}. The reader expands [[BASE_URL]] and [[MODEL]];
-  // YOUR_API_KEY stays for the member to replace by hand.
+  // Only non-subscription groups appear in the catalog. Keep the model name in the team
+  // guide and the one visitors can copy from the corresponding group identical.
+  const teamModel = 'gpt-5.2';
+  function demoCatalog() {
+    const listed = { 3: [teamModel, 'gpt-5-mini'], 4: ['kimi-k2'], 5: ['gemini-2.5-flash', 'gemini-2.5-pro'] };
+    return { catalog: true, prices: false, groups: groups.filter(group => listed[group.id]).map(({ id, name, platform }) => ({
+      id, name, platform, status: 'ok', models: listed[id].map(model => ({ name: model, known: true, mode: 'chat',
+        input_modalities: ['text', 'image'], output_modalities: ['text'], reasoning: { supported: true, efforts: ['low', 'medium', 'high'] },
+        context_tokens: 128000, max_output_tokens: 16000 })),
+    })) };
+  }
+  // Only the native reader replaces the placeholders, using keyDetail() below.
   const KEY = 'YOUR_API_KEY', BASE = '[[BASE_URL]]', MODEL = '[[MODEL]]';
   const codexToml = `model = "${MODEL}"\nmodel_provider = "sub2api"\n\n[model_providers.sub2api]\nname = "Sub2API"\nbase_url = "${BASE}/v1"\nenv_key = "SUB2API_API_KEY"\nwire_api = "responses"`;
   const claudeSettings = `{\n  "$schema": "https://json.schemastore.org/claude-code-settings.json",\n  "env": {\n    "ANTHROPIC_BASE_URL": "${BASE}",\n    "ANTHROPIC_AUTH_TOKEN": "${KEY}",\n    "ANTHROPIC_MODEL": "${MODEL}"\n  }\n}`;
@@ -168,8 +190,20 @@
         { name: 'OpenCode 1.x', blocks: [{ title: '~/.config/opencode/opencode.json', content: opencodeConfig(true) }] }] },
     ] }],
     // Notes alone: one paragraph above the official client tabs.
-    [3, '团队共用额度，请勿外传：把密钥放进 .env，不要写进代码或提交到仓库。'],
+    [4, '试用额度，请勿外传：把密钥放进 .env，不要写进代码或提交到仓库。'],
   ]);
+  // The team key leads from the catalog back to the same model and its illustrated setup.
+  guides.set(3, { ...clone(guides.get(1)), model: teamModel, text: '团队共用额度，请勿外传。' });
+  for (const guide of guides.values()) {
+    if (!guide.clients) continue;
+    guide.version = 2;
+    for (const client of guide.clients) {
+      const slug = { 'Codex CLI': 'codex', 'Claude Code': 'claude', OpenCode: 'opencode' }[client.name];
+      if (!slug) continue;
+      for (const system of client.systems) system.blocks.unshift({ kind: 'step', title: `配置 ${client.name}`,
+        text: '先核对分组和模型，再按下方示例填写。', image: `builtin:${slug}`, caption: '仅为示例，演示值不能用于真实调用。' });
+    }
+  }
   const served = guide => guide == null ? { text: '' } : typeof guide === 'string' ? { text: guide } : clone(guide);
   const state = {
     schedules: [
@@ -181,13 +215,56 @@
     email_templates: [
       { id: 1, color: 'green', name: '账户续费提醒', subject: '账户额度与续费提醒', body: '您好 {username}，您的邮箱 {email} 关联账户最近使用时间为 {last_used_at}，如需调整套餐请及时联系管理员。' },
     ],
+    // Only marks the mail history made. A balance colour never lives here: it is computed from the
+    // user's balance and today's wallet consumption whenever a summary is read.
     user_mails: new Map([
-      [102, { reminded: false, kind: '', idle_reminder: null, reminder_test: null, at: null, count: 0, tone: 'green', tone_label: '余额低于今日消耗：余额 $0.80，今日已消耗 $2.35', tone_at: null, source: 'balance', has_mail: false }],
       [103, { reminded: true, kind: 'idle_reminder', idle_reminder: { at: '2026-11-16T09:00:00+08:00', rule_name: '30 天未活跃提醒' }, reminder_test: null, at: '2026-11-16T09:00:00+08:00', count: 1, tone: 'yellow', tone_label: '已发闲置提醒（30 天未活跃提醒）', tone_at: '2026-11-16T09:00:00+08:00', source: 'mail', has_mail: true }],
     ]),
-    // Which Helper pages are on, and for whom: both are placed in the visitor's own menu.
-    modules: { benchmark: true, pricing: true, visibility: { benchmark: 'user', pricing: 'user' } },
+    // Per balance-rule episode of one user: whether the rule currently applies, and whether the
+    // administrator has dismissed this episode's mark. A dismissal ends when the balance next
+    // covers today's consumption, so a later drop below it marks the row again.
+    episodes: new Map(),
+    // Which Helper pages are on, and for whom: all are placed in the visitor's own menu.
+    modules: { benchmark: true, pricing: true, guide: true, catalog: true, visibility: { benchmark: 'user', pricing: 'user', guide: 'user', catalog: 'user' } },
   };
+  const money2 = value => `$${Number(value).toFixed(2)}`;
+  // The balance rule's verdict for one user, recomputed on every read: enabled ordinary users only.
+  function episodeOf(user) {
+    let state_ = state.episodes.get(user.id);
+    if (!state_) { state_ = { below: false, dismissed: false, n: 0 }; state.episodes.set(user.id, state_); }
+    return state_;
+  }
+  function balanceFlag(user) {
+    if (user.role !== 'user' || user.status !== 'active' || !(user.usage_today > 0)) return null;
+    const episode = episodeOf(user), hit = user.balance < user.usage_today;
+    if (!hit) { episode.below = false; episode.dismissed = false; return null; } // recovered: this dismissal is over
+    if (!episode.below) { episode.below = true; episode.dismissed = false; episode.n += 1; } // a new episode
+    if (episode.dismissed) return null;
+    return { id: `demo-bf-${user.id}-${episode.n}`, balance: user.balance, usage: user.usage_today };
+  }
+  function dismissBalance(user, flagId) {
+    if (!(user.usage_today > 0) || !(user.balance < user.usage_today)) return false; // already recovered
+    const episode = episodeOf(user);
+    if (!episode.below || episode.dismissed || `demo-bf-${user.id}-${episode.n}` !== flagId) return false;
+    episode.dismissed = true;
+    return true;
+  }
+  // A row's summary as row_states() serves it: mail marks from the history, and over them the balance
+  // mark while the rule applies. The balance mark carries its episode and an expiry, after which the
+  // page reads it again instead of trusting the colour.
+  function summaryFor(user) {
+    const mail = state.user_mails.get(user.id);
+    const base = mail ? clone(mail) : { reminded: false, kind: '', idle_reminder: null, reminder_test: null, at: null, count: 0, has_mail: false, source: '' };
+    const flag = balanceFlag(user);
+    if (flag) {
+      const minute = 10 + (user.id % 4); // 10–13 minutes ahead: inside the server's fifteen
+      return { ...base, has_mail: !!mail, tone: 'green', source: 'balance',
+        tone_label: `余额低于今日消耗：余额 ${money2(flag.balance)}，今日已消耗 ${money2(flag.usage)}`,
+        tone_at: null, balance_flag_id: flag.id, balance_expires_at: new Date(Date.now() + minute * 60000).toISOString() };
+    }
+    if (!mail) return null;
+    return base;
+  }
   function benchmarkSample(model = 'demo-model', includeUnscored = false) {
     // These are fixed examples, not answers from an external model.
     const answers = [
@@ -343,8 +420,37 @@
   const listeners = [];
   const changed = () => { for (const listen of listeners) listen('data'); };
 
+  // ---- Guide step images in memory ---------------------------------------------------------------
+  // An upload holds at most 2 MiB of PNG, JPEG or WebP bytes, as the Helper accepts. The raw body is
+  // re-read into a data URL; nothing leaves the page, and nothing is written anywhere durable.
+  const IMAGE_TYPES = { 'image/png': 'png', 'image/jpeg': 'jpeg', 'image/webp': 'webp' };
+  async function uploadImage(raw, groupId) {
+    const type = (raw?.type || '').toLowerCase();
+    if (!IMAGE_TYPES[type]) return bad('只接受 PNG、JPEG 或 WebP 图片。');
+    if (!raw.size || raw.size > 2 * 1024 * 1024) return bad('图片大小须在 2 MiB 以内。');
+    if (images.size >= 64) return bad('示例图片过多，请刷新页面重置。');
+    const bytes = new Uint8Array(await raw.arrayBuffer());
+    const parts = [];
+    for (let at = 0; at < bytes.length; at += 8192) parts.push(String.fromCharCode(...bytes.subarray(at, at + 8192)));
+    const id = imageId(imageSeq++);
+    images.set(id, { groupId, src: `data:${type};base64,` + btoa(parts.join('')) });
+    return { id };
+  }
+  function readImage(id, groupId, member) {
+    const image = images.get(id);
+    const referenced = () => guides.get(groupId)?.clients?.some(client => client.systems.some(system =>
+      system.blocks.some(block => block.kind === 'step' && block.image === id)));
+    if (!image || image.groupId !== groupId || (member && !referenced())) return bad('示例图片不存在。', 404);
+    return { src: image.src };
+  }
+  // Keep links inside the repository prefix. Only advertise pages implemented by the demo.
+  function guideLinks() {
+    const absolute = route => new URL(route + '/', assetRoot).href;
+    return { keys: absolute('keys'), models: absolute('custom/catalog') };
+  }
+
   // ---- The Helper's API, answered from memory ------------------------------------------------------
-  function helperApi(endpoint, method, data, query) {
+  async function helperApi(endpoint, method, data, query, raw) {
     const path = '/_helper/api/' + endpoint;
     if (endpoint === 'session/revoke' && method === 'POST') return { ok: true };
     if (endpoint === 'status') return { timezone: 'Asia/Shanghai', mail_configured: true, mail_problem_text: null };
@@ -366,21 +472,40 @@
     if (keyGuide && method === 'GET') {
       const key = keys.find(item => item.id === Number(keyGuide[1]));
       if (!key) return bad('密钥不存在或无权查看', 404);
-      return served(guides.get(key.group_id)); // An unbound key has no group, and therefore no guide.
+      // The verified owner and group the reader checks a key detail against. An unbound key has no
+      // group, and therefore no guide; the group header is absent in that case.
+      const headers = { 'Content-Type': 'application/json', 'X-Guide-User-Id': String(key.user_id) };
+      if (key.group_id != null) headers['X-Guide-Group-Id'] = String(key.group_id);
+      return new Response(JSON.stringify(served(guides.get(key.group_id))), { status: 200, headers });
+    }
+    // Images of a key guide: the administrator of the group uploads or pastes them, and the holder of a
+    // key in that group reads the ones the saved document names. Raw bodies never parse as JSON.
+    let guideImage = endpoint.match(/^native\/groups\/(\d+)\/key-guide\/images$/);
+    if (guideImage && method === 'POST') return uploadImage(raw, Number(guideImage[1]));
+    guideImage = endpoint.match(/^native\/(groups|keys)\/(\d+)\/key-guide\/images\/([0-9a-f]{32})$/);
+    if (guideImage && method === 'GET') {
+      const member = guideImage[1] === 'keys', id = Number(guideImage[2]);
+      const groupId = member ? keys.find(key => key.id === id && key.user_id === ME)?.group_id : id;
+      return readImage(guideImage[3], groupId, member);
     }
     let native = path.match(/^\/_helper\/api\/users\/mail-summaries$/);
     if (native && method === 'GET') {
       const ids = query.getAll('user_id').map(Number);
       if (!ids.length || ids.length > 100 || ids.some(id => !Number.isInteger(id) || id < 1)) return bad('一次最多查询 100 个用户。', 422);
+      if (query.get('refresh') === 'true' && new Set(ids).size !== 1) return bad('refresh 仅支持单个用户', 422);
       const items = [];
       for (const id of new Set(ids)) {
-        if (!users.some(user => user.id === id)) continue;
-        const summary = state.user_mails.get(id);
-        if (summary) items.push({ user_id: id, ...clone(summary) });
+        const user = users.find(item => item.id === id);
+        if (!user) continue;
+        // Every read recomputes the balance verdict from the balance as it is now, so a top-up or a
+        // dismissal is reflected the next time the page asks; the server-side live wallet check behind
+        // refresh=true is this same recompute on a wallet the page itself keeps.
+        const summary = summaryFor(user);
+        if (summary) items.push({ user_id: id, ...summary });
       }
       return { items };
     }
-    native = path.match(/^\/_helper\/api\/users\/(\d+)(\/email)?$/);
+    native = path.match(/^\/_helper\/api\/users\/(\d+)(\/email|\/balance-flag\/dismiss|\/mail-marks\/clear)?$/);
     if (native) {
       const user = users.find(item => item.id === Number(native[1]));
       if (!user) return bad('示例用户不存在。', 404);
@@ -392,18 +517,30 @@
         ];
         return { ...clone(user), templates };
       }
-      if (native[2] && method === 'POST') {
+      if (native[2] === '/email' && method === 'POST') {
         if (!data.subject?.trim() || !data.body?.trim()) return bad('请填写邮件标题和正文。');
         const prev = state.user_mails.get(user.id), now = new Date().toISOString();
         const tpl = String(data.template_id || '');
         const tone = tpl === 'builtin:inactive' ? 'yellow' : tpl === 'builtin:maintenance' ? 'gray'
           : (state.email_templates.find(item => `template:${item.id}` === tpl) || {}).color || null;
-        const base = prev || { reminded: false, kind: 'manual_native', idle_reminder: null, reminder_test: null, count: 0, has_mail: true, source: '' };
-        const next = { ...base, count: (base.count || 0) + 1, at: base.reminded ? base.at : now, has_mail: true };
-        if (tone && next.source !== 'balance') Object.assign(next, { tone, tone_label: '已发模板邮件', tone_at: now, source: 'mail' });
+        const base = prev || { reminded: false, kind: 'manual_native', idle_reminder: null, reminder_test: null, count: 0, source: 'mail' };
+        const next = { ...base, count: (base.count || 0) + 1, at: base.reminded ? base.at : now, has_mail: true, source: 'mail' };
+        if (tone) Object.assign(next, { tone, tone_label: '已发模板邮件', tone_at: now });
         state.user_mails.set(user.id, next);
         changed();
         return { ok: true, demo: true };
+      }
+      // Only this episode's mark clears: an id that has moved on is a conflict, as the server says it.
+      if (native[2] === '/balance-flag/dismiss' && method === 'POST') {
+        if (!dismissBalance(user, String(data.balance_flag_id || ''))) return bad('余额标记已变化或已解除，请刷新后重试', 409);
+        changed();
+        return { ok: true };
+      }
+      // The mail marks clear apart from the balance mark: the history stays, the tint goes.
+      if (native[2] === '/mail-marks/clear' && method === 'POST') {
+        state.user_mails.delete(user.id);
+        changed();
+        return { ok: true };
       }
     }
     // native_api.py: what the account rows show about each account, its one valid, switched-on plan.
@@ -473,12 +610,28 @@
       const rest = endpoint.slice('portal/'.length);
       if (rest === 'session' && method === 'POST') return { session: 'demo-portal-session', role: 'admin' };
       // The portal learns only the switches: a page placed on the admin side reads as offline.
-      if (rest === 'modules' && method === 'GET') return Object.fromEntries(['benchmark', 'pricing'].map(key => [key, state.modules[key] && state.modules.visibility[key] !== 'admin']));
+      if (rest === 'modules' && method === 'GET') return Object.fromEntries(['benchmark', 'pricing', 'guide', 'catalog'].map(key => [key, state.modules[key] && state.modules.visibility[key] !== 'admin']));
       if (rest === 'models' && method === 'GET') return pricing(query);
+      if (rest === 'guide' && method === 'GET') return { document: window.helperDemoGuideContent, links: guideLinks() };
+      if (rest === 'catalog' && method === 'GET') return demoCatalog();
       if (/^gallery(?:\/feed|\/comparison|\/configs\/\d+\/works\/\d+)$/.test(rest) && method === 'GET') return galleryApi('/api/' + rest);
       return bad('示例接口不存在。', 404);
     }
     return bad('静态演示不提供此接口；没有向外部服务发送请求。', 404);
+  }
+  // The member's own key detail, as upstream serves it: GET /api/v1/keys/<id>, verified to belong to
+  // the signed-in visitor and carrying the key's value. Only the auto-fill in the group's guide pane
+  // reads it; the value is the per-key demonstration string, never a credential of any site.
+  function keyDetail(id) {
+    const key = keys.find(item => item.id === id);
+    if (!key || key.user_id !== ME) return bad('API key not found', 404);
+    return {
+      code: 0, message: 'success',
+      data: {
+        id: key.id, user_id: key.user_id, key: demoKeyValue(key.id), name: key.name, group_id: key.group_id,
+        status: key.status, created_at: created,
+      },
+    };
   }
   // What the gallery page reads. It never writes: runs and settings belong to the management console,
   // which this demo does not have.
@@ -497,13 +650,22 @@
   window.__DEMO_REQUESTS__ = [];
   window.fetch = async (input, init = {}) => {
     const url = new URL(typeof input === 'string' ? input : input.url, location.href);
-    if (url.origin !== location.origin || !url.pathname.startsWith('/_helper/api/')) throw new Error('静态演示禁止外发请求。');
     const method = (init.method || 'GET').toUpperCase();
     window.__DEMO_REQUESTS__.push({ path: url.pathname + url.search, method });
-    let data;
-    try { data = init.body ? JSON.parse(init.body) : {}; } catch (_) { return bad('演示请求格式无效。'); }
     await new Promise(done => setTimeout(done, 150)); // a request takes a moment, as one over a network does
-    const value = helperApi(url.pathname.slice('/_helper/api/'.length), method, data, url.searchParams);
+    // The same-origin upstream key detail is the only simulated endpoint outside the Helper's API.
+    if (url.origin === location.origin && method === 'GET') {
+      const detail = url.pathname.match(/^\/api\/v1\/keys\/(\d+)$/);
+      if (detail) {
+        const result = keyDetail(Number(detail[1]));
+        return result instanceof Response ? result : response(result);
+      }
+    }
+    if (url.origin !== location.origin || !url.pathname.startsWith('/_helper/api/')) throw new Error('静态演示禁止外发请求。');
+    // JSON bodies parse as before; the raw binary of an image upload is handed over as it is.
+    let data;
+    if (typeof init.body === 'string') { try { data = init.body ? JSON.parse(init.body) : {}; } catch (_) { return bad('演示请求格式无效。'); } }
+    const value = await helperApi(url.pathname.slice('/_helper/api/'.length), method, data ?? {}, url.searchParams, typeof init.body === 'string' ? null : init.body);
     return value instanceof Response ? value : response(clone(value));
   };
 
@@ -540,6 +702,15 @@
   const themeLabel = document.getElementById('demo-theme');
   if (themeLabel) themeLabel.textContent = isDark() ? '浅色' : '深色';
 
+  // The balance form is the site's own: the adapter only keeps the number the row shows next time.
+  function deposit(id, amount) {
+    const user = users.find(item => item.id === id);
+    if (!user || !Number.isFinite(amount) || amount <= 0) return false;
+    user.balance = Math.round((user.balance + amount) * 100) / 100;
+    changed();
+    return true;
+  }
+
   // What demo-site.js, the stand-in for the site's pages, needs.
-  window.helperDemo = { base, assetRoot, SITE, node, data: { accounts, users, groups, keys }, isDark, setTheme, listen: listen => listeners.push(listen) };
+  window.helperDemo = { base, assetRoot, SITE, node, data: { accounts, users, groups, keys }, deposit, isDark, setTheme, listen: listen => listeners.push(listen) };
 })();

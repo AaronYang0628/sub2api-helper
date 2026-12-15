@@ -1,11 +1,14 @@
 """Small durable SQLite store. Calls are protected across HTTP and scheduler threads."""
 
-from datetime import datetime, timezone
+from datetime import datetime, time as dt_time, timedelta, timezone
+from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 import json
 from pathlib import Path
 import re
+import secrets
 import sqlite3
 import threading
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 
 MAIL_KINDS = frozenset(("idle_reminder", "reminder_test", "manual_console", "manual_native"))
@@ -152,8 +155,13 @@ class Store:
             return json.loads(row["value"]) if row else default
 
     def set_setting(self, key, value):
+        self.set_settings({key: value})
+
+    def set_settings(self, values):
+        """Commit related settings together, including publication and its site binding."""
         with self._lock, self._db:
-            self._db.execute("INSERT INTO settings(key,value) VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", (key, json.dumps(value)))
+            self._db.executemany("INSERT INTO settings(key,value) VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                                 [(key, json.dumps(value)) for key, value in values.items()])
 
     def delete_setting(self, key):
         with self._lock, self._db:
@@ -661,12 +669,42 @@ class Store:
                 }
             return result
 
-    def balance_flags(self, *, scope="", now=None):
-        """Users the balance rule currently flags, ``{user_id: {tone, label, balance, spent}}``.
+    @staticmethod
+    def _amount(value):
+        if not isinstance(value, str):
+            return None
+        try:
+            number = Decimal(value)
+        except InvalidOperation:
+            return None
+        return number if number.is_finite() else None
 
-        Empty unless an enabled rule produced them for this site recently: a disabled rule, a rule
-        replaced since, a changed upstream or a stalled evaluator all mean no tint rather than a stale one.
-        The tint is the rule's colour as saved now, so editing the colour applies without waiting for a refresh.
+    @staticmethod
+    def _exact(number):
+        return "0" if number == 0 else format(Decimal(number).normalize(), "f")
+
+    @classmethod
+    def _shown(cls, number, other):
+        # Rounded to cents for display; both amounts get more digits when cents would make them look equal.
+        def cents(value):
+            return cls._exact(value.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP))
+        if cents(number) == cents(other):
+            return cls._exact(number.quantize(Decimal("0.000001"), rounding=ROUND_HALF_UP))
+        return cents(number)
+
+    @staticmethod
+    def _flag_scope(data):
+        return (data.get("rule_id"), data.get("site"), data.get("timezone"), data.get("day"))
+
+    def balance_flags(self, *, scope="", now=None, wallets=None, include_dismissed=False):
+        """Users the balance rule currently flags, ``{user_id: {tone, label, balance, spent, ...}}``.
+
+        Empty unless an enabled rule produced them for this site, this rule's local day and within
+        the last 15 minutes: a disabled rule, a replaced rule, a changed upstream, a stalled evaluator
+        or a new day all mean no tint rather than a stale one. ``wallets`` (uid -> role/status/balance
+        read now) re-checks every user against the confirmed usage: only an ordinary active user whose
+        current balance is still below it keeps the tint, and the label shows that current balance.
+        A flag the administrator dismissed stays hidden until a scan confirms the shortfall ended.
         """
         with self._lock:
             rule = next((r for r in self.list("automations") if r.get("enabled") and r.get("type") == BALANCE_RULE_TYPE), None)
@@ -677,28 +715,102 @@ class Store:
                 return {}
             computed = self._when(data.get("computed_at"))
             moment = now or datetime.now(timezone.utc)
-            if computed is None or (moment - computed).total_seconds() > BALANCE_FLAG_MAX_AGE_SECONDS:
+            if computed is None or not 0 <= (moment - computed).total_seconds() < BALANCE_FLAG_MAX_AGE_SECONDS:
                 return {}
+            if data.get('timezone') != (rule.get('timezone') or 'Asia/Shanghai'):
+                return {}
+            try:
+                zone = ZoneInfo(data.get("timezone"))
+                local = moment.astimezone(zone)
+            except (ZoneInfoNotFoundError, ValueError, TypeError, KeyError):
+                return {}
+            if data.get("day") != local.date().isoformat():
+                return {}
+            midnight = datetime.combine(local.date() + timedelta(days=1), dt_time.min, tzinfo=zone).astimezone(timezone.utc)
+            expires = min(midnight, computed + timedelta(seconds=BALANCE_FLAG_MAX_AGE_SECONDS)).astimezone(timezone.utc).isoformat()
             tone = rule.get("color") if rule.get("color") in TONES else "green"
+            dismissals = self.get_setting("balance_dismissals", None)
+            dismissed = {}
+            if isinstance(dismissals, dict) and self._flag_scope(dismissals) == self._flag_scope(data) and isinstance(dismissals.get("users"), dict):
+                dismissed = dismissals["users"]
             users = data.get("users") if isinstance(data.get("users"), dict) else {}
             result = {}
             for key, item in users.items():
                 if not isinstance(item, dict) or not str(key).isdigit():
                     continue
-                balance, spent = str(item.get("balance", "")), str(item.get("spent", ""))
-                result[int(key)] = {"tone": tone, "label": f"余额 ${balance} 低于今日已消耗 ${spent}", "balance": balance, "spent": spent}
+                uid, episode = int(key), item.get("episode")
+                balance, spent = self._amount(item.get("balance")), self._amount(item.get("spent"))
+                if not isinstance(episode, str) or not episode or balance is None or spent is None:
+                    continue
+                if not include_dismissed and dismissed.get(str(uid)) == episode:
+                    continue
+                if wallets is not None:
+                    wallet = wallets.get(uid)
+                    if not wallet or wallet.get("role") != "user" or wallet.get("status") != "active" or wallet.get("balance") is None:
+                        continue
+                    balance = wallet["balance"]
+                if spent <= 0 or balance >= spent:
+                    continue
+                result[uid] = {
+                    "tone": tone, "balance": self._exact(balance), "spent": self._exact(spent),
+                    "label": f"余额 ${self._shown(balance, spent)} 低于今日已消耗 ${self._shown(spent, balance)}",
+                    "balance_flag_id": episode, "expires_at": expires}
             return result
 
-    def row_states(self, *, scope="", user_ids=None, now=None):
+    def record_balance_scan(self, *, rule_id, site, zone, day, now, flagged, cleared, truncated):
+        """Persist one successful scan: the flags, their per-episode ids and the dismissals still in force.
+
+        An episode lasts from the scan that first flags a user until a scan confirms the shortfall is
+        gone (``cleared`` holds only users that scan could actually judge). Users the scan could not
+        judge, for instance past the cap of a truncated list, keep their episode and dismissal.
+        """
+        site = str(site or "").strip().rstrip("/")
+        scope = {"rule_id": rule_id, "site": site, "timezone": zone, "day": day}
+        with self._lock, self._db:
+            previous = self.get_setting("user_flags", None)
+            old = previous.get("episodes") if isinstance(previous, dict) and self._flag_scope(previous) == self._flag_scope(scope) and isinstance(previous.get("episodes"), dict) else {}
+            confirmed = {str(uid) for uid in cleared}
+            episodes = {uid: episode for uid, episode in old.items() if uid not in confirmed and isinstance(episode, str)}
+            users = {}
+            for item in flagged:
+                uid = str(item["user_id"])
+                episodes[uid] = episodes.get(uid) or secrets.token_hex(12)
+                users[uid] = {"balance": item["balance"], "spent": item["spent"], "episode": episodes[uid]}
+            dismissals = self.get_setting("balance_dismissals", None)
+            kept = {}
+            if isinstance(dismissals, dict) and self._flag_scope(dismissals) == self._flag_scope(scope) and isinstance(dismissals.get("users"), dict):
+                kept = {uid: episode for uid, episode in dismissals["users"].items() if episodes.get(uid) == episode}
+            self.set_setting("user_flags", scope | {"computed_at": now.isoformat(), "truncated": truncated,
+                                                   "episodes": episodes, "users": users})
+            self.set_setting("balance_dismissals", scope | {"users": kept})
+
+    def dismiss_balance_flag(self, *, scope="", user_id, balance_flag_id, wallet=None, now=None):
+        """Suppress this user's current balance mark episode. False when the target is stale:
+        the mark ended, moved to another episode, rule, day or site, or the live wallet no longer matches."""
+        with self._lock, self._db:
+            uid = int(user_id)
+            wallets = {uid: wallet} if wallet is not None else None
+            flag = self.balance_flags(scope=scope, now=now, wallets=wallets, include_dismissed=True).get(uid)
+            if flag is None or flag["balance_flag_id"] != balance_flag_id:
+                return False
+            data = self.get_setting("user_flags", {})
+            current = self.get_setting("balance_dismissals", None)
+            users = dict(current["users"]) if isinstance(current, dict) and self._flag_scope(current) == self._flag_scope(data) and isinstance(current.get("users"), dict) else {}
+            users[str(uid)] = balance_flag_id
+            self.set_setting("balance_dismissals", {key: data.get(key) for key in ("rule_id", "site", "timezone", "day")} | {"users": users})
+            return True
+
+    def row_states(self, *, scope="", user_ids=None, now=None, wallets=None):
         """Everything that can tint a user's row: mail marks and the balance flag, one entry per user.
 
         ``tone`` is the one colour to paint (the balance flag is live state and outranks a past mail);
-        ``has_mail`` says whether the clear-marks action has anything to clear.
+        ``has_mail`` says whether the clear-marks action has anything to clear. Balance rows also carry
+        ``balance_expires_at`` and ``balance_flag_id`` (the id the dismiss action must quote).
         """
         with self._lock:
             summaries = self.mail_summaries(scope=scope, user_ids=user_ids)
             wanted = None if user_ids is None else {uid for uid in user_ids if type(uid) is int}
-            flags = {uid: flag for uid, flag in self.balance_flags(scope=scope, now=now).items() if wanted is None or uid in wanted}
+            flags = {uid: flag for uid, flag in self.balance_flags(scope=scope, now=now, wallets=wallets).items() if wanted is None or uid in wanted}
             result = {}
             for uid, summary in summaries.items():
                 result[uid] = {**summary, "has_mail": True, "source": "mail" if summary["tone"] else ""}
@@ -707,7 +819,8 @@ class Store:
                     "user_id": uid, "tone": None, "tone_label": "", "tone_at": "", "reminded": False,
                     "idle_reminder": None, "reminder_test": None, "manual": None,
                     "last_at": "", "last_kind": "", "count": 0, "has_mail": False, "source": ""})
-                entry.update(tone=flag["tone"], tone_label=flag["label"], tone_at="", source="balance")
+                entry.update(tone=flag["tone"], tone_label=flag["label"], tone_at="", source="balance",
+                             balance_expires_at=flag["expires_at"], balance_flag_id=flag["balance_flag_id"])
             return result
 
     def close(self):

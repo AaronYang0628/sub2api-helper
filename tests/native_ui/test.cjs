@@ -1,6 +1,7 @@
 /* Offline browser regression against the production native bridge. */
 'use strict';
 const assert = require('node:assert/strict');
+const crypto = require('node:crypto');
 const fs = require('node:fs/promises');
 const http = require('node:http');
 const os = require('node:os');
@@ -14,14 +15,23 @@ const { chromium } = requireDependency(process.env.HELPER_PLAYWRIGHT_PATH || 'pl
 (async () => {
   const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'helper-native-ui-'));
   const css = path.join(directory, 'fixture-native.css');
-  const compile = spawnSync(process.execPath, [path.join(root, 'ui/node_modules/tailwindcss/lib/cli.js'), '-i', path.join(root, 'ui/upstream.css'), '-c', path.join(root, 'ui/upstream.tailwind.config.js'), '--content', ['key-guide-ui.js', 'native.js'].map(name => path.join(root, 'helper/static', name)).concat([path.join(__dirname, 'index.html'), path.join(__dirname, 'fixture.js')]).join(','), '-o', css, '--minify'], { encoding: 'utf8' });
+  const compile = spawnSync(process.execPath, [path.join(root, 'ui/node_modules/tailwindcss/lib/cli.js'), '-i', path.join(root, 'ui/upstream.css'), '-c', path.join(root, 'ui/upstream.tailwind.config.js'), '--content', ['guide-steps.js', 'key-guide-ui.js', 'native.js'].map(name => path.join(root, 'helper/static', name)).concat([path.join(__dirname, 'index.html'), path.join(__dirname, 'fixture.js')]).join(','), '-o', css, '--minify'], { encoding: 'utf8' });
   assert.equal(compile.status, 0, compile.stderr);
   // The native entry point is one script. helper/app.py joins its parts; the fixture serves the same bytes.
-  const bundle = /def native_bundle\(\):\s+return (b"(?:[^"\\]|\\.)*")\.join\([\s\S]*?\("([^"]+)", "([^"]+)"\)\)/.exec(await fs.readFile(path.join(root, 'helper/app.py'), 'utf8'));
-  assert.ok(bundle, 'helper/app.py builds the native script from the guide UI and the bridge');
-  const [guideUI, bridge] = await Promise.all([bundle[2], bundle[3]].map(name => fs.readFile(path.join(root, 'helper/static', name))));
-  const nativeScript = Buffer.concat([guideUI, Buffer.from(JSON.parse(bundle[1].slice(1))), bridge]);
-  assert.ok(nativeScript.includes(Buffer.from('helperKeyGuideUI')) && nativeScript.includes(Buffer.from('__sub2apiHelperNative')), 'both halves of the native script are served');
+  const bundle = /def native_bundle\(\):\s+return (b"(?:[^"\\]|\\.)*")\.join\(\(STATIC[^\n]*?for name in \(([^)]*)\)\)/.exec(await fs.readFile(path.join(root, 'helper/app.py'), 'utf8'));
+  assert.ok(bundle, 'helper/app.py builds the native script from its parts');
+  const names = bundle[2].split(',').map(name => name.trim().replace(/"/g, '')).filter(Boolean);
+  const parts = await Promise.all(names.map(name => fs.readFile(path.join(root, 'helper/static', name))));
+  const separator = Buffer.from(JSON.parse(bundle[1].slice(1)));
+  const joined = parts.reduce((all, part, index) => index ? Buffer.concat([all, separator, part]) : part, Buffer.alloc(0));
+  assert.ok(joined.includes(Buffer.from('helperKeyGuideUI')) && joined.includes(Buffer.from('__sub2apiHelperNative')), 'both halves of the native script are served');
+  // The CSS is served the same way: one concatenation of the stylesheets app.py names.
+  const stylesheets = /def native_stylesheet\(\):\s+return b"(?:[^"\\]|\\.)*"\.join\(\(STATIC[^\n]*?for name in \(([^)]*)\)\)/.exec(await fs.readFile(path.join(root, 'helper/app.py'), 'utf8'));
+  assert.ok(stylesheets, 'helper/app.py serves the native stylesheet from its parts');
+  const cssNames = stylesheets[1].split(',').map(name => name.trim().replace(/"/g, '')).filter(Boolean);
+  assert.deepEqual(cssNames, ['guide-steps.css', 'native.css'], 'the shared step styles precede the native ones');
+  const joinedCss = Buffer.concat(await Promise.all(cssNames.map(name => fs.readFile(path.join(root, 'helper/static', name)))));
+  assert.ok(joinedCss.includes(Buffer.from('gh-step')) && joinedCss.includes(Buffer.from('helper-native-dialog')), 'both halves of the native stylesheet are served');
   // Run the exact read-only self-check an operator can use on an existing deployment.
   const guide = await fs.readFile(path.join(root, 'docs/native-list-troubleshooting.md'), 'utf8');
   const probe = guide.match(/```js\n([\s\S]*?)\n```/)[1];
@@ -41,12 +51,34 @@ const { chromium } = requireDependency(process.env.HELPER_PLAYWRIGHT_PATH || 'pl
     answer(body) { nextRead = body; }, // the next member's read answers this instead of the saved guide
     failWrite(code) { writeFailure = code; },
   };
+  // The site's own key detail endpoint, answered the way the real one answers: code 0 with the
+  // full plaintext key the member owns. mutate/shape rewrite one read (once, or until reset),
+  // hold/release park reads so the test chooses the order they answer in.
+  const keysApi = {
+    user: 88,           // the user ID of the member fixture-user-jwt authenticates as
+    reads: [],          // { id, authorization } of every detail read the member's dialog makes
+    fail: 0,            // the next read answers this HTTP status, once
+    mutate: null,       // fn(data) => data: rewrites one read's data object, once
+    shape: undefined,   // fixed answer for reads while set; undefined uses the default shape
+    hold: new Set(), parked: new Map(),
+    release(id) { for (const reply of this.parked.get(String(id))?.splice(0) || []) reply(); },
+    parkedCount(id) { return this.parked.get(String(id))?.length || 0; },
+    // Distinguish what the browser fetches from what the official DOM already displays.
+    keyOf: id => `detail-${id}-synthetic-not-a-real-key-0000`,
+  };
+  const uploads = new Map(); // uploaded guide pictures: opaque ID → {src, bytes}
   const observed = new Map([[1, false], [2, true], [33, false]]);
   const userMailsMap = new Map([
     [7, { user_id: 7, reminded: true, kind: 'idle_reminder', idle_reminder: { rule_id: 1, rule_name: '30 天未活跃提醒', at: '2026-11-02T08:00:00Z' }, reminder_test: null, at: '2026-11-02T08:00:00Z', count: 1, tone: 'yellow', tone_label: '已发闲置提醒（30 天未活跃提醒）', tone_at: '2026-11-02T08:00:00Z', source: 'mail', has_mail: true }],
     [8, { user_id: 8, reminded: false, kind: 'manual_native', idle_reminder: null, reminder_test: null, at: '2026-11-02T09:30:00Z', count: 1, tone: null, tone_label: '', tone_at: '', source: '', has_mail: true }],
   ]);
-  let userMailFail = 0, clearMarksFail = false;
+  let userMailFail = 0, clearMarksFail = false, dismissFail = false;
+  const summaryReads = [];
+  // Held summary reads answer when release() says so, with the items as they were when the read
+  // arrived: the test chooses the order slow answers land in, and a slow answer stays as stale as a network one.
+  let userMailHold = false;
+  const userMailParked = [];
+  const userMailRelease = () => { for (const reply of userMailParked.splice(0)) reply(); };
   // What native_api.py derives a row's summary from: the same plans as the detail endpoint below.
   const planSummary = id => {
     const value = schedules.get(id);
@@ -68,22 +100,47 @@ const { chromium } = requireDependency(process.env.HELPER_PLAYWRIGHT_PATH || 'pl
       const url = new URL(request.url, 'http://localhost');
       const send = (status, body, headers = {}) => { response.writeHead(status, { 'Content-Type': 'application/json', ...headers }); response.end(JSON.stringify(body)); };
       if (url.pathname.startsWith('/_helper/api/')) {
-        let raw = ''; for await (const chunk of request) raw += chunk;
-        const body = raw ? JSON.parse(raw) : undefined;
+        const chunks = []; for await (const chunk of request) chunks.push(chunk);
+        const rawBuffer = Buffer.concat(chunks), raw = rawBuffer.toString('utf8');
+        // Only JSON requests parse as JSON; picture uploads arrive as the image file itself.
+        const body = raw && (request.headers['content-type'] || '').includes('application/json') ? JSON.parse(raw) : undefined;
         calls.push({ path: url.pathname + url.search, method: request.method, body, authorization: request.headers.authorization, ui: request.headers['x-admin-ui-request'], headers: JSON.stringify(request.headers) });
         assert.equal(request.headers['x-admin-ui-request'], '1');
         if (url.pathname === '/_helper/api/session/revoke') return send(200, { ok: true });
-        // A member reads the guide of the key of a group, with her own session only.
+        // A member reads the guide of the key of a group, with her own session only. The answer
+        // carries the user and group the read was vouched for, as key_guides.py vouches them.
         const keyGuide = url.pathname.match(/^\/_helper\/api\/native\/keys\/(\d+)\/key-guide$/);
         if (keyGuide) {
           const number = keyGuide[1];
           if (request.headers.authorization !== 'Bearer fixture-user-jwt') return send(403, { detail: '需要用户身份' });
-          const reply = () => { const status = readFailure || 200, custom = nextRead; readFailure = 0; nextRead = null; return send(status, status !== 200 ? { detail: '模拟读取失败' } : custom || served(guides.get(keyGroups.get(Number(number))))); };
+          const reply = () => { const status = readFailure || 200, custom = nextRead; readFailure = 0; nextRead = null; return send(status, status !== 200 ? { detail: '模拟读取失败' } : custom || served(guides.get(keyGroups.get(Number(number)))), { 'X-Guide-User-Id': String(keysApi.user), 'X-Guide-Group-Id': String(keyGroups.get(Number(number)) || '') }); };
           if (guideApi.hold.has(number)) { if (!parked.has(number)) parked.set(number, []); parked.get(number).push(reply); } else reply();
           return;
         }
+        // A member reads one picture of the key guide this key's group saved, as her own session allows.
+        const memberImage = url.pathname.match(/^\/_helper\/api\/native\/keys\/(\d+)\/key-guide\/images\/([0-9a-f]{32})$/);
+        if (memberImage) {
+          if (request.headers.authorization !== 'Bearer fixture-user-jwt') return send(403, { detail: '需要用户身份' });
+          if (!keyGroups.has(Number(memberImage[1]))) return send(404, { detail: '图片不存在' });
+          const item = uploads.get(memberImage[2]);
+          return item ? send(200, { src: item.src }) : send(404, { detail: '图片不存在' });
+        }
         if (!['Bearer fixture-admin-jwt', 'Bearer fixture-admin-two'].includes(request.headers.authorization)) return send(403, { detail: '需要管理员身份' });
         // Only an administrator, as for every other management route of the Helper.
+        const groupImageUpload = url.pathname.match(/^\/_helper\/api\/native\/groups\/(\d+)\/key-guide\/images$/);
+        if (groupImageUpload) {
+          assert.equal(request.method, 'POST', 'uploading a guide picture is a POST');
+          assert(rawBuffer.length > 0 && rawBuffer.length <= 2 * 1024 * 1024, 'a picture upload is binary within budget');
+          assert.equal((request.headers['content-type'] || '').includes('application/json'), false, 'a picture upload is not JSON');
+          const id = crypto.createHash('sha256').update(rawBuffer).digest('hex').slice(0, 32);
+          uploads.set(id, { src: `data:image/png;base64,${rawBuffer.toString('base64')}`, bytes: rawBuffer.length });
+          return send(200, { id });
+        }
+        const groupImageRead = url.pathname.match(/^\/_helper\/api\/native\/groups\/(\d+)\/key-guide\/images\/([0-9a-f]{32})$/);
+        if (groupImageRead) {
+          const item = uploads.get(groupImageRead[2]);
+          return item ? send(200, { src: item.src }) : send(404, { detail: '图片不存在' });
+        }
         const groupGuide = url.pathname.match(/^\/_helper\/api\/native\/groups\/(\d+)\/key-guide$/);
         if (groupGuide) {
           const id = Number(groupGuide[1]), status = writeFailure || 200;
@@ -143,8 +200,23 @@ const { chromium } = requireDependency(process.env.HELPER_PLAYWRIGHT_PATH || 'pl
           const ids = url.searchParams.getAll('user_id');
           assert(ids.length >= 1 && ids.length <= 100 && ids.every(v => /^[1-9]\d*$/.test(v)), 'user_id params are valid positive integers');
           if (userMailFail) { const status = userMailFail; userMailFail = 0; return send(status, { detail: '模拟用户邮件摘要读取失败' }); }
-          const items = [...new Set(ids)].map(id => userMailsMap.get(Number(id))).filter(Boolean);
-          return send(200, { items });
+          const refresh = url.searchParams.get('refresh');
+          assert(refresh === null || (refresh === 'true' && ids.length === 1), 'refresh=true only ever asks for one user');
+          summaryReads.push({ ids, refresh: refresh === 'true' });
+          const items = [...new Set(ids)].map(id => userMailsMap.get(Number(id))).filter(Boolean); // request-time snapshot
+          const answer = () => send(200, { items });
+          if (userMailHold) { userMailParked.push(answer); return; }
+          return answer();
+        }
+        match = url.pathname.match(/^\/_helper\/api\/users\/(\d+)\/balance-flag\/dismiss$/);
+        if (match) {
+          assert.equal(request.method, 'POST', 'dismissing a balance mark is a POST');
+          assert.deepEqual(Object.keys(body), ['balance_flag_id'], 'the body names the episode and nothing else');
+          if (dismissFail) { dismissFail = false; return send(500, { detail: '模拟余额清除失败' }); }
+          const id = Number(match[1]), entry = userMailsMap.get(id);
+          if (!entry || entry.balance_flag_id !== body.balance_flag_id) return send(409, { detail: '余额标记已变化' });
+          if (entry.under) userMailsMap.set(id, entry.under); else userMailsMap.delete(id);
+          return send(200, { ok: true });
         }
         match = url.pathname.match(/^\/_helper\/api\/users\/(\d+)\/mail-marks\/clear$/);
         if (match) {
@@ -183,10 +255,40 @@ const { chromium } = requireDependency(process.env.HELPER_PLAYWRIGHT_PATH || 'pl
         }
         return send(404, { detail: 'Unknown fixture API' });
       }
-      const files ={ '/native.css': path.join(root, 'helper/static/native.css'), '/fixture.js': path.join(__dirname, 'fixture.js'), '/fixture.css': path.join(__dirname, 'fixture.css'), '/fixture-native.css': css };
+      // The site's own key detail: this is no Helper route, so it never carries the helper header,
+      // and it is the only upstream-shaped endpoint the fixture answers.
+      const keyDetail = url.pathname.match(/^\/api\/v1\/keys\/(\d+)$/);
+      if (keyDetail) {
+        for await (const chunk of request) void chunk;
+        const id = keyDetail[1];
+        keysApi.reads.push({ id, authorization: request.headers.authorization || '' });
+        assert.equal(request.headers['x-admin-ui-request'], undefined, 'the site endpoint never sees a Helper header');
+        const answer = () => {
+          const status = keysApi.fail, mutate = keysApi.mutate, shape = keysApi.shape;
+          keysApi.fail = 0; keysApi.mutate = null;
+          if (status) return send(status, { code: status, message: '模拟读取失败', data: null });
+          if (shape !== undefined) return send(200, shape);
+          const group = keyGroups.get(Number(id)) || 0;
+          let data = { id: Number(id), user_id: keysApi.user, group_id: group, key: keysApi.keyOf(id), name: `密钥 ${id}`, status: 'active' };
+          if (mutate) data = mutate(data) ?? data;
+          return send(200, { code: 0, message: '', data });
+        };
+        if (keysApi.hold.has(id)) { if (!keysApi.parked.has(id)) keysApi.parked.set(id, []); keysApi.parked.get(id).push(answer); } else answer();
+        return;
+      }
+      // The built-in example pictures are real files: an editor or reader asking for one gets the bundled bytes.
+      const builtinPicture = url.pathname.match(/^\/_helper\/static\/guides\/([a-z][a-z0-9-]{0,30})\.webp$/);
+      if (builtinPicture) {
+        try {
+          const file = await fs.readFile(path.join(root, 'helper/static/guides', `${builtinPicture[1]}.webp`));
+          response.writeHead(200, { 'Content-Type': 'image/webp' }); response.end(file);
+        } catch (_) { response.writeHead(404, { 'Content-Type': 'text/plain' }); response.end('no such picture'); }
+        return;
+      }
+      const files ={ '/fixture.js': path.join(__dirname, 'fixture.js'), '/fixture.css': path.join(__dirname, 'fixture.css'), '/fixture-native.css': css };
       const file = files[url.pathname] || path.join(__dirname, 'index.html');
-      const type = url.pathname === '/_helper/native.js' ? 'text/javascript' : file.endsWith('.js') ? 'text/javascript' : file.endsWith('.css') ? 'text/css' : 'text/html';
-      let body = url.pathname === '/_helper/native.js' ? nativeScript : await fs.readFile(file);
+      const type = url.pathname === '/_helper/native.js' || url.pathname === '/native.css' ? ({ '/_helper/native.js': 'text/javascript', '/native.css': 'text/css' })[url.pathname] : file.endsWith('.js') ? 'text/javascript' : file.endsWith('.css') ? 'text/css' : 'text/html';
+      let body = url.pathname === '/_helper/native.js' ? joined : url.pathname === '/native.css' ? joinedCss : await fs.readFile(file);
       if (type === 'text/html' && !enhancementEnabled) {
         body = Buffer.from(body.toString('utf8').replace('<link rel="stylesheet" href="/native.css">', '').replace('<script src="/_helper/native.js" data-sub2api-helper-native="script" defer></script>', ''));
       }
@@ -381,7 +483,7 @@ const { chromium } = requireDependency(process.env.HELPER_PLAYWRIGHT_PATH || 'pl
     await page.reload(); await actions('users').first().waitFor();
     assert.deepEqual(await page.evaluate(probe), { ...plain, injected: true, started: true, mailButton: true }, 'new injected document renders actions on direct navigation');
     // Group key guides: what the administrator edits for a group and what a member sees in the official Use Key dialog.
-    const guideChecks = await require('./guide.cjs')({ page, origin, directory, calls, api: guideApi });
+    const guideChecks = await require('./guide.cjs')({ page, origin, directory, calls, api: guideApi, keys: keysApi, uploads });
     // Account plan marks: the clock by the account name, the enabled 定时 action, and their reads.
     const planChecks = await require('./plans.cjs')({ page, directory, calls, api: summaryApi, schedules, dialog });
     // User mail highlights on /admin/users: yellow tint for confirmed idle/test reminders, plain row for manual-only mail.
@@ -480,7 +582,7 @@ const { chromium } = requireDependency(process.env.HELPER_PLAYWRIGHT_PATH || 'pl
     await page.mouse.click(5, 5);
     userMailsMap.set(7, { user_id: 7, reminded: true, kind: 'idle_reminder', idle_reminder: { rule_id: 3, rule_name: '30 天未活跃提醒', at: '2026-11-01T10:00:00Z' }, reminder_test: null, at: '2026-11-01T10:00:00Z', count: 1, tone: 'yellow', tone_label: '已发闲置提醒（30 天未活跃提醒）', tone_at: '2026-11-01T10:00:00Z', source: 'mail', has_mail: true });
     // The balance rule tints a row with no mail behind it: its own colour, a title without a time, and nothing to clear.
-    userMailsMap.set(21, { user_id: 21, reminded: false, kind: '', idle_reminder: null, reminder_test: null, at: '', count: 0, tone: 'red', tone_label: '余额 $1 低于今日已消耗 $3', tone_at: '', source: 'balance', has_mail: false });
+    userMailsMap.set(21, { user_id: 21, reminded: false, kind: '', idle_reminder: null, reminder_test: null, at: '', count: 0, tone: 'red', tone_label: '余额 $1 低于今日已消耗 $3', tone_at: '', source: 'balance', has_mail: false, balance_expires_at: new Date(Date.now() + 600000).toISOString(), balance_flag_id: 'flag-21-a' });
     await page.evaluate(() => fixture.rows([21, 7]));
     await page.locator('tr[data-row-id="21"].helper-native-tone-red').waitFor();
     assert.deepEqual(await page.locator('tr[data-row-id="21"] td').evaluateAll(cells => [...new Set(cells.map(c => getComputedStyle(c).backgroundColor))]), ['rgb(254, 242, 242)'], 'balance tone paints the row');
@@ -488,7 +590,120 @@ const { chromium } = requireDependency(process.env.HELPER_PLAYWRIGHT_PATH || 'pl
     await page.locator('tr[data-row-id="21"]').getByRole('button', { name: '更多', exact: true }).click();
     await page.locator('.action-menu-content').waitFor(); await frames();
     assert.equal(await clearItem.count(), 0, 'a row tinted only by the balance rule has no mail marks to clear');
+    const balanceItem = page.locator('[data-helper-native-menu="clear-balance"]');
+    assert.equal(await balanceItem.count(), 1, 'a balance-only row has its own clear entry');
+    assert.equal((await balanceItem.textContent()).trim(), '清除余额标记');
+    // A refused clear keeps the row red and usable; the failure also reads the row freshly (it may be stale).
+    dismissFail = true;
+    let reads = summaryReads.length;
+    await balanceItem.click();
+    await page.waitForFunction(() => /模拟余额清除失败/.test(document.querySelector('[data-helper-native-menu="clear-balance"]')?.title || ''));
+    await frames(); await frames();
+    assert.equal(await page.locator('tr[data-row-id="21"]').getAttribute('data-helper-tone'), 'red', 'a failed balance clear leaves the row red');
+    assert.deepEqual(summaryReads.slice(reads).map(r => [r.ids.join(','), r.refresh]), [['21', true]], 'a failed clear reads that one row freshly');
+    // The episode moved on in the meantime: the old target is refused (409) and the row is read again, not cleared.
+    userMailsMap.get(21).balance_flag_id = 'flag-21-b';
+    reads = summaryReads.length;
+    await balanceItem.click();
+    await page.waitForFunction(() => document.querySelector('[data-helper-native-menu="clear-balance"]')?.dataset.helperFlag !== 'flag-21-a');
+    assert.equal(await page.locator('tr[data-row-id="21"]').getAttribute('data-helper-tone'), 'red', 'a stale target clears nothing');
+    // The menu item follows the new episode; a successful clear drops the row's colour without a reload.
+    await frames();
+    const clearBalanceStart = calls.length;
+    await balanceItem.waitFor();
+    assert.equal(await balanceItem.getAttribute('data-helper-flag'), 'flag-21-b');
+    await balanceItem.click();
+    await page.waitForFunction(() => !document.querySelector('tr[data-row-id="21"].helper-native-tone'));
+    assert.deepEqual(calls.slice(clearBalanceStart).filter(c => c.path.includes('balance-flag')).map(c => [c.method, c.path, c.body]), [['POST', '/_helper/api/users/21/balance-flag/dismiss', { balance_flag_id: 'flag-21-b' }]]);
+    assert.equal(calls.slice(clearBalanceStart).filter(c => c.path.includes('mail-marks')).length, 0, 'the mail clear is a different action');
     await page.mouse.click(5, 5);
+    userMailsMap.delete(21);
+    // A row with both marks lists the two clears as two entries; clearing the balance one leaves the mail colour.
+    userMailsMap.set(22, { user_id: 22, reminded: false, kind: 'manual_native', idle_reminder: null, reminder_test: null, at: '2026-11-02T09:30:00Z', count: 1, tone: 'red', tone_label: '余额 $1 低于今日已消耗 $3', tone_at: '', source: 'balance', has_mail: true, balance_expires_at: new Date(Date.now() + 600000).toISOString(), balance_flag_id: 'flag-22',
+      under: { user_id: 22, reminded: true, kind: 'idle_reminder', idle_reminder: null, reminder_test: null, at: '2026-11-02T09:30:00Z', count: 1, tone: 'yellow', tone_label: '已发闲置提醒（30 天未活跃提醒）', tone_at: '2026-11-02T09:30:00Z', source: 'mail', has_mail: true } });
+    await page.evaluate(() => fixture.rows([22, 7]));
+    await page.locator('tr[data-row-id="22"].helper-native-tone-red').waitFor();
+    await page.locator('tr[data-row-id="22"]').getByRole('button', { name: '更多', exact: true }).click();
+    await page.locator('[data-helper-native-menu="clear-balance"]').waitFor();
+    assert.deepEqual(await page.locator('.action-menu-content .py-1 > [data-helper-native-menu]').evaluateAll(nodes => nodes.map(n => [n.dataset.helperNativeMenu, n.textContent.trim()])), [['clear-marks', '清除提醒标记'], ['clear-balance', '清除余额标记']]);
+    await page.locator('[data-helper-native-menu="clear-balance"]').click();
+    await page.locator('tr[data-row-id="22"].helper-native-tone-yellow').waitFor();
+    userMailsMap.delete(22);
+    // The entries make the menu taller than upstream's fixed positioning estimate: opened near the
+    // viewport bottom the menu is slid back into view, so both clears and 删除 stay reachable.
+    const low = await browser.newPage({ viewport: { width: 1280, height: 420 }, locale: 'zh-CN' });
+    low.on('pageerror', error => errors.push(error.message));
+    userMailsMap.set(22, { user_id: 22, reminded: false, kind: 'manual_native', idle_reminder: null, reminder_test: null, at: '2026-11-02T09:30:00Z', count: 1, tone: 'red', tone_label: '余额 $1 低于今日已消耗 $3', tone_at: '', source: 'balance', has_mail: true, balance_expires_at: new Date(Date.now() + 600000).toISOString(), balance_flag_id: 'flag-22',
+      under: { user_id: 22, reminded: true, kind: 'idle_reminder', idle_reminder: null, reminder_test: null, at: '2026-11-02T09:30:00Z', count: 1, tone: 'yellow', tone_label: '已发闲置提醒（30 天未活跃提醒）', tone_at: '2026-11-02T09:30:00Z', source: 'mail', has_mail: true } });
+    await low.goto(origin + '/admin/users');
+    await low.locator('tr[data-row-id="7"]').waitFor();
+    await low.evaluate(() => fixture.rows([7, 8, 23, 22]));
+    await low.locator('tr[data-row-id="22"].helper-native-tone-red').waitFor();
+    await low.evaluate(() => { const row = document.querySelector('tr[data-row-id="22"]'); window.scrollTo(0, window.scrollY + row.getBoundingClientRect().bottom - window.innerHeight + 20); });
+    const triggerY = await low.locator('tr[data-row-id="22"]').getByRole('button', { name: '更多', exact: true }).evaluate(node => node.getBoundingClientRect().top);
+    assert.ok(triggerY > 300 && triggerY < 420, `the trigger sits near the bottom of the short viewport, at ${triggerY}`);
+    await low.locator('tr[data-row-id="22"]').getByRole('button', { name: '更多', exact: true }).click();
+    await low.locator('[data-helper-native-menu="clear-balance"]').waitFor();
+    await frames();
+    const fit = await low.evaluate(() => {
+      const menu = document.querySelector('.action-menu-content').getBoundingClientRect();
+      const entries = [...document.querySelectorAll('[data-helper-native-menu]')].map(node => node.getBoundingClientRect());
+      const last = [...document.querySelectorAll('.action-menu-content .py-1 > button')].at(-1).getBoundingClientRect();
+      return { menuBottom: menu.bottom, entriesInside: entries.every(box => box.top >= menu.top - 1 && box.bottom <= menu.bottom + 1), lastVisible: last.bottom <= window.innerHeight, height: window.innerHeight };
+    });
+    assert.ok(fit.menuBottom <= fit.height + 1, `the menu is no longer clipped by the viewport (bottom ${fit.menuBottom} of ${fit.height})`);
+    assert.equal(fit.entriesInside, true, 'both clear entries are inside the visible menu');
+    assert.equal(fit.lastVisible, true, 'the red 删除 entry is visible too');
+    await low.locator('[data-helper-native-menu="clear-balance"]').click();
+    await low.locator('tr[data-row-id="22"].helper-native-tone-yellow').waitFor();
+    await low.close();
+    userMailsMap.delete(22);
+    // The official balance form: after it is sent and closed, that one row is read again, freshly, and a lifted colour goes.
+    userMailsMap.set(21, { user_id: 21, reminded: false, kind: '', idle_reminder: null, reminder_test: null, at: '', count: 0, tone: 'red', tone_label: '余额 $1 低于今日已消耗 $3', tone_at: '', source: 'balance', has_mail: false, balance_expires_at: new Date(Date.now() + 600000).toISOString(), balance_flag_id: 'flag-21-c' });
+    await page.evaluate(() => fixture.rows([21, 7]));
+    await page.locator('tr[data-row-id="21"].helper-native-tone-red').waitFor();
+    await page.locator('tr[data-row-id="21"]').getByRole('button', { name: '更多', exact: true }).click();
+    await page.getByRole('button', { name: '充值', exact: true }).click();
+    await page.locator('#balance-form').waitFor();
+    userMailsMap.delete(21); // what the server concludes once the top-up has landed
+    reads = summaryReads.length;
+    const balanceCalls = calls.length;
+    await page.locator('#balance-form button[type="submit"]').click();
+    await page.locator('#balance-form').waitFor({ state: 'detached' });
+    await page.waitForFunction(() => !document.querySelector('tr[data-row-id="21"].helper-native-tone'));
+    assert.deepEqual(await page.evaluate(() => fixture.balanceSubmits), [21]);
+    assert.deepEqual(summaryReads.slice(reads).map(r => [r.ids.join(','), r.refresh]), [['21', true]], 'one fresh read for the top-up target, no per-row reads');
+    assert.equal(calls.slice(balanceCalls).filter(c => c.path.includes('mail-summaries')).length, 1);
+    // A top-up that lifts the balance mark over a past mail brings that mail's colour back, not a plain row.
+    userMailsMap.set(21, { user_id: 21, reminded: false, kind: '', idle_reminder: null, reminder_test: null, at: '', count: 0, tone: 'red', tone_label: '余额 $1 低于今日已消耗 $3', tone_at: '', source: 'balance', has_mail: true, balance_expires_at: new Date(Date.now() + 600000).toISOString(), balance_flag_id: 'flag-21-m',
+      under: { user_id: 21, reminded: true, kind: 'idle_reminder', idle_reminder: null, reminder_test: null, at: '2026-11-02T09:30:00Z', count: 1, tone: 'yellow', tone_label: '已发闲置提醒（30 天未活跃提醒）', tone_at: '2026-11-02T09:30:00Z', source: 'mail', has_mail: true } });
+    await page.evaluate(() => fixture.rows([7, 8])); await frames(); await page.evaluate(() => fixture.rows([21, 7]));
+    await page.locator('tr[data-row-id="21"].helper-native-tone-red').waitFor();
+    await page.locator('tr[data-row-id="21"]').getByRole('button', { name: '更多', exact: true }).click();
+    await page.getByRole('button', { name: '充值', exact: true }).click();
+    await page.locator('#balance-form').waitFor();
+    userMailsMap.set(21, userMailsMap.get(21).under); // the top-up landed: the balance source is gone, the mail remains
+    await page.locator('#balance-form button[type="submit"]').click();
+    await page.locator('tr[data-row-id="21"].helper-native-tone-yellow').waitFor();
+    assert.equal(await page.locator('tr[data-row-id="21"]').getAttribute('data-helper-tone'), 'yellow', 'recharging past the mark restores the mail colour underneath');
+    await page.evaluate(() => fixture.rows([7, 8])); await frames(); await page.evaluate(() => fixture.rows([21, 7]));
+    await frames();
+    assert.equal(await page.locator('tr[data-row-id="21"]').getAttribute('data-helper-tone'), 'yellow', 'a re-render keeps the restored mail colour');
+    userMailsMap.delete(21);
+    await page.evaluate(() => fixture.rows([7, 8]));
+    // A top-up that is refused leaves the form open: nothing is read, nothing changes.
+    userMailsMap.set(21, { user_id: 21, reminded: false, kind: '', idle_reminder: null, reminder_test: null, at: '', count: 0, tone: 'red', tone_label: '余额 $1 低于今日已消耗 $3', tone_at: '', source: 'balance', has_mail: false, balance_expires_at: new Date(Date.now() + 600000).toISOString(), balance_flag_id: 'flag-21-d' });
+    await page.evaluate(() => fixture.rows([7, 8])); await frames(); await page.evaluate(() => fixture.rows([21, 7]));
+    await page.locator('tr[data-row-id="21"].helper-native-tone-red').waitFor();
+    await page.evaluate(() => { fixture.balanceStay = true; });
+    await page.locator('tr[data-row-id="21"]').getByRole('button', { name: '更多', exact: true }).click();
+    await page.getByRole('button', { name: '充值', exact: true }).click();
+    reads = summaryReads.length;
+    await page.locator('#balance-form button[type="submit"]').click();
+    await frames(); await frames();
+    assert.equal(summaryReads.length, reads, 'a form that stays open reads nothing');
+    await page.evaluate(() => { fixture.balanceStay = false; document.querySelector('.fixture-balance').remove(); });
+    await page.evaluate(() => fixture.rows([7, 8]));
     userMailsMap.delete(21);
     await page.evaluate(() => fixture.rows([7, 8]));
     // Restore the fixture record for the identity scenario below, which reloads every summary.
@@ -506,9 +721,123 @@ const { chromium } = requireDependency(process.env.HELPER_PLAYWRIGHT_PATH || 'pl
     await frames();
     assert.equal(await page.locator('.helper-native-tone, [data-helper-tone]').count(), 0, 'leaving /admin/users clears reminded highlights');
     userMailsMap.delete(1);
+    // Timers and focus on a page with its own clock: the list is read about once a minute while shown, and a balance colour ends at its expiry.
+    const timed = await browser.newPage({ viewport: { width: 1440, height: 1100 }, locale: 'zh-CN' });
+    timed.on('pageerror', error => errors.push(error.message));
+    await timed.clock.install();
+    const quiet = () => timed.waitForTimeout(250);
+    const batchReads = from => summaryReads.slice(from).map(r => `${r.ids.join(',')}${r.refresh ? '!' : ''}`);
+    const soon = async ms => new Date((await timed.evaluate(() => Date.now())) + ms).toISOString(); // the page's own, moving clock
+    userMailsMap.set(21, { user_id: 21, reminded: false, kind: '', idle_reminder: null, reminder_test: null, at: '', count: 0, tone: 'red', tone_label: '余额 $1 低于今日已消耗 $3', tone_at: '', source: 'balance', has_mail: false, balance_expires_at: new Date(Date.now() + 1800000).toISOString(), balance_flag_id: 'flag-t' });
+    let from = summaryReads.length;
+    await timed.goto(origin + '/admin/users');
+    await timed.locator('tr[data-row-id="7"].helper-native-tone').waitFor(); await quiet();
+    assert.deepEqual(batchReads(from), ['7,8'], 'first read is one batch');
+    await timed.evaluate(() => fixture.rows([21, 7, 8]));
+    await timed.locator('tr[data-row-id="21"].helper-native-tone-red').waitFor(); await quiet();
+    from = summaryReads.length;
+    userMailsMap.delete(7); // changed by someone else: only the minute timer can notice
+    await timed.clock.runFor(61000); await quiet();
+    assert.deepEqual(batchReads(from), ['21,7,8'], 'one minute later: one batch for the whole list, no per-row reads');
+    await timed.waitForFunction(() => !document.querySelector('tr[data-row-id="7"].helper-native-tone'));
+    assert.equal(await timed.locator('tr[data-row-id="21"]').getAttribute('data-helper-tone'), 'red', 'a refresh does not blink the other rows');
+    // A failed refresh changes nothing on screen.
+    from = summaryReads.length; userMailFail = 503;
+    await timed.clock.runFor(60000); await quiet();
+    assert.equal(summaryReads.length, from, 'the failing read never reached the mock list ' + JSON.stringify(summaryReads.slice(from)));
+    assert.equal(await timed.locator('tr[data-row-id="21"]').getAttribute('data-helper-tone'), 'red', 'a failed refresh keeps the old colour until its expiry');
+    // Hidden: the timer stops. Shown again: one read.
+    const away = hidden => timed.evaluate(value => { Object.defineProperty(document, 'hidden', { configurable: true, get: () => value }); document.dispatchEvent(new Event('visibilitychange')); }, hidden);
+    await away(true); from = summaryReads.length;
+    await timed.clock.runFor(180000); await quiet();
+    assert.equal(summaryReads.length, from, 'nothing is read while the page is hidden');
+    await away(false); await quiet();
+    assert.deepEqual(batchReads(from).length, 1, 'coming back reads the list once');
+    from = summaryReads.length;
+    await timed.evaluate(() => { window.dispatchEvent(new Event('blur')); window.dispatchEvent(new Event('focus')); }); await quiet();
+    assert.equal(summaryReads.length - from, 1, 'focus after a blur reads the list once');
+    from = summaryReads.length;
+    await timed.evaluate(() => window.dispatchEvent(new Event('focus'))); await quiet();
+    assert.equal(summaryReads.length, from, 'a focus with no blur reads nothing');
+    // The colour ends at its own expiry, before the next minute, and the row is then read again (a failure leaves it plain).
+    await quiet();
+    userMailsMap.set(21, { ...userMailsMap.get(21), balance_expires_at: await soon(20000) });
+    await timed.evaluate(() => fixture.rows([7, 8])); await quiet(); await timed.evaluate(() => fixture.rows([21, 7, 8]));
+    await timed.locator('tr[data-row-id="21"].helper-native-tone-red').waitFor(); await quiet();
+    from = summaryReads.length; userMailFail = 0;
+    await timed.clock.runFor(21000); await quiet();
+    await timed.waitForFunction(() => !document.querySelector('tr[data-row-id="21"].helper-native-tone'));
+    assert.deepEqual(batchReads(from), ['21'], 'the expired colour goes at once; the row alone is read again');
+    // Leaving the list stops everything.
+    await timed.evaluate(() => fixture.route('accounts')); await quiet();
+    from = summaryReads.length;
+    await timed.clock.runFor(180000); await quiet();
+    assert.equal(summaryReads.length, from, 'leaving the list stops the timer');
+    await timed.close();
+    userMailsMap.delete(21);
+    // A self-service top-up the administrator never sees: no form submit marks the row, so only the
+    // periodic refreshes correct it. While one batch read is still in flight, coming back to the
+    // foreground must still mark the list for a newer read — a dropped refresh leaves the stale
+    // balance colour on the row until the next minute — and the stale answer that does land must
+    // not put the colour back, even across a re-render. (A read is abandoned after fifteen seconds,
+    // so the race is driven with real-time visibility events, not the minute timer.)
+    {
+      const race = await browser.newPage({ viewport: { width: 1440, height: 1100 }, locale: 'zh-CN' });
+      race.on('pageerror', error => errors.push(error.message));
+      const calm = () => race.waitForTimeout(250);
+      const away = hidden => race.evaluate(value => { Object.defineProperty(document, 'hidden', { configurable: true, get: () => value }); document.dispatchEvent(new Event('visibilitychange')); }, hidden);
+      userMailsMap.set(21, { user_id: 21, reminded: false, kind: '', idle_reminder: null, reminder_test: null, at: '', count: 0, tone: 'red', tone_label: '余额 $1 低于今日已消耗 $3', tone_at: '', source: 'balance', has_mail: false, balance_expires_at: new Date(Date.now() + 1800000).toISOString(), balance_flag_id: 'flag-race' });
+      await race.goto(origin + '/admin/users');
+      await race.locator('tr[data-row-id="7"]').waitFor();
+      await race.evaluate(() => fixture.rows([21, 7, 8]));
+      await race.locator('tr[data-row-id="21"].helper-native-tone-red').waitFor(); await calm();
+      userMailHold = true; // the network is slow: the refresh about to start will not answer in time
+      const raceBefore = summaryReads.length;
+      await away(true); await away(false); await calm();
+      assert.equal(summaryReads.length, raceBefore + 1, 'returning to the foreground started one batch read');
+      userMailsMap.delete(21); // the member tops herself up while that read is still out
+      await away(true); await away(false); await calm(); // foreground again: the refresh must survive the read in flight
+      userMailHold = false;
+      userMailRelease(); // the first answer lands now, still carrying the pre-top-up red
+      await race.waitForFunction(() => !document.querySelector('tr[data-row-id="21"].helper-native-tone'), null, { timeout: 10000 });
+      assert.equal(await race.locator('tr[data-row-id="21"]').getAttribute('data-helper-tone'), null, 'a self-service top-up lifts the colour promptly, not one refresh late');
+      assert.ok(summaryReads.length >= raceBefore + 2, 'the surviving refresh reads the list again after the stale answer');
+      await race.evaluate(() => fixture.rows([21, 7, 8])); await calm();
+      assert.equal(await race.locator('tr[data-row-id="21"]').getAttribute('data-helper-tone'), null, 'a re-render does not paint the stale colour back');
+      await race.close();
+    }
+    // The official balance form that is still open after thirty seconds (a very slow save): the row is
+    // read once at the deadline instead of the watch being dropped, the way the fallback promises.
+    {
+      const slow = await browser.newPage({ viewport: { width: 1440, height: 1100 }, locale: 'zh-CN' });
+      slow.on('pageerror', error => errors.push(error.message));
+      await slow.clock.install();
+      const slowCalm = () => slow.waitForTimeout(250);
+      const slowSoon = async ms => new Date((await slow.evaluate(() => Date.now())) + ms).toISOString();
+      userMailsMap.set(21, { user_id: 21, reminded: false, kind: '', idle_reminder: null, reminder_test: null, at: '', count: 0, tone: 'red', tone_label: '余额 $1 低于今日已消耗 $3', tone_at: '', source: 'balance', has_mail: false, balance_expires_at: await slowSoon(1800000), balance_flag_id: 'flag-slow' });
+      await slow.goto(origin + '/admin/users');
+      await slow.evaluate(() => fixture.rows([21, 7, 8]));
+      await slow.locator('tr[data-row-id="21"].helper-native-tone-red').waitFor(); await slowCalm();
+      await slow.evaluate(() => { fixture.balanceStay = true; });
+      await slow.locator('tr[data-row-id="21"]').getByRole('button', { name: '更多', exact: true }).click();
+      await slow.getByRole('button', { name: '充值', exact: true }).click();
+      await slow.locator('#balance-form').waitFor();
+      await slow.locator('#balance-form button[type="submit"]').click();
+      await slowCalm();
+      const slowReads = summaryReads.length;
+      await slow.clock.runFor(31000);
+      userMailsMap.delete(21); // the top-up commits while the dialog is still open
+      await slow.evaluate(() => fixture.rows([21, 7, 8])); // a mutation runs the scan that flushes the watch
+      await slowCalm();
+      assert.deepEqual(summaryReads.slice(slowReads).map(r => [r.ids.join(','), r.refresh]), [['21', true]], 'thirty seconds in, the watched row is read once, freshly');
+      await slow.waitForFunction(() => !document.querySelector('tr[data-row-id="21"].helper-native-tone'), null, { timeout: 10000 });
+      await slow.evaluate(() => { fixture.balanceStay = false; document.querySelector('.fixture-balance')?.remove(); });
+      await slow.close();
+      userMailsMap.delete(21);
+    }
     assert.deepEqual(browserDialogs, [], 'native flows use explicit modal buttons, no browser confirm');
     assert.equal(await page.evaluate(() => window.fetch === window.fixtureOriginalFetch && XMLHttpRequest.prototype.open === window.fixtureOriginalXHROpen && XMLHttpRequest.prototype.send === window.fixtureOriginalXHRSend), true, 'navigation/logout must keep native fetch/XHR unchanged');
     assert.deepEqual(errors, []);
-    console.log(JSON.stringify({ passed: true, screenshots: directory, apiCalls: calls.length, checks: ['unmanaged read makes zero writes', 'explicit all-day/window saves', 'foreign plan read-only', 'virtual row current-ID lookup', 'observer dedupe/no polling', 'SPA route changes', 'fresh selected user only', 'untrusted labels text-only', '429 no retry', 'dialogs have no console launcher or extra session', 'identity change closes dialog and revokes session', 'explicit best-effort session revoke', 'no business fetch/XHR interception', 'regular user denied', 'mobile visible ID only', 'transient failure explicit retry', 'dark/mobile modal bounds', 'no browser confirm', ...guideChecks, ...planChecks, 'native /admin/users yellow highlight (light/dark/mobile/recycle/identity/recheck)'] }, null, 2));
+    console.log(JSON.stringify({ passed: true, screenshots: directory, apiCalls: calls.length, checks: ['unmanaged read makes zero writes', 'explicit all-day/window saves', 'foreign plan read-only', 'virtual row current-ID lookup', 'observer dedupe/no polling', 'SPA route changes', 'fresh selected user only', 'untrusted labels text-only', '429 no retry', 'dialogs have no console launcher or extra session', 'identity change closes dialog and revokes session', 'explicit best-effort session revoke', 'no business fetch/XHR interception', 'regular user denied', 'mobile visible ID only', 'transient failure explicit retry', 'dark/mobile modal bounds', 'no browser confirm', ...guideChecks, ...planChecks, 'native /admin/users yellow highlight (light/dark/mobile/recycle/identity/recheck)', 'balance mark: refresh after the official form, minute timer, hidden/focus lifecycle, expiry, separate clears, stale and failed actions', 'balance mark: recharge restores the mail colour underneath, foreground refresh survives a read in flight, stale answers never repaint, slow form still read at the deadline'] }, null, 2));
   } finally { await browser.close(); await new Promise(resolve => server.close(resolve)); }
 })().catch(error => { console.error(error); process.exitCode = 1; });

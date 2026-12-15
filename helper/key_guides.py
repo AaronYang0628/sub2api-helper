@@ -17,28 +17,33 @@ import re
 from typing import Annotated, Literal
 from unicodedata import category
 
-from fastapi import Depends, HTTPException, Path, Request
+from fastapi import Depends, HTTPException, Path, Request, Response
 from pydantic import ConfigDict, Field, field_validator, model_validator
 from pydantic import ValidationError
 
+from .guide_images import GuideImages, GuideStep, document_has_steps, image_references
 from .schemas import Input
 from .upstream import UpstreamError
 
 MAX_LENGTH = 2000
 # A guide is typed into a textarea: line breaks and tabs, otherwise visible characters.
 LINE_BREAKS = "\n\t"
-# A document: clients, each with systems, each with blocks. Names are single-line labels.
+# A document: clients, each with systems, each with blocks of code or picture-text steps.
+# Names are single-line labels. A system holds at most 16 mixed blocks, at most 8 of them code.
 MAX_CLIENTS = 16
 MAX_SYSTEMS = 8
-MAX_BLOCKS = 8
+MAX_BLOCKS = 8  # code blocks per system, as before
+MAX_MIXED_BLOCKS = 16  # code and picture-text steps together per system
 NAME_LENGTH = 40
 TITLE_LENGTH = 60
 BLOCK_LENGTH = 2000
 BASE_URL_LENGTH = 200
 MODEL_LENGTH = 150
-# The whole document as compact JSON in UTF-8, the way the editor sends and receives it, stays
-# at most this large: half of what the body middleware lets a Helper write carry.
+# The whole document as compact JSON in UTF-8, the way the editor sends and receives it: a
+# legacy document stays at half of what the body middleware lets a Helper write carry, and
+# version 2, which picture-text steps require, still fits inside that middleware body.
 MAX_DOCUMENT_BYTES = 32768
+MAX_DOCUMENT_BYTES_V2 = 61440
 
 FIELDS = frozenset(("text", "mode", "base_url", "model", "clients"))
 # One fixed shape: http or https, a host or a bracketed IPv6 address, a port, a path of plain
@@ -156,10 +161,11 @@ class GuideBlock(Input):
 
 
 class GuideSystem(Input):
-    """An OS or shell of one client."""
+    """An OS or shell of one client. Its blocks are copyable code snippets and picture-text
+    steps in any order; a step is known by its explicit kind, everything else stays a block."""
     model_config = ConfigDict(str_strip_whitespace=False)
     name: str = Field(strict=True)
-    blocks: list[GuideBlock] = Field(min_length=1, max_length=MAX_BLOCKS)
+    blocks: list[GuideBlock | GuideStep] = Field(min_length=1, max_length=MAX_MIXED_BLOCKS)
 
     @field_validator("name")
     @classmethod
@@ -168,7 +174,10 @@ class GuideSystem(Input):
 
     @model_validator(mode="after")
     def distinct_blocks(self):
-        _distinct([block.title for block in self.blocks], "同一系统的代码块标题不能重复")
+        code = [block for block in self.blocks if isinstance(block, GuideBlock)]
+        if len(code) > MAX_BLOCKS:
+            raise ValueError(f"同一系统的代码块不能超过 {MAX_BLOCKS} 个")
+        _distinct([block.title for block in code], "同一系统的代码块标题不能重复")
         return self
 
 
@@ -201,6 +210,10 @@ class KeyGuide(Input):
     base_url: str = ""
     model: str = ""
     clients: list[GuideClient] = Field(default_factory=list, max_length=MAX_CLIENTS)
+    # Version 2 is explicit whenever a document carries picture-text steps, and stays explicit
+    # when the last step is removed: only then may a save delete them without a conflict. An
+    # absent version is the unchanged legacy document, which never holds steps.
+    version: Literal[2] | None = None
 
     @model_validator(mode="before")
     @classmethod
@@ -243,9 +256,21 @@ class KeyGuide(Input):
     @model_validator(mode="after")
     def bounded_document(self):
         _distinct([client.name for client in self.clients], "客户端名称不能重复")
-        if document_bytes(self.model_dump()) > MAX_DOCUMENT_BYTES:
-            raise ValueError(f"接入指南整体过大，最多 {MAX_DOCUMENT_BYTES // 1024} KiB")
+        with_steps = any(isinstance(block, GuideStep)
+                         for client in self.clients for system in client.systems for block in system.blocks)
+        if with_steps and self.version != 2:
+            raise ValueError("包含图文步骤的接入指南须以版本 2 提交")
+        limit = MAX_DOCUMENT_BYTES_V2 if self.version == 2 else MAX_DOCUMENT_BYTES
+        if document_bytes(self.payload()) > limit:
+            raise ValueError(f"接入指南整体过大，最多 {limit // 1024} KiB")
         return self
+
+    def payload(self):
+        """The document as it is stored and served: the absent version stays absent."""
+        data = self.model_dump()
+        if self.version is None:
+            data.pop("version", None)
+        return data
 
     @property
     def notes_alone(self):
@@ -256,12 +281,13 @@ class KeyGuide(Input):
     def stored(self):
         """What the store keeps for this input: nothing when there are neither notes nor
         clients (an address or a model with nowhere to put them is not a guide on its own), the
-        notes alone as the first version kept them, or the whole document."""
+        notes alone as the first version kept them, or the whole document. An explicit version
+        keeps the document shape even when nothing else would."""
         if not self.text and not self.clients:
             return None
-        if not self.clients and not self.base_url and not self.model and self.mode == "append":
+        if self.version is None and not self.clients and not self.base_url and not self.model and self.mode == "append":
             return self.text
-        return self.model_dump()
+        return self.payload()
 
 
 def served(saved):
@@ -274,8 +300,10 @@ class KeyGuides:
     names that instance: a helper re-bound to another site never serves the previous
     site's text under the same group ID."""
 
-    def __init__(self, store, site):
-        self._store, self._site = store, site
+    def __init__(self, store, site, save=None):
+        # ``save`` persists one document and reconciles the images it references atomically;
+        # without it the row is written alone, which no route that accepts steps should do.
+        self._store, self._site, self._save = store, site, save
 
     def _key(self, group_id):
         site = (self._site() or "").strip().rstrip("/")
@@ -296,7 +324,7 @@ class KeyGuides:
         if not isinstance(value, dict):
             return None
         try:
-            return KeyGuide.model_validate(value).model_dump()
+            return KeyGuide.model_validate(value).payload()
         except ValidationError:
             return None
 
@@ -304,25 +332,40 @@ class KeyGuides:
         """Store a validated guide and return what was stored, None when it clears the row."""
         key = self._key(group_id)
         saved = value.stored()
-        if saved is None:  # Clearing removes the row: an absent guide is an empty one.
+        if self._save is not None:
+            self._save(key, saved)  # the document and its image references commit as one
+        elif saved is None:  # Clearing removes the row: an absent guide is an empty one.
             self._store.delete_setting(key)
         else:
             self._store.set_setting(key, saved)
         return saved
 
 
-def install_key_guide_api(app, store, upstream, site, native_admin, native_user, limit):
+def install_key_guide_api(app, store, upstream, site, native_admin, native_user, limit, images=None, *, generation=lambda: 0):
     """Two native entry points behind the application's own identity checks: an
     administrator keeps a guide per group; a member reads the guide of the group their
     own key is bound to right now. The member never names a group. Notes alone are answered
-    as {text}, a document as it was saved, to the administrator and the member alike."""
-    guides = KeyGuides(store, site)
+    as {text}, a document as it was saved, to the administrator and the member alike.
+    Uploaded illustrations belong to the group's scope: the administrator adds them, and a
+    member can only read one the currently saved guide of their own key's group references."""
+    if images is None:
+        images = GuideImages(store)
+    guides = KeyGuides(store, site, save=images.save)
     prefix = "/_helper/api/native"
     positive_id = Annotated[int, Path(gt=0)]
 
+    def binding():
+        return site(), generation()
+
+    def check_binding(expected):
+        if expected != binding():
+            raise HTTPException(409, '上游连接已变更，请刷新后重试')
+
     async def require_group(group_id):
+        expected = binding()
         try:
             row = await upstream.get_group(group_id)
+            check_binding(expected)
         except UpstreamError as exc:
             if exc.status == 404:
                 raise HTTPException(404, "分组不存在或管理员 Key 无权访问") from None
@@ -332,6 +375,21 @@ def install_key_guide_api(app, store, upstream, site, native_admin, native_user,
         # get_group compares loosely (True equals 1): the ID has to be the real integer.
         if not isinstance(row, dict) or type(row.get("id")) is not int or row["id"] != group_id:
             raise HTTPException(502, "上游分组响应不完整，已停止操作")
+
+    async def member_group(identity, key_id):
+        """The group the caller's own key is bound to right now, verified upstream with the
+        caller's own JWT on this very request. Errors read the same wherever it is used."""
+        expected = binding()
+        try:
+            group_id = await upstream.user_key_group(identity["token"], key_id, identity["profile"]["id"])
+            check_binding(expected)
+            return group_id
+        except UpstreamError as exc:
+            if exc.status == 404:
+                raise HTTPException(404, "密钥不存在或无权查看") from None
+            if exc.status in (401, 403):
+                raise HTTPException(401, "sub2api 登录已失效") from None
+            raise HTTPException(502, "无法读取密钥信息，请稍后重试") from None
 
     @app.get(prefix + "/groups/{group_id}/key-guide")
     async def get_group_guide(group_id: positive_id, actor=Depends(native_admin)):
@@ -346,6 +404,11 @@ def install_key_guide_api(app, store, upstream, site, native_admin, native_user,
         # a document it cannot show, clear or not. It may only change notes that stand alone.
         if value.notes_alone and isinstance(guides.raw(group_id), dict):
             raise HTTPException(409, "该分组的接入指南包含客户端配置，请刷新页面后用新版编辑器修改")
+        # An editor from before picture-text steps existed cannot show them: it may overwrite
+        # everything up to the last client configuration, but never a document that still has
+        # steps. Removing them asks for version 2, which only the current editor sends.
+        if value.version != 2 and document_has_steps(guides.raw(group_id)):
+            raise HTTPException(409, "该分组的接入指南包含图文步骤，请刷新页面后用新版编辑器修改")
         saved = guides.write(group_id, value)
         # The guide is text for members, not an audit record: keep its size and shape, not its content.
         if saved is None:
@@ -359,15 +422,43 @@ def install_key_guide_api(app, store, upstream, site, native_admin, native_user,
         store.audit("native.key_guide", group_id, detail=f"actor={actor['id']} {size}")
         return served(saved)
 
+    @app.post(prefix + "/groups/{group_id}/key-guide/images")
+    async def post_group_guide_image(request: Request, group_id: positive_id, actor=Depends(native_admin)):
+        limit(request, "native.key_guide_image", 30)
+        await require_group(group_id)
+        expected, scope = binding(), guides._key(group_id)
+        result = await images.upload(request, scope)
+        check_binding(expected)
+        # The operation and the dimensions are audited, never the image itself.
+        stat = images.stat(scope, result["id"]) or {}
+        store.audit("native.key_guide_image", group_id,
+                    detail=f"actor={actor['id']} {stat.get('width', '?')}x{stat.get('height', '?')} bytes={stat.get('bytes', '?')}")
+        return result
+
+    @app.get(prefix + "/groups/{group_id}/key-guide/images/{image_id}")
+    async def get_group_guide_image(group_id: positive_id, image_id: str, actor=Depends(native_admin)):
+        await require_group(group_id)
+        return images.read(guides._key(group_id), image_id)
+
     @app.get(prefix + "/keys/{key_id}/key-guide")
-    async def get_key_guide(key_id: positive_id, identity=Depends(native_user)):
-        try:
-            group_id = await upstream.user_key_group(identity["token"], key_id, identity["profile"]["id"])
-        except UpstreamError as exc:
-            if exc.status == 404:
-                raise HTTPException(404, "密钥不存在或无权查看") from None
-            if exc.status in (401, 403):
-                raise HTTPException(401, "sub2api 登录已失效") from None
-            raise HTTPException(502, "无法读取密钥信息，请稍后重试") from None
+    async def get_key_guide(key_id: positive_id, response: Response, identity=Depends(native_user)):
+        group_id = await member_group(identity, key_id)
+        # The verified owner and group go back as headers: the page may compare them with the
+        # key detail it reads itself before filling anything in. The key never appears here.
+        response.headers["X-Guide-User-Id"] = str(identity["profile"]["id"])
+        if group_id is not None:
+            response.headers["X-Guide-Group-Id"] = str(group_id)
         # An unbound key has no group, and therefore no guide.
         return served(guides.read(group_id) if group_id is not None else None)
+
+    @app.get(prefix + "/keys/{key_id}/key-guide/images/{image_id}")
+    async def get_key_guide_image(key_id: positive_id, image_id: str, identity=Depends(native_user)):
+        group_id = await member_group(identity, key_id)
+        if group_id is None:
+            raise HTTPException(404, "图片不存在")
+        # A member reads an illustration only while the guide currently saved for their own
+        # key's group references it: nothing else in the scope, nothing in another scope.
+        saved = guides.read(group_id)
+        if not isinstance(saved, dict) or image_id not in image_references(saved):
+            raise HTTPException(404, "图片不存在")
+        return images.read(guides._key(group_id), image_id)

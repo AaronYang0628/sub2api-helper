@@ -8,6 +8,7 @@ const path = require('node:path');
 const { spawnSync, spawn } = require('node:child_process');
 const { createRequire } = require('node:module');
 const root = path.resolve(__dirname, '../..');
+const guideTestAdmin = require('node:crypto').randomUUID();
 const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.env.HELPER_PLAYWRIGHT_PATH || 'playwright-core');
 
 async function startRealFeatureBackend(directory, parentOrigin) {
@@ -29,6 +30,9 @@ from helper.upstream import UpstreamError
 from test_app import FakeMailer, FakeUpstream
 
 class FixtureUpstream(FakeUpstream):
+    async def standard_user_mode(self, token, owner_id):
+        return token == 'real-feature-user-jwt' and owner_id == 7
+
     async def profile(self, token):
         actors = {'real-feature-user-jwt': 7, 'real-feature-empty-jwt': 7, 'real-feature-admin-jwt': 99}
         if token not in actors:
@@ -95,7 +99,7 @@ async def generate(config, selection):
 app_module.generate_artwork = generate
 store = Store(str(Path(__file__).with_name('real-feature.db')))
 config = Config(sub2api_url='http://127.0.0.1:9', sub2api_public_url=sys.argv[2],
-                sub2api_admin_key='fixture-bound-admin-key', admin_token='fixture-helper-admin-token',
+                sub2api_admin_key='fixture-bound-admin-key', admin_token='${guideTestAdmin}',
                 native_ui=False, db_path=str(Path(__file__).with_name('real-feature.db')))
 from helper.pricing_catalog import PriceCatalog
 # A loaded catalog with a URL: ensure() reports it available without fetching anything.
@@ -103,8 +107,11 @@ catalog = PriceCatalog('https://prices.example.test/models.json')
 catalog.models = {'gpt-sample': {'input_cost_per_token': 1e-06, 'output_cost_per_token': 4e-06, 'cache_read_input_token_cost': 1e-07}}
 catalog.loaded_at = 0.0
 catalog.ttl = float('inf')
-app = app_module.create_app(config, store=store, upstream=FixtureUpstream(), mailer=FakeMailer(), background=False, price_catalog=catalog)
-store.set_setting('modules', {'benchmark': True, 'pricing': True, 'ranking': True, 'catalog': True,
+fixture_upstream = FixtureUpstream()
+fixture_upstream.settings_data.update(allow_user_view_error_requests=True, channel_monitor_enabled=True,
+    custom_menu_items=[{'id':'sub2api-helper-catalog', 'visibility':'user'}])
+app = app_module.create_app(config, store=store, upstream=fixture_upstream, mailer=FakeMailer(), background=False, price_catalog=catalog)
+store.set_setting('modules', {'benchmark': True, 'pricing': True, 'ranking': True, 'catalog': True, 'guide': True,
                               'operations': True, 'visibility': {'operations': 'user'}})
 # An enabled reward rule gives the portal ranking its 预计奖励 column and statistics cutoff.
 store.create('automations', {'name': 'Fixture monthly rewards', 'type': 'monthly_rewards', 'enabled': True, 'timezone': 'Asia/Shanghai', 'mode': 'automatic',
@@ -153,6 +160,107 @@ uvicorn.Server(uvicorn.Config(app, host='127.0.0.1', log_level='error', access_l
   }
   child.kill('SIGTERM');
   throw new Error('Real feature fixture failed startup: ' + stderr);
+}
+
+// Use a fresh browser context for the standalone reader. Keep admin requests outside it.
+async function checkPublicGuide(browser, backendOrigin, siteOrigin, guideAuth, handbookDoc, uploadId) {
+  const pageURL = backendOrigin + '/_helper/guide';
+  const apiURL = backendOrigin + '/_helper/api/public/guide';
+  const imageURL = `${apiURL}/images/${uploadId}`;
+  const loginURL = siteOrigin + '/login';
+  const modulesURL = backendOrigin + '/_helper/api/admin/modules';
+  async function readModules() {
+    const response = await fetch(modulesURL, { headers: guideAuth });
+    assert.equal(response.status, 200);
+    return response.json();
+  }
+  const initial = await readModules();
+  assert.equal(initial.guide, true);
+  assert.equal(initial.guide_public, false, 'enabling the guide menu alone must not publish it');
+  async function toggle(enabled) {
+    const headers = { ...guideAuth, 'Content-Type': 'application/json' };
+    if (enabled) {
+      const draft = await fetch(backendOrigin + '/_helper/api/admin/guide', { headers: guideAuth });
+      headers['If-Match'] = draft.headers.get('etag');
+      assert.deepEqual((await draft.json()).document, handbookDoc);
+    }
+    const result = await fetch(modulesURL, { method: 'PUT', headers, body: JSON.stringify({ guide_public: enabled }) });
+    assert.equal(result.status, 200);
+    assert.deepEqual(await readModules(), { ...initial, guide_public: enabled }, 'the dedicated switch preserves all menu settings');
+  }
+
+  const page = await browser.newPage({ viewport: { width: 1280, height: 900 }, colorScheme: 'light', serviceWorkers: 'block' });
+  try {
+    const traffic = [], errors = [];
+    page.on('pageerror', error => errors.push(error.message));
+    page.on('request', request => { if (/^https?:/.test(request.url())) traffic.push(request); });
+    await page.route(url => /^https?:$/.test(url.protocol) && url.origin !== backendOrigin, route => route.abort());
+    async function assertClosed() {
+      assert.equal((await page.goto(pageURL)).status(), 404, 'the standalone page is not published');
+      for (const url of [apiURL, imageURL]) assert.equal((await page.request.get(url)).status(), 404, 'a saved public API link must also close');
+    }
+    await assertClosed();
+    await toggle(true);
+    for (const suffix of ['', `/images/${uploadId}`]) {
+      const portal = await page.request.get(backendOrigin + '/_helper/api/portal/guide' + suffix);
+      assert.equal(portal.status(), 401, 'publishing does not make the portal route anonymous');
+    }
+    const [guideResponse, navigation] = await Promise.all([page.waitForResponse(apiURL), page.goto(pageURL)]);
+    assert.equal(navigation.status(), 200);
+    assert.equal(guideResponse.status(), 200);
+    const payload = await guideResponse.json();
+    assert.deepEqual(payload.document, handbookDoc);
+    assert.equal(payload.login_url, loginURL, 'the login destination is from the configured public site, not the request host');
+    const reader = page.locator('[data-onb="reader"]');
+    const firstTitle = reader.locator('[data-onb-chapter="keys"] .onb-panel-title');
+    await firstTitle.waitFor();
+    assert.equal(await page.title(), '使用前必读');
+    await page.locator('header').getByRole('link').filter({ hasText: /登录/ }).waitFor();
+    assert.deepEqual(await page.locator('a[href]').evaluateAll(nodes => nodes.map(node => node.href)), [loginURL], 'no personal shortcuts, including in hidden chapters');
+    assert.equal(await reader.getByRole('tab').count(), 5);
+    const lightTitleColor = await firstTitle.evaluate(node => getComputedStyle(node).color);
+    await reader.locator('[data-onb-chapter="keys"] [data-gh-step="reader"]').first().waitFor();
+    assert(!traffic.some(request => request.url() === imageURL), 'a referenced upload is not fetched on entry');
+
+    const [picture] = await Promise.all([page.waitForResponse(imageURL), reader.getByRole('tab', { name: /查找可用模型/ }).click()]);
+    assert.equal(picture.status(), 200);
+    const { src } = await picture.json();
+    assert.ok(typeof src === 'string' && src.startsWith('data:image/webp;base64,'));
+    const thumbnail = reader.locator(`[data-guide-zoom="${uploadId}"] img`);
+    await thumbnail.scrollIntoViewIfNeeded();
+    await thumbnail.evaluate(image => image.decode());
+    assert.ok(await thumbnail.evaluate((image, src) => image.src === src && image.naturalWidth > 0, src));
+    await thumbnail.click();
+    const zoom = page.getByRole('dialog', { name: '查看大图' });
+    await zoom.getByRole('img').evaluate(image => image.decode());
+    await page.keyboard.press('Escape');
+    await zoom.waitFor({ state: 'hidden' });
+
+    await page.setViewportSize({ width: 390, height: 812 });
+    await page.emulateMedia({ colorScheme: 'dark' });
+    await page.reload();
+    const picker = reader.getByRole('combobox', { name: '选择章节' });
+    await picker.waitFor();
+    assert.notEqual(await firstTitle.evaluate(node => getComputedStyle(node).color), lightTitleColor, 'the reader follows the OS dark preference without a theme URL');
+    await picker.selectOption('4');
+    await reader.locator('[data-onb-chapter="errors"]').getByRole('heading', { name: /400 \/ 404/ }).waitFor();
+    assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), 'the standalone reader fits a phone');
+
+    for (const request of traffic) {
+      const url = new URL(request.url());
+      assert.equal(url.origin, backendOrigin);
+      assert(request.method() === 'GET' && (request.url() === pageURL || request.url() === apiURL || request.url() === imageURL ||
+        url.pathname.startsWith('/_helper/static/') || url.pathname === '/favicon.ico'), 'only public guide reads and local assets are allowed: ' + url.pathname);
+      assert(![...url.searchParams.keys()].some(key => /token|jwt|session|user_id/i.test(key)));
+      const headers = await request.allHeaders();
+      for (const key of ['authorization', 'x-portal-session', 'x-api-key', 'referer']) assert(!headers[key], `anonymous ${url.pathname} must not send ${key}`);
+    }
+    assert.deepEqual(errors, []);
+    await toggle(false);
+    await assertClosed();
+  } finally {
+    await page.close();
+  }
 }
 
 (async () => {
@@ -368,6 +476,7 @@ uvicorn.Server(uvicorn.Config(app, host='127.0.0.1', log_level='error', access_l
       if (token) source.searchParams.set('token', token);
       source.searchParams.set('user_id', '99');
       if (url.searchParams.get('lang')) source.searchParams.set('lang', url.searchParams.get('lang'));
+      if (url.searchParams.get('theme') === 'dark') source.searchParams.set('theme', 'dark');
       const escaped = source.href.replaceAll('&', '&amp;').replaceAll('"', '&quot;');
       res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Content-Security-Policy': `default-src 'none'; frame-src 'self' ${realBackendOrigin}; style-src 'unsafe-inline'; img-src data:` });
       res.end(`<!doctype html><html><head><meta charset="UTF-8"><link rel="icon" href="data:,"></head><body><iframe id="feature-menu" title="真实菜单功能" src="${escaped}" style="width:100%;height:1000px;border:0"></iframe></body></html>`);
@@ -1214,7 +1323,77 @@ uvicorn.Server(uvicorn.Config(app, host='127.0.0.1', log_level='error', access_l
       assert(new URL(traffic.at(-1).url).pathname.startsWith(`/_helper/api/portal/gallery/configs/${await peer.getAttribute('data-config-id')}/works/`));
       await menu().getByRole('button', { name: '关闭', exact: true }).click();
     }
-    const expectedAssets = ['feature.js', 'gallery-view.js', 'style.css', 'gallery-view.css', 'feature-view.css'];
+    // Save one uploaded picture using the real administrator API. Opening the handbook must
+    // not request that image (or send a portal credential) until its chapter is opened.
+    const guideEndpoint = realBackendOrigin + '/_helper/api/admin/guide';
+    const guideAuth = { Authorization: `Bearer ${guideTestAdmin}` };
+    const draft = await fetch(guideEndpoint, { headers: guideAuth });
+    assert.equal(draft.status, 200);
+    const handbookDoc = (await draft.json()).document;
+    const upload = await fetch(guideEndpoint + '/images', { method: 'POST', headers: guideAuth,
+      body: await fs.readFile(path.join(root, 'helper/static/guides/models.webp')) });
+    assert.equal(upload.status, 200);
+    const uploadId = (await upload.json()).id;
+    handbookDoc.chapters.find(ch => ch.id === 'models').steps[0].image = uploadId;
+    const changedGuide = await fetch(guideEndpoint, { method: 'PUT', body: JSON.stringify(handbookDoc),
+      headers: { ...guideAuth, 'If-Match': draft.headers.get('etag'), 'Content-Type': 'application/json' } });
+    assert.equal(changedGuide.status, 200);
+    await checkPublicGuide(browser, realBackendOrigin, parentOrigin, guideAuth, handbookDoc, uploadId);
+    // With the public URL revoked, the original JWT-protected reader still serves the same document and image.
+    const uploadedURL = realBackendOrigin + '/_helper/api/portal/guide/images/' + uploadId;
+    await livePage.goto(parentOrigin + '/real-menu?mode=cross&auth=user&feature=guide');
+    const handbook = menu().locator('[data-onb="reader"]');
+    await handbook.getByText('为一个客户端创建一把密钥', { exact: true }).waitFor();
+    assert.equal(await handbook.getByRole('tab').count(), 5);
+    const firstImage = handbook.locator('[data-onb-chapter="keys"] img').first();
+    await firstImage.scrollIntoViewIfNeeded();
+    await firstImage.evaluate(image => image.decode());
+    assert(await firstImage.evaluate(image => image.naturalWidth >= 600));
+    await firstImage.click();
+    await menu().getByRole('dialog').waitFor();
+    await livePage.keyboard.press('Escape');
+    await menu().getByRole('dialog').waitFor({ state: 'hidden' });
+    assert(!traffic.some(item => item.url === uploadedURL));
+    const uploaded = livePage.waitForResponse(response => response.url() === uploadedURL);
+    await handbook.getByRole('tab', { name: /查找可用模型/ }).click();
+    assert.equal((await uploaded).status(), 200);
+    const modelImage = handbook.locator('[data-onb-chapter="models"] img');
+    await modelImage.scrollIntoViewIfNeeded();
+    await modelImage.evaluate(el => el.decode());
+    assert(await modelImage.evaluate(el => el.src.startsWith('data:image/webp;base64,')));
+    await modelImage.click();
+    await menu().getByRole('dialog', { name: '查看大图' }).getByRole('img').evaluate(el => el.decode());
+    await livePage.keyboard.press('Escape');
+    await menu().getByRole('dialog', { name: '查看大图' }).waitFor({ state: 'hidden' });
+    const pictureRead = traffic.find(item => item.url === uploadedURL);
+    assert(pictureRead.headers['x-portal-session'] && !pictureRead.headers.authorization && !pictureRead.headers.referer);
+    const catalogLink = handbook.locator('[data-onb-chapter="models"] a[href$="/custom/sub2api-helper-catalog"]');
+    assert.equal(await catalogLink.getAttribute('href'), parentOrigin + '/custom/sub2api-helper-catalog');
+    assert.match(await catalogLink.getAttribute('rel'), /noreferrer/);
+    await handbook.getByRole('tab', { name: /请求报错/ }).click();
+    const trouble = handbook.locator('[data-onb-chapter="errors"]');
+    assert.match(await trouble.innerText(), /400[\s\S]*429[\s\S]*503/);
+    assert.equal(await trouble.locator('a[href$="/usage"]').count(), 1);
+    assert.equal(await handbook.locator('a[href*="token="]').count(), 0);
+    assert.match(await trouble.innerText(), /不要提供 API 密钥/);
+    const desktop = livePage.viewportSize();
+    await livePage.setViewportSize({ width: 390, height: 812 });
+    await livePage.goto(parentOrigin + '/real-menu?mode=cross&auth=user&feature=guide&theme=dark');
+    const picker = handbook.getByRole('combobox', { name: '选择章节' });
+    await picker.selectOption('4');
+    await trouble.getByRole('heading', { name: /400 \/ 404/ }).waitFor();
+    assert(await picker.evaluate(select => document.documentElement.classList.contains('dark') && document.documentElement.scrollWidth <= innerWidth));
+    for (const image of await trouble.locator('img').all()) {
+      await image.scrollIntoViewIfNeeded();
+      await image.evaluate(el => el.decode());
+      assert(await image.evaluate(el => el.naturalWidth > 0));
+    }
+    await trouble.getByRole('button', { name: '上一章' }).click();
+    assert.equal(await picker.inputValue(), '3');
+    assert(await picker.evaluate(el => scrollY === 0), 'turning the page starts at the new chapter heading');
+    await livePage.setViewportSize(desktop);
+    assert(!traffic.some(item => item.url.includes('/api/v1/usage/errors')));
+    const expectedAssets = ['feature.js', 'gallery-view.js', 'style.css', 'gallery-view.css', 'feature-view.css', 'guide-steps.js', 'onboarding.js'];
     for (const asset of expectedAssets) assert(assetResponses.some(response => response.path.endsWith('/' + asset) && response.status === 200), `real menu must load ${asset}`);
     assert(assetResponses.every(response => response.status === 200), JSON.stringify(assetResponses));
     for (const request of traffic.filter(value => new URL(value.url).pathname.startsWith('/_helper/static/'))) {

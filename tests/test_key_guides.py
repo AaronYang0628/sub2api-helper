@@ -1,17 +1,23 @@
 """Real Helper guide routes and SQLite; only sub2api is simulated."""
+import base64
 from dataclasses import replace
+import io
 import json
 from pathlib import Path
 import tempfile
 import unittest
 
 import httpx
+from fastapi import FastAPI
 from fastapi.testclient import TestClient
+from helper.key_guides import install_key_guide_api
+from helper.store import Store
+from PIL import Image
 
 from helper.app import create_app
 from helper.config import Config
-from helper.key_guides import (BLOCK_LENGTH, MAX_BLOCKS, MAX_CLIENTS, MAX_DOCUMENT_BYTES, MAX_SYSTEMS, NAME_LENGTH,
-                               TITLE_LENGTH, KeyGuide, KeyGuides)
+from helper.key_guides import (BLOCK_LENGTH, MAX_BLOCKS, MAX_CLIENTS, MAX_DOCUMENT_BYTES, MAX_DOCUMENT_BYTES_V2,
+                               MAX_MIXED_BLOCKS, MAX_SYSTEMS, NAME_LENGTH, TITLE_LENGTH, KeyGuide, KeyGuides)
 from helper.upstream import Upstream
 try:
     from tests.test_native_integration import FakeNativeProxy, JWT
@@ -21,6 +27,16 @@ except ModuleNotFoundError:
 
 def block(title='Terminal', content='export GEMINI_MODEL="{{model}}"\n'):
     return {'title': title, 'content': content}
+
+
+def step(title='打开控制台', text='按图操作', image='', caption=''):
+    return {'kind': 'step', 'title': title, 'text': text, 'image': image, 'caption': caption}
+
+
+def png_bytes(width=4, height=3, color=(200, 30, 30)):
+    buffer = io.BytesIO()
+    Image.new('RGB', (width, height), color).save(buffer, format='PNG')
+    return buffer.getvalue()
 
 
 def system(name='macOS / Linux', *blocks):
@@ -53,11 +69,11 @@ def document_bytes(doc):
     return len(json.dumps(doc, ensure_ascii=False, separators=(',', ':')).encode('utf-8'))
 
 
-def filled(size):
+def filled(size, **changes):
     """A valid document whose compact JSON takes exactly ``size`` bytes: one character in every
     block, the rest spread over them from the first."""
     doc = document(text='', base_url='', model='', clients=[client('c', *(
-        system('s%d' % n, *(block('b%d' % i, 'a') for i in range(MAX_BLOCKS))) for n in range(MAX_SYSTEMS)))])
+        system('s%d' % n, *(block('b%d' % i, 'a') for i in range(MAX_BLOCKS))) for n in range(MAX_SYSTEMS)))], **changes)
     left = size - document_bytes(doc)
     for item in [b for c in doc['clients'] for s in c['systems'] for b in s['blocks']]:
         take = min(max(left, 0), BLOCK_LENGTH - 1)
@@ -121,6 +137,34 @@ class KeyGuideTests(unittest.TestCase):
     def stored(self, c):
         """What the row of group 3 holds, bypassing the guide's own reading."""
         return c.app.state.store.get_setting(KeyGuides(c.app.state.store, lambda: self.config.sub2api_url)._key(3))
+
+    def test_rebinding_during_authorization_rejects_the_old_result(self):
+        # A rebind of the same URL must also discard an outstanding group/key lookup.
+        class Rebinding:
+            generation = 0
+
+            async def get_group(self, group_id):
+                self.generation += 1
+                return {'id': group_id}
+
+            async def user_key_group(self, token, key_id, owner_id):
+                self.generation += 1
+                return 3
+
+        upstream, app, store = Rebinding(), FastAPI(), Store(':memory:')
+        self.addCleanup(store.close)
+        site = lambda: self.config.sub2api_url
+        install_key_guide_api(app, store, upstream, site, lambda: {'id': 1},
+                              lambda: {'profile': {'id': 7}, 'token': self.member}, lambda *_: None,
+                              generation=lambda: upstream.generation)
+        with TestClient(app) as c:
+            self.assertEqual(c.put(self.group, json={'text': 'not published'}).status_code, 409)
+            self.assertIsNone(KeyGuides(store, site).raw(3))
+            self.assertEqual(c.get(self.group).status_code, 409)
+            self.assertEqual(c.get(self.key).status_code, 409)
+            self.assertEqual(c.get(self.key + '/images/' + 'a' * 32).status_code, 409)
+            self.assertEqual(c.post(self.group + '/images', content=png_bytes()).status_code, 409)
+            self.assertEqual(store.audits(), [])
 
     def test_publish_read_rebind_and_clear(self):
         text = '    第一行\n\t<code>示例</code>\n'
@@ -498,3 +542,289 @@ class KeyGuideTests(unittest.TestCase):
                 self.assertEqual(c.get(path, headers=self.auth(token)).status_code, 503)
             self.assertEqual(c.put(self.group, headers=self.auth(), json=document()).status_code, 503)
             self.assertEqual((self.proxy.profile_calls, self.calls), ([], []))
+
+    def test_steps_round_trip_in_a_version_two_document(self):
+        with self.app() as c:
+            image_id = self.upload(c).json()['id']
+            blocks = [step('打开控制台', '第一步\n\t缩进保留', 'builtin:claude', '示意图'),
+                      block('Terminal', 'echo hi\n'),
+                      step('看到输出即成功', '', image_id, '')]
+            doc = document(version=2, clients=[client('Claude Code', system('macOS', *blocks))])
+            private = ('第一步', '打开控制台', 'echo hi')
+            response = c.put(self.group, headers=self.auth(), json=doc)
+            self.assertEqual((response.status_code, response.json()), (200, doc))  # as typed, defaults filled
+            self.assertEqual(c.get(self.group, headers=self.auth()).json(), doc)
+            self.assertEqual(c.get(self.key, headers=self.auth(self.member)).json(), doc)
+            self.assertEqual(self.stored(c), doc)
+            rows = [row['detail'] for row in c.app.state.store.audits() if row['action'] == 'native.key_guide']
+            self.assertEqual(rows, ['actor=99 length=%d clients=1 blocks=3 bytes=%d' % (len(doc['text']), document_bytes(doc))])
+            self.assertEqual([word for word in private if word in json.dumps(rows, ensure_ascii=False)], [])
+            # Order is kept and blocks keep their own shape: steps are not code and code is not a step.
+            shapes = [sorted(b) for b in c.get(self.group, headers=self.auth()).json()['clients'][0]['systems'][0]['blocks']]
+            self.assertEqual(shapes, [['caption', 'image', 'kind', 'text', 'title'], ['content', 'title'],
+                                      ['caption', 'image', 'kind', 'text', 'title']])
+            # The save committed the reference: dropping the step removes the upload.
+            c.put(self.group, headers=self.auth(), json=document(version=2))
+            self.assertIsNone(c.app.state.store._db.execute(
+                'SELECT 1 FROM guide_images WHERE id=?', (image_id,)).fetchone())
+
+    def test_steps_require_version_two_and_unknown_versions_are_refused(self):
+        doc = document(version=2, clients=[client('c', system('s', step()))])
+        marker = 'private-marker'
+        with self.app() as c:
+            self.assertEqual(c.put(self.group, headers=self.auth(), json=doc).status_code, 200)
+            for body in (dict(doc, version=None), {key: value for key, value in doc.items() if key != 'version'},
+                         dict(doc, version=1), dict(doc, version=3), dict(doc, version='2')):
+                r = c.put(self.group, headers=self.auth(), json=body)
+                self.assertEqual(r.status_code, 422, body.get('version'))
+                self.assertIsInstance(r.json()['detail'], list)
+            self.assertEqual(c.get(self.group, headers=self.auth()).json(), doc)  # none of it landed
+            self.assertNotIn(marker, r.text)
+
+    def test_version_two_without_steps_round_trips_and_needs_no_conflict(self):
+        doc = document(version=2)  # the steps were removed on purpose; the version proves it
+        with self.app() as c:
+            self.assertEqual(c.put(self.group, headers=self.auth(), json=doc).json(), doc)
+            self.assertEqual(c.get(self.group, headers=self.auth()).json(), doc)
+            self.assertEqual(self.stored(c), doc)  # the explicit version keeps the document shape
+            # A document without steps holds nothing the older structured editor cannot show.
+            self.assertEqual(c.put(self.group, headers=self.auth(), json=document()).status_code, 200)
+            self.assertEqual(self.stored(c), document())
+
+    def test_malformed_steps_are_refused_without_echo(self):
+        marker = 'private-marker'
+        good = step()
+        def with_step(item):
+            return document(version=2, clients=[client('c', system('s', item))])
+        bad = [
+            # Missing its kind, or one that is not a step; extra fields; missing content.
+            {k: v for k, v in good.items() if k != 'kind'}, good | {'kind': 'block'}, good | {'kind': None},
+            good | {'extra': 1}, {k: v for k, v in good.items() if k != 'title'}, {'kind': 'step'},
+            # Titles: empty, too long, more than one line, invisible or format characters.
+            *[good | {'title': t} for t in ('', '   ', 'x' * 61, 'a\nb', 'a\tb', 'a\x00b', 'a' + chr(0x200B) + 'b', 5)],
+            # Text and captions: too long, or control characters.
+            good | {'text': 'x' * 2001}, good | {'text': 'a\x00b'}, good | {'text': 5},
+            good | {'caption': 'x' * 201}, good | {'caption': 'a\x1bb'}, good | {'caption': 5},
+            # Images: only a known builtin slug or an uploaded id; never a path, URL or other bytes.
+            *[good | {'image': ref} for ref in (
+                'builtin:unknown', 'builtin:', 'builtin:keys/x', 'builtin:KEYS', '../static/guides/keys.webp',
+                '/_helper/static/guides/keys.webp', 'https://evil.test/x.png', 'data:image/png;base64,x',
+                'g' * 32, 'A' * 32, 'a' * 31, 'a' * 33, marker * 4, 5, None)],
+            # Neither text nor image: a step of nothing.
+            {'kind': 'step', 'title': 'T', 'text': '', 'image': '', 'caption': ''},
+            {'kind': 'step', 'title': 'T', 'text': ' \n\t ', 'image': '', 'caption': 'x'},
+        ]
+        doc = document(version=2, clients=[client('c', system('s', step('好', 'content here', 'builtin:keys')))])
+        with self.app() as c:
+            self.assertEqual(c.put(self.group, headers=self.auth(), json=doc).status_code, 200)
+            for item in bad:
+                body = with_step(item)
+                r = c.put(self.group, headers=self.auth(), json=body)
+                self.assertEqual(r.status_code, 422, json.dumps(body, ensure_ascii=False)[:200])
+                self.assertNotIn(marker, r.text)
+            self.assertEqual(c.get(self.group, headers=self.auth()).json(), doc)
+
+    def test_steps_normalize_and_validate_like_text(self):
+        typed = step('  标题两侧空白  ', '第一行\r\n\t第二行\r\n', '', '图注\r\n换行')
+        doc = document(version=2, clients=[client('c', system('s', typed))])
+        with self.app() as c:
+            response = c.put(self.group, headers=self.auth(), json=doc)
+            saved = response.json()['clients'][0]['systems'][0]['blocks'][0]
+            self.assertEqual((response.status_code, saved['title']), (200, '标题两侧空白'))
+            self.assertEqual(saved['text'], '第一行\n\t第二行\n')
+            self.assertEqual(saved['caption'], '图注\n换行')
+
+    def test_builtin_slugs_round_trip(self):
+        slugs = ('keys', 'topup', 'redeem', 'status', 'models', 'errors', 'error-detail', 'claude', 'codex', 'gemini', 'opencode')
+        blocks = [step('第%d步' % n, '', 'builtin:' + slug) for n, slug in enumerate(slugs[:2])]
+        doc = document(version=2, clients=[client('c', system('s', *blocks))])
+        for slug in slugs:
+            guide = KeyGuide.model_validate(document(
+                version=2, clients=[client('c', system('s', step('t', '', 'builtin:' + slug)))]))
+            self.assertEqual(guide.clients[0].systems[0].blocks[0].image, 'builtin:' + slug)
+        with self.app() as c:
+            self.assertEqual(c.put(self.group, headers=self.auth(), json=doc).status_code, 200)
+
+    def test_mixed_block_limits_per_system(self):
+        def mixed_doc(code, steps):
+            items = [block('b%d' % n, 'x') for n in range(code)] + [step('s%d' % n, 'x') for n in range(steps)]
+            return document(version=2, clients=[client('c', system('s', *(items or [block('pad', 'x')])))])
+        with self.app() as c:
+            for code, steps in ((8, 8), (0, 16), (8, 1), (1, 15), (0, 1)):
+                self.assertEqual(c.put(self.group, headers=self.auth(), json=mixed_doc(code, steps)).status_code, 200, (code, steps))
+            for code, steps in ((9, 7), (9, 0), (8, 9), (0, 17), (16, 1)):
+                self.assertEqual(c.put(self.group, headers=self.auth(), json=mixed_doc(code, steps)).status_code, 422, (code, steps))
+            # Steps carry no code-block title rule: two steps may share a title, code blocks may not.
+            repeated = document(version=2, clients=[client('c', system('s', step('同', 'x'), step('同', 'y')))])
+            self.assertEqual(c.put(self.group, headers=self.auth(), json=repeated).status_code, 200)
+
+    def test_version_two_documents_may_grow_beyond_the_legacy_limit(self):
+        exact = filled(MAX_DOCUMENT_BYTES_V2, version=2)
+        over = filled(MAX_DOCUMENT_BYTES_V2 + 1, version=2)
+        # Sized to fit version 2 but not the legacy limit once the version key itself is gone.
+        roomy = filled(MAX_DOCUMENT_BYTES + 13, version=2)  # nothing but code, still v2-sized
+        with self.app() as c:
+            legacy = {key: value for key, value in roomy.items() if key != 'version'}
+            self.assertGreater(document_bytes(legacy), MAX_DOCUMENT_BYTES)
+            r = c.put(self.group, headers=self.auth(), json=legacy)  # too big for a legacy document
+            self.assertEqual(r.status_code, 422)
+            self.assertIn('32 KiB', json.dumps(r.json(), ensure_ascii=False))
+            self.assertEqual(c.put(self.group, headers=self.auth(), json=roomy).status_code, 200)
+            self.assertEqual(c.put(self.group, headers=self.auth(), json=exact).status_code, 200)
+            r = c.put(self.group, headers=self.auth(), json=over)
+            self.assertEqual(r.status_code, 422)
+            self.assertIn('60 KiB', json.dumps(r.json(), ensure_ascii=False))
+            self.assertEqual(c.get(self.group, headers=self.auth()).json(), exact)
+
+    def test_older_editor_cannot_overwrite_steps_but_version_two_may_remove_them(self):
+        steps_doc = document(version=2, clients=[client('c', system('s', step()))])
+        conflict = {'detail': '该分组的接入指南包含图文步骤，请刷新页面后用新版编辑器修改'}
+        with self.app() as c:
+            self.assertEqual(c.put(self.group, headers=self.auth(), json=steps_doc).status_code, 200)
+            for body in (document(), document(version=None), document(mode='replace')):
+                r = c.put(self.group, headers=self.auth(), json=body)
+                self.assertEqual((r.status_code, r.json()), (409, conflict))
+            # The notes-only editor trips on the clients first, as it always did.
+            r = c.put(self.group, headers=self.auth(), json={'text': '改不掉'})
+            self.assertEqual((r.status_code, r.json()), (409, {'detail': '该分组的接入指南包含客户端配置，请刷新页面后用新版编辑器修改'}))
+            self.assertEqual(self.stored(c), steps_doc)  # nothing was overwritten
+            # Explicit version 2 is how the current editor says the removal is intended.
+            removed = document(version=2)
+            self.assertEqual(c.put(self.group, headers=self.auth(), json=removed).json(), removed)
+            self.assertEqual(self.stored(c), removed)
+            # Once no document carries steps, older editors save again without a conflict.
+            self.assertEqual(c.put(self.group, headers=self.auth(), json=document()).status_code, 200)
+
+    def test_steps_are_protected_even_inside_a_document_this_version_cannot_read(self):
+        doc = document(version=2, clients=[client('c', system('s', step()))])
+        with self.app() as c:
+            key = KeyGuides(c.app.state.store, lambda: self.config.sub2api_url)._key(3)
+            corrupt = doc | {'mode': 'unknown'}  # neither served nor editable, but fail closed
+            c.app.state.store.set_setting(key, corrupt)
+            self.assertEqual(c.get(self.group, headers=self.auth()).json(), {'text': ''})
+            for body in (document(), {'text': 'x'}):
+                self.assertEqual(c.put(self.group, headers=self.auth(), json=body).status_code, 409)
+            self.assertEqual(c.put(self.group, headers=self.auth(), json=doc).status_code, 200)  # v2 editors recover
+
+    def test_member_read_carries_verified_user_and_group_headers(self):
+        doc = document()
+        with self.app() as c:
+            c.put(self.group, headers=self.auth(), json=doc)
+            result = c.get(self.key, headers=self.auth(self.member))
+            self.assertEqual((result.headers['X-Guide-User-Id'], result.headers['X-Guide-Group-Id']), ('7', '3'))
+            self.assertNotIn(self.row['key'], result.text)
+            self.assertNotIn(self.row['key'], str(result.headers))
+            self.row['group_id'] = None  # an unbound key names no group
+            result = c.get(self.key, headers=self.auth(self.member))
+            self.assertEqual(result.headers['X-Guide-User-Id'], '7')
+            self.assertNotIn('X-Guide-Group-Id', result.headers)
+            self.assertEqual(result.json(), {'text': ''})
+
+    def upload(self, c, body=None, token=JWT, group_id=3):
+        return c.post('/_helper/api/native/groups/%d/key-guide/images' % group_id,
+                      content=png_bytes() if body is None else body,
+                      headers=self.auth(token) | {'Content-Type': 'application/octet-stream'})
+
+    def member_image(self, c, image_id, key_id=51):
+        return c.get('/_helper/api/native/keys/%d/key-guide/images/%s' % (key_id, image_id), headers=self.auth(self.member))
+
+    def test_admin_uploads_and_reads_images_but_the_image_never_leaves_its_scope(self):
+        doc = document(version=2, clients=[client('c', system('s', step()))])
+        with self.app() as c:
+            c.put(self.group, headers=self.auth(), json=doc)
+            response = self.upload(c)
+            self.assertEqual(response.status_code, 200, response.text)
+            image_id = response.json()['id']
+            self.assertEqual(len(image_id), 32)
+            self.assertEqual(set(response.json()), {'id'})
+            admin = c.get(self.group + '/images/' + image_id, headers=self.auth())
+            self.assertEqual(admin.status_code, 200)
+            src = admin.json()['src']
+            self.assertTrue(src.startswith('data:image/png;base64,'))
+            self.assertEqual(admin.headers['Cache-Control'], 'no-store')
+            # What comes back is a re-encoded PNG of the same picture.
+            probe = Image.open(io.BytesIO(base64.b64decode(src.split('base64,')[1])))
+            probe.load()
+            self.assertEqual((probe.format, probe.size, probe.convert('RGB').getpixel((0, 0))), ('PNG', (4, 3), (200, 30, 30)))
+            stored_bytes = c.app.state.store._db.execute(
+                'SELECT LENGTH(data) FROM guide_images WHERE id=?', (image_id,)).fetchone()[0]
+            # Only the operation and its dimensions are audited.
+            rows = [row for row in c.app.state.store.audits() if row['action'] == 'native.key_guide_image']
+            self.assertEqual([row['detail'] for row in rows], ['actor=99 4x3 bytes=%d' % stored_bytes])
+            self.assertNotIn('PNG', json.dumps(rows))
+            # Another group of the same site cannot read it; neither can a forged id.
+            other = self.group.replace('/3/', '/4/')
+            self.replies['/api/v1/admin/groups/4'] = httpx.Response(200, json={'code': 0, 'data': {'id': 4}})
+            self.assertEqual(c.get(other + '/images/' + image_id, headers=self.auth()).status_code, 404)
+            del self.replies['/api/v1/admin/groups/4']
+            for bad in ('0' * 32, 'not-hex', 'A' * 32, '../..', image_id.upper()):
+                self.assertEqual(c.get(self.group + '/images/' + bad, headers=self.auth()).status_code, 404)
+            self.assertEqual(self.upload(c, token=self.member).status_code, 403)  # a member never uploads
+            self.assertEqual(c.get(self.group + '/images/' + image_id).status_code, 401)
+
+    def test_member_reads_only_images_the_saved_guide_of_their_keys_group_references(self):
+        with self.app() as c:
+            image_id = self.upload(c).json()['id']
+            self.assertEqual(self.member_image(c, image_id).status_code, 404)  # nothing references it yet
+            doc = document(version=2, clients=[client('c', system('s', step('看图', '', image_id)))])
+            c.put(self.group, headers=self.auth(), json=doc)
+            result = self.member_image(c, image_id)
+            self.assertEqual(result.status_code, 200)
+            self.assertTrue(result.json()['src'].startswith('data:image/png;base64,'))
+            # Unbound keys and other people's keys read no image, whichever the id.
+            self.row['group_id'] = None
+            self.assertEqual(self.member_image(c, image_id).status_code, 404)
+            self.row['group_id'] = 3
+            self.row['user_id'] = 8
+            self.assertEqual(self.member_image(c, image_id).status_code, 404)
+            self.row['user_id'] = 7
+            self.assertEqual(self.member_image(c, image_id).status_code, 200)  # the rightful member again
+            # A reference inside a code block is not one, and neither is one in a step's caption.
+            tricky = document(version=2, clients=[client('c', system(
+                's', block('x', 'see ' + image_id), step('y', 'text', '', image_id)))])
+            c.put(self.group, headers=self.auth(), json=tricky)
+            self.assertEqual(self.member_image(c, image_id).status_code, 404)
+            # Removed from the document, the upload itself is gone: even the administrator cannot read it.
+            c.put(self.group, headers=self.auth(), json=document(version=2))
+            self.assertEqual(self.member_image(c, image_id).status_code, 404)
+            self.assertEqual(c.get(self.group + '/images/' + image_id, headers=self.auth()).status_code, 404)
+            for token, status in [(self.config.admin_token, 401), ('revoked-jwt', 401), ('disabled-jwt', 403)]:
+                self.assertEqual(c.get(self.key + '/images/' + image_id, headers=self.auth(token)).status_code, status)
+            self.assertEqual(self.upload(c, token='revoked-jwt').status_code, 401)
+
+    def test_saving_a_document_with_a_missing_image_is_refused_atomically(self):
+        with self.app() as c:
+            image_id = self.upload(c).json()['id']
+            doc = document(version=2, clients=[client('c', system('s', step('看图', '', image_id)))])
+            self.assertEqual(c.put(self.group, headers=self.auth(), json=doc).status_code, 200)
+            # Wipe the upload behind the guide's back: the next save quoting it must fail whole.
+            c.app.state.store._db.execute('DELETE FROM guide_images WHERE id=?', (image_id,))
+            c.app.state.store._db.commit()
+            before = self.stored(c)
+            r = c.put(self.group, headers=self.auth(), json=document(version=2, clients=[
+                client('c', system('s', step('看图', '', image_id), step('另一张', '', 'f' * 32)))]))
+            self.assertEqual((r.status_code, r.json()), (409, {'detail': '图片已失效，请重新上传后再保存'}))
+            self.assertEqual(self.stored(c), before)
+            self.assertEqual(c.get(self.key, headers=self.auth(self.member)).json(), before)
+            # An image id from another group never satisfies this group's save either.
+            self.replies['/api/v1/admin/groups/4'] = httpx.Response(200, json={'code': 0, 'data': {'id': 4}})
+            foreign = c.post('/_helper/api/native/groups/4/key-guide/images', content=png_bytes(),
+                             headers=self.auth() | {'Content-Type': 'application/octet-stream'}).json()['id']
+            del self.replies['/api/v1/admin/groups/4']
+            r = c.put(self.group, headers=self.auth(), json=document(version=2, clients=[
+                client('c', system('s', step('看图', '', foreign)))]))
+            self.assertEqual(r.status_code, 409)
+
+    def test_uploads_are_limited_and_junk_is_refused_without_storage(self):
+        with self.app() as c:
+            for body in (b'', b'not an image at all', b'<svg xmlns="http://www.w3.org/2000/svg"></svg>'):
+                self.assertEqual(self.upload(c, body=body).status_code, 422, body[:12])
+            self.assertEqual(self.upload(c).status_code, 200)
+            count = lambda: c.app.state.store._db.execute('SELECT COUNT(*) FROM guide_images').fetchone()[0]
+            self.assertEqual(count(), 1)  # only the real image was stored
+            # Every post reaching the route consumes the same frequency window, junk included:
+            # four were already spent above, twenty-six remain.
+            for i in range(26):
+                self.assertEqual(self.upload(c).status_code, 200, i)
+            self.assertEqual(self.upload(c).status_code, 429)  # the write frequency limit applies
+            self.assertEqual(count(), 27)

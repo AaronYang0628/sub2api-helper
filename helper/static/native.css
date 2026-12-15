@@ -120,6 +120,27 @@ dialog.helper-native-dialog::backdrop { background: rgba(0,0,0,.5); backdrop-fil
 .helper-guide-code-input { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; font-size: .8125rem; }
 textarea.helper-guide-code-input { white-space: pre; overflow-x: auto; }
 .helper-guide-actions { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem; }
+/* Interleaved picture steps: inside the editor they sit in the same block list as code boxes,
+ * and in the reader they flow between the copyable snippets in the order the editor chose. */
+.helper-guide-move { flex-shrink: 0; display: inline-flex; align-items: center; justify-content: center; width: 1.5rem; height: 1.5rem; margin: 0; padding: 0; border: 0; border-radius: .375rem; background: none; color: #64748b; cursor: pointer; }
+.helper-guide-move:hover:not(:disabled) { background: #f1f5f9; color: #0f172a; }
+.dark .helper-guide-move { color: #94a3b8; }
+.dark .helper-guide-move:hover:not(:disabled) { background: #334155; color: #fff; }
+.helper-guide-move:disabled { opacity: .35; cursor: default; }
+.helper-guide-move:focus-visible { outline: 2px solid rgba(20,184,166,.5); outline-offset: -2px; }
+.helper-guide-kind { flex-shrink: 0; padding: .125rem .5rem; border-radius: .375rem; background: rgba(20,184,166,.12); color: #0f766e; font-size: .75rem; font-weight: 500; }
+.dark .helper-guide-kind { background: rgba(20,184,166,.2); color: #5eead4; }
+.helper-guide-box-spacer { flex: 1 1 auto; min-width: 0; }
+.helper-guide-step-box { padding: .625rem; border: 1px dashed #cbd5e1; border-radius: .625rem; }
+.dark .helper-guide-step-box { border-color: #475569; }
+.helper-guide-step-edit-plain { display: grid; gap: .5rem; }
+.helper-guide-step-plain { display: grid; gap: .375rem; min-width: 0; }
+.helper-guide-step-title { margin: 0; font-size: .875rem; font-weight: 600; color: #334155; }
+.dark .helper-guide-step-title { color: #cbd5e1; }
+.helper-guide-step-text { margin: 0; font-size: .875rem; line-height: 1.6; white-space: pre-wrap; overflow-wrap: anywhere; color: #475569; }
+.dark .helper-guide-step-text { color: #94a3b8; }
+.helper-guide-step-caption { margin: 0; font-size: .75rem; color: #64748b; }
+.dark .helper-guide-step-caption { color: #94a3b8; }
 .helper-guide-picker { display: grid; gap: .75rem; padding: .875rem; border: 1px solid #e2e8f0; border-radius: .75rem; }
 .dark .helper-guide-picker { border-color: #334155; }
 .helper-guide-picker[hidden] { display: none; }
