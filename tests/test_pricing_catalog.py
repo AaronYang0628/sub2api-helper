@@ -261,6 +261,8 @@ class BundledCatalogTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(await asyncio.wait_for(cat.ensure(), 1)); await entered.wait()
             self.assertEqual((cat.bundled, cat.reference_at), (True, BUNDLED_AT))
             self.assertEqual(cat.lookup('glm-5.3')['input'], 1.4)
+            self.assertEqual(cat.lookup('gpt-6.3-astra'),
+                             {'input': 8, 'output': 40, 'cache_read': 0.4, 'cache_write': 10})
             self.assertEqual(comparison(cat).summary()['reference_bundled'], True)
             self.assertIsNone(cat.lookup('not-a-known-model'))
             release.set(); await cat._flight

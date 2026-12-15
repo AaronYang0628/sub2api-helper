@@ -501,8 +501,11 @@ class Upstream:
                 default = next((item.get(field) for item in options if isinstance(item, dict) and item.get("default") is True), None)
                 break
         manifest_default = row.get("default_reasoning_level")
-        if default is None and isinstance(manifest_default, dict):
-            default = manifest_default.get("effort")
+        if default is None:
+            if isinstance(manifest_default, dict):
+                default = manifest_default.get("effort")
+            elif isinstance(manifest_default, str):
+                default = manifest_default  # Codex manifests also use a bare level, e.g. v0.2.29.
         if not isinstance(levels, list):
             return {}
         known = {level for level in levels if isinstance(level, str)}

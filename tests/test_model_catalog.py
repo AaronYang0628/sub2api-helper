@@ -111,6 +111,18 @@ class ListingTests(unittest.IsolatedAsyncioTestCase):
         adapter, _ = await self.adapter(httpx.Response(200, json=manifest))
         self.assertEqual(await adapter.list_models("k"), [{"name": "gpt-5.3-codex", "efforts": ["low", "medium", "high"], "default": "medium"}])
 
+    async def test_codex_astra_string_default_and_standard_efforts(self):
+        # v0.2.29 codex_gpt63_astra.json: the default is a string. Codex-specific modes
+        # aren't ordinary reasoning_effort choices for a gallery model request.
+        levels = ['low', 'medium', 'high', 'xhigh', 'max']
+        row = {'slug': 'gpt-6.3-astra', 'default_reasoning_level': 'low',
+               'supported_reasoning_levels': [{'effort': level} for level in [*levels, 'ultra', 'persistent']]}
+        adapter, _ = await self.adapter(httpx.Response(200, json={'models': [row]}))
+        listed, = await adapter.list_models('k')
+        self.assertEqual(listed, {'name': row['slug'], 'efforts': levels, 'default': 'low'})
+        self.assertEqual(model_profile(None, listed)['reasoning'], {'supported': True, 'efforts': levels, 'default': 'low'})
+        self.assertEqual(Upstream.listed_efforts({**row, 'default_reasoning_level': 'minimal'}), {'efforts': levels})
+
     async def test_unrecognised_effort_shapes_state_nothing(self):
         for item in ({"id": "m", "supported_reasoning_efforts": "high"}, {"id": "m", "reasoningEfforts": [{"value": "ultra"}]},
                      {"id": "m", "reasoningEfforts": "high"}, {"id": "m", "reasoningEfforts": [42, None]}):

@@ -2,6 +2,11 @@
 
 首次审阅记录为 [Wei-Shaw/sub2api](https://github.com/Wei-Shaw/sub2api) 的 `0.2.22`，正式标签 `v0.2.22` 的提交 `b0fa9f3e6eeab1968a53e1289b69daa4bb40ca2b`，检查日期为 2026-11-17。当前版本的精确基线以 [upstream-baseline.json](upstream-baseline.json) 及本次 Release 证据为准。源代码审阅和本地契约测试不等于已在生产实例验证；更新后的接口必须重新检查。
 
+## v0.2.29 跟版核对
+
+- 上游固定提交 `b0d97176144fddc6e860a011bb43e10397650165`。Codex 模型清单的 `default_reasoning_level` 兼容字符串和 `{effort}` 两种形式，且只展示网关明确列出的有效默认档。`max` 保留原值，不把 Codex 专用的 `ultra`、`persistent` 当作普通画廊请求的思考档位。
+- 随包的公开价格快照已核验到 `model-price-repo` 的 `8994b45430f8944bf4ca735c322a1f069f3727e5`，包含 `gpt-6.3-astra` 的标准参考价和输入模态。参考价仍按四类 Token 的基准单价计算，不从汇总用量猜测 Fast、Ultrafast 或长上下文附加费；站内消费使用上游记录的 `actual_cost`。11 个支付契约文件与 v0.2.28 的哈希相同。
+
 ## 已使用的接口
 
 管理请求使用 `x-api-key`，普通用户请求使用 `Authorization: Bearer <JWT>`。模型请求使用普通用户 API Key；管理员 API Key 不能用来代替模型密钥。成功响应要求 `code: 0` 与 `data`。列表响应要求 `data.items`、`total`、`page`，助手完整读取所有页，检测重复对象、数量变化和提前结束，避免悄悄遗漏对象。
@@ -38,7 +43,7 @@
 | 管理员模型密钥 | `GET /api/v1/admin/users/:id/api-keys` | 分页，包含原始 `key`、`user_id`、`group_id`、状态与额度，只在服务端使用 |
 | 分组列表/详情 | `GET /api/v1/admin/groups`、`GET /api/v1/admin/groups/:id` | 完整分页；`rate_multiplier` 和日/周/月额度上限；可用模型页取 active 分组的 `id,name,platform` |
 | 完整用户月消费 | `GET /api/v1/admin/usage/stats?user_id=...` | 显式月起止日期、时区、`nocache=true`；`total_actual_cost,total_requests,total_tokens` |
-| 今日余额扣费（标色规则） | `GET /api/v1/admin/usage/stats?user_id=...&billing_type=0` | 「余额低于今日消耗标色」规则先用 `user-breakdown` 当日总额作上界筛选候选，再以 `billing_type=0`（余额扣费）确认。已核实上游 v0.2.28 的 `UsageHandler.Stats` 将 `billing_type` 传给 `GetStatsWithFilters`，由查询按 `billing_type` 过滤（`0` 为钱包余额，`1` 为订阅）。Helper 保留三路比较，以防其他版本忽略过滤参数；若三者相等且大于零，规则报错且不写入新标记 |
+| 今日余额扣费（标色规则） | `GET /api/v1/admin/usage/stats?user_id=...&billing_type=0` | 「余额低于今日消耗标色」规则先用 `user-breakdown` 当日总额作上界筛选候选，再以 `billing_type=0`（余额扣费）确认。已核实上游 v0.2.29 的 `UsageHandler.Stats` 将 `billing_type` 传给 `GetStatsWithFilters`，由查询按 `billing_type` 过滤（`0` 为钱包余额，`1` 为订阅）。Helper 保留三路比较，以防其他版本忽略过滤参数；若三者相等且大于零，规则报错且不写入新标记 |
 | 余额奖励 | `POST /api/v1/admin/users/:id/balance` | `balance` 为增加额、`operation:add`、月结快照中的备注 `notes`（年月、名次、奖励金额）和 `Idempotency-Key` |
 
 统计日期为 `start_date`、`end_date`，格式 `YYYY-MM-DD`，结束日期含当天。显式传递 `timezone=Asia/Shanghai`（门户排名页传规则时区，未启用规则时为配置时区）。模型统计的 `cost` 为标准计费，`actual_cost` 为实际扣除，`account_cost` 为管理端成本；普通用户页面不应暴露管理端成本。默认模型定价为每 token，换算每百万 token 需乘以一百万，不能直接将累计消费称为单价。

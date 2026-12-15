@@ -24,7 +24,7 @@ The annotated key, payment, redemption, channel status, usage and error-detail s
 
 ## Offline public model catalog
 
-`helper/resources/public-model-prices.json` contains the unmodified [model-price-repo snapshot](https://github.com/Wei-Shaw/model-price-repo/tree/e6dd800f0d023b1a8cc388d4f74d0d0fd3fc4477) under its [MIT license](LICENSES/model-price-repo-MIT.txt). The pinned SHA-256 matches the `.sha256` published at the same revision. This is a dated public reference, not a record of the operator's costs or a live vendor quote. Replace the JSON, digest, revision and snapshot date together when updating the bundled copy.
+`helper/resources/public-model-prices.json` contains the unmodified [model-price-repo snapshot](https://github.com/Wei-Shaw/model-price-repo/tree/8994b45430f8944bf4ca735c322a1f069f3727e5) under its [MIT license](LICENSES/model-price-repo-MIT.txt). The pinned SHA-256 matches the `.sha256` published at the same revision. This is a dated public reference, not a record of the operator's costs or a live vendor quote. Replace the JSON, digest, revision and snapshot date together when updating the bundled copy.
 
 ## Helper feature icons
 
