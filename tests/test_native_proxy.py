@@ -116,8 +116,8 @@ class NativeProxyHTTPTests(unittest.IsolatedAsyncioTestCase):
 
         response = await self.proxy(handler).forward(request(headers=[("Accept", "text/html"), ("Accept-Encoding", "gzip, br"), ("If-None-Match", '"old-index"'), ("If-Modified-Since", "Tue, 17 Nov 2026 00:00:00 GMT")]), "")
         result = await body(response)
-        self.assertIn(b'src="/_helper/native.js"', result)
-        self.assertIn(b'href="/_helper/native.css"', result)
+        self.assertIn(b'src="/_helper/native.js?v=', result)
+        self.assertIn(b'href="/_helper/native.css?v=', result)
         self.assertIn(b'data-sub2api-helper-native="script" nonce="nonce123"', result)
         self.assertIn(b'data-sub2api-helper-native="style" nonce="nonce123"', result)
         self.assertLess(result.index(b"/_helper/native.js"), result.index(b"</head>"))
@@ -135,7 +135,7 @@ class NativeProxyHTTPTests(unittest.IsolatedAsyncioTestCase):
         result = (await body(response)).decode()
         self.assertIn('nonce="header-nonce"', result)
         self.assertEqual(response.headers["content-security-policy"], csp)
-        self.assertIn('src="/_helper/native.js"', result)
+        self.assertIn('src="/_helper/native.js?v=', result)
 
     async def test_compressed_html_is_safely_decoded_and_reencoded_without_stale_validators(self):
         compressed = gzip.compress(b"<html><head></head><body>compressed</body></html>")

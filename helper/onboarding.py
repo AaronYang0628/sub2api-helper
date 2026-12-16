@@ -6,7 +6,8 @@ from pathlib import Path
 from typing import Literal
 
 from fastapi import Depends, Header, HTTPException, Request, Response
-from fastapi.responses import FileResponse
+from fastapi.responses import HTMLResponse
+from . import assets
 from pydantic import Field, ValidationError, field_validator, model_validator
 
 from .guide_images import GuideStep, image_references
@@ -124,7 +125,7 @@ def install_onboarding_api(app, admin_api, portal_api, store, images, upstream, 
     @app.get('/_helper/guide')
     async def public_page():
         public_scope()
-        return FileResponse(Path(__file__).with_name('public-guide.html'))
+        return HTMLResponse(assets.rewrite(Path(__file__).with_name('public-guide.html').read_text()))
 
     @app.get('/_helper/api/public/guide')
     async def public_guide():

@@ -24,6 +24,7 @@ from fastapi import APIRouter, Depends, FastAPI, Header, HTTPException, Query, R
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from fastapi.exceptions import RequestValidationError
 from fastapi.staticfiles import StaticFiles
+from . import assets
 import httpx
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
@@ -318,7 +319,11 @@ def create_app(config=None, upstream=None, store=None, mailer=None, background=T
             # Starlette's wrapped request replays a cached body to the route.
             # Business requests are never relayed through this application.
             request._body = b"".join(chunks)
+        started = time.perf_counter()
         response = await call_next(request)
+        if request.url.path.startswith("/_helper/api/portal/"):
+            # Numbers only: lets the browser's network panel separate server time from transfer time.
+            response.headers["Server-Timing"] = f"app;dur={(time.perf_counter() - started) * 1000:.0f}"
         if getattr(request.state, "helper_proxied", False):
             return response
         ancestor = menu_parent_origin()
@@ -338,7 +343,18 @@ def create_app(config=None, upstream=None, store=None, mailer=None, background=T
         )
         response.headers["Referrer-Policy"] = "no-referrer"
         response.headers["X-Content-Type-Options"] = "nosniff"
-        response.headers["Cache-Control"] = "no-store"
+        if not assets.keeps_cache_policy(request.url.path, response.status_code) or "cache-control" not in response.headers:
+            response.headers["Cache-Control"] = "no-store"
+        if request.url.path in assets.COMPRESSIBLE_PORTAL and response.status_code == 200 \
+                and "content-encoding" not in response.headers and assets.wants_gzip(request.headers):
+            body = b"".join([chunk async for chunk in response.body_iterator])
+            if len(body) >= assets.MIN_COMPRESS:
+                body = assets.gzip.compress(body, compresslevel=6, mtime=0)
+                response.headers["Content-Encoding"] = "gzip"
+            response.headers["Vary"] = "Accept-Encoding"
+            headers = {key: value for key, value in response.headers.items() if key.lower() != "content-length"}
+            headers["Content-Length"] = str(len(body))
+            return Response(body, status_code=200, headers=headers)
         return response
 
     async def verify_admin_upstream():
@@ -689,11 +705,11 @@ def create_app(config=None, upstream=None, store=None, mailer=None, background=T
 
     @app.get("/_helper/setup")
     async def native_setup():
-        return FileResponse(STATIC / "index.html")
+        return HTMLResponse(assets.rewrite((STATIC / "index.html").read_text()))
 
     @app.get("/_helper/console")
     async def native_console():
-        html = (STATIC / "index.html").read_text()
+        html = assets.rewrite((STATIC / "index.html").read_text())
         html = html.replace('</head>', '<link rel="stylesheet" href="/_helper/console.css"></head>')
         return HTMLResponse(html)
 
@@ -707,16 +723,16 @@ def create_app(config=None, upstream=None, store=None, mailer=None, background=T
         return b"\n;\n".join((STATIC / name).read_bytes() for name in ("guide-steps.js", "key-guide-ui.js", "native.js"))
 
     @app.get("/_helper/native.js")
-    def native_script():
-        return Response(native_bundle(), media_type="application/javascript")
+    def native_script(request: Request):
+        return assets.asset_response(request.headers, native_bundle(), "application/javascript", current=assets.is_current(request))
 
     @cache
     def native_stylesheet():
         return b"\n".join((STATIC / name).read_bytes() for name in ("guide-steps.css", "native.css"))
 
     @app.get("/_helper/native.css")
-    def native_styles():
-        return Response(native_stylesheet(), media_type="text/css")
+    def native_styles(request: Request):
+        return assets.asset_response(request.headers, native_stylesheet(), "text/css", current=assets.is_current(request))
 
     @app.post("/_helper/api/session")
     async def native_session(request: Request, profile=Depends(native_admin)):
@@ -754,7 +770,7 @@ def create_app(config=None, upstream=None, store=None, mailer=None, background=T
         if module not in MODULE_NAMES:
             raise HTTPException(404)
         enabled(module)
-        return FileResponse(STATIC / "feature.html")
+        return HTMLResponse(assets.feature_page((STATIC / "feature.html").read_text(), module))
 
     @admin_api.get("/status", dependencies=[Depends(admin)])
     async def status(request: Request):
@@ -2007,7 +2023,7 @@ def create_app(config=None, upstream=None, store=None, mailer=None, background=T
     engine.costs = costs
     app.include_router(admin_api, prefix="/_helper/api/admin")
     app.include_router(portal_api, prefix="/_helper/api/portal")
-    app.mount("/_helper/static", StaticFiles(directory=STATIC), name="static")
+    app.mount("/_helper/static", assets.AssetFiles(directory=STATIC), name="static")
 
     if config.legacy_routes:
         # Compatibility is deliberate and opt-in; fresh deployments reserve
@@ -2016,7 +2032,7 @@ def create_app(config=None, upstream=None, store=None, mailer=None, background=T
         app.include_router(portal_api, prefix="/api/portal")
         app.add_api_route("/healthz", health, methods=["GET"])
         app.add_api_route("/features/{module}", feature, methods=["GET"])
-        app.mount("/static", StaticFiles(directory=STATIC), name="legacy-static")
+        app.mount("/static", assets.AssetFiles(directory=STATIC), name="legacy-static")
 
         @app.get("/")
         async def legacy_index(request: Request):

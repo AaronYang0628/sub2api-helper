@@ -21,6 +21,7 @@ from starlette.responses import Response, StreamingResponse
 from starlette.websockets import WebSocketDisconnect
 from websockets.asyncio.client import connect
 
+from . import assets
 from .upstream import UpstreamError
 
 
@@ -289,8 +290,8 @@ def inject_html(raw, content_type, encoding, headers, *, require_shell=False):
                     nonce = match.group(1)
                     break
     nonce_attr = ' nonce="' + escape(nonce, quote=True) + '"' if nonce else ""
-    additions = ('<link rel="stylesheet" href="/_helper/native.css" data-sub2api-helper-native="style"' + nonce_attr + '/>'
-                 '<script defer="defer" src="/_helper/native.js" data-sub2api-helper-native="script"' + nonce_attr + '></script>')
+    additions = ('<link rel="stylesheet" href="' + assets.versioned("/_helper/native.css") + '" data-sub2api-helper-native="style"' + nonce_attr + '/>'
+                 '<script defer="defer" src="' + assets.versioned("/_helper/native.js") + '" data-sub2api-helper-native="script"' + nonce_attr + '></script>')
     index = parser.closing.get("head", parser.closing.get("body", 0))
     try:
         return (html[:index] + additions + html[index:]).encode(charset)

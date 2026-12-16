@@ -139,6 +139,10 @@ sudo systemctl reload nginx
 
 「用户用量排名 → 管理员参与排名」默认开启。启用中的管理员与普通用户同榜、按相同名次拿月度奖励；如只想奖励普通用户，请在首次结算前关闭。此开关不写上游菜单；它立即改变门户榜单，只影响尚未冻结的结算。已冻结的名单按当时开关发放，旧快照无此字段按关闭处理；发放前失去资格的获奖者跳过，不递补。自动闲置提醒仍只处理普通用户。
 
+### 静态资源缓存与压缩
+
+`/_helper/static/*`、`/_helper/native.js` 与 `/_helper/native.css` 以 `?v=<内容哈希>` 形式被引用，带该参数的请求返回 `Cache-Control: public, max-age=31536000, immutable`；不带 `?v=` 或版本不符的请求返回 `no-cache`，用 ETag 重新校验，未变化时只有 304。API、功能页、使用前必读和自定义必读图片一律 `no-store`。Helper 自己对文本类静态文件做 gzip，也对体积较大的只读门户 GET 数据（可用模型清单、画廊作品流与预览）做 gzip；`/session` 与管理 API 永不压缩。nginx 样例在 `/_helper/` 里另开了 gzip 作为补充：响应已带 `Content-Encoding` 时 nginx 会跳过，不会二次压缩。更换镜像后哈希随内容变化，`?v=` 随之改变，缓存自动失效，无需手动清理。不需要配置 CDN；如果前面有 CDN，它必须尊重 `Vary: Accept-Encoding`。
+
 ### 可选：分享免登录的使用前必读
 
 管理台「功能与菜单 → 使用前必读」启用并放在用户端后，可另行打开「允许免登录访问」（默认关闭）。先检查所有章节及配图是否已脱敏，再将卡片上的 `https://sub2api.example.com/_helper/guide` 公开链接分享给访客。原有 `/_helper/` 分流已覆盖该页面，不用启用网页注入或修改上游菜单 URL。登录按钮指向配置的 sub2api 公开地址下的 `/login`；只配置了内网服务地址时，请设置 `SUB2API_PUBLIC_URL`，否则只显示登录说明。
@@ -183,7 +187,7 @@ sudo systemctl reload nginx
 
 sub2api 使用 History SPA。从 `/`、`/login` 或其他页面首次加载后，切到 `/admin/accounts` 通常不会再请求 HTML。若希望从任意页面首次进入后站内跳转都能增强，就要覆盖所有 SPA 首次文档入口。对于要求保持 API/模型流量原入口不变的 Kubernetes Ingress，可只放行第 6 节列出的页面地址；从其他页面进入时需在目标页刷新。Helper 仅对含 `id="app"` 容器及 `/assets/` 模块脚本标记的原站 shell 注入，任意 HTML、错误页或文件不作为 SPA 增强。
 
-样例仅分流 GET、Accept 含 `text/html` 或 `application/xhtml+xml`、且不属于 API/网关/静态文件的请求。`Sec-Fetch-Dest` 必须为空、`document` 或 `iframe`；有 Upgrade 或 WebSocket Key 的请求直连原站。HTML 的 `q=0` 保守地禁用本次注入，即使另一个 HTML 类型权重非零。只有符合条件的文档 GET 的 `404/502/503/504` 会回原站；关闭 Helper 注入的 404 也回退。连接超时 1 秒、读取超时 10 秒。没有 HTML Accept 的老客户端直接获得原页面，不保证显示按钮。
+样例仅分流 GET、Accept 含 `text/html` 或 `application/xhtml+xml`、且不属于 API/网关/静态文件的请求。`Sec-Fetch-Dest` 必须为空、`document` 或 `iframe`；有 Upgrade 或 WebSocket Key 的请求直连原站。HTML 的 `q=0` 保守地禁用本次注入，即使另一个 HTML 类型权重非零。只有符合条件的文档 GET 的 `404/502/503/504` 会回原站；关闭 Helper 注入的 404 也回退。连接超时 1 秒、读取超时 3 秒。没有 HTML Accept 的老客户端直接获得原页面，不保证显示按钮。
 
 `/api/v1/`、模型 POST、SSE、WebSocket、上传与静态文件仍直连原站，不因 Helper 失败自动重试。原站认证和登出保持原路由。网关不只有 `/v1/`：样例也排除 `/v1beta/`、`/backend-api/`、`/antigravity/`、`/responses`、`/chat/completions`、`/images/*`、`/videos/*`、语音、搜索和视频任务根别名，按已审阅的 v0.2.24 `routes/gateway.go` 维护。上游增加路由时重新核对；保留流式、Upgrade 和 `proxy_next_upstream off`。
 
@@ -267,7 +271,7 @@ SMTP_TLS=starttls
 | 账号时段规则 | 暂停核对，参与调度状态停留在最后一次设置：窗口结束不会自动关闭，窗口开始也不会自动开启。靠时段开启的账号在这段时间保持关闭，所属分组可能没有可用账号；靠时段关闭的账号则持续参与调度。恢复后约 30 秒内按当前时间纠正 |
 | 闲置提醒 | 暂停，恢复后继续检查 |
 | 月度奖励 | 暂停。自动模式在结算月的次月内恢复时，首次核对即补结；审核模式需要手动执行。发放记录带幂等保护，不会重复入账；结果不确定的发放保留待人工核对，不会自动重发 |
-| 开启网页注入，且 Helper 无响应 | 首次加载页面外壳要等到 nginx 的读取超时（样例为 10 秒）才回到原站；连接不上时约为连接超时 1 秒。健康检查也失败时，存活探针约 30 秒内重启容器 |
+| 开启网页注入，且 Helper 无响应 | 首次加载页面外壳要等到 nginx 的读取超时（样例为 3 秒）才回到原站；连接不上时约为连接超时 1 秒。健康检查也失败时，存活探针约 30 秒内重启容器 |
 
 依赖账号时段或奖励规则的部署，应给 `/_helper/healthz` 配置告警。生产环境不需要原生行按钮时保持 `$helper_injection_enabled 0`，Helper 的任何故障都不会触及原站的页面加载。镜像更新和修改环境变量都采用 `Recreate`：旧 Pod 先退出，新 Pod 就绪前 `/_helper/` 不可用，时长取决于镜像拉取与启动，影响同上表。
 

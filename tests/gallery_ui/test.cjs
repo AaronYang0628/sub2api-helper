@@ -1737,7 +1737,7 @@ async function checkPublicGuide(browser, backendOrigin, siteOrigin, guideAuth, h
     for (const asset of expectedAssets) assert(assetResponses.some(response => response.path.endsWith('/' + asset) && response.status === 200), `real menu must load ${asset}`);
     assert(assetResponses.every(response => response.status === 200), JSON.stringify(assetResponses));
     for (const request of traffic.filter(value => new URL(value.url).pathname.startsWith('/_helper/static/'))) {
-      assert.equal(new URL(request.url).search, '');
+      assert.match(new URL(request.url).search, /^(\?v=[0-9a-f]{12})?$/, 'static assets carry at most the content version, never the menu token');
       assert.equal(request.headers.authorization, undefined);
       assert(!request.headers.referer, 'initial parser asset fetches must not leak the iframe JWT in Referer');
     }
