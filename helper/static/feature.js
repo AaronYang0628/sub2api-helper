@@ -25,7 +25,8 @@ function node(tag, attrs = {}, ...children) {
 }
 const quickerFeature = feature === 'benchmark' || feature === 'catalog';
 let lifetime = new AbortController(), portalRole = '';
-const openingLabels = { benchmark: '正在加载作品…', catalog: '正在加载可用模型…' };
+const openingLabels = { benchmark: '正在加载作品…', catalog: '正在加载可用模型…', pricing: '正在加载价格统计…', ranking: '正在加载用量排名…',
+  operations: '正在加载收支流水…', guide: '正在加载教程…' };
 function portalError(message, status = 0) { return Object.assign(new Error(message), { status }); }
 function accessStopped(error) { return [401, 403, 404, 409].includes(error?.status); }
 function loadingStatus(text) {
@@ -847,7 +848,7 @@ async function initialize() {
   document.title = `${titles[feature] || '用户工具'} · sub2api Helper`;
   featureMain.setAttribute('aria-label', titles[feature] || '用户工具');
   const signal = lifetime.signal;
-  if (quickerFeature) featureMain.replaceChildren(loadingStatus(openingLabels[feature]));
+  featureMain.replaceChildren(loadingStatus(openingLabels[feature] || '正在加载…'));
   try {
     if (!titles[feature]) throw new Error('此功能页面不存在。');
     if (!portalSession) {

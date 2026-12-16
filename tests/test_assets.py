@@ -80,6 +80,12 @@ class AssetDeliveryTests(unittest.TestCase):
         response = self.client.get("/_helper/api/portal/catalog")
         self.assertRegex(response.headers["server-timing"], r"^app;dur=\d+$")
 
+    def test_every_page_shell_shows_a_spinner_before_scripts_run(self):
+        for name in ("static/feature.html", "static/index.html", "public-guide.html"):
+            html = (assets.STATIC.parent / name).read_text()
+            self.assertIn('class="spinner"', html, name)
+            self.assertIn('role="status"', html, name)
+
     def test_gzip_negotiation(self):
         self.assertTrue(assets.wants_gzip({"accept-encoding": "br, gzip;q=0.8"}))
         self.assertFalse(assets.wants_gzip({"accept-encoding": "gzip;q=0"}))

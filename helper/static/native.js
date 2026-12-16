@@ -65,6 +65,7 @@
     return element('div', { class: 'helper-native-field' }, element(simple ? 'label' : 'span', { class: 'input-label', ...(simple ? { for: control.id } : {}) }, label), control, hint ? element('small', { class: 'input-hint' }, hint) : null);
   }
   function input(name, value, type = 'text', properties = {}) { return element('input', { class: ['radio', 'checkbox'].includes(type) ? 'helper-native-check' : 'input', name, type, value, ...properties }); }
+  function loadingMessage(text) { return element('p', { class: 'helper-native-message helper-native-loading', role: 'status' }, element('span', { class: 'helper-native-spinner', 'aria-hidden': 'true' }), text); }
   function message(text, kind = '') { return element('p', { class: `helper-native-message ${kind}`, role: kind === 'error' ? 'alert' : 'note' }, text); }
   function currentKind() {
     return /^\/keys\/?$/.test(location.pathname) ? 'keys' : location.pathname.match(/^\/admin\/(accounts|users|groups)\/?$/)?.[1] || null;
@@ -129,7 +130,7 @@
     closeDialog();
     const generation = state.generation;
     const dialog = element('dialog', { class: 'modal-content helper-native-dialog', 'aria-label': title });
-    const body = element('div', { class: 'modal-body helper-native-body' }, message('正在读取最新数据…'));
+    const body = element('div', { class: 'modal-body helper-native-body' }, loadingMessage('正在读取最新数据…'));
     const footer = element('div', { class: 'modal-footer helper-native-footer' });
     const heading = element('h3', { class: 'modal-title' }, title);
     const close = button(icon('x'), closeDialog, 'btn btn-ghost btn-icon'); close.setAttribute('aria-label', '关闭');

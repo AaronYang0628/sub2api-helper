@@ -310,7 +310,7 @@ wire_api = "responses"` }, codexSteps) },
         const chosen = items[active.client].systems[active.system], parts = [];
         options.onSelect?.(active.client, active.system);
         if (chosen.blocks.some(asksForKey) && options.readKey && !loaded) {
-          box.replaceChildren(h('p', { class: 'helper-native-message', role: 'note', 'data-helper-guide-key-loading': 'true' }, '正在读取当前密钥，代码稍后显示…'));
+          box.replaceChildren(h('p', { class: 'helper-native-message helper-native-loading', role: 'status', 'data-helper-guide-key-loading': 'true' }, h('span', { class: 'helper-native-spinner', 'aria-hidden': 'true' }), '正在读取当前密钥，代码稍后显示…'));
           options.readKey().then(value => {
             if (value === null || !root.isConnected || loaded) return;
             ownKey = value; loaded = true;

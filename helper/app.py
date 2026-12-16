@@ -15,6 +15,7 @@ import re
 from pathlib import Path
 import secrets
 import time
+from time import perf_counter
 from types import SimpleNamespace
 from typing import Literal
 from urllib.parse import urlsplit
@@ -319,11 +320,11 @@ def create_app(config=None, upstream=None, store=None, mailer=None, background=T
             # Starlette's wrapped request replays a cached body to the route.
             # Business requests are never relayed through this application.
             request._body = b"".join(chunks)
-        started = time.perf_counter()
+        started = perf_counter()
         response = await call_next(request)
         if request.url.path.startswith("/_helper/api/portal/"):
             # Numbers only: lets the browser's network panel separate server time from transfer time.
-            response.headers["Server-Timing"] = f"app;dur={(time.perf_counter() - started) * 1000:.0f}"
+            response.headers["Server-Timing"] = f"app;dur={(perf_counter() - started) * 1000:.0f}"
         if getattr(request.state, "helper_proxied", False):
             return response
         ancestor = menu_parent_origin()
