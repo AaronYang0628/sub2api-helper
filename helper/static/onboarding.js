@@ -9,6 +9,15 @@
 (() => {
   if (window.helperOnboarding) return;
   const CHAPTERS = ['keys', 'topup', 'status', 'models', 'errors'];
+  const CUSTOM_ID = /^c[0-9a-f]{8}$/;
+  const CHAPTER_MAX = 12;
+  function newChapterId(taken) {
+    for (;;) {
+      const bytes = new Uint8Array(4); crypto.getRandomValues(bytes);
+      const id = 'c' + [...bytes].map(byte => byte.toString(16).padStart(2, '0')).join('');
+      if (!taken.includes(id)) return id;
+    }
+  }
   const STEP_MIN = 1, STEP_MAX = 12, CHAPTER_TITLE_MAX = 60, DOCUMENT_MAX = 60 * 1024;
   const LINK_LABELS = { keys: 'API 密钥', topup: '充值', redeem: '兑换', status: '渠道状态', models: '可用模型', errors: '使用记录' };
   const CHAPTER_LINKS = { keys: ['keys'], topup: ['topup', 'redeem'], status: ['status'], models: ['models'], errors: ['errors'] };
@@ -169,15 +178,14 @@
     };
   }
   function compact(doc) {
-    return { status_url: doc.status_url.trim(), chapters: doc.chapters.map(chapter => ({ id: chapter.id, title: chapter.title.trim(), steps: chapter.steps.map(step => ({ kind: 'step', title: step.title.trim(), text: step.text, image: step.image, caption: step.caption.trim() })) })) };
+    return { status_url: doc.chapters.some(chapter => chapter.id === 'status') ? doc.status_url.trim() : '', chapters: doc.chapters.map(chapter => ({ id: chapter.id, title: chapter.title.trim(), steps: chapter.steps.map(step => ({ kind: 'step', title: step.title.trim(), text: step.text, image: step.image, caption: step.caption.trim() })) })) };
   }
   function validateDocument(doc) {
     const ids = doc.chapters.map(chapter => chapter.id);
-    for (const required of CHAPTERS) {
-      if (!ids.includes(required)) return '五章须各出现一次，缺少的章节请从内置模板恢复';
-      if (ids.filter(id => id === required).length > 1) return '章节不能重复';
-    }
-    if (doc.chapters.length !== CHAPTERS.length) return '必读固定为五章，不能增删章节';
+    if (doc.chapters.length < 1) return '至少保留一章';
+    if (doc.chapters.length > CHAPTER_MAX) return `最多 ${CHAPTER_MAX} 章`;
+    if (new Set(ids).size !== ids.length) return '章节不能重复';
+    if (ids.some(id => !CHAPTERS.includes(id) && !CUSTOM_ID.test(id))) return '章节编号无效，请删除后重新添加该章节';
     for (const chapter of doc.chapters) {
       const name = chapter.title.trim() || '未命名章节';
       if (!chapter.title.trim()) return '每章都需要标题';
@@ -189,7 +197,7 @@
         if (shared) return `${where}：${shared}`;
       }
     }
-    if (doc.status_url) {
+    if (doc.status_url && ids.includes('status')) {
       if (!doc.status_url.startsWith('https://') || !safeLink(doc.status_url) || /[?#]/.test(doc.status_url)) {
         return '独立状态页须为完整的 https 地址，不含账号、查询参数或片段';
       }
@@ -319,6 +327,13 @@
           h('span', { class: 'onb-edit-rail-order' },
             h('button', { type: 'button', class: 'onb-mini', 'aria-label': `上移章节「${chapter.title.trim() || '未命名章节'}」`, disabled: n === 0, onclick: () => { [doc.chapters[n - 1], doc.chapters[n]] = [doc.chapters[n], doc.chapters[n - 1]]; state.chapter = n - 1; paintAll(); touch(); } }, icon('up', 'onb-icon onb-icon-tiny')),
             h('button', { type: 'button', class: 'onb-mini', 'aria-label': `下移章节「${chapter.title.trim() || '未命名章节'}」`, disabled: n === doc.chapters.length - 1, onclick: () => { [doc.chapters[n + 1], doc.chapters[n]] = [doc.chapters[n], doc.chapters[n + 1]]; state.chapter = n + 1; paintAll(); touch(); } }, icon('down', 'onb-icon onb-icon-tiny'))))));
+        const full = doc.chapters.length >= CHAPTER_MAX;
+        rail.append(h('button', { type: 'button', class: 'btn btn-secondary btn-sm onb-edit-add-chapter', disabled: full, onclick: () => {
+          doc.chapters.push({ id: newChapterId(doc.chapters.map(chapter => chapter.id)), title: '', steps: [{ kind: 'step', title: '', text: '', image: '', caption: '' }] });
+          state.chapter = doc.chapters.length - 1;
+          paintAll(); touch();
+          chapterHead.querySelector('input')?.focus();
+        } }, icon('plus', 'onb-icon onb-icon-small'), full ? `添加章节（最多 ${CHAPTER_MAX} 章）` : '添加章节'));
       }
       function statusField() {
         const input = h('input', { class: 'input', id: 'onb-status-url', value: doc.status_url, placeholder: 'https://status.example.com', autocomplete: 'off', spellcheck: 'false', oninput: () => { doc.status_url = input.value.trim(); touch(); } });
@@ -332,6 +347,15 @@
         chapterHead.replaceChildren(...[
           h('div', { class: 'helper-native-field' }, h('label', { class: 'input-label', for: title.id }, '章节标题'), title),
           chapter.id === 'status' ? statusField() : null,
+          h('div', { class: 'onb-edit-chapter-tools' }, doc.chapters.length <= 1
+            ? h('small', { class: 'input-hint', text: '至少保留一章。' })
+            : armed('删除本章', '确认删除', '删除当前章节及其全部步骤', () => {
+              const at = doc.chapters.indexOf(chapter);
+              doc.chapters.splice(at, 1);
+              state.chapter = Math.min(at, doc.chapters.length - 1);
+              paintAll(); touch();
+              rail.querySelectorAll('.onb-edit-rail-item')[state.chapter]?.focus();
+            }, 'btn btn-ghost btn-sm onb-mini-danger')),
         ].filter(Boolean));
       }
       function paintRailTitles() {
@@ -405,7 +429,7 @@
       body.replaceChildren(
         h('div', { class: 'onb-edit' },
           h('div', { class: 'onb-edit-form' },
-            h('p', { class: 'helper-native-message', text: '五章固定为密钥、充值、状态、模型与报错；可调整顺序与内容，不能增删章节。标题与说明按纯文本展示。' }),
+            h('p', { class: 'helper-native-message', text: '默认包含密钥、充值、状态、模型与报错五章；可以添加、删除、调序，每章至少一步，最多 12 章。标题与说明按纯文本展示。' }),
             payload.guide_public === true ? h('p', { class: 'notice warning' }, '免登录访问已开启。保存后，任何人都能通过公开链接看到更新的正文、截图和状态页地址。') : null,
             feedback, status,
             h('div', { class: 'onb-edit-columns' }, rail, h('div', { class: 'onb-edit-main' }, chapterHead, stepsBox))),

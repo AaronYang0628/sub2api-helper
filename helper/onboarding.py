@@ -2,8 +2,8 @@
 
 import hashlib
 import json
+import re
 from pathlib import Path
-from typing import Literal
 
 from fastapi import Depends, Header, HTTPException, Request, Response
 from fastapi.responses import HTMLResponse
@@ -16,10 +16,23 @@ from .schemas import Input
 from .upstream import UpstreamError
 
 
+BUILT_IN = ('keys', 'topup', 'status', 'models', 'errors')
+CUSTOM_ID = re.compile(r'c[0-9a-f]{8}')
+MAX_CHAPTERS = 12
+
+
 class Chapter(Input):
-    id: Literal['keys', 'topup', 'status', 'models', 'errors']
+    # The five built-ins keep their ids (their links depend on them); added chapters get an opaque one.
+    id: str = Field(strict=True)
     title: str = Field(strict=True)
     steps: list[GuideStep] = Field(min_length=1, max_length=12)
+
+    @field_validator('id')
+    @classmethod
+    def known_id(cls, value):
+        if value not in BUILT_IN and not CUSTOM_ID.fullmatch(value):
+            raise ValueError('章节编号无效')
+        return value
 
     @field_validator('title')
     @classmethod
@@ -30,7 +43,7 @@ class Chapter(Input):
 
 
 class Handbook(Input):
-    chapters: list[Chapter] = Field(min_length=5, max_length=5)
+    chapters: list[Chapter] = Field(min_length=1, max_length=MAX_CHAPTERS)
     status_url: str = Field(strict=True)
 
     @field_validator('status_url')
@@ -42,8 +55,8 @@ class Handbook(Input):
 
     @model_validator(mode='after')
     def complete(self):
-        if len({c.id for c in self.chapters}) != 5:
-            raise ValueError('每个章节须出现一次')
+        if len({c.id for c in self.chapters}) != len(self.chapters):
+            raise ValueError('章节不能重复')
         if document_bytes(self.model_dump()) > 60 * 1024:
             raise ValueError('文字与图片引用合计不能超过 60 KiB')
         return self

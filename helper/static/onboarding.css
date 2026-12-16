@@ -165,3 +165,5 @@ dialog.onb-editor-dialog::backdrop { background: rgba(0, 0, 0, .5); backdrop-fil
   .onb-edit-rail-item { white-space: nowrap; }
   .onb-editor-dialog .modal-header, .onb-editor-dialog .modal-body, .onb-editor-dialog .modal-footer { padding-left: 1rem; padding-right: 1rem; }
 }
+.onb-edit-add-chapter { margin-top: .5rem; align-self: flex-start; }
+.onb-edit-chapter-tools { display: flex; justify-content: flex-end; margin-top: .25rem; }

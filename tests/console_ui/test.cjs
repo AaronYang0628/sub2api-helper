@@ -504,6 +504,26 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
     assert.equal((await putGuide).status(), 200);
     assert.equal(handbook.chapters[0].title, '如何建密钥');
     assert.equal(modules.guide, false);
+    // Chapters can be added and removed; the five built-ins keep their ids, a new one gets an opaque id.
+    await guideEditor.getByRole('button', { name: '添加章节', exact: true }).click();
+    await chapterTitle.fill('常见问题');
+    const addedStep = guideEditor.locator('[data-onb-step="0"]').first();
+    await addedStep.locator('input').first().fill('先看公告');
+    await addedStep.locator('textarea').first().fill('站点公告里会写明维护时间。');
+    await guideEditor.locator('[data-onb="preview"]').getByText('常见问题', { exact: true }).waitFor();
+    let putAdded = page.waitForResponse(r => r.url().endsWith('/admin/guide') && r.request().method() === 'PUT');
+    await guideEditor.getByRole('button', { name: '保存', exact: true }).click();
+    assert.equal((await putAdded).status(), 200);
+    assert.equal(handbook.chapters.length, 6);
+    assert.match(handbook.chapters[5].id, /^c[0-9a-f]{8}$/);
+    assert.deepEqual(handbook.chapters.slice(0, 5).map(chapter => chapter.id), ['keys', 'topup', 'status', 'models', 'errors']);
+    const removeChapter = guideEditor.getByRole('button', { name: '删除当前章节及其全部步骤', exact: true });
+    await removeChapter.click(); await removeChapter.click();
+    await guideEditor.getByRole('tab', { name: /请求报错/ }).waitFor();
+    putAdded = page.waitForResponse(r => r.url().endsWith('/admin/guide') && r.request().method() === 'PUT');
+    await guideEditor.getByRole('button', { name: '保存', exact: true }).click();
+    assert.equal((await putAdded).status(), 200);
+    assert.deepEqual(handbook.chapters.map(chapter => chapter.id), ['keys', 'topup', 'status', 'models', 'errors'], 'a removed chapter is gone from the saved document');
     await page.keyboard.press('Escape'); await guideEditor.waitFor({ state: 'hidden' });
     await guideButton.click(); await chapterTitle.waitFor();
     assert.equal(await chapterTitle.inputValue(), '如何建密钥');

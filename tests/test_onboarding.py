@@ -298,6 +298,68 @@ class HandbookTests(unittest.TestCase):
             self.assertEqual(self.client.put(ADMIN, headers=headers, json=value).status_code, 422)
         self.assertEqual(self.edit()[0], doc)
 
+    def test_custom_chapter_ids_and_builtin_chapter_removal(self):
+        self.enable()
+        doc, headers = self.edit()
+        step = dict(doc['chapters'][0]['steps'][0])
+        custom = {'id': 'c1a2b3c4d', 'title': '自定义章节', 'steps': [dict(step)]}
+        doc['chapters'].append(custom)
+        self.assertEqual(self.client.put(ADMIN, headers=headers, json=doc).status_code, 200)
+        self.assertEqual(self.edit()[0], doc)
+        self.assertEqual(self.client.get(PORTAL, headers=self.reader).json()['document'], doc)
+        # A built-in chapter can be deleted; the reader endpoint still returns the rest.
+        doc, headers = self.edit()
+        doc['chapters'] = [c for c in doc['chapters'] if c['id'] != 'topup']
+        self.assertEqual(self.client.put(ADMIN, headers=headers, json=doc).status_code, 200)
+        self.assertEqual(self.edit()[0], doc)
+        reader = self.client.get(PORTAL, headers=self.reader)
+        self.assertEqual(reader.status_code, 200)
+        self.assertEqual(reader.json()['document'], doc)
+        self.assertNotIn('topup', [c['id'] for c in reader.json()['document']['chapters']])
+
+    def test_chapter_count_and_id_rules(self):
+        doc, headers = self.edit()
+        single = {'chapters': doc['chapters'][:1], 'status_url': ''}
+        self.assertEqual(self.client.put(ADMIN, headers=headers, json=single).status_code, 200)
+        self.assertEqual(self.edit()[0], single)
+
+        def rejected(value):
+            _, fresh = self.edit()
+            response = self.client.put(ADMIN, headers=fresh, json=value)
+            self.assertEqual(response.status_code, 422, response.text[:200])
+            self.assertEqual(self.edit()[0], single)
+
+        rejected({**single, 'chapters': []})
+        step = dict(single['chapters'][0]['steps'][0])
+        rejected({'chapters': [{'id': f'c{i:08x}', 'title': f'第{i}章', 'steps': [dict(step)]}
+                               for i in range(13)], 'status_url': ''})
+        rejected({**single, 'chapters': single['chapters'] * 2})
+        for bad in ('x1', 'C1234567', 'c123', 'c1234567890'):
+            rejected({**single, 'chapters': [dict(single['chapters'][0], id=bad)]})
+
+    def test_custom_chapter_images_are_validated_like_other_chapters(self):
+        self.enable()
+        doc, headers = self.edit()
+        step = dict(doc['chapters'][0]['steps'][0])
+        chapter = {'id': 'c1a2b3c4d', 'title': '自定义章节', 'steps': [dict(step)]}
+
+        def save(steps):
+            _, fresh = self.edit()
+            value = {'chapters': [dict(chapter, steps=steps)], 'status_url': ''}
+            return self.client.put(ADMIN, headers=fresh, json=value)
+
+        self.assertEqual(save([dict(step, image='builtin:bogus')]).status_code, 422)
+        self.assertEqual(save([dict(step, image='a' * 32)]).status_code, 409)  # shaped like an upload, never uploaded
+        self.assertEqual(self.edit()[0], doc)  # the rejections never committed the custom chapter
+        image_id = self.client.post(ADMIN + '/images', headers=AUTH, content=png()).json()['id']
+        saved = save([dict(step, image=image_id)])
+        self.assertEqual(saved.status_code, 200, saved.text[:200])
+        document = self.edit()[0]
+        self.assertEqual(document['chapters'][0]['id'], 'c1a2b3c4d')
+        self.assertEqual(document['chapters'][0]['steps'][0]['image'], image_id)
+        preview = self.client.get(PORTAL + '/images/' + image_id, headers=self.reader)
+        self.assertEqual(preview.status_code, 200)
+
     def test_staged_image_is_not_published_until_save_and_revoked_with_module(self):
         self.enable()
         doc, headers = self.edit()
