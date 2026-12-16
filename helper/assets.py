@@ -10,6 +10,7 @@ import hashlib
 import os
 from pathlib import Path
 import re
+import time
 from urllib.parse import parse_qs
 
 from fastapi import Request
@@ -26,17 +27,29 @@ IMMUTABLE = "public, max-age=31536000, immutable"
 REVALIDATE = "no-cache"
 
 
-@cache
+_VERSION = {"signature": None, "value": "", "checked": -1e9}
+
+
 def version() -> str:
-    """One short hash over every shipped static file: any change busts every cached URL."""
-    digest = hashlib.sha256()
-    for path in sorted(STATIC.rglob("*")):
-        if path.is_file():
+    """One short hash over every shipped static file: any change busts every cached URL.
+
+    Re-hashed only when a file's size or mtime moves, so a checkout edited under a running
+    server never keeps an old version string on new bytes.
+    """
+    if time.monotonic() - _VERSION["checked"] < 1:
+        return _VERSION["value"]
+    _VERSION["checked"] = time.monotonic()
+    files = sorted(path for path in STATIC.rglob("*") if path.is_file())
+    signature = tuple((path.as_posix(), path.stat().st_mtime_ns, path.stat().st_size) for path in files)
+    if signature != _VERSION["signature"]:
+        digest = hashlib.sha256()
+        for path in files:
             digest.update(path.relative_to(STATIC).as_posix().encode())
             digest.update(b"\0")
             digest.update(path.read_bytes())
             digest.update(b"\0")
-    return digest.hexdigest()[:12]
+        _VERSION.update(signature=signature, value=digest.hexdigest()[:12])
+    return _VERSION["value"]
 
 
 def versioned(url: str) -> str:
@@ -45,7 +58,8 @@ def versioned(url: str) -> str:
 
 def rewrite(html: str) -> str:
     """Point script/stylesheet references at content-versioned URLs."""
-    return REFERENCE.sub(lambda match: match.group(1) + versioned(match.group(2)) + match.group(3), html)
+    tag = version()
+    return REFERENCE.sub(lambda match: match.group(1) + match.group(2) + "?v=" + tag + match.group(3), html)
 
 
 def wants_gzip(request_headers) -> bool:
@@ -119,9 +133,10 @@ def keeps_cache_policy(path: str, status: int) -> bool:
 
 # Scripts and styles each portal feature page needs besides its core. A file that no
 # list names is not sent; ``feature.html`` stays the complete reference list.
-FEATURE_CORE = {"style.css", "feature-view.css", "feature.js"}
+# gallery-view.css also styles the group badge that every page header may show.
+FEATURE_CORE = {"style.css", "feature-view.css", "gallery-view.css", "feature.js"}
 FEATURE_ASSETS = {
-    "benchmark": {"gallery-view.js", "gallery-view.css"},
+    "benchmark": {"gallery-view.js"},
     "pricing": {"price-detail.js", "price-detail.css"},
     "ranking": {"price-detail.js", "price-detail.css"},
     "catalog": {"price-detail.js", "price-detail.css"},

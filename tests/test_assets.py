@@ -72,7 +72,8 @@ class AssetDeliveryTests(unittest.TestCase):
         catalog = assets.feature_page(html, "catalog")
         self.assertIn("feature.js?v=", catalog)
         self.assertNotIn("operations-view", catalog)
-        self.assertNotIn("gallery-view", catalog)
+        self.assertNotIn("gallery-view.js", catalog)
+        self.assertIn("gallery-view.css?v=", catalog)
         self.assertIn("gallery-view.js?v=", assets.feature_page(html, "benchmark"))
         self.assertNotIn("<script src=\"/_helper/static/gallery-view.js\"", assets.feature_page(html, "guide"))
 

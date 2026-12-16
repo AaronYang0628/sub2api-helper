@@ -212,7 +212,7 @@ data:
             # those twice. gzip skips responses already carrying Content-Encoding,
             # so enabling it here is safe and still helps uncompressed JSON.
             gzip on;
-            gzip_types text/css application/javascript application/json image/svg+xml;
+            gzip_types text/css application/javascript image/svg+xml;
             gzip_min_length 1024;
             gzip_vary on;
             proxy_connect_timeout 1s;
