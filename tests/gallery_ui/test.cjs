@@ -163,6 +163,48 @@ uvicorn.Server(uvicorn.Config(app, host='127.0.0.1', log_level='error', access_l
 }
 
 // Use a fresh browser context for the standalone reader. Keep admin requests outside it.
+// A second visit by the same browser: unchanged text is revalidated to a 304, and neither the built-in
+// pictures, the uploaded picture nor the scripts cross the network again. Page routes would switch the
+// HTTP cache off in Chromium, so this uses a route-free page in its own context.
+async function checkGuideCaching(browser, pageURL, apiURL, imageURL) {
+  const context = await browser.newContext({ viewport: { width: 1280, height: 900 }, serviceWorkers: 'block' });
+  try {
+    async function visit() {
+      const page = await context.newPage();
+      const client = await context.newCDPSession(page);
+      await client.send('Network.enable');
+      const urls = new Map(), cached = new Set(), statuses = new Map(), sizes = new Map();
+      client.on('Network.requestWillBeSent', event => { if (/^https?:/.test(event.request.url)) urls.set(event.requestId, event.request.url); });
+      client.on('Network.requestServedFromCache', event => cached.add(event.requestId));
+      client.on('Network.responseReceived', event => statuses.set(event.requestId, event.response.status));
+      client.on('Network.loadingFinished', event => sizes.set(event.requestId, event.encodedDataLength));
+      await page.goto(pageURL);
+      const reader = page.locator('[data-onb="reader"]');
+      await reader.locator('[data-onb-chapter="keys"] [data-gh-step="reader"]').first().waitFor();
+      await reader.locator('[data-onb-chapter="keys"] img').first().evaluate(image => image.decode());
+      await reader.getByRole('tab', { name: /查找可用模型/ }).click();
+      await reader.locator('[data-guide-zoom] img').last().evaluate(image => image.decode());
+      await page.waitForTimeout(300);
+      const entries = [...urls].map(([id, url]) => ({ url, cached: cached.has(id), status: statuses.get(id), bytes: sizes.get(id) || 0 }));
+      await page.close();
+      return entries;
+    }
+    const first = await visit();
+    assert(first.some(entry => entry.url === imageURL && entry.status === 200), 'the first visit downloads the uploaded picture');
+    const second = await visit();
+    const network = entry => !entry.cached && entry.bytes > 0 && entry.status !== undefined;
+    const fetched = second.filter(entry => network(entry) && entry.url !== pageURL && entry.url !== apiURL);
+    assert.deepEqual(fetched.map(entry => `${entry.status} ${new URL(entry.url).pathname}`), [], 'scripts, styles and pictures come from the cache on a repeat visit');
+    const text = second.find(entry => entry.url === apiURL);
+    // Chromium reports a revalidated entry under its stored status, so the proof is the bytes on the wire.
+    assert(text.bytes < 1000 && first.find(entry => entry.url === apiURL).bytes > 5000, `an unchanged guide is revalidated, not downloaded again (${text.bytes} bytes)`);
+    assert(!second.some(entry => entry.url === imageURL && network(entry)), 'the uploaded picture is not downloaded again');
+    assert(second.filter(entry => /\/guides\/[a-z-]+\.webp\?v=[0-9a-f]{12}$/.test(entry.url)).length >= 1, 'built-in pictures use the versioned address');
+  } finally {
+    await context.close();
+  }
+}
+
 async function checkPublicGuide(browser, backendOrigin, siteOrigin, guideAuth, handbookDoc, uploadId) {
   const pageURL = backendOrigin + '/_helper/guide';
   const apiURL = backendOrigin + '/_helper/api/public/guide';
@@ -256,6 +298,7 @@ async function checkPublicGuide(browser, backendOrigin, siteOrigin, guideAuth, h
       for (const key of ['authorization', 'x-portal-session', 'x-api-key', 'referer']) assert(!headers[key], `anonymous ${url.pathname} must not send ${key}`);
     }
     assert.deepEqual(errors, []);
+    await checkGuideCaching(browser, pageURL, apiURL, imageURL);
     await toggle(false);
     await assertClosed();
   } finally {

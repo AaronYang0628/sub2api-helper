@@ -141,7 +141,7 @@ sudo systemctl reload nginx
 
 ### 静态资源缓存与压缩
 
-`/_helper/static/*`、`/_helper/native.js` 与 `/_helper/native.css` 以 `?v=<内容哈希>` 形式被引用，带该参数的请求返回 `Cache-Control: public, max-age=31536000, immutable`；不带 `?v=` 或版本不符的请求返回 `no-cache`，用 ETag 重新校验，未变化时只有 304。API、功能页、使用前必读和自定义必读图片一律 `no-store`。Helper 自己对文本类静态文件做 gzip，也对体积较大的只读门户 GET 数据（可用模型清单、画廊作品流与预览）做 gzip；`/session` 与管理 API 永不压缩。nginx 样例在 `/_helper/` 里另开了 gzip 作为补充，但 `gzip_types` 刻意不含 `application/json`，所以管理 API 与 `/session` 的 JSON 在入口处同样不压缩；响应已带 `Content-Encoding` 时 nginx 会跳过，不会二次压缩。更换镜像后哈希随内容变化，`?v=` 随之改变，缓存自动失效，无需手动清理。不需要配置 CDN；如果前面有 CDN，它必须尊重 `Vary: Accept-Encoding`。
+`/_helper/static/*`、`/_helper/native.js` 与 `/_helper/native.css` 以 `?v=<内容哈希>` 形式被引用，带该参数的请求返回 `Cache-Control: public, max-age=31536000, immutable`；不带 `?v=` 或版本不符的请求返回 `no-cache`，用 ETag 重新校验，未变化时只有 304。API、功能页、使用前必读和自定义必读图片一律 `no-store`。Helper 自己对文本类静态文件做 gzip，也对体积较大的只读门户 GET 数据（可用模型清单、画廊作品流与预览）做 gzip；`/session` 与管理 API 永不压缩。nginx 样例在 `/_helper/` 里另开了 gzip 作为补充，但 `gzip_types` 刻意不含 `application/json`，所以管理 API 与 `/session` 的 JSON 在入口处同样不压缩；响应已带 `Content-Encoding` 时 nginx 会跳过，不会二次压缩。使用前必读另有两条规则：内置插图随脚本的 `?v=` 同样长期缓存；管理员上传的图片按随机 ID 以 `private, max-age=31536000, immutable` 缓存（ID 对应的内容不会改变，换图会得到新 ID），教程正文每次带 `ETag` 向服务器校验，未修改时只返回 304，所以改动、关闭、撤销免登录后下一次打开立即生效。管理员移除某张图后，已看过它的浏览器仍可能保留旧副本，但图片 ID 只能从已鉴权的文档里得知。更换镜像后哈希随内容变化，`?v=` 随之改变，缓存自动失效，无需手动清理。不需要配置 CDN；如果前面有 CDN，它必须尊重 `Vary: Accept-Encoding`。
 
 ### 可选：分享免登录的使用前必读
 

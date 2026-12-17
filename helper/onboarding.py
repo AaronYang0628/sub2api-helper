@@ -6,7 +6,7 @@ import re
 from pathlib import Path
 
 from fastapi import Depends, Header, HTTPException, Request, Response
-from fastapi.responses import HTMLResponse
+from fastapi.responses import HTMLResponse, JSONResponse
 from . import assets
 from pydantic import Field, ValidationError, field_validator, model_validator
 
@@ -80,6 +80,31 @@ def read_handbook(store, key):
         raise HTTPException(409, '已保存的使用前必读格式不兼容，请检查版本') from None
 
 
+PICTURE_CACHE = 'private, max-age=31536000, immutable'
+
+
+def tag_matches(header, tag):
+    return bool(header) and (header.strip() == '*' or any(item.strip().removeprefix('W/') == tag for item in header.split(',')))
+
+
+def revalidated(request, payload):
+    """The guide text, tagged by its whole body: unchanged answers 304, and every request is still authorized."""
+    body = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(',', ':'))
+    tag = '"' + hashlib.sha256(body.encode()).hexdigest() + '"'
+    headers = {'ETag': tag, 'Cache-Control': 'private, no-cache'}
+    if tag_matches(request.headers.get('if-none-match'), tag):
+        return Response(status_code=304, headers=headers)
+    return JSONResponse(payload, headers=headers)
+
+
+def picture(request, images, scope, image_id, read):
+    """An upload is immutable under its random id, so the browser may keep it; authorization still runs first."""
+    headers = {'ETag': '"' + image_id + '"', 'Cache-Control': PICTURE_CACHE}
+    if tag_matches(request.headers.get('if-none-match'), headers['ETag']) and images.stat(scope, image_id) is not None:
+        return Response(status_code=304, headers=headers)
+    return JSONResponse(read(), headers=headers)
+
+
 def revision(scope, document, public):
     # A draft opened before publication must not be saved to a now-public audience.
     body = json.dumps([public, document], ensure_ascii=False, sort_keys=True, separators=(',', ':'))
@@ -128,6 +153,10 @@ def install_onboarding_api(app, admin_api, portal_api, store, images, upstream, 
             raise HTTPException(404, '图片不存在')
         return images.read(key, image_id)
 
+    def referenced_image_ok(key, image_id):
+        if image_id not in image_references(read_handbook(store, key)):
+            raise HTTPException(404, '图片不存在')
+
     def public_scope():
         # This is a separate, local-only reader, not a fallback for an expired portal session.
         # current_modules checks the grant, the site's binding, and the menu's state and placement.
@@ -141,14 +170,16 @@ def install_onboarding_api(app, admin_api, portal_api, store, images, upstream, 
         return HTMLResponse(assets.rewrite(Path(__file__).with_name('public-guide.html').read_text()))
 
     @app.get('/_helper/api/public/guide')
-    async def public_guide():
+    async def public_guide(request: Request):
         key = public_scope()
         parent = origin()
-        return {'document': read_handbook(store, key), 'login_url': parent + '/login' if parent else ''}
+        return revalidated(request, {'document': read_handbook(store, key), 'login_url': parent + '/login' if parent else ''})
 
     @app.get('/_helper/api/public/guide/images/{image_id}')
-    async def public_image(image_id: str):
-        return referenced_image(public_scope(), image_id)
+    async def public_image(image_id: str, request: Request):
+        key = public_scope()
+        referenced_image_ok(key, image_id)
+        return picture(request, images, key, image_id, lambda: referenced_image(key, image_id))
 
     @admin_api.get('/guide', dependencies=[Depends(admin)])
     async def edit_guide(response: Response):
@@ -182,11 +213,12 @@ def install_onboarding_api(app, admin_api, portal_api, store, images, upstream, 
         return result
 
     @admin_api.get('/guide/images/{image_id}', dependencies=[Depends(admin)])
-    async def preview_image(image_id: str):
-        return images.read(scope(), image_id)
+    async def preview_image(image_id: str, request: Request):
+        key = scope()
+        return picture(request, images, key, image_id, lambda: images.read(key, image_id))
 
     @portal_api.get('/guide')
-    async def get_guide(identity=Depends(portal)):
+    async def get_guide(request: Request, identity=Depends(portal)):
         module_access('guide', identity)
         key = scope()
         try:
@@ -197,9 +229,11 @@ def install_onboarding_api(app, admin_api, portal_api, store, images, upstream, 
             raise HTTPException(409, '站点已更改，请重新进入')
         flags = module_access('guide', identity)
         show_catalog = flags['catalog'] and (flags['visibility']['catalog'] == 'user' or identity['profile']['role'] == 'admin')
-        return {'document': read_handbook(store, key), 'links': site_links(origin(), identity['guide_options'], standard, show_catalog)}
+        return revalidated(request, {'document': read_handbook(store, key), 'links': site_links(origin(), identity['guide_options'], standard, show_catalog)})
 
     @portal_api.get('/guide/images/{image_id}')
-    async def get_image(image_id: str, identity=Depends(portal)):
+    async def get_image(image_id: str, request: Request, identity=Depends(portal)):
         module_access('guide', identity)
-        return referenced_image(scope(), image_id)
+        key = scope()
+        referenced_image_ok(key, image_id)
+        return picture(request, images, key, image_id, lambda: referenced_image(key, image_id))

@@ -32,6 +32,13 @@ function accessStopped(error) { return [401, 403, 404, 409].includes(error?.stat
 function loadingStatus(text) {
   return node('div', { class: 'loading', role: 'status' }, node('span', { class: 'spinner', 'aria-hidden': 'true' }), text);
 }
+// Only the handbook may use the browser cache: its text is revalidated by ETag and an uploaded picture never
+// changes under its id. Every other read, and every write, bypasses it.
+function readCache(method, endpoint) {
+  if (method !== 'GET') return 'no-store';
+  if (/^\/guide\/images\/[0-9a-f]{32}$/.test(endpoint)) return 'default';
+  return endpoint === '/guide' ? 'no-cache' : 'no-store';
+}
 async function request(endpoint, method = 'GET', data, { signal } = {}) {
   // Only these feature pages use the bounded read policy; the shared request helper
   // also serves operations other than these read-only screens.
@@ -56,7 +63,7 @@ async function request(endpoint, method = 'GET', data, { signal } = {}) {
   try {
     let response;
     try {
-      response = await fetch(`/_helper/api/portal${endpoint}`, { method, credentials: 'omit', redirect: 'error', cache: 'no-store', signal: controller.signal, headers: { ...(portalSession ? { 'X-Portal-Session': portalSession } : {}), ...(requestedLocale ? { 'X-Locale': requestedLocale } : {}), ...(data !== undefined ? { 'Content-Type': 'application/json' } : {}) }, ...(data !== undefined ? { body: JSON.stringify(data) } : {}) });
+      response = await fetch(`/_helper/api/portal${endpoint}`, { method, credentials: 'omit', redirect: 'error', cache: readCache(method, endpoint), signal: controller.signal, headers: { ...(portalSession ? { 'X-Portal-Session': portalSession } : {}), ...(requestedLocale ? { 'X-Locale': requestedLocale } : {}), ...(data !== undefined ? { 'Content-Type': 'application/json' } : {}) }, ...(data !== undefined ? { body: JSON.stringify(data) } : {}) });
     } catch (_) { throw readFailed(); }
     if (controller.signal.aborted) throw readFailed();
     if (!response.ok && quickerFeature) {
@@ -863,13 +870,16 @@ async function initialize() {
     // These endpoints gate the module themselves. A redundant /modules call costs two more upstream reads.
     if (feature === 'benchmark') { featureMain.replaceChildren(); await benchmark(portalRole); return; }
     if (feature === 'catalog') { await catalog(); return; }
+    if (feature === 'guide') {
+      // /guide checks the module, its placement and the visitor itself; a /modules round trip first only delays it.
+      const handbook = await request('/guide');
+      if (signal.aborted) return;
+      featureMain.replaceChildren(helperOnboarding.render(handbook, request));
+      return;
+    }
     const modules = await request('/modules');
     if (signal.aborted) return;
     if (!modules[feature]) throw new Error('此功能尚未上线，或已被管理员关闭。');
-    if (feature === 'guide') {
-      featureMain.replaceChildren(helperOnboarding.render(await request('/guide'), request));
-      return;
-    }
     if (feature === 'operations') {
       const container = node('div'); featureMain.replaceChildren(container);
       const admin = portalRole === 'admin';

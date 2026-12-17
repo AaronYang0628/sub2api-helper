@@ -12,7 +12,7 @@
   const controller = new AbortController();
   async function request(endpoint) {
     const response = await fetch('/_helper/api/public' + endpoint, {
-      credentials: 'omit', redirect: 'error', cache: 'no-store', signal: controller.signal,
+      credentials: 'omit', redirect: 'error', cache: /^\/guide\/images\/[0-9a-f]{32}$/.test(endpoint) ? 'default' : 'no-cache', signal: controller.signal,
     });
     if (!response.ok) throw new Error('读取失败');
     return response.json();

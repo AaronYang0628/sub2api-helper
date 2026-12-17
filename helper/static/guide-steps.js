@@ -53,7 +53,11 @@
     try {
       const script = new URL(SCRIPT_SRC || document.baseURI);
       const sub = script.pathname === '/_helper/native.js' ? 'static/guides/' : 'guides/';
-      return new URL(`${sub}${slug}.webp`, script).href;
+      const target = new URL(`${sub}${slug}.webp`, script);
+      // The page's own script carries the build's content hash; reuse it so the picture is cached for good.
+      const version = script.searchParams.get('v');
+      if (version && /^[0-9a-f]{12}$/.test(version)) target.searchParams.set('v', version);
+      return target.href;
     } catch (_) { return ''; }
   }
   // What a step's image field means: nothing, a built-in illustration, an upload the host

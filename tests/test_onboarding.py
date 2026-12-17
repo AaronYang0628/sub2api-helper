@@ -92,7 +92,7 @@ class HandbookTests(unittest.TestCase):
         response = self.client.get(PORTAL, headers=self.reader)
         self.assertEqual(response.json()['document'], doc)
         self.assertEqual(set(response.json()), {'document', 'links'})
-        self.assertEqual(response.headers['cache-control'], 'no-store')
+        self.assertEqual(response.headers['cache-control'], 'private, no-cache')
         self.assertNotIn('private-data', response.text)
         self.assertNotIn('user-jwt', response.text)
         self.assertEqual(response.json()['links'], {
@@ -146,8 +146,9 @@ class HandbookTests(unittest.TestCase):
         guest = self.client.get(PUBLIC + '?token=untrusted', headers={**self.reader, **AUTH,
             'Host': 'elsewhere.invalid', 'Origin': 'https://elsewhere.invalid'})
         self.assertEqual(guest.json(), {'document': doc, 'login_url': 'https://public.example.test/login'})
+        self.assertEqual(guest.headers['cache-control'], 'private, no-cache')
+        self.assertEqual(page.headers['cache-control'], 'no-store')
         for response in (guest, page):
-            self.assertEqual(response.headers['cache-control'], 'no-store')
             self.assertEqual(response.headers['referrer-policy'], 'no-referrer')
             self.assertNotIn('set-cookie', response.headers)
             self.assertNotIn('private-data', response.text)
@@ -203,6 +204,38 @@ class HandbookTests(unittest.TestCase):
         self.publish(False)
         self.assert_private()
 
+    def test_text_revalidates_by_etag_and_pictures_are_kept_by_id(self):
+        self.enable()
+        doc, current = self.edit()
+        image_id = self.client.post(ADMIN + '/images', headers=AUTH, content=png()).json()['id']
+        doc['chapters'][0]['steps'][0]['image'] = image_id
+        self.assertEqual(self.client.put(ADMIN, headers=current, json=doc).status_code, 200)
+        first = self.client.get(PORTAL, headers=self.reader)
+        tag = first.headers['etag']
+        again = self.client.get(PORTAL, headers={**self.reader, 'If-None-Match': tag})
+        self.assertEqual((again.status_code, again.content), (304, b''))
+        self.assertEqual(again.headers['cache-control'], 'private, no-cache')
+        # Every request is still authorized: no session, no 304.
+        self.assertEqual(self.client.get(PORTAL, headers={'If-None-Match': tag}).status_code, 401)
+        # An edit changes the tag, so the stale one gets the new text.
+        doc['chapters'][0]['title'] = '改过的标题'
+        _, fresh = self.edit()
+        self.assertEqual(self.client.put(ADMIN, headers=fresh, json=doc).status_code, 200)
+        changed = self.client.get(PORTAL, headers={**self.reader, 'If-None-Match': tag})
+        self.assertEqual(changed.status_code, 200)
+        self.assertNotEqual(changed.headers['etag'], tag)
+        path = PORTAL + '/images/' + image_id
+        picture = self.client.get(path, headers=self.reader)
+        self.assertEqual(picture.headers['etag'], '"' + image_id + '"')
+        cached = self.client.get(path, headers={**self.reader, 'If-None-Match': picture.headers['etag']})
+        self.assertEqual((cached.status_code, cached.content), (304, b''))
+        self.assertEqual(self.client.get(path, headers={'If-None-Match': picture.headers['etag']}).status_code, 401)
+        # A matching tag never reveals a picture the document does not use, and misses stay uncached.
+        other = '0' * 32
+        miss = self.client.get(PORTAL + '/images/' + other, headers={**self.reader, 'If-None-Match': '"' + other + '"'})
+        self.assertEqual(miss.status_code, 404)
+        self.assertEqual(miss.headers['cache-control'], 'no-store')
+
     def test_publication_invalidates_open_editor_and_uses_only_current_handbook_images(self):
         self.enable()
         doc, old = self.edit()
@@ -220,7 +253,7 @@ class HandbookTests(unittest.TestCase):
         guest = self.client.get(PUBLIC + path)
         self.assertEqual(guest.status_code, 200)
         self.assertEqual(guest.json(), self.client.get(PORTAL + path, headers=self.reader).json())
-        self.assertEqual(guest.headers['cache-control'], 'no-store')
+        self.assertEqual(guest.headers['cache-control'], 'private, max-age=31536000, immutable')
         self.assertEqual(self.client.get(PORTAL + path).status_code, 401)
         self.assertEqual(self.client.get(ADMIN + path).status_code, 401)
         self.assertEqual(self.client.get(PUBLIC + '/images/builtin:keys').status_code, 404)
@@ -379,7 +412,7 @@ class HandbookTests(unittest.TestCase):
         preview = self.client.get(PORTAL + path, headers=self.reader)
         self.assertEqual(preview.status_code, 200)
         self.assertTrue(preview.json()['src'].startswith('data:image/'))
-        self.assertEqual(preview.headers['cache-control'], 'no-store')
+        self.assertEqual(preview.headers['cache-control'], 'private, max-age=31536000, immutable')
         self.enable(visibility={'guide': 'admin'})
         self.assertEqual(self.client.get(PORTAL + path, headers=self.reader).status_code, 403)
         self.enable(guide=False)

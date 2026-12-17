@@ -87,6 +87,14 @@ class AssetDeliveryTests(unittest.TestCase):
             self.assertIn('class="spinner"', html, name)
             self.assertIn('role="status"', html, name)
 
+    def test_built_in_pictures_follow_the_same_versioned_policy(self):
+        url = "/_helper/static/guides/keys.webp"
+        self.assertEqual(self.client.get(f"{url}?v={self.v}").headers["cache-control"], assets.IMMUTABLE)
+        self.assertEqual(self.client.get(url).headers["cache-control"], "no-cache")
+        self.assertTrue(assets.GUIDE_CACHE_PATH.fullmatch("/_helper/api/portal/guide/images/" + "a" * 32))
+        self.assertFalse(assets.GUIDE_CACHE_PATH.fullmatch("/_helper/api/portal/guide/images/../x"))
+        self.assertFalse(assets.GUIDE_CACHE_PATH.fullmatch("/_helper/api/admin/guide"))
+
     def test_gzip_negotiation(self):
         self.assertTrue(assets.wants_gzip({"accept-encoding": "br, gzip;q=0.8"}))
         self.assertFalse(assets.wants_gzip({"accept-encoding": "gzip;q=0"}))

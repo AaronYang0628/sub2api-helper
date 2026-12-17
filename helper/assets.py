@@ -126,9 +126,14 @@ CACHEABLE_PATHS = {"/_helper/native.js", "/_helper/native.css"}
 COMPRESSIBLE_PORTAL = {"/_helper/api/portal/catalog", "/_helper/api/portal/gallery/feed", "/_helper/api/portal/gallery/previews"}
 
 
+# Guide pictures never change under their random id, and the guide text revalidates by ETag.
+GUIDE_CACHE_PATH = re.compile(r"/_helper/api/(?:(?:portal|public)/guide|(?:portal|public|admin)/guide/images/[0-9a-f]{32})")
+
+
 def keeps_cache_policy(path: str, status: int) -> bool:
     """Whether the response may carry the asset cache policy instead of ``no-store``."""
-    return status in {200, 304} and (path.startswith("/_helper/static/") or path.startswith("/static/") or path in CACHEABLE_PATHS)
+    return status in {200, 304} and (path.startswith("/_helper/static/") or path.startswith("/static/") or path in CACHEABLE_PATHS
+                                     or GUIDE_CACHE_PATH.fullmatch(path) is not None)
 
 
 # Scripts and styles each portal feature page needs besides its core. A file that no
