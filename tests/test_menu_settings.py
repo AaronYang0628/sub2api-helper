@@ -66,7 +66,7 @@ class MenuSettingsTests(unittest.TestCase):
         self.assertEqual(view["origin_source"], "environment")
         self.assertEqual(view["sub2api_public_origin"], "https://sub2api.example.test")
         self.assertEqual(view["guide_public_url"], "https://helper.example.test/_helper/guide")
-        self.assertEqual({item["key"] for item in view["menus"]}, {"benchmark", "pricing", "ranking", "catalog", "operations", "guide"})
+        self.assertEqual({item["key"] for item in view["menus"]}, {"benchmark", "pricing", "ranking", "catalog", "operations", "guide", "polls"})
         self.assertTrue(all(item["visibility"] == "user" for item in view["menus"] if item["key"] != "operations"))
         operations = next(item for item in view["menus"] if item["key"] == "operations")
         self.assertEqual((operations["enabled"], operations["visibility"]), (False, "admin"))
@@ -82,6 +82,32 @@ class MenuSettingsTests(unittest.TestCase):
             for path in svg:
                 self.assertEqual((path.tag, set(path.attrib), len(path)), ('{http://www.w3.org/2000/svg}path', {'d', 'fill'}, 0))
         self.assertEqual(self.upstream.writes, [])
+
+    def test_poll_menu_off_by_default_and_preserved_by_older_clients(self):
+        polls = '/_helper/features/polls'
+        self.assertEqual(self.client.get(polls).status_code, 404)
+        self.assertFalse(self.settings()['modules']['polls'])
+        flags = {'polls': True, 'visibility': {'polls': 'admin'}}
+        self.assertEqual(self.client.put(PREFIX + '/modules', headers=self.auth, json=flags).status_code, 200)
+        response = self.client.get(polls)
+        self.assertEqual(response.status_code, 200)
+        self.assertIn('polls.js?v=', response.text)
+        self.assertNotIn('group-costs', response.text)
+        menu = self.upstream.settings_data['custom_menu_items'][-1]
+        self.assertEqual((menu['id'], menu['visibility']), ('sub2api-helper-polls', 'admin'))
+        flags = self.client.put(PREFIX + '/modules', headers=self.auth, json={'guide': True}).json()
+        self.assertTrue(flags['polls'])
+        self.assertEqual(flags['visibility']['polls'], 'admin')
+        member = 'user-jwt'
+        login = self.client.post('/_helper/api/portal/session', json={'token': member})
+        self.assertEqual(login.status_code, 200)
+        session = login.json()['session']
+        headers = {'X-Portal-Session': session}
+        self.assertFalse(self.client.get('/_helper/api/portal/modules', headers=headers).json()['polls'])
+        self.assertEqual(self.client.get('/_helper/api/portal/polls', headers=headers).status_code, 403)
+        self.client.put(PREFIX + '/modules', headers=self.auth, json={'polls': False})
+        self.assertEqual(self.client.get('/_helper/api/portal/polls', headers=headers).status_code, 404)
+        self.assertEqual(self.client.get(polls).status_code, 404)
 
     def test_saving_origin_is_local_only_and_normalizes_root(self):
         response = self.client.put(PREFIX + "/menu-settings", headers=self.auth,

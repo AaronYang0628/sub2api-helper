@@ -1000,6 +1000,45 @@ class AppTests(unittest.TestCase):
         for retired in ("official_standard", "margin"):
             self.assertNotIn(retired, body["models"][0])
 
+    def test_group_monthly_estimate_uses_all_30_day_rows_only_for_administrators(self):
+        self.enable_modules(pricing=True)
+        self.set_basis()
+        path = '/_helper/api/admin/group-costs'
+        config = self.client.get(path, headers=self.auth)
+        self.assertEqual(config.status_code, 200, config.text)
+        body = {'group_id': 3, 'fixed_cny': '300.00', 'shares': []}
+        saved = self.client.put(path, headers={**self.auth, 'If-Match': config.headers['etag']}, json=body)
+        self.assertEqual(saved.status_code, 200, saved.text)
+        # The group target is independent of catalog coverage, tokens and the account rate.
+        rows = [self.usage('gpt-sample', 1200, cost=2000), self.usage('unlisted', 2400, cost=4000)]
+        self.upstream.models = AsyncMock(return_value={'models': rows})
+        portal = '/_helper/api/portal/models'
+        admin = self.portal('admin-jwt')
+        member = self.portal()
+        for url, headers in (('/_helper/api/admin/analytics/models', self.auth), (portal, admin)):
+            result = self.client.get(url, headers=headers).json()
+            self.assertEqual((date.fromisoformat(result['end_date']) - date.fromisoformat(result['start_date'])).days, 29)
+            estimate = result['group_estimate']
+            self.assertEqual(float(estimate['monthly_cny']), 300)
+            self.assertEqual(float(estimate['standard_credits']), 6000)
+            self.assertEqual(float(estimate['effective_multiplier']), 0.6)
+            self.assertEqual(float(estimate['break_even_multiplier']), 0.5)
+            self.assertNotIn('shares', estimate)
+            self.assertNotIn('cost_id', estimate)
+            other = self.client.get(url + '?start_date=2026-01-01&end_date=2026-01-31', headers=headers).json()
+            self.assertIsNone(other.get('group_estimate'))
+        self.assertEqual(self.upstream.models.await_count, 4)
+        self.assertTrue(all(call.kwargs['balance_only'] for call in self.upstream.models.await_args_list))
+        result = self.client.get(portal, headers=member)
+        self.assertEqual(result.status_code, 200)
+        for field in ('group_estimate', 'monthly_cny', 'break_even_multiplier', 'cost_id'):
+            self.assertNotIn(field, result.text)
+        self.assertEqual(self.client.get(path, headers=member).status_code, 401)
+        self.upstream.models.return_value = {'models': rows, 'truncated': True}
+        invalid = self.client.get(portal, headers=admin).json()['group_estimate']
+        self.assertTrue(invalid['reason'])
+        self.assertIsNone(invalid.get('break_even_multiplier'))
+
     def test_console_analytics_sanitizes_invalid_costs_and_nested_nonfinite_values(self):
         stat = {"model": "gpt-sample", "input_tokens": 100, "output_tokens": 0, "cache_read_tokens": 0,
                 "cache_creation_tokens": 0, "unknown": [1, {"a": float("-inf")}], "account_cost": 99}

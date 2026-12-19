@@ -1,0 +1,74 @@
+/* 分组成本分摊编辑器与保本倍率汇总. Plain CSS (no Tailwind rebuild); light and dark.
+ * Layout and the few colours that are unique to this component live here as custom properties;
+ * buttons, inputs, fields, pills and captions reuse the shared built stylesheet. */
+.helper-gc, .helper-gc-summary {
+  --gc-ink: #111827; --gc-ink-2: #6b7280; --gc-line: #e5e7eb; --gc-danger: #dc2626;
+  --gc-warn-bg: #fffbeb; --gc-warn-line: #fde68a; --gc-focus: #0f766e;
+}
+.dark .helper-gc, .dark .helper-gc-summary {
+  --gc-ink: #f8fafc; --gc-ink-2: #94a3b8; --gc-line: #334155; --gc-danger: #f87171;
+  --gc-warn-bg: rgb(120 53 15 / .25); --gc-warn-line: #78350f; --gc-focus: #5eead4;
+}
+.helper-gc [hidden], .helper-gc-summary [hidden] { display: none !important; }
+
+.helper-gc { display: flex; flex-direction: column; gap: .5rem; min-width: 0; }
+.gc-caption { margin: 0; overflow-wrap: anywhere; }
+.gc-loading { padding: 1rem 0; }
+
+.gc-editor { display: flex; flex-direction: column; gap: .75rem; min-width: 0; padding: .75rem 0 0; border-top: 1px solid var(--gc-line); margin-top: .25rem; }
+.gc-row { display: flex; flex-wrap: wrap; align-items: flex-end; gap: .5rem 1rem; }
+.gc-field-group { flex: 1 1 12rem; max-width: 22rem; }
+.gc-field-group select { max-width: 100%; }
+.gc-field-fixed { max-width: 22rem; }
+.gc-field-fixed input { max-width: 100%; }
+.gc-status { flex: 1 1 100%; }
+.helper-gc .field { min-width: 0; }
+.helper-gc small { display: block; font-size: .75rem; line-height: 1.25rem; color: var(--gc-ink-2); overflow-wrap: anywhere; }
+
+/* Share checklist: one line per cost item, the percent input beside the name. */
+.gc-shares { list-style: none; margin: .5rem 0 0; padding: 0; display: flex; flex-direction: column; gap: .5rem; }
+.gc-share { display: flex; flex-wrap: wrap; align-items: center; gap: .25rem .75rem; padding: .5rem .625rem; border: 1px solid var(--gc-line); border-radius: .5rem; min-width: 0; }
+.gc-share-main { display: inline-flex; align-items: center; gap: .5rem; flex: 1 1 12rem; min-width: 0; cursor: pointer; }
+.gc-share-name { font-size: .875rem; line-height: 1.25rem; color: var(--gc-ink); font-weight: 500; overflow-wrap: anywhere; min-width: 0; }
+.gc-share-amount { font-size: .75rem; line-height: 1.25rem; color: var(--gc-ink-2); white-space: nowrap; }
+.gc-share-input { display: inline-flex; align-items: baseline; gap: .25rem; font-size: .875rem; color: var(--gc-ink-2); }
+.gc-percent { width: 5.5rem; padding: .25rem .5rem; font-size: .875rem; }
+.gc-share-hint, .gc-share-budget { flex-basis: 100%; }
+.gc-share-note { margin-top: .25rem; }
+.gc-invalid { border-style: dashed; border-color: var(--gc-warn-line); background: var(--gc-warn-bg); }
+.gc-invalid-main { cursor: default; }
+.gc-unlink { flex-shrink: 0; }
+
+/* Cross-group reference, excluding the group being edited. */
+.gc-ref { border: 1px solid var(--gc-line); border-radius: .5rem; padding: .5rem .75rem; min-width: 0; }
+.gc-ref summary { cursor: pointer; font-size: .8125rem; line-height: 1.25rem; font-weight: 500; color: var(--gc-ink); min-height: 1.5rem; }
+.gc-ref summary::marker { color: var(--gc-ink-2); }
+.gc-ref summary:focus-visible { outline: 2px solid var(--gc-focus); outline-offset: 2px; }
+.gc-ref-list { list-style: none; margin: .5rem 0 0; padding: 0; display: flex; flex-direction: column; gap: .375rem; }
+.gc-ref-item { display: flex; flex-wrap: wrap; align-items: baseline; gap: .125rem .625rem; font-size: .8125rem; line-height: 1.25rem; }
+.gc-ref-name { font-weight: 500; color: var(--gc-ink); overflow-wrap: anywhere; min-width: 0; }
+.gc-ref-desc { color: var(--gc-ink-2); overflow-wrap: anywhere; min-width: 0; }
+.gc-ref-stale .gc-ref-name { color: var(--gc-danger); }
+
+.gc-actions { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem; }
+.gc-feedback { margin: 0; font-size: .8125rem; line-height: 1.25rem; color: var(--gc-ink-2); overflow-wrap: anywhere; min-height: 1.25rem; }
+.gc-feedback:empty { min-height: 0; }
+.gc-error { color: var(--gc-danger); }
+.gc-open:focus-visible, .gc-actions button:focus-visible, .gc-unlink:focus-visible { outline: 2px solid var(--gc-focus); outline-offset: 2px; }
+
+/* Read-only break-even summary, shared by the console metrics card and the administrator portal. */
+.helper-gc-summary { display: flex; flex-direction: column; gap: .5rem; min-width: 0; padding: .75rem 1.25rem; }
+.gc-sum-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 9rem), 1fr)); gap: .5rem .75rem; margin: 0; }
+.gc-sum-item dt { margin: 0; font-size: .75rem; line-height: 1rem; color: var(--gc-ink-2); }
+.gc-sum-item dd { margin: .125rem 0 0; font-size: 1.0625rem; line-height: 1.5rem; font-weight: 600; color: var(--gc-ink); font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+.gc-sum-missing { font-weight: 400; color: var(--gc-ink-2); }
+.gc-sum-reason { color: var(--gc-ink-2); }
+.gc-sum-detail { min-width: 0; }
+.gc-sum-detail summary { cursor: pointer; font-size: .75rem; line-height: 1.25rem; color: var(--gc-ink-2); min-height: 1.25rem; }
+.gc-sum-detail summary:focus-visible { outline: 2px solid var(--gc-focus); outline-offset: 2px; }
+.gc-sum-detail p { margin: .375rem 0 0; font-size: .75rem; line-height: 1.5; color: var(--gc-ink-2); overflow-wrap: anywhere; }
+
+@media (max-width: 480px) {
+  .gc-field-group, .gc-field-fixed { flex-basis: 100%; max-width: none; }
+  .gc-share-main { flex-basis: 100%; }
+}

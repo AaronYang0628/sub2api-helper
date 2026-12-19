@@ -72,6 +72,10 @@ class AssetDeliveryTests(unittest.TestCase):
         catalog = assets.feature_page(html, "catalog")
         self.assertIn("feature.js?v=", catalog)
         self.assertNotIn("operations-view", catalog)
+        self.assertNotIn("polls.js", catalog)
+        self.assertNotIn("group-costs.js", catalog)
+        self.assertIn("polls.js?v=", assets.feature_page(html, "polls"))
+        self.assertIn("group-costs.js?v=", assets.feature_page(html, "pricing"))
         self.assertNotIn("gallery-view.js", catalog)
         self.assertIn("gallery-view.css?v=", catalog)
         self.assertIn("gallery-view.js?v=", assets.feature_page(html, "benchmark"))
@@ -94,6 +98,14 @@ class AssetDeliveryTests(unittest.TestCase):
         self.assertTrue(assets.GUIDE_CACHE_PATH.fullmatch("/_helper/api/portal/guide/images/" + "a" * 32))
         self.assertFalse(assets.GUIDE_CACHE_PATH.fullmatch("/_helper/api/portal/guide/images/../x"))
         self.assertFalse(assets.GUIDE_CACHE_PATH.fullmatch("/_helper/api/admin/guide"))
+
+    def test_kubernetes_document_allowlist_is_kept_in_sync(self):
+        deploy = assets.STATIC.parent.parent / 'deploy'
+        source = (deploy / 'nginx/sub2api-behind-ingress.conf').read_text()
+        manifest = (deploy / 'k8s/sub2api-web.example.yaml').read_text()
+        self.assertIn('accounts|users|groups|announcements', source)
+        configmap = manifest.split('  default.conf: |\n', 1)[1].split('\n---', 1)[0]
+        self.assertEqual('\n'.join(line[4:] for line in configmap.splitlines()).strip(), source.strip())
 
     def test_gzip_negotiation(self):
         self.assertTrue(assets.wants_gzip({"accept-encoding": "br, gzip;q=0.8"}))

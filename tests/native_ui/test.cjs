@@ -99,6 +99,10 @@ const { chromium } = requireDependency(process.env.HELPER_PLAYWRIGHT_PATH || 'pl
     try {
       const url = new URL(request.url, 'http://localhost');
       const send = (status, body, headers = {}) => { response.writeHead(status, { 'Content-Type': 'application/json', ...headers }); response.end(JSON.stringify(body)); };
+      if (url.pathname === '/api/v1/admin/system/check-updates') {
+        return url.searchParams.has('force') ? send(200, { code: 0, data: { current_version: 'test' } })
+          : send(200, { code: 1, message: '已跳过自动检查' }, { 'Server-Timing': 'helper-skip-update;dur=0', 'Cache-Control': 'no-store' });
+      }
       if (url.pathname.startsWith('/_helper/api/')) {
         const chunks = []; for await (const chunk of request) chunks.push(chunk);
         const rawBuffer = Buffer.concat(chunks), raw = rawBuffer.toString('utf8');
@@ -148,7 +152,7 @@ const { chromium } = requireDependency(process.env.HELPER_PLAYWRIGHT_PATH || 'pl
           if (request.method === 'PUT' && status === 200) guides.set(id, body);
           return send(request.method === 'PUT' ? status : 200, status !== 200 ? { detail: '模拟保存失败' } : served(guides.get(id)));
         }
-        if (url.pathname.endsWith('/status')) { if (statusFailure) { statusFailure = false; return send(503, { detail: '模拟暂时不可用' }); } return send(200, { timezone: 'America/New_York', mail_configured: !mailProblem, mail_problem_text: mailProblem }); }
+        if (url.pathname.endsWith('/status')) { if (statusFailure) { statusFailure = false; return send(503, { detail: '模拟暂时不可用' }); } return send(200, url.searchParams.get('include_mail') === 'false' ? { timezone: 'America/New_York' } : { timezone: 'America/New_York', mail_configured: !mailProblem, mail_problem_text: mailProblem }); }
         if (url.pathname === '/_helper/api/accounts/schedule-summaries') {
           const ids = url.searchParams.getAll('account_id');
           const answer = () => {
@@ -391,12 +395,16 @@ const { chromium } = requireDependency(process.env.HELPER_PLAYWRIGHT_PATH || 'pl
     await close();
     await page.evaluate(() => { for (let n = 0; n < 30; n++) { const span = document.createElement('span'); document.body.append(span); span.remove(); } });
     await page.waitForTimeout(100); assert.equal(await actions('accounts').count(), 2, 'observer dedupes buttons');
-    const statuses = calls.filter(c => c.path.endsWith('/status')).length;
-    await page.waitForTimeout(150); assert.equal(calls.filter(c => c.path.endsWith('/status')).length, statuses, 'no status polling');
+    // The account list pays only for the timezone; mail readiness is the users page's cost.
+    assert(calls.filter(c => c.path === '/_helper/api/status?include_mail=false').length > 0, 'accounts page reads the timezone-only status');
+    assert.equal(calls.filter(c => c.path === '/_helper/api/status').length, 0, 'no page before users resolves mail readiness');
+    const statuses = calls.filter(c => /^\/_helper\/api\/status/.test(c.path)).length;
+    await page.waitForTimeout(150); assert.equal(calls.filter(c => /^\/_helper\/api\/status/.test(c.path)).length, statuses, 'no status polling');
     await page.evaluate(() => fixture.rows([99])); await actions('accounts').first().click();
     await dialog.getByText('账号身份或状态响应不完整，已停止操作。', { exact: true }).waitFor();
     assert.equal(await dialog.getByRole('button', { name: '保存设置' }).count(), 0); await close();
     await page.getByRole('button', { name: '原生用户', exact: true }).click(); await actions('users').first().waitFor();
+    assert(calls.filter(c => c.path === '/_helper/api/status').length > 0, 'users page resolves mail readiness with the full status');
     await page.locator('tr[data-row-id="7"] [data-helper-native-action]').click();
     await dialog.getByText('fresh7@example.invalid', { exact: true }).waitFor();
     assert.equal(await dialog.locator('img').count(), 0, 'untrusted API labels are text');
@@ -482,7 +490,26 @@ const { chromium } = requireDependency(process.env.HELPER_PLAYWRIGHT_PATH || 'pl
     await page.unroute('**/_helper/native.js');
     await page.reload(); await actions('users').first().waitFor();
     assert.deepEqual(await page.evaluate(probe), { ...plain, injected: true, started: true, mailButton: true }, 'new injected document renders actions on direct navigation');
-    // Group key guides: what the administrator edits for a group and what a member sees in the official Use Key dialog.
+    // Match VersionBadge.vue's public shell, without changing the official client or its requests.
+    const versionPage = await browser.newPage();
+    await versionPage.goto(origin + '/admin/dashboard');
+    await versionPage.evaluate(() => {
+      document.body.insertAdjacentHTML('beforeend', '<aside class="sidebar"><div class="sidebar-header"><div class="sidebar-brand"><div class="relative"><button title="已是最新">v1.0</button><div><div class="p-4"><div class="mb-4 text-center"><span class="bg-green-100">✓</span><p class="text-xs">已是最新</p></div></div></div></div></div></div></aside>');
+      window.checkVersion = query => new Promise(resolve => {
+        const xhr = new XMLHttpRequest();
+        xhr.open('GET', '/api/v1/admin/system/check-updates?' + query);
+        xhr.onload = () => resolve(JSON.parse(xhr.responseText).code);
+        xhr.send();
+      });
+    });
+    assert.equal(await versionPage.evaluate(() => window.checkVersion('timezone=Asia%2FShanghai')), 1);
+    await versionPage.locator('.sidebar-brand p').getByText(/未自动检查更新/).waitFor({ timeout: 5000 });
+    assert.equal(await versionPage.locator('.sidebar-brand .bg-green-100').isVisible(), false);
+    assert.equal(await versionPage.evaluate(() => window.checkVersion('force=true&timezone=Asia%2FShanghai')), 0);
+    await versionPage.locator('.sidebar-brand p').getByText('已是最新').waitFor({ timeout: 5000 });
+    assert.equal(await versionPage.locator('.sidebar-brand .bg-green-100').isVisible(), true);
+    assert.deepEqual(await versionPage.evaluate(() => performance.getEntriesByType('resource').filter(e => e.name.includes('/polls.')).map(e => e.name)), []);
+    await versionPage.close();
     const guideChecks = await require('./guide.cjs')({ page, origin, directory, calls, api: guideApi, keys: keysApi, uploads });
     // Account plan marks: the clock by the account name, the enabled 定时 action, and their reads.
     const planChecks = await require('./plans.cjs')({ page, directory, calls, api: summaryApi, schedules, dialog });

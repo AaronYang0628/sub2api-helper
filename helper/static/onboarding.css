@@ -47,6 +47,34 @@
 .onb-step > * { min-width: 0; }
 .onb-step-missing { font-size: .875rem; color: #9ca3af; }
 
+/* The safe Markdown subset of the step 说明 (guide-steps.js renders it only for this handbook).
+   Paragraphs keep the step text metrics; lists restore the markers a bare <ul>/<ol> would lose. */
+.onb-md { display: grid; gap: .375rem; min-width: 0; margin: 0; font-size: .875rem; line-height: 1.625; overflow-wrap: anywhere; color: #4b5563; }
+.dark .onb-md { color: #9ca3af; }
+.onb-md-text { margin: 0; white-space: pre-wrap; }
+.onb-md-list { display: grid; gap: .1875rem; margin: 0; padding-left: 1.375rem; }
+ul.onb-md-list { list-style: disc outside; }
+ol.onb-md-list { list-style: decimal outside; }
+.onb-md-item { margin: 0; padding-left: .125rem; }
+.onb-md-item::marker { color: #9ca3af; }
+.dark .onb-md-item::marker { color: #64748b; }
+.onb-md-strong { font-weight: 600; color: #111827; }
+.dark .onb-md-strong { color: #f3f4f6; }
+.onb-md-em { font-style: italic; }
+.onb-md-code, .gh-step-text > code.onb-md-code { padding: .0625rem .3125rem; border-radius: .25rem; background: #f3f4f6; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: .8125rem; overflow-wrap: anywhere; }
+.dark .onb-md-code { background: rgba(51, 65, 85, .7); color: #e2e8f0; }
+
+/* The editor's 说明 header row: label plus the one-formatting button. Only the handbook editor
+   renders these (the shared component emits them only when the host passed a render callback). */
+.onb-md-head { display: flex; align-items: center; justify-content: space-between; gap: .5rem; min-width: 0; }
+.onb-md-head .input-label { margin-bottom: 0; }
+.onb-md-bold { display: inline-flex; align-items: center; justify-content: center; width: 1.5rem; height: 1.5rem; padding: 0; border: 0; border-radius: .375rem; background: none; color: #64748b; font-family: inherit; cursor: pointer; }
+.onb-md-bold:hover { background: #f1f5f9; color: #0f172a; }
+.onb-md-bold:focus-visible { outline: 2px solid rgba(20, 184, 166, .5); outline-offset: -2px; }
+.dark .onb-md-bold { color: #94a3b8; }
+.dark .onb-md-bold:hover { background: #334155; color: #fff; }
+.onb-md-bold-glyph { font-size: .8125rem; font-weight: 700; line-height: 1; font-family: Georgia, 'Times New Roman', serif; }
+
 /* Chapter action entries: only links the server sent. Inline, small, teal like .button.link. */
 .onb-actions { display: flex; flex-wrap: wrap; gap: .375rem 1.25rem; margin: 1.25rem 0 0; padding-top: 1rem; border-top: 1px solid #f3f4f6; }
 .dark .onb-actions { border-color: rgba(51, 65, 85, .6); }

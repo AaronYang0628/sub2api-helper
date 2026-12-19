@@ -394,6 +394,69 @@ class Upstream:
     async def profile(self, token: str) -> dict[str, Any]:
         return await self.request("GET", "/api/v1/user/profile", token=token)
 
+    async def user_announcements(self, token: str) -> list[dict[str, Any]]:
+        """Announcements the member behind this JWT can see right now, read with the
+        member's own credentials and including ones already read. Upstream answers only
+        active announcements inside their time window whose targeting matches this member,
+        so a drafted, archived, expired or re-targeted announcement leaves the list; that
+        membership is the whole eligibility signal polls verify against. Only the fields
+        the caller re-matches leave this adapter."""
+        rows = await self.request("GET", "/api/v1/announcements", token=token)
+        if not isinstance(rows, list):
+            raise UpstreamError("sub2api 公告列表响应不兼容")
+        seen: set[int] = set()
+        items: list[dict[str, Any]] = []
+        for row in rows:
+            if (not isinstance(row, dict) or type(row.get("id")) is not int or row["id"] <= 0
+                    or row["id"] in seen or not isinstance(row.get("content"), str)):
+                raise UpstreamError("sub2api 公告列表响应不兼容")
+            seen.add(row["id"])
+            items.append({"id": row["id"], "content": row["content"]})
+        return items
+
+    async def search_announcements(self, search: str, max_pages: int = 5) -> list[dict[str, Any]]:
+        """Every hit of the admin announcement list's title-or-content contains filter for
+        one fixed marker text. The filter only narrows: a hit can match the title or any
+        substring, so the caller must re-match the exact standalone marker line and the
+        status itself. A result that cannot be read completely within ``max_pages`` proves
+        nothing about uniqueness, so it fails with 409 rather than returning a truncated
+        truth; transport and envelope failures keep their usual meaning."""
+        if not isinstance(search, str) or not 1 <= len(search) <= 200:
+            raise ValueError("公告搜索词必须为 1 至 200 个字符")
+        if type(max_pages) is not int or not 1 <= max_pages <= 100:
+            raise ValueError("公告搜索分页上限必须在 1 至 100 之间")
+        rows: list[dict[str, Any]] = []
+        seen: set[int] = set()
+        expected_total: int | None = None
+        for page in range(1, max_pages + 1):
+            payload = await self.request("GET", "/api/v1/admin/announcements",
+                                         params={"page": page, "page_size": 100, "search": search})
+            if (not isinstance(payload, dict) or not isinstance(payload.get("items"), list)
+                    or type(payload.get("total")) is not int or payload["total"] < 0 or len(payload["items"]) > 100):
+                raise UpstreamError("sub2api 公告搜索响应不兼容")
+            total = payload["total"]
+            if total > max_pages * 100:
+                raise UpstreamError("sub2api 公告搜索结果过多，无法确认唯一性", 409)
+            if expected_total is None:
+                expected_total = total
+            if expected_total != total:
+                raise UpstreamError("sub2api 公告搜索在读取期间发生变化，请重试")
+            if "page" in payload and payload["page"] != page:
+                raise UpstreamError("sub2api 公告搜索返回了错误的页码")
+            for item in payload["items"]:
+                if (not isinstance(item, dict) or type(item.get("id")) is not int or item["id"] <= 0 or item["id"] in seen
+                        or not isinstance(item.get("content"), str) or not isinstance(item.get("status"), str)):
+                    raise UpstreamError("sub2api 公告搜索响应不兼容")
+                seen.add(item["id"])
+                rows.append({"id": item["id"], "status": item["status"], "content": item["content"]})
+            if len(rows) > total:
+                raise UpstreamError("sub2api 公告搜索分页对象数与总数不一致")
+            if len(rows) == total:
+                return rows
+            if not payload["items"]:
+                raise UpstreamError("sub2api 公告搜索分页提前结束")
+        raise UpstreamError("sub2api 公告搜索分页不完整，无法确认唯一性", 409)
+
     async def standard_user_mode(self, token: str, owner_id: int) -> bool:
         """Only the current-user endpoint includes the sidebar's run_mode, not /user/profile."""
         data = await self.request("GET", "/api/v1/auth/me", token=token)

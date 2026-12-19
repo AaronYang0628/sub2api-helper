@@ -142,7 +142,8 @@ def keeps_cache_policy(path: str, status: int) -> bool:
 FEATURE_CORE = {"style.css", "feature-view.css", "gallery-view.css", "feature.js"}
 FEATURE_ASSETS = {
     "benchmark": {"gallery-view.js"},
-    "pricing": {"price-detail.js", "price-detail.css"},
+    "pricing": {"price-detail.js", "price-detail.css", "group-costs.js", "group-costs.css"},
+    "polls": {"polls.js", "polls.css"},
     "ranking": {"price-detail.js", "price-detail.css"},
     "catalog": {"price-detail.js", "price-detail.css"},
     "operations": {"icons.js", "payment-icons.js", "subscription-platform.js", "operations-view.js", "operations-view.css"},

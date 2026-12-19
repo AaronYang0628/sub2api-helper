@@ -13,6 +13,12 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 MAIL_KINDS = frozenset(("idle_reminder", "reminder_test", "manual_console", "manual_native"))
 MAIL_HISTORY_LIMIT = 20000
+# Local audit history stays bounded either way: archiving never frees disk and is no backup.
+AUDIT_RETENTION = 10000
+
+
+class AuditArchiveConflict(Exception):
+    """The archive snapshot no longer matches the table: nothing was archived."""
 # Row tints a user can carry. The names are the whole contract: templates and the balance rule
 # store one of these, the server never accepts a CSS value from a browser.
 TONES = ("gray", "yellow", "green", "red", "blue")
@@ -171,27 +177,119 @@ class Store:
         with self._lock, self._db:
             self._db.execute("INSERT INTO audit(at,action,target,status,detail) VALUES (?,?,?,?,?)", (utcnow(), action, str(target), status, str(detail)[:2000]))
             # Keep local history bounded without affecting operation idempotency.
-            self._db.execute("DELETE FROM audit WHERE id <= (SELECT COALESCE(MAX(id),0)-10000 FROM audit)")
+            self._db.execute("DELETE FROM audit WHERE id <= (SELECT COALESCE(MAX(id),0)-? FROM audit)", (AUDIT_RETENTION,))
 
-    def audits(self, limit=100):
+    def _audit_boundary(self):
+        """The soft-archive waterline: rows with ``id <= boundary`` are the archived view.
+
+        Instance-wide like the audit table itself. It only ever moves forward and rows are
+        never deleted by archiving, so a stale client snapshot degrades to fewer rows, never
+        to an error or to rows from the wrong side of the line.
+        """
+        data = self.get_setting("audit_archive", None)
+        boundary = data.get("boundary") if isinstance(data, dict) else None
+        return boundary if type(boundary) is int and boundary > 0 else 0
+
+    def audits(self, limit=100, *, archived=False):
         with self._lock:
-            return [dict(r) for r in self._db.execute("SELECT * FROM audit ORDER BY id DESC LIMIT ?", (min(max(int(limit), 1), 1000),))]
+            boundary = self._audit_boundary()
+            scope, scope_args = ("id <= ?", (boundary,)) if archived else ("id > ?", (boundary,))
+            return [dict(r) for r in self._db.execute(
+                f"SELECT * FROM audit WHERE {scope} ORDER BY id DESC LIMIT ?",
+                (*scope_args, min(max(int(limit), 1), 1000)))]
 
-    def audits_page(self, page=1, page_size=20, max_id=None):
+    def audits_page(self, page=1, page_size=20, max_id=None, *, archived=False):
         page, page_size = max(int(page), 1), min(max(int(page_size), 1), 100)
         with self._lock:
+            boundary = self._audit_boundary()
+            scope, scope_args = ("id <= ?", (boundary,)) if archived else ("id > ?", (boundary,))
             if max_id is None:
-                total, snapshot = self._db.execute("SELECT COUNT(*), MAX(id) FROM audit").fetchone()
+                total, snapshot = self._db.execute(
+                    f"SELECT COUNT(*), MAX(id) FROM audit WHERE {scope}", scope_args).fetchone()
                 if snapshot is None:
                     return {"items": [], "page": page, "page_size": page_size, "total": 0, "max_id": None}
             else:
                 snapshot = int(max_id)
-                total = self._db.execute("SELECT COUNT(*) FROM audit WHERE id <= ?", (snapshot,)).fetchone()[0]
+                total = self._db.execute(
+                    f"SELECT COUNT(*) FROM audit WHERE {scope} AND id <= ?",
+                    (*scope_args, snapshot)).fetchone()[0]
             rows = self._db.execute(
-                "SELECT * FROM audit WHERE id <= ? ORDER BY id DESC LIMIT ? OFFSET ?",
-                (snapshot, page_size, (page - 1) * page_size),
+                f"SELECT * FROM audit WHERE {scope} AND id <= ? ORDER BY id DESC LIMIT ? OFFSET ?",
+                (*scope_args, snapshot, page_size, (page - 1) * page_size),
             )
             return {"items": [dict(r) for r in rows], "page": page, "page_size": page_size, "total": total, "max_id": snapshot}
+
+    def audit_archive_preview(self, max_id):
+        """Exact counts for archiving everything up to one snapshot head.
+
+        The audit table only ever grows at the head, so rows written after the snapshot never
+        enter these counts; rolling retention or another administrator archiving first can still
+        change them, which is why the archive itself re-verifies every count in its transaction.
+        ``stale`` marks a snapshot the table cannot still vouch for: beyond the live head, or
+        trimmed away by rolling retention.
+        """
+        snapshot = int(max_id)
+        with self._lock:
+            boundary = self._audit_boundary()
+            live = self._db.execute("SELECT MAX(id) FROM audit").fetchone()[0]
+            pending, failed, warning = self._db.execute(
+                """SELECT COUNT(*),
+                          COALESCE(SUM(status = 'error'), 0),
+                          COALESCE(SUM(status = 'warning'), 0)
+                   FROM audit WHERE id > ? AND id <= ?""",
+                (boundary, snapshot)).fetchone()
+            exists = self._db.execute("SELECT 1 FROM audit WHERE id = ?", (snapshot,)).fetchone() is not None
+            return {"max_id": snapshot,
+                    "pending": int(pending), "failed": int(failed), "warning": int(warning),
+                    "archived_total": int(self._db.execute(
+                        "SELECT COUNT(*) FROM audit WHERE id <= ?", (boundary,)).fetchone()[0]),
+                    "retention": AUDIT_RETENTION,
+                    "stale": bool((live is not None and snapshot > live) or not exists)}
+
+    def archive_audits(self, max_id, *, pending, failed, warning):
+        """Move the soft-archive boundary forward to a snapshot head the administrator confirmed.
+
+        Everything is validated in one transaction: the snapshot must not be a future id, its
+        row must still exist, and the exact pending/failed/warning counts shown at confirmation
+        must still hold (rolling retention could otherwise have trimmed rows inside the range).
+        A repeat of an already-archived snapshot succeeds without moving anything. Newer rows
+        are never touched. No audit row is written for the archive itself: it would land above
+        the boundary, so the current view could never empty even when everything was archived.
+        Raises ``AuditArchiveConflict`` when the snapshot no longer matches; nothing changes.
+        """
+        snapshot = int(max_id)
+        with self._lock, self._db:
+            if not self._db.in_transaction:
+                # Validate and advance inside one immediate transaction: the reads above are part
+                # of it, so the boundary and the rows can never be re-checked against another state.
+                self._db.execute("BEGIN IMMEDIATE")
+            boundary = self._audit_boundary()
+            live = self._db.execute("SELECT MAX(id) FROM audit").fetchone()[0]
+            if snapshot <= boundary:
+                return self._archive_result(boundary, 0)
+            if live is None or snapshot > live:
+                raise AuditArchiveConflict("记录快照已过期，请刷新执行记录后重试")
+            if self._db.execute("SELECT 1 FROM audit WHERE id = ?", (snapshot,)).fetchone() is None:
+                raise AuditArchiveConflict("记录快照已被滚动保留清理，请刷新执行记录后重试")
+            counts = self._db.execute(
+                """SELECT COUNT(*),
+                          COALESCE(SUM(status = 'error'), 0),
+                          COALESCE(SUM(status = 'warning'), 0)
+                   FROM audit WHERE id > ? AND id <= ?""",
+                (boundary, snapshot)).fetchone()
+            if (int(counts[0]), int(counts[1]), int(counts[2])) != (int(pending), int(failed), int(warning)):
+                raise AuditArchiveConflict("记录数量在确认期间发生变化，请刷新执行记录后重试")
+            self._db.execute(
+                "INSERT INTO settings(key,value) VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                ("audit_archive", json.dumps({"boundary": snapshot, "at": utcnow()})))
+            return self._archive_result(snapshot, int(counts[0]))
+
+    def _archive_result(self, boundary, newly):
+        archived_total = self._db.execute("SELECT COUNT(*) FROM audit WHERE id <= ?", (boundary,)).fetchone()[0]
+        current_total = self._db.execute("SELECT COUNT(*) FROM audit WHERE id > ?", (boundary,)).fetchone()[0]
+        return {"archived_through": boundary, "newly_archived": int(newly),
+                "archived_total": int(archived_total), "current_total": int(current_total),
+                "retention": AUDIT_RETENTION}
 
     def ledger_get(self, key):
         with self._lock:

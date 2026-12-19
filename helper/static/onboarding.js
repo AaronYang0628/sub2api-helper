@@ -99,12 +99,160 @@
     return anchors;
   }
 
+  // ---- The handbook's safe Markdown subset ----------------------------------------------------------
+  // Only the step 说明 is ever parsed here: **bold**, *italic*, `inline code` and lines that start
+  // with - or 1. as a list. Everything is built as whitelist DOM nodes — a raw HTML tag, a URL, an
+  // image reference, an unmatched or empty marker and anything unsupported stays verbatim text.
+  // Title, caption and the per-group key guides never go through this.
+
+  // Emphasis inside one line: a run of exactly two stars opens bold, exactly one opens italic,
+  // and the closing marker is the next occurrence with non-empty, non-blank-edged content.
+  // A run of three or more stars is unsupported syntax and stays verbatim, as does any run whose
+  // span never closes. No recursion: markers inside a span stay literal, keeping input deterministic.
+  function emphasis(part, h) {
+    const out = [];
+    let buffer = '', i = 0;
+    const flush = () => { if (buffer) { out.push(buffer); buffer = ''; } };
+    while (i < part.length) {
+      if (part[i] !== '*') { buffer += part[i]; i += 1; continue; }
+      let run = 0;
+      while (part[i + run] === '*') run += 1;
+      const marker = '*'.repeat(run);
+      if (run > 2) { buffer += marker; i += run; continue; }
+      // Do not close a stray single star on the first half of a later **bold** pair.
+      const close = part.indexOf('*', i + run);
+      const exact = close >= 0 && part.startsWith(marker, close) && part[close + run] !== '*';
+      const body = exact && close > i + run ? part.slice(i + run, close) : '';
+      if (!body || /^\s|\s$/.test(body)) { buffer += marker; i += run; continue; }
+      flush();
+      out.push(h(run === 2 ? 'strong' : 'em', { class: run === 2 ? 'onb-md-strong' : 'onb-md-em', text: body }));
+      i = close + run;
+    }
+    flush();
+    return out;
+  }
+  // Code spans bind first and never nest: the first valid pair of backticks wins, its content is
+  // verbatim (asterisks included), and an unclosed, empty or blank-edged span is literal text whose
+  // backtick rejoins the plain stream — so a stray ` never swallows the rest of the paragraph.
+  function inlineMarkdown(line, h) {
+    const out = [];
+    let rest = line, plain = '';
+    const flush = () => { if (plain) { out.push(...emphasis(plain, h)); plain = ''; } };
+    while (rest.length) {
+      const tick = rest.indexOf('`');
+      if (tick < 0) { plain += rest; break; }
+      plain += rest.slice(0, tick);
+      rest = rest.slice(tick + 1);
+      const close = rest.indexOf('`');
+      const body = close > 0 ? rest.slice(0, close) : '';
+      if (close > 0 && body && !/^\s|\s$/.test(body)) {
+        flush();
+        out.push(h('code', { class: 'onb-md-code', text: body }));
+        rest = rest.slice(close + 1);
+      } else {
+        plain += '`';
+      }
+    }
+    flush();
+    return out;
+  }
+  // Inline markup is line-scoped: a marker that opens on one line never pairs on the next, so a
+  // forgotten closer degrades exactly one line instead of swallowing the paragraph. Newlines
+  // between the lines stay verbatim text nodes (pre-wrap renders them as before).
+  function inlineBlock(body, h) {
+    const out = [];
+    body.split('\n').forEach((line, n) => {
+      if (n) out.push('\n');
+      out.push(...inlineMarkdown(line, h));
+    });
+    return out;
+  }
+  // The one public entry: the exact source text in, one whitelist node out. No markup at all yields
+  // the same single <p class="gh-step-text"> the component always rendered, so plain handbooks keep
+  // their exact shape. Anything richer becomes blocks inside one .onb-md container: paragraphs keep
+  // newlines verbatim (blank lines included), consecutive - or N. lines become one list each.
+  function markdownText(source, h) {
+    const text = str(source);
+    const plain = () => h('p', { class: 'gh-step-text', text });
+    if (!/[*`]/.test(text) && !/^(?:[-*] |\d+\. )/m.test(text)) return plain();
+    const blocks = [];
+    let textLines = [], list = null;
+    const flushText = () => {
+      if (!textLines.length) return;
+      const body = textLines.join('\n');
+      textLines = [];
+      if (!body.trim()) return;
+      blocks.push({ kind: 'text', body });
+    };
+    const flushList = () => { if (list && list.items.length) blocks.push(list); list = null; };
+    for (const line of text.split('\n')) {
+      const item = line.match(/^(?:([-*])|(\d+)\.) (.*)$/);
+      if (item && item[3].trim()) {
+        const ordered = item[2] !== undefined;
+        if (!list || list.ordered !== ordered) { flushText(); flushList(); list = { kind: 'list', ordered, start: ordered ? parseInt(item[2], 10) : 0, items: [] }; }
+        list.items.push(item[3]);
+        continue;
+      }
+      flushList();
+      textLines.push(line);
+    }
+    flushText(); flushList();
+    if (!blocks.length) return plain();
+    if (blocks.length === 1 && blocks[0].kind === 'text') {
+      return h('p', { class: 'gh-step-text' }, inlineBlock(blocks[0].body, h));
+    }
+    return h('div', { class: 'onb-md' }, blocks.map(block => block.kind === 'text'
+      ? h('p', { class: 'onb-md-text' }, inlineBlock(block.body, h))
+      : h(block.ordered ? 'ol' : 'ul', { class: 'onb-md-list', ...(block.ordered && block.start > 1 ? { start: String(block.start) } : {}) },
+          block.items.map(item => h('li', { class: 'onb-md-item' }, inlineMarkdown(item, h))))));
+  }
+
+  // The editor's one formatting control lives here with the parser it serves: wrap the textarea's
+  // selection in ** markers (or unwrap an already-wrapped selection), insert a placeholder pair at
+  // the caret, and re-select the affected range so a second press toggles back. The 2000-character
+  // step limit is enforced before the change so a wrap never strands an unsaveable draft.
+  function markdownTools(textarea, sync, io, h) {
+    return h('button', { type: 'button', class: 'onb-md-bold', 'aria-label': '加粗选中文字', title: '加粗选中文字（再次点击取消）', onclick: () => {
+      const value = textarea.value;
+      const start = Math.min(textarea.selectionStart ?? 0, textarea.selectionEnd ?? 0);
+      const end = Math.max(textarea.selectionStart ?? 0, textarea.selectionEnd ?? 0);
+      const before = value.slice(0, start), picked = value.slice(start, end), after = value.slice(end);
+      let next, selStart, selEnd;
+      if (picked.includes('\n')) {
+        // Emphasis never spans a newline. Preserve the list prefix and surrounding
+        // spaces on each line, and reselect whole lines for the inverse operation.
+        const lines = picked.split('\n').map(line => line.match(/^(\s*(?:(?:[-*]|\d+\.)\s+)?)(.*?)(\s*)$/));
+        const unwrap = lines.every(([, , body]) => !body || /^\*\*.+\*\*$/.test(body));
+        const formatted = lines.map(([, prefix, body, suffix]) => {
+          if (body) body = unwrap ? body.slice(2, -2) : `**${body}**`;
+          return prefix + body + suffix;
+        }).join('\n');
+        next = before + formatted + after;
+        selStart = start; selEnd = start + formatted.length;
+      } else if (picked && before.endsWith('**') && after.startsWith('**')) {
+        next = before.slice(0, -2) + picked + after.slice(2);
+        selStart = start - 2; selEnd = selStart + picked.length;
+      } else {
+        const insert = picked || '加粗文字';
+        next = `${before}**${insert}**${after}`;
+        selStart = start + 2; selEnd = selStart + insert.length;
+      }
+      if ([...next].length > 2000) { io.error?.('步骤说明不能超过 2000 个字符，无法再加粗'); return; }
+      textarea.value = next;
+      textarea.focus({ preventScroll: true });
+      textarea.setSelectionRange(selStart, selEnd);
+      sync();
+    } }, h('span', { class: 'onb-md-bold-glyph', text: 'B', 'aria-hidden': 'true' }));
+  }
+  const markdownHint = '支持 **加粗**、*斜体*、`代码`，以及单独一行以 - 或 1. 开头的列表；其余符号与未闭合的标记按原文显示。';
+  const markdownPlaceholder = '要做什么、怎么做；保留换行，支持加粗、斜体、行内代码和列表。';
+
   // ---- Reader -------------------------------------------------------------------------------------
   function render(payload, request) {
     const doc = payload?.document && typeof payload.document === 'object' ? payload.document : {};
     const links = payload?.links && typeof payload.links === 'object' ? payload.links : {};
     const load = makeLoad(request);
-    const io = { load };
+    const io = { load, renderText: markdownText };
     const chapters = chaptersOf(doc).map((chapter, n) => ({ id: str(chapter.id), title: str(chapter.title).trim() || `章节 ${n + 1}`, steps: stepsOf(chapter) }));
     const shell = h('section', { class: 'onb', 'data-onb': 'reader' });
     if (!chapters.length || !chapters.some(chapter => chapter.steps.length)) {
@@ -259,6 +407,10 @@
       const warn = message => { feedback.textContent = message; feedback.hidden = false; status.hidden = true; };
       const note = message => { status.textContent = message; status.hidden = false; feedback.hidden = true; };
       const io = {
+        renderText: markdownText,
+        markdownTools,
+        markdownHint,
+        markdownPlaceholder,
         upload: async file => {
           if (!(file instanceof Blob)) throw new Error('请选择图片文件');
           if (!['image/png', 'image/jpeg', 'image/webp'].includes(file.type)) throw new Error('仅支持 PNG、JPEG 或 WebP 图片');
@@ -429,7 +581,7 @@
       body.replaceChildren(
         h('div', { class: 'onb-edit' },
           h('div', { class: 'onb-edit-form' },
-            h('p', { class: 'helper-native-message', text: '默认包含密钥、充值、状态、模型与报错五章；可以添加、删除、调序，每章至少一步，最多 12 章。标题与说明按纯文本展示。' }),
+            h('p', { class: 'helper-native-message', text: '默认包含密钥、充值、状态、模型与报错五章；可以添加、删除、调序，每章至少一步，最多 12 章。标题与图注按纯文本展示，步骤说明支持加粗、斜体、行内代码和列表。' }),
             payload.guide_public === true ? h('p', { class: 'notice warning' }, '免登录访问已开启。保存后，任何人都能通过公开链接看到更新的正文、截图和状态页地址。') : null,
             feedback, status,
             h('div', { class: 'onb-edit-columns' }, rail, h('div', { class: 'onb-edit-main' }, chapterHead, stepsBox))),

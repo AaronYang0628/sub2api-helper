@@ -338,7 +338,7 @@ async function checkRefundForm(page, origin) {
 }
 
 // The page sub2api embeds: helper/static/feature.html with its own scripts in its own order, behind the
-// production CSP and bootstrapped by feature.js. Only its three portal requests are answered here. The
+// production CSP and bootstrapped by feature.js. Only the session and operations requests are answered here. The
 // ledger body is not written by hand: the real helper/operations.py prints its public projection for an
 // in-memory book in an offline Python run, so the page is checked against what the server sends.
 const PROJECTION = `
@@ -435,7 +435,6 @@ async function checkFeaturePage(browser, origin, directory, check) {
   await page.route('**/_helper/api/portal/**', async route => {
     const endpoint = new URL(route.request().url()).pathname.split('/portal/')[1];
     if (endpoint === 'session') return route.fulfill({ json: { session: 'fixture-session', role } });
-    if (endpoint === 'modules') return route.fulfill({ json: { operations: true } });
     if (endpoint === 'operations') { queries.push(route.request().url()); return route.fulfill({ json: body }); }
     throw new Error(`Unexpected portal request: ${endpoint}`);
   });
@@ -682,12 +681,19 @@ async function checkFeaturePage(browser, origin, directory, check) {
       // cell and nothing is derived from the CNY figure. Management has no such line.
       assert.deepEqual((await amountCells(page)).map(([, lines]) => lines.join()), admin ? ['', '', '', ''] : ['美元原额未提供|', '美元原额未提供|', '', '美元原额未提供|']);
     }
-    const providers = ['anthropic', 'openai', 'gemini', 'antigravity', 'grok', 'kimi', 'zhipu', 'deepseek', 'minimax', 'opencode_go', 'typesafe', 'command_code', 'cline', 'ollama_cloud', 'ollama', 'devin'];
-    await mount({ data: { ...subscriptions, total: providers.length, items: providers.map(id => ({ ...subscriptions.items[0], subscription_platform: id, subscription_platform_label: id })) } });
+    const providers = ['anthropic', 'openai', 'gemini', 'antigravity', 'grok', 'kimi', 'zhipu', 'deepseek', 'minimax', 'opencode_go', 'typesafe', 'command_code', 'cline', 'ollama_cloud', 'ollama', 'devin', 'opendesign', 'openscale'];
+    await mount({ data: { ...subscriptions, total: providers.length, items: providers.map(id => ({
+      ...subscriptions.items[0], subscription_platform: id,
+      subscription_platform_label: { opendesign: 'OpenDesign', openscale: 'OpenScale' }[id] || id })) } });
     const shapes = await categoryCells.locator('.ov-platform-badge svg').evaluateAll(nodes => nodes.map(node => node.outerHTML));
     assert.equal(new Set(shapes).size, providers.length);
     assert.equal(await categoryCells.nth(providers.indexOf('command_code')).locator('g[transform] path').count(), 6);
     assert.equal(await categoryCells.nth(providers.indexOf('cline')).locator('rect').count(), 2);
+    // The helper additions draw their own generic single-path marks and print their server labels.
+    assert.deepEqual(await categoryCells.nth(providers.indexOf('opendesign')).locator('svg').evaluate(node => [node.getAttribute('viewBox'), node.querySelectorAll('path').length]), ['0 0 24 24', 1]);
+    assert.deepEqual(await categoryCells.nth(providers.indexOf('openscale')).locator('svg').evaluate(node => [node.getAttribute('viewBox'), node.querySelectorAll('path').length]), ['0 0 24 24', 1]);
+    assert.equal(await categoryCells.nth(providers.indexOf('opendesign')).textContent(), '官方订阅 · OpenDesign');
+    assert.equal(await categoryCells.nth(providers.indexOf('openscale')).textContent(), '官方订阅 · OpenScale');
     for (const width of [320, 390]) {
       await page.setViewportSize({ width, height: 800 });
       await mount({ data: subscriptions });

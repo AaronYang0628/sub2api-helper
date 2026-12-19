@@ -226,7 +226,11 @@ def install_native_api(app, store, upstream, mailer, engine, config_provider, na
         return row
 
     @app.get(prefix + "/status")
-    async def native_status(actor=Depends(native_admin)):
+    async def native_status(include_mail: bool = True, actor=Depends(native_admin)):
+        # The account list needs only the default timezone; resolving mail readiness can read the
+        # upstream SMTP settings, so the accounts page opts out and only the users page pays for it.
+        if not include_mail:
+            return {"timezone": config_provider().timezone}
         mail = await engine.mail_status()
         return {"timezone": config_provider().timezone, "mail_configured": mail["configured"],
                 "mail_problem_text": mail["problem_text"]}
@@ -234,26 +238,34 @@ def install_native_api(app, store, upstream, mailer, engine, config_provider, na
     @app.get(prefix + "/accounts/schedule-summaries")
     async def get_schedule_summaries(account_id: ScheduleSummaryBatch, actor=Depends(native_admin)):
         # No tick lock: this only reads and must not queue behind an engine tick that is itself
-        # talking to upstream. Visibility is one current listing under the bound management credential.
+        # talking to upstream.
+        def valid_summaries(plans):
+            items = []
+            for each in dict.fromkeys(account_id):
+                plan, conflict, shared_plan = ownership(each, plans)
+                # A lone shared rule comes back with a hint in ``conflict``; only the returned rule decides.
+                # Ownership is settled for every stored plan first; the switch is checked inside summary().
+                if shared_plan is not None:
+                    item = summary(each, shared_plan, "rule")
+                elif plan is not None and not conflict:
+                    item = summary(each, plan, "window")
+                else:
+                    item = None
+                if item is not None:
+                    items.append(item)
+            return items
+
+        # The local plans decide first: when nothing in this batch could ever produce a marker, no
+        # account listing is paged at all. Only with candidates is visibility one current listing
+        # under the bound management credential. A failure of that listing is an error, never an
+        # empty answer: the caller must not treat "could not read" as "no plan".
+        if not valid_summaries(store.list("schedules")):
+            return {"items": []}
         visible = {row["id"] for row in await upstream.list_accounts()
                    if isinstance(row, dict) and type(row.get("id")) is int}
-        plans = store.list("schedules")
-        items = []
-        for account_id in dict.fromkeys(account_id):
-            if account_id not in visible:
-                continue
-            plan, conflict, shared_plan = ownership(account_id, plans)
-            # A lone shared rule comes back with a hint in ``conflict``; only the returned rule decides.
-            # Ownership is settled for every stored plan first; the switch is checked inside summary().
-            if shared_plan is not None:
-                item = summary(account_id, shared_plan, "rule")
-            elif plan is not None and not conflict:
-                item = summary(account_id, plan, "window")
-            else:
-                item = None
-            if item is not None:
-                items.append(item)
-        return {"items": items}
+        # The snapshot above is stale by now; plans edited while the listing was in flight are read
+        # again, so the answer matches what is saved at this point, not what the first pass saw.
+        return {"items": [item for item in valid_summaries(store.list("schedules")) if item["account_id"] in visible]}
 
     @app.get(prefix + "/accounts/{account_id}/schedule")
     async def get_schedule(account_id: int = Path(gt=0), actor=Depends(native_admin)):

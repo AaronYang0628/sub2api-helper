@@ -190,15 +190,17 @@ class LocalCosts(unittest.IsolatedAsyncioTestCase):
         self.tick('2028-01-03')
         self.edit(ident, subscription_platform='zhipu')
         self.tick('2028-02-03')
+        self.edit(ident, subscription_platform='openscale')
+        self.tick('2028-03-03')
         booked = await self.book.view('2028', public=True)
         self.assertEqual([(r['subscription_platform'], r['subscription_platform_label']) for r in booked['items']],
-                         [('zhipu', '智谱 GLM'), ('openai', 'OpenAI')])
-        self.assertEqual(booked['categories']['expense'], [{'category': 'subscription', 'amount': '144.00'}])
+                         [('openscale', 'OpenScale'), ('zhipu', '智谱 GLM'), ('openai', 'OpenAI')])
+        self.assertEqual(booked['categories']['expense'], [{'category': 'subscription', 'amount': '216.00'}])
         self.assertNotIn(draft['name'], json.dumps(booked))
         old, = (await self.book.view('2027', public=True))['items']
         self.assertIsNone(old.get('subscription_platform'))
         snapshots = self.store._db.execute('SELECT snapshot FROM cost_periods WHERE cost_id=? ORDER BY month', (ident,))
-        self.assertEqual([json.loads(r[0])['subscription_platform'] for r in snapshots], [None, 'openai', 'zhipu'])
+        self.assertEqual([json.loads(r[0])['subscription_platform'] for r in snapshots], [None, 'openai', 'zhipu', 'openscale'])
 
     async def test_import_matching_in_both_directions_and_explicit_skip(self):
         row, = self.save(template(billing_day=3, currency='CNY'))

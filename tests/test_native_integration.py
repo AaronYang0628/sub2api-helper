@@ -117,6 +117,45 @@ class NativeIntegrationTests(unittest.TestCase):
         self.assertNotEqual(response.json()["session"], JWT)
         return response.json()["session"]
 
+    def test_poll_native_and_portal_share_one_ballot_and_live_announcement_access(self):
+        from unittest.mock import AsyncMock
+        self.store.set_setting('modules', {'polls': True})
+        member = self.auth('ordinary-jwt')
+        management = '/_helper/api/native/admin/polls'
+        draft = {'question': '需要什么功能？', 'options': ['功能一', '功能二'], 'multiple': True, 'closes_at': None}
+        self.assertEqual(self.client.post(management, headers=member, json=draft).status_code, 403)
+        created = self.client.post(management, headers=self.auth(), json=draft)
+        self.assertIn(created.status_code, (200, 201), created.text)
+        poll = created.json()
+        ident = poll['id']
+        announcement = {'id': 17, 'content': f'公告文字\n\n[参与投票](/custom/sub2api-helper-polls?poll={ident})'}
+        self.upstream.user_announcements = AsyncMock(return_value=[announcement])
+        self.upstream.search_announcements = AsyncMock(return_value=[{**announcement, 'status': 'active'}])
+        path = '/_helper/api/native/polls/' + ident
+        read = self.client.get(path, headers=member)
+        self.assertEqual(read.status_code, 200, read.text)
+        self.assertIsNone(read.json()['results'])
+        self.upstream.user_announcements.assert_awaited_once_with('ordinary-jwt')
+        vote = {'revision': read.json()['revision'], 'choices': [1, 0]}
+        voted = self.client.post(path + '/vote', headers=member, json=vote)
+        self.assertEqual(voted.json()['results'], {'voters': 1, 'counts': [1, 1]})
+        # Same verified user id, but a fresh browser JWT, going through the un-injected menu link.
+        session = self.client.post('/_helper/api/portal/session', json={'token': 'user-jwt'}).json()
+        portal = {'X-Portal-Session': session['session']}
+        menu = '/_helper/api/portal/polls'
+        self.assertEqual(self.client.get(menu, headers=portal).json()['items'], [voted.json()])
+        repeat = self.client.post(f'{menu}/{ident}/vote', headers=portal, json=vote)
+        self.assertEqual(repeat.json()['results']['voters'], 1)
+        self.upstream.search_announcements.assert_awaited_once()
+        self.assertEqual(self.upstream.user_announcements.await_args.args[0], 'user-jwt')
+        self.upstream.user_announcements.return_value = [{**announcement, 'id': 18}]
+        self.assertEqual(self.client.get(menu, headers=portal).json()['items'], [])
+        self.assertEqual(self.client.get(path, headers=member).status_code, 404)
+        self.store.set_setting('modules', {'polls': True, 'visibility': {'polls': 'admin'}})
+        self.assertEqual(self.client.get(path, headers=member).status_code, 403)
+        self.assertEqual(self.client.get(menu, headers=portal).status_code, 403)
+        self.assertFalse(self.upstream.writes)
+
     def test_native_root_uses_original_application_and_preserves_proxy_response_headers(self):
         response = self.client.get("/?from=integration", headers={"User-Agent": USER_AGENT, "Accept": "text/html"})
         self.assertEqual(response.status_code, 207, response.text)

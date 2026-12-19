@@ -30,6 +30,7 @@ import httpx
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from . import __version__
+from .audit_api import install_audit_api
 from .automation import reward_amount_text
 from .balance_marks import BalanceFlagDismiss, WalletDirectory, project_user, project_users
 from .benchmark import run_benchmark
@@ -41,6 +42,7 @@ from .engine import Engine, eligible_user, reminder_mail
 from .gallery import Gallery, GalleryError
 from .gallery_api import install_gallery_api
 from .gallery_generation import LEGACY_OUTPUT_TOKENS, GenerationFailure, generate_artwork
+from .group_costs import GroupCosts
 from .guide_images import GuideImages
 from .key_guides import install_key_guide_api
 from .onboarding import guide_options, handbook_scope, install_onboarding_api, read_handbook, revision as handbook_revision
@@ -50,20 +52,22 @@ from .model_catalog import (MAX_GROUPS, ModelCatalog, catalog_entry, effort_opti
 from .native_proxy import NativeProxy, is_document_request
 from .native_api import install_native_api
 from .operations_api import install_operations_api
+from .polls import install_polls
 from .pricing_catalog import CustomPrices, PriceCatalog, PriceComparison, admin_models, console_analytics, model_row
 from .email_templates import resolve_template, template_color
-from .schemas import AUTOMATION_FIELDS, Automation, Benchmark, BenchmarkSelection, Connection, Email, EmailTemplate, ModelSyncRequest, Modules, PriceBasis, PricingSettings, ReminderTest, Rule, Schedule, Session, SmtpPassword, Toggle, UserStatus
+from .schemas import AUTOMATION_FIELDS, Automation, Benchmark, BenchmarkSelection, Connection, Email, EmailTemplate, ModelSyncRequest, Modules, PriceBasis, PricingSettings, ReminderTest, Rule, Schedule, Session, SmtpPassword, Toggle, UpdatePolicy, UserStatus
 from .store import Store
 from .upstream import Upstream, UpstreamError, USER_BREAKDOWN_LIMIT, localized_group_name, safe_locale
 
 BASELINE = json.loads((Path(__file__).resolve().parent.parent / "docs/upstream-baseline.json").read_text())["reviewed_commit"]
 STATIC = Path(__file__).parent / "static"
 MODULE_NAMES = {"benchmark": "智商检测", "pricing": "模型价格统计", "ranking": "用户用量排名", "catalog": "可用模型",
-                "operations": "站点收支公开", "guide": "使用前必读"}
+                "operations": "站点收支公开", "guide": "使用前必读", "polls": "公告投票"}
 ACCOUNT_FIELDS = {"id", "name", "platform", "type", "status", "schedulable", "group_ids"}
 USER_FIELDS = {"id", "username", "email", "role", "status", "last_used_at", "last_active_at", "created_at"}
 HELPER_API_ROOTS = {"status", "connection", "accounts", "schedules", "users", "rules", "reminder-marks", "mail-history", "mail-summaries", "email-templates", "modules", "audit", "groups",
-                    "automations", "settlements", "analytics", "benchmark", "gallery", "portal", "compatibility", "menu-settings", "smtp-settings", "pricing-settings", "pricing-models", "price-comparison", "operations", "guide"}
+                    "automations", "settlements", "analytics", "benchmark", "gallery", "portal", "compatibility", "menu-settings", "smtp-settings", "pricing-settings", "pricing-models", "price-comparison", "operations", "guide",
+                    "polls", "group-costs"}
 ADMIN_SESSION_COOKIE = "helper_admin_session"
 ADMIN_SESSION_TTL = 7 * 24 * 3600
 _REAL_WALL_TIME = time.time
@@ -439,7 +443,9 @@ def create_app(config=None, upstream=None, store=None, mailer=None, background=T
             raise HTTPException(401, "请先登录 sub2api 管理员账号" if admin_only else "请先登录 sub2api 账号")
         # A profile request from another IP can revoke a bound upstream session.
         # Require an explicit false before attempting to use the browser JWT.
+        generation = binding_generation[0]
         settings = await upstream.settings()
+        check_portal_binding(generation)
         if settings.get("session_binding_enabled") is not False:
             raise HTTPException(409, "上游会话绑定已启用或状态未知，原生助手操作暂不可用")
         try:
@@ -448,6 +454,7 @@ def create_app(config=None, upstream=None, store=None, mailer=None, background=T
             if exc.status in (401, 403):
                 raise HTTPException(exc.status, "sub2api 登录已失效或没有管理权限" if admin_only else "sub2api 登录已失效") from None
             raise
+        check_portal_binding(generation)
         if admin_only and profile["role"] != "admin":
             raise HTTPException(403, "仅 sub2api 管理员可以使用此操作")
         return profile
@@ -467,7 +474,7 @@ def create_app(config=None, upstream=None, store=None, mailer=None, background=T
             raise HTTPException(401, "请先登录 sub2api 账号")
         token = authorization[7:]
         profile = await verify_native(token, request.headers.get("user-agent", ""), admin_only=False)
-        return {"profile": profile, "token": token}
+        return {"profile": profile, "token": token, "generation": binding_generation[0]}
 
     def check_portal_binding(generation):
         if generation != binding_generation[0]:
@@ -1434,7 +1441,7 @@ def create_app(config=None, upstream=None, store=None, mailer=None, background=T
             # offline. A normal menu edit can revoke a grant but never create one.
             for key in ("benchmark", "pricing", "ranking"):
                 stored[key] = submitted.get(key, False)
-            for key in ("catalog", "catalog_prices", "ranking_admins", "operations", "guide"):
+            for key in ("catalog", "catalog_prices", "ranking_admins", "operations", "guide", "polls"):
                 if key in submitted:
                     stored[key] = submitted[key]
             stored["visibility"].update(submitted.get("visibility") or {})
@@ -1451,13 +1458,7 @@ def create_app(config=None, upstream=None, store=None, mailer=None, background=T
                 await sync_menu_modules(merged, request)
             return merged.model_dump()
 
-    @admin_api.get("/audit", dependencies=[Depends(admin)])
-    async def audit(page: int | None = Query(default=None, ge=1, le=100000),
-                    page_size: int | None = Query(default=None, ge=1, le=100),
-                    max_id: int | None = Query(default=None, ge=1, le=2**63 - 1)):
-        if page is None and page_size is None and max_id is None:
-            return store.audits(200)
-        return store.audits_page(page=page or 1, page_size=page_size or 20, max_id=max_id)
+    install_audit_api(admin_api, store, admin, limit)
 
     async def check_automation(value, exclude=None):
         if not value.enabled:
@@ -1565,14 +1566,27 @@ def create_app(config=None, upstream=None, store=None, mailer=None, background=T
         return groups, requested_id if requested_id is not None else (groups[0]["id"] if groups else None)
 
     def comparison_for(scope, available):
-        return PriceComparison(price_catalog, pricing_settings()["model_prices"], available, price_basis(), scope)
+        return PriceComparison(price_catalog, costs.saved()["model_prices"], available, price_basis(), scope)
+
+    def group_estimate(group_id, payload, span):
+        if group_id is None or span != dates():
+            return None
+        # Unlike the reference-price comparison, the denominator includes
+        # unpriced models too. Never use a partial or differently dated result.
+        stats = payload['models'] or []
+        if (payload.get('truncated') or payload.get('incomplete')
+                or (payload.get('start_date', span[0]), payload.get('end_date', span[1])) != span):
+            return {'reason': '上游统计不完整或日期不符，无法估算保本倍率'}
+        return group_costs.summary(group_id, stats, price_basis())
 
     @admin_api.get("/analytics/models", dependencies=[Depends(admin)])
     async def models(start_date: str | None = None, end_date: str | None = None,
                      group_id: int | None = Query(default=None, gt=0),
                      x_locale: str | None = Header(default=None, alias="X-Locale")):
+        generation = binding_generation[0]
         span = dates(start_date, end_date)
         rows = await upstream.list_groups()
+        check_portal_binding(generation)
         locale = safe_locale(x_locale)
         groups, group_id = pricing_selection(public_pricing_groups(
             [{**row, 'name': localized_group_name(row, locale)} for row in rows if isinstance(row, dict)]), group_id)
@@ -1582,14 +1596,16 @@ def create_app(config=None, upstream=None, store=None, mailer=None, background=T
         if not isinstance(payload, dict) or not isinstance(payload.get("models"), list):
             raise HTTPException(502, "上游用量统计响应不兼容，请稍后重试")
         available = await price_catalog.ensure()
+        check_portal_binding(generation)
         body = console_analytics(payload, available, comparison_for(scope, available))
-        return {**body, "groups": groups, "group_id": group_id}
+        return {**body, "groups": groups, "group_id": group_id, "start_date": span[0], "end_date": span[1],
+                "group_estimate": group_estimate(group_id, payload, span)}
 
     @admin_api.get("/pricing-models", dependencies=[Depends(admin)])
     async def pricing_models():
         days = 366
         available = await price_catalog.ensure()
-        saved = pricing_settings()["model_prices"]
+        saved = costs.saved()["model_prices"]
         # Match the case-insensitive settings keys, preserving their spelling for the editor.
         names = {name.lower(): name for name in saved}
         priced = set(names)
@@ -1759,12 +1775,15 @@ def create_app(config=None, upstream=None, store=None, mailer=None, background=T
                          or (stats is not None and not isinstance(stats, list))):
             raise HTTPException(502, "上游用量统计响应不兼容，请稍后重试")
         has_catalog = await price_catalog.ensure()
+        check_portal_binding(identity['generation'])
+        module_access('pricing', identity)
         stats = [stat for stat in stats or [] if isinstance(stat, dict)]
         # The same usage rows are converted with the basis current now, under the basis shown in the response.
         comparison = comparison_for(scope, has_catalog)
         response = {"start_date": start, "end_date": end, "group_id": group_id, "groups": groups, "catalog": has_catalog}
         if is_admin:
             models, response["summary"] = admin_models(stats, price_catalog, has_catalog, comparison)
+            response['group_estimate'] = group_estimate(group_id, result, (start, end))
         else:
             models = [model_row(stat, price_catalog, comparison) for stat in stats]
         models.sort(key=lambda row: (row["actual_cost"] is None, -(row["actual_cost"] or 0), row["model"]))
@@ -1888,7 +1907,7 @@ def create_app(config=None, upstream=None, store=None, mailer=None, background=T
         include_price = module_access("catalog", identity)["catalog_prices"]
         # The administrator's entered prices and capabilities stand in where the public catalog
         # carries none; reference prices stay omitted when catalog_prices is switched off.
-        custom = CustomPrices(pricing_settings()["model_prices"])
+        custom = CustomPrices(costs.saved()["model_prices"])
 
         def catalog_group(group):
             listing = listings[group["id"]]
@@ -1912,10 +1931,46 @@ def create_app(config=None, upstream=None, store=None, mailer=None, background=T
                 **({"catalog_bundled": True} if has_catalog and price_catalog.bundled else {}),
                 "updated_at": max(updated) if updated else None}
 
-    async def check_compatibility():
+    def update_policy_key():
+        site = (config.sub2api_url or '').strip().rstrip('/')
+        return 'skip_auto_update:' + hashlib.sha256(site.encode()).hexdigest() if site else None
+
+    def skip_auto_update():
+        key = update_policy_key()
+        return bool(key and store.get_setting(key) is True)
+
+    @admin_api.put('/compatibility/update-policy', dependencies=[Depends(admin)])
+    async def update_policy(value: UpdatePolicy, request: Request):
+        limit(request, 'compatibility.policy', 20)
+        async with mutations:
+            key = update_policy_key()
+            if not key:
+                raise HTTPException(409, '请先连接 sub2api')
+            if value.skip_automatic != skip_auto_update():
+                store.set_setting(key, value.skip_automatic)
+                store.audit('compatibility.update_policy', 'automatic', detail='跳过' if value.skip_automatic else '检查')
+            return {'skip_automatic': value.skip_automatic}
+
+    @app.get('/_helper/internal/auto-update-policy')
+    async def auto_update_policy(request: Request):
+        # A one-bit ingress decision. Never authenticate, contact
+        # the upstream or expose a configuration document on this route.
+        if (request.url.query or any(h in request.headers for h in ('authorization', 'cookie', 'x-api-key'))
+                or not skip_auto_update()):
+            return Response(status_code=404)
+        return Response(status_code=204, headers={'X-Helper-Skip-Auto-Update': '1'})
+
+    async def check_compatibility(*, automatic=False):
+        generation = binding_generation[0]
         checks = []
-        for name, path in [("账号调度字段", "/api/v1/admin/accounts"), ("用户实际使用时间", "/api/v1/admin/users"),
-                           ("自定义菜单设置", "/api/v1/admin/settings"), ("上游版本", "/api/v1/admin/system/version")]:
+        paths = [("账号调度字段", "/api/v1/admin/accounts"), ("用户实际使用时间", "/api/v1/admin/users"),
+                 ("自定义菜单设置", "/api/v1/admin/settings")]
+        # Even /system/version calls CheckUpdate(false) in v0.2.29.
+        skipped = automatic and skip_auto_update()
+        if not skipped:
+            paths.append(("上游版本", "/api/v1/admin/system/version"))
+        for name, path in paths:
+            check_portal_binding(generation)
             try:
                 data = await upstream.request("GET", path, params={"page": 1, "page_size": 1, "lite": "true"})
                 if "accounts" in path:
@@ -1933,9 +1988,17 @@ def create_app(config=None, upstream=None, store=None, mailer=None, background=T
                 checks.append({"name": name, "ok": ok, "detail": "只读接口验证通过（不证明写权限）" if ok else "响应结构与基线不同"})
             except (UpstreamError, AttributeError, TypeError, KeyError):
                 checks.append({"name": name, "ok": False, "detail": "接口不可用、权限不足或响应结构不兼容"})
-        latest = None
-        latest_version = None
-        latest_tag = None
+        latest, latest_tag, latest_version = (None, None, None) if skipped else await latest_release(checks)
+        check_portal_binding(generation)
+        result = {"checked_at": datetime.now(timezone.utc).isoformat(), "upstream_commit": BASELINE,
+                  "latest_commit": latest, "latest_tag": latest_tag, "latest_version": latest_version,
+                  "update_available": (latest != BASELINE or latest_version != __version__) if latest else None,
+                  "update_skipped": skipped, "checks": checks,
+                  "notice": "基线是已审核的源码提交，不是当前部署 SHA。检测不会自动升级或证明新版本的写操作兼容。"}
+        store.set_setting("compatibility", result)
+        return result
+
+    async def latest_release(checks):
         try:
             async with httpx.AsyncClient(timeout=10, follow_redirects=False) as client:
                 response = await client.get("https://api.github.com/repos/Wei-Shaw/sub2api/releases/latest",
@@ -1950,30 +2013,25 @@ def create_app(config=None, upstream=None, store=None, mailer=None, background=T
                 commit.raise_for_status()
                 candidate = commit.json()["sha"]
                 if isinstance(candidate, str) and len(candidate) == 40 and all(c in "0123456789abcdef" for c in candidate):
-                    latest = candidate
-                    latest_tag = tag
-                    latest_version = tag.removeprefix("v")
+                    return candidate, tag, tag.removeprefix("v")
         except (httpx.HTTPError, ValueError, KeyError, TypeError):
-            checks.append({"name": "上游更新查询", "ok": False, "detail": "GitHub 查询失败或被限流；未确认最新版本"})
-        result = {"checked_at": datetime.now(timezone.utc).isoformat(), "upstream_commit": BASELINE,
-                  "latest_commit": latest, "latest_tag": latest_tag, "latest_version": latest_version,
-                  "update_available": (latest != BASELINE or latest_version != __version__) if latest else None,
-                  "checks": checks, "notice": "基线是已审核的源码提交，不是当前部署 SHA。检测不会自动升级或证明新版本的写操作兼容。"}
-        store.set_setting("compatibility", result)
-        return result
+            pass
+        checks.append({"name": "上游更新查询", "ok": False, "detail": "GitHub 查询失败或被限流；未确认最新版本"})
+        return None, None, None
 
     async def compatibility_loop():
         while True:
             try:
                 if config.sub2api_url and config.sub2api_admin_key:
-                    await check_compatibility()
+                    await check_compatibility(automatic=True)
             except Exception:
                 store.audit("compatibility.check", "upstream", status="error", detail="检查失败，稍后重试")
             await asyncio.sleep(6 * 3600)
 
     @admin_api.get("/compatibility", dependencies=[Depends(admin)])
     async def compatibility():
-        return store.get_setting("compatibility", {"checks": [], "upstream_commit": BASELINE, "notice": "尚未检查"})
+        report = store.get_setting("compatibility", {"checks": [], "upstream_commit": BASELINE, "notice": "尚未检查"})
+        return {**report, 'skip_automatic': skip_auto_update()}
 
     @admin_api.post("/compatibility/check", dependencies=[Depends(admin)])
     async def compatibility_check(request: Request):
@@ -1981,6 +2039,8 @@ def create_app(config=None, upstream=None, store=None, mailer=None, background=T
         return await check_compatibility()
 
     install_native_api(app, store, upstream, mailer, engine, lambda: config, native_admin, limit, wallet_directory)
+    install_polls(app, admin_api, portal_api, store, upstream, lambda: config.sub2api_url,
+                  native_admin, native_user, admin, portal, module_access, limit, lambda: binding_generation[0])
     guide_images = GuideImages(store)
     install_key_guide_api(app, store, upstream, lambda: config.sub2api_url, native_admin, native_user, limit,
                           images=guide_images, generation=lambda: binding_generation[0])
@@ -2022,6 +2082,8 @@ def create_app(config=None, upstream=None, store=None, mailer=None, background=T
     book = install_operations_api(admin_api, portal_api, store, upstream, lambda: config, admin, portal, module_access, limit)
     costs = CostSettings(store, book, lambda: config.sub2api_url, price_basis)
     engine.costs = costs
+    group_costs = GroupCosts(store, costs, lambda: config.sub2api_url)
+    group_costs.install(admin_api, admin, upstream, public_pricing_groups, mutations, limit, lambda: binding_generation[0])
     app.include_router(admin_api, prefix="/_helper/api/admin")
     app.include_router(portal_api, prefix="/_helper/api/portal")
     app.mount("/_helper/static", assets.AssetFiles(directory=STATIC), name="static")

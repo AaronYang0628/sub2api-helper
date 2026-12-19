@@ -181,6 +181,14 @@ sudo systemctl reload nginx
 
 已保存的菜单地址优先于 `HELPER_PUBLIC_URL`。两者都为空时，使用配置的 `SUB2API_PUBLIC_URL` 或可公开访问的 `SUB2API_URL`。启用 IP/UA 会话绑定时，菜单的登录验证暂不可用。
 
+### 管理页面慢请求
+
+网络饱和时，先在浏览器 Network 的 Timing 面板区分排队、等待首字节与内容下载。同一页面在空闲和高峰时分别记录路径（去掉查询串）、耗时、传输字节和 `Content-Encoding`，对照服务端响应时间。上游启用 `ENABLE_SERVER_TIMING` 时，在管理员请求上可进一步看 `Server-Timing`；`/_helper/api/portal/` 自带 `app;dur=…`。不要转发含 Cookie、JWT 或完整响应的 HAR。
+
+- 管理侧栏首次挂载会异步查更新。v0.2.29 上游成功后可缓存 20 分钟，GitHub 不通时失败不写缓存，整页重载可能再次等待 30 秒。该请求的总耗时不等于页面被阻塞的时间。「运行与系统 → 兼容性检查 → 跳过自动检查更新」按站点保存，默认关；开启后 Helper 定时任务继续检查本地接口，不调 `/system/version` 或 GitHub。原站要另外在**原入口**接入[可选精确规则](update-check.md)，不能将管理 API 发给后面的 `sub2api-web`。不安装规则时原站照旧。手动检查不跳过。
+- 原站多个栏目各自请求 `groups/all` 填筛选器；启用分组与含停用分组的查询不能互换。`settings` 可能被其他管理员、设备或菜单同步改变；不能把完整管理设置长期存在浏览器、仅靠本地保存按钮失效。原站账号列表已支持轻量模式，自动刷新能用 ETag，304 仍可能需要上游查询。Helper 不截获或缓存这些接口。应先按实际瓶颈排查，不要为缓解带宽把整个管理 API 或模型流开启共享缓存。
+- Helper 的账号行只在本批可能有定时标识时才读上游账号目录；运行页的账号计数独立加载。价格、排名、流水页由各自数据接口直接验证权限，省去一次 `/modules` 和对应的上游鉴权读取。
+
 ## 4. 可选 Beta：网页注入
 
 原生邮件与定时按钮需要两个开关：Helper 的 `HELPER_NATIVE_UI=true`，以及 Nginx 的 `set $helper_injection_enabled 1;`。更改环境变量后重建 Helper 并保留数据卷。默认两者均关闭，原站不依赖 Helper。
@@ -429,12 +437,12 @@ extraDeploy:
 | 请求 | Ingress 规则 | 去向 |
 | --- | --- | --- |
 | `/_helper/` | 现有的前缀路由，不改 | Helper |
-| `/login`、`/keys`、`/admin/accounts`、`/admin/users`、`/admin/groups` | 新增五条 `pathType: Exact` | `sub2api-web`：文档 GET 交给 Helper 注入；不是文档请求，或 Helper 返回 404、502、503、504 时回到 sub2api |
+| `/login`、`/keys`、`/admin/accounts`、`/admin/users`、`/admin/groups`、`/admin/announcements` | 新增六条 `pathType: Exact` | `sub2api-web`：文档 GET 交给 Helper 注入；不是文档请求，或 Helper 返回 404、502、503、504 时回到 sub2api |
 | 其余全部路径：`/`、其他页面（含带尾斜杠的写法）、`/api/`、模型网关、SSE、WebSocket、静态文件 | 现有的 `/`，不改 | sub2api，与接入前相同 |
 
-**不要把 `/` 的后端换成 `sub2api-web`。** sub2api 未设置 `SERVER_TRUSTED_PROXIES` 时不信任任何代理：取客户端地址的环节看到的是 TCP 对端，原样复制 `X-Forwarded-For` 改变不了它（v0.2.24 里 API Key 访问控制与会话绑定在默认开启的旧版兼容开关 `security.trust_forwarded_ip_for_api_key_acl` 下仍直接读取转发头）。API 和模型请求一旦经过 web nginx，sub2api 看到的对端就从 Ingress 控制器变成这个 Pod。因此 Ingress 只按页面地址放行，web nginx 也只接受这几个页面和 `/_helper/`，其他路径一律返回 404：被误配成全站代理时 API 会立刻报错，而不是悄悄换掉对端。API、模型请求和其他页面根本不经过 web nginx；只有这五个地址上最终回到 sub2api 的请求（非文档请求和回退）对端是 web nginx。
+**不要把 `/` 的后端换成 `sub2api-web`。** sub2api 未设置 `SERVER_TRUSTED_PROXIES` 时不信任任何代理：取客户端地址的环节看到的是 TCP 对端，原样复制 `X-Forwarded-For` 改变不了它（v0.2.24 里 API Key 访问控制与会话绑定在默认开启的旧版兼容开关 `security.trust_forwarded_ip_for_api_key_acl` 下仍直接读取转发头）。API 和模型请求一旦经过 web nginx，sub2api 看到的对端就从 Ingress 控制器变成这个 Pod。因此 Ingress 只按页面地址放行，web nginx 也只接受这几个页面和 `/_helper/`，其他路径一律返回 404：被误配成全站代理时 API 会立刻报错，而不是悄悄换掉对端。API、模型请求和其他页面根本不经过 web nginx；只有这六个地址上最终回到 sub2api 的请求（非文档请求和回退）对端是 web nginx。
 
-把下面五条追加到现有 Ingress 同一主机的 `rules[].http.paths`。`tls`、annotations、主机名、`/_helper` 和 `/` 都保持原样：
+把下面六条追加到现有 Ingress 同一主机的 `rules[].http.paths`。`tls`、annotations、主机名、`/_helper` 和 `/` 都保持原样：
 
 ```yaml
 - path: /login
@@ -452,22 +460,27 @@ extraDeploy:
 - path: /admin/groups
   pathType: Exact
   backend: {service: {name: sub2api-web, port: {number: 80}}}
+- path: /admin/announcements
+  pathType: Exact
+  backend: {service: {name: sub2api-web, port: {number: 80}}}
 ```
+
+`/admin/announcements` 用于在原站公告表单中插入投票。用户在已注入的页面上打开铃铛或弹窗可原地投；从未注入的地址进入，公告仍显示站内投票链接。需在「功能与菜单」先启用「公告投票」，用户端投票不要把该菜单设为管理员专用。不要增设 `/api/v1/announcements` 转发。
 
 `Exact` 只匹配写明的地址。请把以下几点如实告诉使用的管理员：
 
-- 带尾斜杠的地址（`/keys/`、`/admin/accounts/`）不匹配，页面由 sub2api 照常打开，但没有按钮。去掉尾斜杠，在写明的地址上完整刷新即可。不要为这种写法把规则改成 `Prefix`，也不要改大小写：web nginx 只接受写明的五个地址，其余一律返回 404。
-- 从其他页面冷启动（直接打开 `/`、`/dashboard`、`/admin` 等未列出的地址）时，页面由 sub2api 原样返回，不带脚本。SPA 内部切到四个列表页不会重新加载 HTML，所以没有按钮，要在列表页完整刷新一次。直接打开 `/login` 登录，或直接打开、刷新这四个列表页，则一次到位。
-- 同一主机的任一 Ingress 带有 `use-regex` 或 `rewrite-target` 注解时，该主机所有路径都变成不区分大小写的前缀正则（如 `~* "^/keys"`），`Exact` 不再精确：`/keys/`、`/keysX` 这类地址会被送到 web nginx 并得到 404。切流前在控制器 Pod 里执行 `nginx -T`：应看到 `location = /login` 等五条，其 `set $service_name` 为 `sub2api-web`，而 `location /` 的仍是 `sub2api`。确认不了就不要切流。
+- 带尾斜杠的地址（`/keys/`、`/admin/accounts/`）不匹配，页面由 sub2api 照常打开，但没有按钮。去掉尾斜杠，在写明的地址上完整刷新即可。不要为这种写法把规则改成 `Prefix`，也不要改大小写：web nginx 只接受写明的六个地址，其余一律返回 404。
+- 从其他页面冷启动（直接打开 `/`、`/dashboard`、`/admin` 等未列出的地址）时，页面由 sub2api 原样返回，不带脚本。SPA 内部切到五个列表页不会重新加载 HTML，所以没有按钮，要在列表页完整刷新一次。直接打开 `/login` 登录，或直接打开、刷新这五个列表页，则一次到位。
+- 同一主机的任一 Ingress 带有 `use-regex` 或 `rewrite-target` 注解时，该主机所有路径都变成不区分大小写的前缀正则（如 `~* "^/keys"`），`Exact` 不再精确：`/keys/`、`/keysX` 这类地址会被送到 web nginx 并得到 404。切流前在控制器 Pod 里执行 `nginx -T`：应看到 `location = /login` 等六条，其 `set $service_name` 为 `sub2api-web`，而 `location /` 的仍是 `sub2api`。确认不了就不要切流。
 
 上线顺序，验收全程只读：
 
 1. 应用 `sub2api-web.example.yaml`，此时没有流量到 `sub2api-web`；`kubectl -n application exec deploy/sub2api-web -- nginx -t` 应通过。如果某个主机的 `/` 已经指向 `sub2api-web`，先改回 sub2api，再滚动这份 ConfigMap，否则该主机的 API 会立刻 404。
 2. Helper 设 `HELPER_NATIVE_UI=true` 并重建 Pod。这是共用 Helper 的一次维护窗口，停顿见上文 `Recreate` 的说明；此时原站不受影响，Ingress 还没有路径指向 web nginx。
 3. 先不经过 Ingress 核对链路：`kubectl -n application port-forward deploy/sub2api-web 18080:8080`，再执行 `curl -sS -H 'Accept: text/html' http://127.0.0.1:18080/admin/accounts | grep -c '_helper/native.js'`，结果应为 1。不要为此另开域名：新域名需要自己的证书，也不是生产的访问路径。
-4. 通过管理该 Ingress 的来源（Helm values、GitOps）追加五条路径；直接手改会被下一次 `helm upgrade` 覆盖。
-5. 用真实域名验收：直接打开四个列表页出现按钮；`/login` 登录后切到列表页出现按钮；`/dashboard` 打开后切到列表页没有按钮、刷新后出现，属于预期。在第一跳 Ingress 的上游日志或指标核实：页面入口到 `sub2api-web`，API 和模型路径仍到原 `sub2api` Service；HTTP 状态码不能证明走了哪条路。必要时再用后置 nginx 的 `helper_route` 检查页面注入和回退；不要记录带 JWT 的查询串。
-6. 回滚：删除五条路径，之后加载的页面不再注入；已打开的 SPA 标签页要完整刷新才去掉脚本。
+4. 通过管理该 Ingress 的来源（Helm values、GitOps）追加六条路径；直接手改会被下一次 `helm upgrade` 覆盖。
+5. 用真实域名验收：直接打开五个列表页出现按钮；`/login` 登录后切到列表页出现按钮；`/dashboard` 打开后切到列表页没有按钮、刷新后出现，属于预期。在第一跳 Ingress 的上游日志或指标核实：页面入口到 `sub2api-web`，API 和模型路径仍到原 `sub2api` Service；HTTP 状态码不能证明走了哪条路。必要时再用后置 nginx 的 `helper_route` 检查页面注入和回退；不要记录带 JWT 的查询串。
+6. 回滚：删除六条路径，之后加载的页面不再注入；已打开的 SPA 标签页要完整刷新才去掉脚本。
 
 Helper 是与生产功能页共用的单副本实例，没有独立的验收实例。验收只做只读请求，也就是打开页面、看按钮是否出现。不要把它缩到 0 个副本来观察故障回退，不要在管理台保存规则、发测试邮件、触发生成或记账，也不要另起一个 Helper 挂同一个数据卷：这些都会改动共享卷上的生产数据。故障与写入测试只在独立环境做。仓库的真实 nginx 冒烟覆盖第 3 节样例的 Helper 停机回退，不直接运行这份 Ingress 样例。
 

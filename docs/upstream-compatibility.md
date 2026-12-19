@@ -36,7 +36,8 @@
 | 模型统计（含分组过滤） | `GET /api/v1/admin/dashboard/models`、`GET /api/v1/usage/dashboard/models` | 用 `group_id` 过滤；只对单个当前 `subscription_type=standard` 的分组比较人民币用量价，并传 `billing_type=0` 按用量记录筛选余额扣费；分组若曾改过计费类型，不混入历史订阅记录。普通用户用本人 JWT，越权分组返回 403。不把 `cost`、`account_cost` 或预算成本当现金或用于计算价差 |
 | 官方模型价格 | 外部：`Wei-Shaw/model-price-repo` 的 `model_prices_and_context_window.json` 与同名 `.sha256` | 每 token 价格，Helper 换算为每百万 Token；先校验哈希再使用，可用模型页与价格统计共用上次通过 SHA-256 校验的公开价格表，持久缓存只保存目录，不保存任何人的用量。刷新失败时沿用旧价（有时间标记），无有效缓存时才报告目录暂不可用 |
 | 默认模型单价 | `GET /api/v1/admin/channels/model-pricing?model=...` | `found,input_price,output_price,cache_write_price,cache_read_price` |
-| 版本 | `GET /api/v1/admin/system/version` | `data.version` |
+| 版本 | `GET /api/v1/admin/system/version` | `data.version`；v0.2.29 此接口也调用 `CheckUpdate(false)`。跳过自动更新时仅定时任务跳过版本和 GitHub 查询，管理员手动触发不受影响。 |
+| 公告投票 | `GET /api/v1/announcements`、`GET /api/v1/admin/announcements?search=…` | 前者只用本人 JWT，含已读，由上游按时间、订阅和余额筛选；后者只用管理 Key，按投票标记定向核实归属。以公告 ID 和正文中的精确站内链接关联，不靠标题或页面参数授权。Helper 不代发公告或标记已读。 |
 | 模型检测 | `POST /v1/chat/completions` | 使用普通用户 API Key，OpenAI 兼容协议 |
 | 分组模型清单 | `GET /v1/models` | 使用该分组下管理员名下的普通 API Key；`{data:[{id}]}`，Grok 条目带 `reasoningEfforts`，固定的 Codex 清单为 `{models:[{slug,supported_reasoning_levels}]}`。Helper 只取模型名与网关自述的思考档位；响应包络不是 `code/data` |
 | 管理员归属 | `GET /api/v1/admin/compliance` | `acknowledgement.admin_user_id` 是当前管理凭证对应身份 |
@@ -48,7 +49,12 @@
 
 统计日期为 `start_date`、`end_date`，格式 `YYYY-MM-DD`，结束日期含当天。显式传递 `timezone=Asia/Shanghai`（门户排名页传规则时区，未启用规则时为配置时区）。模型统计的 `cost` 为标准计费，`actual_cost` 为实际扣除，`account_cost` 为管理端成本；普通用户页面不应暴露管理端成本。默认模型定价为每 token，换算每百万 token 需乘以一百万，不能直接将累计消费称为单价。
 
+公告投票需要核对 `AnnouncementsView.vue` 的 `#announcement-form`、`AnnouncementPopup.vue` 与 `AnnouncementBell.vue` 的 Markdown 容器及链接保留行为，另核对 `embedded-url.ts` 的 `src_url`（只做定位）。原站 `silent` 和 `popup` 值保持不变。每次读投票、投票和查看本人结果都重新验证公告可见性，按站点与已认证用户去重。
+
 以下接口均以 `/_helper/api/admin` 为前缀，只供管理会话：
+
+- `GET/PUT /group-costs` 管理按站点、分组 ID 保存的采购月费假设，条件更新同时核对月费模板和已分配比例。只有管理员的模型统计返回 `group_estimate`，使用站点近 30 天、`billing_type=0` 的整组原始聚合 `Σcost` 作倍率分母（v0.2.29 `usage_log_repo_trend.go` 以 `SUM(total_cost)` 返回，按模型汇总、无分页），不限定有官方参考价的行。`Σactual_cost / Σcost` 是历史实际有效倍率，不能用当前倍率反推标准用量；固定费用不参与参考价比较或收支流水。
+- `PUT /compatibility/update-policy` 只改本站自动检查策略。`GET /compatibility` 中 `skip_automatic` 是策略，`update_skipped` 是最近一次探测结果；`POST /compatibility/check` 始终手动检查。
 
 - `GET /analytics/models` 保留上游行，并与门户 `/portal/models` 共用 `comparison`。每行标明参考来源和可比状态；可比时返回 `site_cny`、`reference_usd`、`reference_cny`、`difference_cny` 及 `percent`（参考价为零时为 `null`）。按当前基准用 Decimal 折算同一批用量：`site_cny = actual_cost / credits_per_cny`；`reference_cny = Σ(各类 Token × 对应美元单价 / 10⁶) × cny_per_usd`；价差为前者减后者。`comparison.official` 与 `.custom` 各自先加总可比行，再求百分比，不平均各行百分比；`excluded` 标明未计入的行数。订阅、混合或未知范围不比较，缺计数、无效扣费或已使用的 Token 缺单价整行排除。缺折算基准时保留可计算的额度和美元值。`pricing.coverage` 只说明公开库是否可用；`cost` 和 `account_cost` 不进入价差。旧门户管理员 `summary.net` 固定为 `null`，不再计算或返回旧口径的净盈亏金额。
 - `GET/PUT /price-comparison` 单独读写 `credits_per_cny` 和 `cny_per_usd`。两者默认未设置，提供时必须是有限正数。`effective_at` 为当前数值生效时间；可用 `GET` 返回的 `ETag` 做 `If-Match` 条件更新，过期返回 412。设置只在 Helper 生效，不修改上游历史计费。
@@ -56,7 +62,7 @@
 - `GET/PUT /pricing-settings` 读写本地文档，不依赖候选清单、不调用上游设置接口，也不改变历史计费。新成本项使用 `currency`/`original_amount` 及服务端折算快照，填写 `paid_at` 后同事务生成或维护唯一关联的现金支出。一次性付款与显式开启的月度或年度计划分别处理；月费按年月、年费按年份认领账期，不覆盖旧付款。运营页是成本项的唯一管理入口，排名页补录模型价格时仍须保留同一文档中的成本项和计划。两者都不调用支付平台。旧额度预算不会自动入账；管理端可在 `/operations/cost-items` 核对并补记原币实付。
 - `GET /users/{id}/reminder-preview?rule_id=N` 用已保存规则和新读的用户资料渲染，不发信、不写审计或台账；`POST /users/{id}/reminder-test` 提交 `rule_id,token`，重读资料并校验收件人及正文、主题，变化返回 409，需重新预览。停用规则、未闲置用户及管理员均可测试。仅 SMTP 确认发送后记录 `reminder-test:user:{id}`，`GET /reminder-marks` 提供各用户最后一次成功标记。测试不读写 `rule:` 台账、不修改用户状态；自动提醒不会因测试而取消或触发。
 
-官方订阅的公开平台选项对应本次跟版上游 `backend/internal/domain/platforms.go` 的具体平台清单，跟版时须同步核对 ID 与展示名。`composite` 是分组而非账号平台，OAuth/API Key 是凭证类型，两者都不列作订阅平台。流水只存管理员明确选定的平台，不扫描上游账号，不从私有备注猜测。
+官方订阅的公开平台选项对应本次跟版上游 `backend/internal/domain/platforms.go` 的具体平台清单，跟版时须同步核对 ID 与展示名。`composite` 是分组而非账号平台，OAuth/API Key 是凭证类型，两者都不列作订阅平台。Helper 在上游清单末尾补充 Ollama、Devin、OpenDesign、OpenScale 四个订阅产品名，仅用于记账。流水只存管理员明确选定的平台，不扫描上游账号，不从私有备注猜测。
 
 ## 支付订单契约
 

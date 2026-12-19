@@ -11,6 +11,67 @@
   if (window.__sub2apiHelperNative) return;
   window.__sub2apiHelperNative = true;
   const API = '/_helper/api';
+  const bridge = document.currentScript;
+  const bridgeVersion = bridge?.src && new URL(bridge.src).searchParams.get('v');
+  let loadingPolls = false;
+  function scanPolls() {
+    if (typeof window.helperPolls?.native === 'function') {
+      window.helperPolls.native({ request, token });
+      return;
+    }
+    // The standard link works without JS. Do not load the editor and voting UI
+    // on every page; load once, when the original application needs them.
+    if (loadingPolls || !document.querySelector('#announcement-form, .markdown-body a[href^="/custom/sub2api-helper-polls?poll="]')) return;
+    loadingPolls = true;
+    const suffix = /^[0-9a-f]{12}$/.test(bridgeVersion) ? `?v=${bridgeVersion}` : '';
+    const style = document.createElement('link'), script = document.createElement('script');
+    style.rel = 'stylesheet'; style.href = `/_helper/static/polls.css${suffix}`;
+    script.src = `/_helper/static/polls.js${suffix}`;
+    if (bridge?.nonce) style.nonce = script.nonce = bridge.nonce;
+    script.onload = scheduleScan;
+    document.head.append(style, script);
+  }
+
+  // Only an explicit Server-Timing signal from the optional ingress rule means
+  // a check was skipped. A slow, failed or ordinary request is not evidence.
+  let updateSkipped = false, lastCheckStart = -1;
+  function observeUpdateChecks() {
+    if (!window.PerformanceObserver?.supportedEntryTypes?.includes('resource')) return;
+    const observer = new PerformanceObserver(list => {
+      for (const entry of list.getEntries()) {
+        if (entry.startTime < lastCheckStart || !['xmlhttprequest', 'fetch'].includes(entry.initiatorType)) continue;
+        if (!entry.name.startsWith(location.origin + '/api/v1/admin/system/check-updates')) continue;
+        const url = new URL(entry.name);
+        if (url.pathname !== '/api/v1/admin/system/check-updates') continue;
+        lastCheckStart = entry.startTime;
+        const skipped = entry.serverTiming?.some(metric => metric.name === 'helper-skip-update');
+        if (!skipped && !(entry.responseStatus >= 200 && entry.responseStatus < 300)) continue;
+        updateSkipped = Boolean(skipped);
+        scheduleScan();
+      }
+    });
+    observer.observe({ type: 'resource', buffered: true });
+  }
+  function updateCheckHint() {
+    const header = document.querySelector('aside.sidebar .sidebar-header .sidebar-brand');
+    const badge = header?.querySelector(':scope > div.relative > button');
+    if (!badge) return;
+    const root = badge.parentElement;
+    const label = '未自动检查更新，请点刷新手动查询';
+    const status = root.querySelector(':scope > div > div.p-4 > div.text-center > p.text-xs');
+    if (updateSkipped) {
+      if (badge.title !== label) { badge.dataset.helperPriorTitle = badge.title; badge.title = label; }
+      if (status && status.textContent !== label) {
+        status.dataset.helperPriorStatus = status.textContent;
+        status.textContent = label;
+      }
+    } else {
+      if (badge.title === label) badge.title = badge.dataset.helperPriorTitle || '';
+      if (status?.textContent === label) status.textContent = status.dataset.helperPriorStatus || '';
+      delete badge.dataset.helperPriorTitle;
+      if (status) delete status.dataset.helperPriorStatus;
+    }
+  }
   const TABLE = '.table-page-layout .table-scroll-container';
   const BUTTON = 'helper-native-action shrink-0 whitespace-nowrap flex flex-col items-center gap-0.5 rounded-lg p-1.5 text-gray-500 transition-colors hover:bg-gray-100 hover:text-primary-600 dark:hover:bg-dark-700 dark:hover:text-primary-400';
   const DAYS = ['周一', '周二', '周三', '周四', '周五', '周六', '周日'];
@@ -93,7 +154,9 @@
       if (!response.ok) {
         let detail = typeof data?.detail === 'string' ? data.detail : data?.detail?.message || '助手拒绝了此操作。';
         if (response.status === 429) { const retry = response.headers.get('Retry-After'); detail = /^\d+$/.test(retry || '') ? `操作过于频繁，请 ${retry} 秒后重试。` : '操作过于频繁，请稍后再试。'; }
-        if ((kind === 'accounts' || kind === 'users') && !signal?.aborted && currentKind() === kind && token() === credential && (response.status === 401 || response.status === 403)) { state.phase = 'error'; state.error = detail; scheduleScan(); }
+        // A notice can appear above any list. Its access errors belong to the
+        // poll, not to the scheduling or mail buttons underneath the popup.
+        if (!path.startsWith('/native/') && (kind === 'accounts' || kind === 'users') && !signal?.aborted && currentKind() === kind && token() === credential && (response.status === 401 || response.status === 403)) { state.phase = 'error'; state.error = detail; scheduleScan(); }
         throw new Error(detail);
       }
       return data;
@@ -1251,6 +1314,8 @@
       if (!kind || !groups.has(node.parentElement) || node.dataset.helperNativeAction !== kind || state.phase !== 'ready') node.remove();
     }
     scanUseKey(availableRows);
+    scanPolls();
+    if (lastCheckStart >= 0) updateCheckHint();
     if (!kind) {
       plansFor(''); reconcilePlans([]);
       userMailsFor(''); reconcileUserMails([]);
@@ -1260,7 +1325,8 @@
       state.key = key; state.phase = credential ? 'loading' : 'error'; state.error = '请先登录 sub2api。';
       // Guide routes authorize the clicked row themselves; opening either list needs no Helper data.
       if (kind === 'keys' || kind === 'groups') state.phase = credential ? 'ready' : 'idle';
-      else if (credential) request('/status').then(data => { if (state.key === key) { state.status = data; state.phase = 'ready'; scheduleScan(); } }).catch(error => { if (state.key === key) { state.phase = 'error'; state.error = errorMessage(error); scheduleScan(); } });
+      // The account list needs only the default timezone; mail readiness is the users page's cost.
+      else if (credential) request(kind === 'accounts' ? '/status?include_mail=false' : '/status').then(data => { if (state.key === key) { state.status = data; state.phase = 'ready'; scheduleScan(); } }).catch(error => { if (state.key === key) { state.phase = 'error'; state.error = errorMessage(error); scheduleScan(); } });
     }
     const indicator = document.querySelector('[data-helper-native-unavailable]');
     if (state.phase === 'ready') { indicator?.remove(); for (const info of availableRows) inject(info, kind); }
@@ -1290,6 +1356,7 @@
     scanMoreMenu();
   }
   function scheduleScan() { if (!state.scheduled) { state.scheduled = true; requestAnimationFrame(scan); } }
+  observeUpdateChecks();
   const observer = new MutationObserver(scheduleScan);
   observer.observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ['data-row-id', 'hidden', 'aria-hidden'] });
   document.addEventListener('click', observeUseKey, true);

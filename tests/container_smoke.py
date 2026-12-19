@@ -108,12 +108,15 @@ asyncio.run(test())
         token = request("/_helper/api/admin/connection", "POST", {"url": "http://upstream:8000", "admin_key": "fixture-admin-key"})["session"]
         assert request("/_helper/api/admin/schedules")[0]["id"] == schedule["id"], "SQLite did not survive restart"
         assert request("/_helper/api/admin/accounts")[0]["schedulable"] is True, "Schedule did not reconcile on restart"
-        flags = {"benchmark": True, "pricing": True, "ranking": True, "catalog": True, "guide": True}
+        flags = {"benchmark": True, "pricing": True, "ranking": True, "catalog": True, "guide": True, "polls": True}
         saved = request("/_helper/api/admin/modules", "PUT", flags)
         assert saved == {**flags, "guide_public": False, "operations": False, "catalog_prices": True, "ranking_admins": True,
                          "visibility": {**{key: "user" for key in flags}, "operations": "admin"}}
         assert b"feature.js" in request("/_helper/features/catalog")
         assert b"onboarding.js" in request("/_helper/features/guide")
+        assert b'polls.js?v=' in request('/_helper/features/polls')
+        assert request('/_helper/api/admin/polls') == {'items': []}
+        assert b'group-costs.js?v=' in request('/_helper/features/pricing')
         editor = urllib.request.Request(base + '/_helper/api/admin/guide', headers={'Authorization': 'Bearer ' + token})
         with urllib.request.urlopen(editor, timeout=15) as draft:
             publish_headers = {'If-Match': draft.headers['ETag']}
