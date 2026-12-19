@@ -2,6 +2,14 @@
 
 首次审阅记录为 [Wei-Shaw/sub2api](https://github.com/Wei-Shaw/sub2api) 的 `0.2.22`，正式标签 `v0.2.22` 的提交 `b0fa9f3e6eeab1968a53e1289b69daa4bb40ca2b`，检查日期为 2026-11-17。当前版本的精确基线以 [upstream-baseline.json](upstream-baseline.json) 及本次 Release 证据为准。源代码审阅和本地契约测试不等于已在生产实例验证；更新后的接口必须重新检查。
 
+## v0.2.30 跟版核对
+
+- [上游正式版 v0.2.30](https://github.com/Wei-Shaw/sub2api/releases/tag/v0.2.30) 固定到 `bbdd6de93857a7c3c1a678488f9a963ba4406896`。与 v0.2.29 的完整差异为 163 个文件，除 `VERSION` 外 162 个列入兼容性审阅。上游样式与 Tailwind 配置均与本仓库副本逐字节相同。
+- 新增的 `POST /v1/files`、`DELETE /v1/files/:file_id`、对应的 `/files` 根路径别名和 `/manifest.webmanifest` 均绕过网页注入。Helper 不上传视频、不启动 `video_read`。上游部分非流式请求在客户端断开后仍可完成并计费；画廊超时不等于没有扣费，不能据此自动重发。
+- OpenAI OAuth 的 `/v1/models` 可增加图片模型及映射别名。保留网关返回的公开 ID，不在 Helper 猜测映射目标、补造模型或假设别名的模态。新增 `context_window`、`max_context_window` 不等同于公开价格目录的输入、输出上限，不覆盖原有能力来源。Codex 回退版本由上游管理，Helper 不模拟客户端版本。
+- 组合密钥的 CC Switch 导入与「使用密钥」是不同操作。原生指南仍只增强 `UseKeyModal.vue`。公告编辑、弹窗、铃铛详情与 `src_url` 的定位契约、公告受众过滤，以及版本徽标的自动和手动请求形状均未变。可选入口仍须用原站管理员中间件核验空查询，见[跳过自动检查更新](update-check.md)。
+- 钱包用量仍用 `billing_type=0`，按模型聚合的 `cost` 与 `actual_cost` 分别对应倍率前、后的费用。上游账号统计口径不作为采购月费。独立[支付契约](upstream-payment-contract.json)的 11 个文件与 v0.2.29 逐一比对均未变化，订单仍以 `paid_at` 与 `pay_amount` 确认实收。
+
 ## v0.2.29 跟版核对
 
 - 上游固定提交 `b0d97176144fddc6e860a011bb43e10397650165`。Codex 模型清单的 `default_reasoning_level` 兼容字符串和 `{effort}` 两种形式，且只展示网关明确列出的有效默认档。`max` 保留原值，不把 Codex 专用的 `ultra`、`persistent` 当作普通画廊请求的思考档位。
@@ -13,7 +21,7 @@
 
 原生列表增强依赖 `frontend/src/components/common/DataTable.vue` 的 `tr[data-row-id]`，以及 `views/admin/UsersView.vue`、`AccountsView.vue` 的 `row-key="id"` 和操作单元格。脚本在 `/admin/users`、`/admin/accounts` 和 `/admin/groups` 添加管理按钮；在 `/keys` 识别官方「使用密钥」按钮和 `UseKeyModal.vue` 的教程区域。点击时重新读取当前行的数字 ID，不从页面或弹窗提取密钥，不修改原站示例。移动端没有可靠 ID 时不添加操作，不按姓名或顺序推断。上游目前没有可用的全局自定义脚本或行扩展接口，所以通过同源网页代理注入外部脚本与样式，保留上游 CSP，不修改官方镜像。
 
-默认接入只将 `/_helper/` 交给 Helper。原站 API、模型网关、SSE、WebSocket 及静态文件继续由入口直接转发到 sub2api。试点开启注入后，Helper 只接收网页导航 GET，核实返回内容是 SPA 入口后才注入脚本。网页代理独立于管理 API 客户端，使用配置的公网地址重写同源重定向，管理 Key 仅用于 Helper 自身的管理请求。原生身份验证要求 `session_binding_enabled` 明确为 `false`，并逐次核实启用中的管理员身份。入口排除清单已对照 v0.2.24 的 `backend/internal/server/routes/gateway.go` 复核（2026-11-30）：其全部 GET 路由均被排除。
+默认接入只将 `/_helper/` 交给 Helper。原站 API、模型网关、SSE、WebSocket 及静态文件继续由入口直接转发到 sub2api。试点开启注入后，Helper 只接收网页导航 GET，核实返回内容是 SPA 入口后才注入脚本。网页代理独立于管理 API 客户端，使用配置的公网地址重写同源重定向，管理 Key 仅用于 Helper 自身的管理请求。原生身份验证要求 `session_binding_enabled` 明确为 `false`，并逐次核实启用中的管理员身份。入口排除清单已对照 v0.2.30 的 `backend/internal/server/routes/gateway.go` 复核（2026-12-19）：`/v1/files` 与 `/files` 都不作为文档路径。
 
 | 功能 | 方法及路径 | 关键字段 |
 | --- | --- | --- |
@@ -36,7 +44,7 @@
 | 模型统计（含分组过滤） | `GET /api/v1/admin/dashboard/models`、`GET /api/v1/usage/dashboard/models` | 用 `group_id` 过滤；只对单个当前 `subscription_type=standard` 的分组比较人民币用量价，并传 `billing_type=0` 按用量记录筛选余额扣费；分组若曾改过计费类型，不混入历史订阅记录。普通用户用本人 JWT，越权分组返回 403。不把 `cost`、`account_cost` 或预算成本当现金或用于计算价差 |
 | 官方模型价格 | 外部：`Wei-Shaw/model-price-repo` 的 `model_prices_and_context_window.json` 与同名 `.sha256` | 每 token 价格，Helper 换算为每百万 Token；先校验哈希再使用，可用模型页与价格统计共用上次通过 SHA-256 校验的公开价格表，持久缓存只保存目录，不保存任何人的用量。刷新失败时沿用旧价（有时间标记），无有效缓存时才报告目录暂不可用 |
 | 默认模型单价 | `GET /api/v1/admin/channels/model-pricing?model=...` | `found,input_price,output_price,cache_write_price,cache_read_price` |
-| 版本 | `GET /api/v1/admin/system/version` | `data.version`；v0.2.29 此接口也调用 `CheckUpdate(false)`。跳过自动更新时仅定时任务跳过版本和 GitHub 查询，管理员手动触发不受影响。 |
+| 版本 | `GET /api/v1/admin/system/version` | `data.version`；v0.2.30 此接口也调用 `CheckUpdate(false)`。跳过自动更新时仅定时任务跳过版本和 GitHub 查询，管理员手动触发不受影响。 |
 | 公告投票 | `GET /api/v1/announcements`、`GET /api/v1/admin/announcements?search=…` | 前者只用本人 JWT，含已读，由上游按时间、订阅和余额筛选；后者只用管理 Key，按投票标记定向核实归属。以公告 ID 和正文中的精确站内链接关联，不靠标题或页面参数授权。Helper 不代发公告或标记已读。 |
 | 模型检测 | `POST /v1/chat/completions` | 使用普通用户 API Key，OpenAI 兼容协议 |
 | 分组模型清单 | `GET /v1/models` | 使用该分组下管理员名下的普通 API Key；`{data:[{id}]}`，Grok 条目带 `reasoningEfforts`，固定的 Codex 清单为 `{models:[{slug,supported_reasoning_levels}]}`。Helper 只取模型名与网关自述的思考档位；响应包络不是 `code/data` |
@@ -44,7 +52,7 @@
 | 管理员模型密钥 | `GET /api/v1/admin/users/:id/api-keys` | 分页，包含原始 `key`、`user_id`、`group_id`、状态与额度，只在服务端使用 |
 | 分组列表/详情 | `GET /api/v1/admin/groups`、`GET /api/v1/admin/groups/:id` | 完整分页；`rate_multiplier` 和日/周/月额度上限；可用模型页取 active 分组的 `id,name,platform` |
 | 完整用户月消费 | `GET /api/v1/admin/usage/stats?user_id=...` | 显式月起止日期、时区、`nocache=true`；`total_actual_cost,total_requests,total_tokens` |
-| 今日余额扣费（标色规则） | `GET /api/v1/admin/usage/stats?user_id=...&billing_type=0` | 「余额低于今日消耗标色」规则先用 `user-breakdown` 当日总额作上界筛选候选，再以 `billing_type=0`（余额扣费）确认。已核实上游 v0.2.29 的 `UsageHandler.Stats` 将 `billing_type` 传给 `GetStatsWithFilters`，由查询按 `billing_type` 过滤（`0` 为钱包余额，`1` 为订阅）。Helper 保留三路比较，以防其他版本忽略过滤参数；若三者相等且大于零，规则报错且不写入新标记 |
+| 今日余额扣费（标色规则） | `GET /api/v1/admin/usage/stats?user_id=...&billing_type=0` | 「余额低于今日消耗标色」规则先用 `user-breakdown` 当日总额作上界筛选候选，再以 `billing_type=0`（余额扣费）确认。已核实上游 v0.2.30 的 `UsageHandler.Stats` 将 `billing_type` 传给 `GetStatsWithFilters`，由查询按 `billing_type` 过滤（`0` 为钱包余额，`1` 为订阅）。Helper 保留三路比较，以防其他版本忽略过滤参数；若三者相等且大于零，规则报错且不写入新标记 |
 | 余额奖励 | `POST /api/v1/admin/users/:id/balance` | `balance` 为增加额、`operation:add`、月结快照中的备注 `notes`（年月、名次、奖励金额）和 `Idempotency-Key` |
 
 统计日期为 `start_date`、`end_date`，格式 `YYYY-MM-DD`，结束日期含当天。显式传递 `timezone=Asia/Shanghai`（门户排名页传规则时区，未启用规则时为配置时区）。模型统计的 `cost` 为标准计费，`actual_cost` 为实际扣除，`account_cost` 为管理端成本；普通用户页面不应暴露管理端成本。默认模型定价为每 token，换算每百万 token 需乘以一百万，不能直接将累计消费称为单价。
@@ -53,7 +61,7 @@
 
 以下接口均以 `/_helper/api/admin` 为前缀，只供管理会话：
 
-- `GET/PUT /group-costs` 管理按站点、分组 ID 保存的采购月费假设，条件更新同时核对月费模板和已分配比例。只有管理员的模型统计返回 `group_estimate`，使用站点近 30 天、`billing_type=0` 的整组原始聚合 `Σcost` 作倍率分母（v0.2.29 `usage_log_repo_trend.go` 以 `SUM(total_cost)` 返回，按模型汇总、无分页），不限定有官方参考价的行。`Σactual_cost / Σcost` 是历史实际有效倍率，不能用当前倍率反推标准用量；固定费用不参与参考价比较或收支流水。
+- `GET/PUT /group-costs` 管理按站点、分组 ID 保存的采购月费假设，条件更新同时核对月费模板和已分配比例。只有管理员的模型统计返回 `group_estimate`，使用站点近 30 天、`billing_type=0` 的整组原始聚合 `Σcost` 作倍率分母（v0.2.30 `usage_log_repo_trend.go` 以 `SUM(total_cost)` 返回，按模型汇总、无分页），不限定有官方参考价的行。`Σactual_cost / Σcost` 是历史实际有效倍率，不能用当前倍率反推标准用量；固定费用不参与参考价比较或收支流水。
 - `PUT /compatibility/update-policy` 只改本站自动检查策略。`GET /compatibility` 中 `skip_automatic` 是策略，`update_skipped` 是最近一次探测结果；`POST /compatibility/check` 始终手动检查。
 
 - `GET /analytics/models` 保留上游行，并与门户 `/portal/models` 共用 `comparison`。每行标明参考来源和可比状态；可比时返回 `site_cny`、`reference_usd`、`reference_cny`、`difference_cny` 及 `percent`（参考价为零时为 `null`）。按当前基准用 Decimal 折算同一批用量：`site_cny = actual_cost / credits_per_cny`；`reference_cny = Σ(各类 Token × 对应美元单价 / 10⁶) × cny_per_usd`；价差为前者减后者。`comparison.official` 与 `.custom` 各自先加总可比行，再求百分比，不平均各行百分比；`excluded` 标明未计入的行数。订阅、混合或未知范围不比较，缺计数、无效扣费或已使用的 Token 缺单价整行排除。缺折算基准时保留可计算的额度和美元值。`pricing.coverage` 只说明公开库是否可用；`cost` 和 `account_cost` 不进入价差。旧门户管理员 `summary.net` 固定为 `null`，不再计算或返回旧口径的净盈亏金额。

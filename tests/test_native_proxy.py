@@ -343,6 +343,7 @@ class NativeProxyHTTPTests(unittest.IsolatedAsyncioTestCase):
     async def test_document_predicate_excludes_all_audited_gateway_and_static_namespaces(self):
         paths = ("/api", "/api/v1/user/profile", "/v1", "/v1/models", "/v1beta/models", "/backend-api/codex/responses",
                  "/antigravity/models", "/responses", "/responses/compact", "/models", "/models/gpt", "/images", "/images/tasks/task",
+                 "/files", "/files/file-fixture", "/v1/files", "/v1/files/file-fixture",
                  "/videos/request/content", "/tts", "/stt", "/custom-voices/voice/audio", "/realtime", "/chat/completions",
                  "/messages/count_tokens", "/embeddings", "/alpha/search", "/web_search", "/x_search", "/contents/generations/tasks",
                  "/v3/contents/generations/tasks", "/setup/api/config", "/.well-known/oauth-authorization-server", "/health", "/healthz",

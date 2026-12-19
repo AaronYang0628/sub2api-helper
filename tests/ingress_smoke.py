@@ -188,13 +188,14 @@ def main():
                 # v0.2.30: even a navigation-like Accept header must not send the new
                 # gateway paths or the manifest to the HTML injection handler. The
                 # fixture intentionally returns an injectable shell for unknown GETs.
-                for path in ("/manifest.webmanifest", "/v1/files", "/v1/files/file-fixture"):
+                for path in ("/manifest.webmanifest", "/files", "/files/file-fixture", "/v1/files", "/v1/files/file-fixture"):
                     with request(path) as response:
                         assert response.read() == SHELL, path
-                with request("/v1/files/file-fixture", method="DELETE") as response:
-                    assert json.load(response) == {"method": "DELETE", "uri": "/v1/files/file-fixture", "host": host, "admin_key": None}
+                for path in ("/files/file-fixture", "/v1/files/file-fixture"):
+                    with request(path, method="DELETE") as response:
+                        assert json.load(response) == {"method": "DELETE", "uri": path, "host": host, "admin_key": None}
                 for path in ("/api/v1/auth/login", "/api/v1/auth/logout", "/responses?fixture=1", "/chat/completions",
-                             "/v1/files", "/api/v3/contents/generations/tasks"):
+                             "/files", "/v1/files", "/api/v3/contents/generations/tasks"):
                     with request(path, method="POST", data=b'{"fixture":true}', accept="application/json") as response:
                         body = json.load(response)
                     assert body == {"method": "POST", "uri": path, "host": host, "body": '{"fixture":true}', "admin_key": None}, body
