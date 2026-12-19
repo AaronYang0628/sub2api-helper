@@ -95,6 +95,21 @@ class ListingTests(unittest.IsolatedAsyncioTestCase):
                 adapter, _ = await self.adapter(httpx.Response(200, json=raw))
                 self.assertEqual(await adapter.list_models(key), LISTINGS[key])
 
+    async def test_oauth_image_alias_and_window_metadata_stay_within_the_public_projection(self):
+        # v0.2.30: a pinned /v1/models can include both image aliases and Codex windows.
+        rows = [{"id": "custom-img", "owned_by": "openai"},
+                {"id": "gpt-6.3-astra", "context_window": 272000, "max_context_window": 1050000},
+                {"id": "gpt-image-2"}, {"id": "custom-img"}]
+        adapter, seen = await self.adapter(httpx.Response(200, json={"object": "list", "data": rows}))
+        listed = await adapter.list_models(KEY_THREE)
+        self.assertEqual(listed, [{"name": name} for name in ("custom-img", "gpt-6.3-astra", "gpt-image-2")])
+        self.assertEqual(model_profile(None, listed[0])["output_modalities"], [])
+        # A gateway window is not a verified max_input_tokens or an output limit.
+        profile = model_profile(None, listed[1])
+        self.assertIsNone(profile["context_tokens"])
+        self.assertIsNone(profile["max_output_tokens"])
+        self.assertEqual([r.url.path for r in seen], ["/v1/models"])
+
     async def test_empty_listing_is_a_valid_answer(self):
         adapter, _ = await self.adapter(httpx.Response(200, json={"object": "list", "data": []}))
         self.assertEqual(await adapter.list_models("k"), [])
