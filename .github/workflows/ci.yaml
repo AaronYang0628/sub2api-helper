@@ -89,6 +89,8 @@ jobs:
               exit 1
             fi
           done
+          node tests/native_ui/polls.cjs
+          node tests/console_ui/group_costs.cjs
       - name: Verify the GitHub Pages demo under a repository prefix
         env:
           HELPER_CHROMIUM_PATH: /usr/bin/google-chrome
@@ -99,7 +101,9 @@ jobs:
       - run: docker build --label "org.opencontainers.image.revision=$GITHUB_SHA" -t sub2api-helper:test .
       - run: python tests/container_smoke.py sub2api-helper:test
       - name: Verify ingress isolation and native UI rollback
-        run: python tests/ingress_smoke.py sub2api-helper:test
+        run: |
+          python tests/ingress_smoke.py sub2api-helper:test
+          python tests/update_ingress_smoke.py sub2api-helper:test
       - name: Verify compatibility approval and source fingerprints
         if: steps.release.outputs.exists == 'true'
         run: |

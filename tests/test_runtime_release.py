@@ -1,4 +1,7 @@
 """The running helper compares official Releases, independently of main."""
+from dataclasses import replace
+import secrets
+import tempfile
 import unittest
 from unittest.mock import AsyncMock, patch
 
@@ -50,6 +53,61 @@ class RuntimeReleaseTests(unittest.TestCase):
             self.assertNotIn("authorization", request.headers)
             self.assertNotIn("x-api-key", request.headers)
         return response.json(), requests
+
+    def test_automatic_update_switch_is_site_scoped_and_manual_check_still_works(self):
+        root = '/_helper/api/admin/compatibility'
+        policy = root + '/update-policy'
+        ingress = '/_helper/internal/auto-update-policy'
+        with tempfile.TemporaryDirectory() as temp:
+            cfg = Config(sub2api_url='https://s.example.test', sub2api_admin_key='mock-upstream',
+                         admin_token=secrets.token_urlsafe(32), db_path=temp + '/state.db')
+            auth = {'Authorization': 'Bearer ' + cfg.admin_token}
+            upstream = FakeUpstream()
+            upstream.request = AsyncMock(return_value={'items': [], 'session_binding_enabled': False,
+                                                       'custom_menu_items': [], 'version': __version__})
+            with TestClient(create_app(cfg, upstream=upstream, mailer=FakeMailer(), background=False)) as browser:
+                self.assertFalse(browser.get(root, headers=auth).json()['skip_automatic'])
+                self.assertEqual(browser.get(ingress).status_code, 404)
+                self.assertEqual(browser.put(policy, json={'skip_automatic': True}).status_code, 401)
+                for body in ({}, {'skip_automatic': 1}, {'skip_automatic': True, 'extra': True}):
+                    self.assertEqual(browser.put(policy, headers=auth, json=body).status_code, 422)
+                self.assertEqual(browser.put(policy, headers=auth, json={'skip_automatic': True}).status_code, 200)
+                result = browser.get(ingress)
+                self.assertEqual((result.status_code, result.content), (204, b''))
+                self.assertEqual(result.headers['x-helper-skip-auto-update'], '1')
+                self.assertEqual(result.headers['cache-control'], 'no-store')
+                for header in (auth, {'cookie': 'anything=1'}, {'x-api-key': 'anything'}):
+                    self.assertEqual(browser.get(ingress, headers=header).status_code, 404)
+                self.assertEqual(browser.get(ingress + '?force=true').status_code, 404)
+                upstream.request.assert_not_awaited()
+
+            # Startup runs one real compatibility tick. No real network, including on regression.
+            network = []
+            def offline(request):
+                network.append(request.url.path)
+                raise httpx.ConnectTimeout('offline')
+
+            app = create_app(cfg, upstream=upstream, mailer=FakeMailer())
+            with patch('helper.app.httpx.AsyncClient', lambda **kw: HTTPClient(transport=httpx.MockTransport(offline), **kw)), TestClient(app) as browser:
+                report = browser.get(root, headers=auth).json()
+                self.assertTrue(report['skip_automatic'])
+                self.assertTrue(report['update_skipped'])
+                self.assertIsNone(report['update_available'])
+                self.assertEqual([c.args[1] for c in upstream.request.await_args_list],
+                                 ['/api/v1/admin/accounts', '/api/v1/admin/users', '/api/v1/admin/settings'])
+                self.assertEqual(network, [])
+                manual = browser.post(root + '/check', headers=auth).json()
+                self.assertFalse(manual['update_skipped'])
+                self.assertEqual(upstream.request.await_args.args[1], '/api/v1/admin/system/version')
+                self.assertEqual(network, ['/repos/Wei-Shaw/sub2api/releases/latest'])
+                self.assertTrue(browser.get(root, headers=auth).json()['skip_automatic'])
+            other = replace(cfg, sub2api_url='https://other.example.test')
+            with TestClient(create_app(other, upstream=FakeUpstream(), mailer=FakeMailer(), background=False)) as browser:
+                self.assertEqual(browser.get(ingress).status_code, 404)
+            with TestClient(create_app(cfg, upstream=FakeUpstream(), mailer=FakeMailer(), background=False)) as browser:
+                self.assertEqual(browser.get(ingress).status_code, 204)
+                self.assertEqual(browser.put(policy, headers=auth, json={'skip_automatic': False}).status_code, 200)
+                self.assertEqual(browser.get(ingress).status_code, 404)
 
     def test_same_official_version_and_tag_commit_is_current(self):
         report, requests = self.query("v" + __version__, BASELINE)

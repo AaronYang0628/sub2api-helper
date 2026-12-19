@@ -12,7 +12,8 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
 (async () => {
   const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'helper-console-ui-'));
   let publicOrigin = 'https://api.example.test', syncedOrigin = publicOrigin;
-  let modules = { benchmark: true, pricing: false, ranking: true, catalog: true, operations: false, guide: false, guide_public: false, catalog_prices: true, visibility: { benchmark: 'user', pricing: 'user', ranking: 'user', catalog: 'user', operations: 'admin', guide: 'user' } };
+  let skipAutomatic = false;
+  let modules = { benchmark: true, pricing: false, ranking: true, catalog: true, operations: false, guide: false, polls: false, guide_public: false, catalog_prices: true, visibility: { benchmark: 'user', pricing: 'user', ranking: 'user', catalog: 'user', operations: 'admin', guide: 'user', polls: 'user' } };
   let rejectSave = false, rejectSync = false, unverified = false, rejectModules = false, rejectMenuRead = false;
   let legacyMail = true, smtpSaved = false, rejectSmtpSave = false, failSmtpTest = false, noLogin = false;
   const missingSecret = '尚未在 Helper 填写 SMTP 密码';
@@ -24,9 +25,12 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
   const auditEntries = Array.from({ length: 25 }, (_, index) => ({
     id: 25 - index, at: `2026-11-02T07:${String(59 - index).padStart(2, '0')}:00Z`,
     action: ['schedule.update', 'user.email', 'rule.test_email', 'modules.sync', 'automation.run'][index % 5],
-    target: String(100 + index), status: index % 7 === 6 ? 'error' : 'ok',
-    detail: index % 7 === 6 ? 'SMTP 发送失败，请检查配置' : `规则 #${1 + (index % 3)} 已按配置执行`,
+    target: String(100 + index), status: index % 7 === 6 ? 'error' : index === 3 ? 'warning' : 'ok',
+    detail: index % 7 === 6 ? 'SMTP 发送失败，请检查配置' : index === 3 ? '发送结果未知，等待人工核对' : `规则 #${1 + (index % 3)} 已按配置执行`,
   }));
+  // Soft-archive waterline of the mock store: rows with id <= auditBoundary answer only in the archived view.
+  let auditBoundary = 0;
+  const auditScoped = archived => auditEntries.filter(entry => archived ? entry.id <= auditBoundary : entry.id > auditBoundary);
   let rules = [{ id: '1', name: '旧闲置提醒规则', days: 30, subject: '账户长期未使用提醒', body: '您好 {username}', disable_after_email: false, enabled: false }];
   rules.push({ ...rules[0], id: '2', name: '启用中的提醒', enabled: true, subject: '提醒 · {username}' });
   const reminderUsers = [
@@ -144,7 +148,7 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
       { user_id: 104, rank: 1, amount: '50', month: '2026-09', status: 'skipped' }] }
   ];
   const writes = [], errors = [], resources = [], pendingMetrics = [], requests = [];
-  const labels = { benchmark: '智商检测', pricing: '模型价格统计', ranking: '用户用量排名', catalog: '可用模型', operations: '站点收支公开', guide: '使用前必读' };
+  const labels = { benchmark: '智商检测', pricing: '模型价格统计', ranking: '用户用量排名', catalog: '可用模型', operations: '站点收支公开', guide: '使用前必读', polls: '公告投票' };
   const guideDefaults = JSON.parse(await fs.readFile(path.join(root, 'helper/guide-content.json'), 'utf8'));
   let handbook = structuredClone(guideDefaults);
   // Uploaded illustrations keep their exact bytes so a regression proves the round trip; the real
@@ -168,7 +172,11 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
         if (holdMetrics) { pendingMetrics.push(res); return; }
         if (metricFailure[route]) { code = metricFailure[route]; result = { detail: '此统计暂不可用' }; } else result = metricReply(route, url.searchParams.get('group_id') ?? '1');
       }
-      if (route === '/compatibility') { if (holdCompatibility) { pendingCompatibility.push(res); return; } result = { checks: [] }; }
+      if (route === '/compatibility') { if (holdCompatibility) { pendingCompatibility.push(res); return; } result = { checks: [], skip_automatic: skipAutomatic, update_skipped: skipAutomatic }; }
+      if (route === '/compatibility/update-policy' && req.method === 'PUT') {
+        assert.equal(typeof body.skip_automatic, 'boolean');
+        skipAutomatic = body.skip_automatic; result = { skip_automatic: skipAutomatic };
+      }
       if (route === '/connection') result = { configured: true, upstream_url: 'https://api.example.test', public_url: publicOrigin };
       else if (route === '/status') {
         if (unverified) { code = 401; result = { detail: '未授权' }; }
@@ -395,14 +403,42 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
         // the query the endpoint answers the bare list the pre-pagination server always sent.
         if (auditGate) { const wait = auditGate; auditGate = null; await wait; }
         if (failAudit) { code = 503; result = { detail: '执行记录暂不可用' }; }
-        else if (!url.searchParams.has('page') && !url.searchParams.has('page_size') && !url.searchParams.has('max_id')) result = auditEntries;
+        else if (!url.searchParams.has('page') && !url.searchParams.has('page_size') && !url.searchParams.has('max_id') && !url.searchParams.has('archived')) result = auditScoped(false);
         else {
           const page = Math.max(1, Number(url.searchParams.get('page')) || 1);
           const size = Math.min(100, Math.max(1, Number(url.searchParams.get('page_size')) || 20));
           const maxParam = url.searchParams.has('max_id') ? Number(url.searchParams.get('max_id')) : null;
-          const scoped = maxParam ? auditEntries.filter(entry => entry.id <= maxParam) : auditEntries;
+          const base = auditScoped(url.searchParams.get('archived') === 'true');
+          const scoped = maxParam ? base.filter(entry => entry.id <= maxParam) : base;
           const snapshot = maxParam ?? (scoped.length ? Math.max(...scoped.map(entry => entry.id)) : null);
           result = { items: scoped.slice((page - 1) * size, page * size), page, page_size: size, total: scoped.length, max_id: snapshot };
+        }
+      }
+      else if (route === '/audit/archive/preview') {
+        const maxParam = Number(url.searchParams.get('max_id'));
+        const pendingRows = auditEntries.filter(entry => entry.id > auditBoundary && entry.id <= maxParam);
+        const live = auditEntries.length ? Math.max(...auditEntries.map(entry => entry.id)) : null;
+        result = { max_id: maxParam, pending: pendingRows.length,
+          failed: pendingRows.filter(entry => entry.status === 'error').length,
+          warning: pendingRows.filter(entry => entry.status === 'warning').length,
+          archived_total: auditScoped(true).length, retention: 10000,
+          stale: Boolean((live !== null && maxParam > live) || !auditEntries.some(entry => entry.id === maxParam)) };
+      }
+      else if (route === '/audit/archive' && req.method === 'POST') {
+        const live = auditEntries.length ? Math.max(...auditEntries.map(entry => entry.id)) : null;
+        if (body.max_id <= auditBoundary) {
+          result = { archived_through: auditBoundary, newly_archived: 0, archived_total: auditScoped(true).length, current_total: auditScoped(false).length, retention: 10000 };
+        } else if (live === null || body.max_id > live || !auditEntries.some(entry => entry.id === body.max_id)) {
+          code = 409; result = { detail: '记录快照已过期，请刷新执行记录后重试' };
+        } else {
+          const pendingRows = auditEntries.filter(entry => entry.id > auditBoundary && entry.id <= body.max_id);
+          const counts = { pending: pendingRows.length, failed: pendingRows.filter(entry => entry.status === 'error').length, warning: pendingRows.filter(entry => entry.status === 'warning').length };
+          if (body.pending !== counts.pending || body.failed !== counts.failed || body.warning !== counts.warning) {
+            code = 409; result = { detail: '记录数量在确认期间发生变化，请刷新执行记录后重试' };
+          } else {
+            auditBoundary = body.max_id;
+            result = { archived_through: auditBoundary, newly_archived: counts.pending, archived_total: auditScoped(true).length, current_total: auditScoped(false).length, retention: 10000 };
+          }
         }
       }
       res.writeHead(code, { 'Content-Type': 'application/json', ...extraHeaders }); res.end(JSON.stringify(result)); return;
@@ -457,7 +493,8 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
     assert.equal(await page.locator('#connection-summary').isVisible(), true, 'connected setup shows compact connection summary bar');
     assert.equal(await page.locator('#connection-form').isVisible(), false, 'connected setup hides credential input form by default');
     const switches = page.locator('.module-bottom .helper-switch');
-    assert.equal(await switches.count(), 6);
+    assert.equal(await switches.count(), 7);
+    await page.getByRole('button', { name: '管理投票', exact: true }).waitFor();
     const measureSwitches = async () => {
       const measured = await switches.evaluateAll(nodes => nodes.map(node => {
         const caption = node.lastElementChild;
@@ -482,7 +519,7 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
     // The green custom-menu icons belong to sub2api's sidebar, not either surface in the Helper console.
     for (const [selector, names] of [
       ['#navigation .nav-item', ['clock', 'grid', 'chartBar', 'trophy', 'creditCard', 'shield']],
-      ['.module-icon', ['sparkles', 'chartBar', 'trophy', 'cube', 'creditCard', 'infoCircle']],
+      ['.module-icon', ['sparkles', 'chartBar', 'trophy', 'cube', 'creditCard', 'infoCircle', 'checkCircle']],
     ]) {
       const actual = await page.locator(`${selector} svg`).evaluateAll(nodes => nodes.map(n => n.innerHTML));
       assert.deepEqual(actual, await page.evaluate(keys => keys.map(key => helperIcon(key).innerHTML), names));
@@ -504,17 +541,66 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
     assert.equal((await putGuide).status(), 200);
     assert.equal(handbook.chapters[0].title, '如何建密钥');
     assert.equal(modules.guide, false);
+    // The built-in document carries no markers, so the preview keeps the verbatim single-paragraph shape.
+    assert.equal(await guideEditor.locator('[data-onb="preview"] .onb-md').count(), 0, 'plain handbook text never builds the Markdown container');
+    assert((await guideEditor.locator('[data-onb="preview"] .gh-step-text').count()) >= 1, 'plain steps still render as the original text paragraph');
     // Chapters can be added and removed; the five built-ins keep their ids, a new one gets an opaque id.
     await guideEditor.getByRole('button', { name: '添加章节', exact: true }).click();
     await chapterTitle.fill('常见问题');
     const addedStep = guideEditor.locator('[data-onb-step="0"]').first();
     await addedStep.locator('input').first().fill('先看公告');
-    await addedStep.locator('textarea').first().fill('站点公告里会写明维护时间。');
+    const addedText = addedStep.locator('textarea').first();
+    await addedText.fill('站点公告里会写明维护时间。');
+    // The bold control wraps the selection in ** markers, unwraps it on a second press and drops a
+    // placeholder pair at the caret when nothing is selected; the hint states the supported subset.
+    const boldButton = addedStep.getByRole('button', { name: '加粗选中文字', exact: true });
+    await boldButton.waitFor();
+    await addedStep.getByText(/支持 \*\*加粗\*\*、\*斜体\*、`代码`/).waitFor();
+    await addedText.evaluate(node => { node.focus(); node.setSelectionRange(2, 4); });
+    await boldButton.click();
+    assert.equal(await addedText.inputValue(), '站点**公告**里会写明维护时间。', 'the bold button wraps the selected characters');
+    await boldButton.click();
+    assert.equal(await addedText.inputValue(), '站点公告里会写明维护时间。', 'pressing it again on the same selection unwraps the markers');
+    await addedText.evaluate(node => { node.focus(); node.setSelectionRange(0, 0); });
+    await boldButton.click();
+    assert.equal(await addedText.inputValue(), '**加粗文字**站点公告里会写明维护时间。', 'an empty selection inserts a placeholder pair at the caret');
+    const richMarkdown = '先看**必读**公告，再*稍等*片刻；命令用 `systemctl restart demo`。\n记住：\n- **不要**贴出密钥\n- 注意 `*` 原样\n1. 第一项\n2. 第二项\n未闭合 **标记 与算式 2 * 3 * 4 保持原文。\n***三星*** 不成对；跨行 **标记\n换行后** 也不再闭合。\n<script>alert("x")</script> 与 ![图](https://evil.example.test/x.png) 与 [链接](https://evil.example.test) 都按文本显示。';
+    const lines = '第一行\n- 第二行\n\n1. 第三行';
+    await addedText.fill(lines);
+    await addedText.selectText();
+    await boldButton.click();
+    assert.equal(await addedText.inputValue(), '**第一行**\n- **第二行**\n\n1. **第三行**');
+    await guideEditor.locator('[data-onb="preview"] strong').nth(2).waitFor();
+    await boldButton.click();
+    assert.equal(await addedText.inputValue(), lines);
+    await addedText.fill('价格*数量**重点**');
+    await guideEditor.locator('[data-onb="preview"] strong').getByText('重点', { exact: true }).waitFor();
+    assert.equal(await guideEditor.locator('[data-onb="preview"] em').count(), 0);
+    await addedText.fill(richMarkdown);
     await guideEditor.locator('[data-onb="preview"]').getByText('常见问题', { exact: true }).waitFor();
+    const preview = guideEditor.locator('[data-onb="preview"]');
+    await preview.locator('.onb-md').waitFor();
+    assert.deepEqual(await preview.locator('strong').allTextContents(), ['必读', '不要'], 'paired ** renders bold, inside paragraphs and list items alike');
+    assert.deepEqual(await preview.locator('em').allTextContents(), ['稍等'], 'paired single asterisks render italic');
+    assert.deepEqual(await preview.locator('code').allTextContents(), ['systemctl restart demo', '*'], 'backticks render inline code and asterisks inside code stay literal');
+    assert.deepEqual(await preview.locator('ul.onb-md-list li').allTextContents(), ['不要贴出密钥', '注意 * 原样'], 'dash lines become one unordered list');
+    assert.deepEqual(await preview.locator('ol.onb-md-list li').allTextContents(), ['第一项', '第二项'], 'numbered lines become one ordered list');
+    assert.equal(await preview.locator('script').count(), 0, 'raw HTML never becomes an element');
+    assert.equal(await preview.locator('img').count(), 0, 'image syntax never builds a request');
+    assert.equal(await preview.locator('a').count(), 0, 'link syntax never builds an anchor');
+    const previewText = await preview.textContent();
+    assert(previewText.includes('<script>alert("x")</script>'), 'raw HTML stays verbatim text');
+    assert(previewText.includes('![图](https://evil.example.test/x.png)'), 'image syntax stays verbatim text');
+    assert(previewText.includes('[链接](https://evil.example.test)'), 'link syntax stays verbatim text');
+    assert(previewText.includes('未闭合 **标记'), 'unclosed markers stay verbatim');
+    assert(previewText.includes('2 * 3 * 4'), 'plain asterisks between spaces stay verbatim');
+    assert(previewText.includes('***三星***'), 'runs of three stars never lose characters');
+    assert(previewText.includes('跨行 **标记\n换行后** 也不再闭合'), 'markers never pair across line breaks');
     let putAdded = page.waitForResponse(r => r.url().endsWith('/admin/guide') && r.request().method() === 'PUT');
     await guideEditor.getByRole('button', { name: '保存', exact: true }).click();
     assert.equal((await putAdded).status(), 200);
     assert.equal(handbook.chapters.length, 6);
+    assert.equal(handbook.chapters[5].steps[0].text, richMarkdown, 'the document saves the markers verbatim, never rendered HTML');
     assert.match(handbook.chapters[5].id, /^c[0-9a-f]{8}$/);
     assert.deepEqual(handbook.chapters.slice(0, 5).map(chapter => chapter.id), ['keys', 'topup', 'status', 'models', 'errors']);
     const removeChapter = guideEditor.getByRole('button', { name: '删除当前章节及其全部步骤', exact: true });
@@ -606,14 +692,14 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
     await page.getByRole('button', { name: '关闭通知', exact: true }).click();
     // Each page chooses where upstream lists it; the reference-price setting rides on the same verified save.
     const placements = page.locator('.module-placement');
-    assert.deepEqual(await page.locator('.module-card h2').allTextContents(), ['智商检测', '模型价格统计', '用户用量排名', '可用模型', '站点收支公开', '使用前必读']);
-    assert.equal(await placements.count(), 6);
+    assert.deepEqual(await page.locator('.module-card h2').allTextContents(), Object.values(labels));
+    assert.equal(await placements.count(), 7);
     assert.deepEqual(await placements.locator('input[value="admin"]:checked').evaluateAll(inputs => inputs.map(input => input.name)), ['module-placement-operations']);
     assert.equal(await catalogModule.locator('.module-option input').getAttribute('aria-label'), '显示参考价');
     const moduleWrite = () => writes.filter(item => item.path.endsWith('/modules') && item.method === 'PUT').at(-1).body;
     await placements.nth(2).locator('input[value="admin"]').check(); await page.getByText('「用户用量排名」已移到管理员端，菜单已同步', { exact: true }).waitFor();
     assert.equal(moduleWrite().visibility.ranking, 'admin'); assert.equal(moduleWrite().pricing, true, 'the save states the whole module configuration');
-    assert.deepEqual(modules.visibility, { benchmark: 'user', pricing: 'user', ranking: 'admin', catalog: 'user', operations: 'admin', guide: 'user' });
+    assert.deepEqual(modules.visibility, { benchmark: 'user', pricing: 'user', ranking: 'admin', catalog: 'user', operations: 'admin', guide: 'user', polls: 'user' });
     assert((await page.locator('.module-card').nth(2).locator('.module-url').textContent()).endsWith('/_helper/features/ranking（仅管理员侧栏）'), 'the menu preview says where upstream will list the page');
     assert.equal(await page.locator('.module-placement').nth(2).locator('input[value="admin"]').isChecked(), true);
     const address = publicOrigin + '/_helper/features/ranking';
@@ -731,6 +817,25 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
       }
       await page.setViewportSize(previous);
     }
+    const updatePolicy = page.getByRole('checkbox', { name: '跳过自动检查更新' });
+    assert.equal(await updatePolicy.isChecked(), false);
+    const beforePolicy = writes.length;
+    await updatePolicy.check();
+    await page.getByText('已保存跳过自动检查的设置，原站需另行接入入口规则', { exact: true }).waitFor();
+    assert.deepEqual(writes.slice(beforePolicy).map(w => [w.path, w.body]), [['/_helper/api/admin/compatibility/update-policy', { skip_automatic: true }]]);
+    const beforeSystem = requests.length;
+    let releaseCounts;
+    const countsBlocked = new Promise(resolve => { releaseCounts = resolve; });
+    await page.route('**/_helper/api/admin/accounts', async route => { await countsBlocked; await route.continue(); }, { times: 1 });
+    await page.reload();
+    await page.getByText('本次已跳过', { exact: true }).waitFor();
+    assert.equal(await updatePolicy.isChecked(), true);
+    assert.equal(await page.locator('.stats-grid .stat-value').first().textContent(), '…');
+    assert(!requests.slice(beforeSystem).some(r => r.path === '/modules'));
+    releaseCounts();
+    await page.waitForFunction(() => document.querySelector('.stats-grid .stat-value')?.textContent === '2');
+    await updatePolicy.uncheck();
+    await page.getByText('已恢复自动检查', { exact: true }).waitFor();
     const facts = page.locator('.detail-grid');
     assert.deepEqual(await facts.locator('dt').allTextContents(), ['服务地址', '默认时区', '邮件服务', '外链域名', '版本', '调度引擎']);
     assert.deepEqual(await facts.locator('dd').allTextContents(), ['https://api.example.test', 'America/New_York', '已配置 使用 Helper 环境变量', publicOrigin, 'fixture', '运行中']);
@@ -818,6 +923,53 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
     await auditSection.getByText('显示第 11 到 20 条，共 25 条', { exact: true }).waitFor();
     assert.deepEqual(requests.map(item => item.method + ' ' + item.path + item.search), ['GET /audit?page=2&page_size=10&max_id=25'], 'in-place retry replays only the failed audit page');
     assert.equal(await smtpDraft.inputValue(), 'fixture unsaved draft', 'in-place recovery preserves the unsaved SMTP draft');
+    // Archiving moves the confirmed snapshot range into the archived view with exact counts in the
+    // dialog; a record written mid-confirmation stays current, and the SMTP draft survives it all.
+    await smtpDraft.fill('fixture unsaved draft');
+    auditEntries.unshift({ id: 26, at: '2026-11-02T08:30:00Z', action: 'engine.tick', target: 'live-26', status: 'ok', detail: '归档确认期间新增' });
+    const dialogMessages = [];
+    const captureDialog = dialog => dialogMessages.push(dialog.message());
+    page.on('dialog', captureDialog);
+    requests.length = 0;
+    const writesBeforeArchive = writes.length;
+    await auditSection.getByRole('button', { name: '归档当前记录', exact: true }).click();
+    await page.getByText('已归档 25 条执行记录', { exact: true }).waitFor();
+    page.off('dialog', captureDialog);
+    assert.equal(dialogMessages.length, 1, 'archiving asks exactly once');
+    assert(dialogMessages[0].includes('范围：本实例全部记录中截至当前已读取快照的 25 条（含失败 3 条、警告 1 条）'), `the dialog quotes exact instance-wide counts: ${dialogMessages[0]}`);
+    assert(dialogMessages[0].includes('归档不删除任何记录、不释放磁盘空间，仍遵循约 10000 条的滚动保留，不是永久备份'), 'the dialog states the retention limit');
+    assert(dialogMessages[0].includes('确认期间新产生的记录保留在「当前」'), 'the dialog states concurrent records stay current');
+    assert.deepEqual(requests.map(item => item.method + ' ' + item.path + item.search), [
+      'GET /audit/archive/preview?max_id=25',
+      'POST /audit/archive',
+      'GET /audit?page=1&page_size=10',
+    ], 'archiving previews, posts and repaints only the audit card');
+    assert.deepEqual(writes.slice(writesBeforeArchive).map(item => [item.method, item.path, item.body]), [['POST', '/_helper/api/admin/audit/archive', { max_id: 25, pending: 25, failed: 3, warning: 1 }]], 'the post repeats the confirmed snapshot counts');
+    await auditSection.getByText('显示第 1 到 1 条，共 1 条', { exact: true }).waitFor();
+    assert.equal(await auditRows.count(), 1, 'only the record written mid-confirmation stays current');
+    assert.equal((await auditRows.locator('td:nth-child(3)').allTextContents())[0], 'live-26');
+    assert.equal(await auditSection.locator('.card-header p').textContent(), '共 1 条记录');
+    assert.equal(await auditSection.getByRole('button', { name: '归档当前记录', exact: true }).isDisabled(), false, 'the new current record can itself be archived in a later pass');
+    // The archived view pages independently and nothing is lost; switching back is always possible.
+    requests.length = 0;
+    await auditSection.getByLabel('记录范围', { exact: true }).selectOption('archived');
+    await auditSection.getByText('显示第 1 到 10 条，共 25 条', { exact: true }).waitFor();
+    assert.deepEqual(requests.map(item => item.method + ' ' + item.path + item.search), ['GET /audit?page=1&page_size=10&archived=true'], 'the archived view reads its own scope');
+    assert.equal(await auditRows.count(), 10);
+    assert((await auditRows.locator('td:nth-child(3)').allTextContents()).includes('100'), 'archived rows are the confirmed range');
+    assert.equal(await auditSection.locator('.card-header p').textContent(), '共 25 条已归档记录');
+    assert.equal(await auditSection.getByRole('button', { name: '归档当前记录', exact: true }).isVisible(), false, 'the archived view cannot be archived again');
+    assert.equal(await auditSection.getByLabel('记录范围', { exact: true }).inputValue(), 'archived');
+    await auditSection.locator('.table-page-nav button[data-page="3"]').click();
+    await auditSection.getByText('显示第 21 到 25 条，共 25 条', { exact: true }).waitFor();
+    assert.equal(await auditRows.count(), 5, 'the archived view paginates the full archived range');
+    assert.equal(await smtpDraft.inputValue(), 'fixture unsaved draft', 'the unsaved SMTP draft survives archiving and view switches');
+    requests.length = 0;
+    await auditSection.getByLabel('记录范围', { exact: true }).selectOption('current');
+    await auditSection.getByText('显示第 1 到 1 条，共 1 条', { exact: true }).waitFor();
+    assert.deepEqual(requests.map(item => item.method + ' ' + item.path + item.search), ['GET /audit?page=1&page_size=10'], 'switching back reads the current scope fresh');
+    auditEntries.shift();
+    auditBoundary = 0;
     await smtpDraft.fill('');
     // Legacy hash anchors still resolve to their sections on the system page.
     for (const [hash, anchor] of [['audit', 'system-audit'], ['compatibility', 'system-compatibility']]) {

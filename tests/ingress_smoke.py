@@ -76,6 +76,9 @@ def fixture():
             else:
                 self.reply(SHELL, "text/html; charset=utf-8")
 
+        def do_DELETE(self):
+            self.reply({"method": "DELETE", "uri": self.path, "host": self.headers.get("Host"), "admin_key": self.headers.get("x-api-key")})
+
         def do_POST(self):
             raw = self.rfile.read(int(self.headers.get("Content-Length", "0")))
             if self.path in ("/responses?stream=1", "/v1/chat/completions?stream=1"):
@@ -182,7 +185,17 @@ def main():
                     with request(path, accept="application/json") as response:
                         body = json.load(response)
                     assert body["host"] == host and body["uri"] == path
-                for path in ("/api/v1/auth/login", "/api/v1/auth/logout", "/responses?fixture=1", "/chat/completions", "/api/v3/contents/generations/tasks"):
+                # v0.2.30: even a navigation-like Accept header must not send the new
+                # gateway paths or the manifest to the HTML injection handler. The
+                # fixture intentionally returns an injectable shell for unknown GETs.
+                for path in ("/manifest.webmanifest", "/files", "/files/file-fixture", "/v1/files", "/v1/files/file-fixture"):
+                    with request(path) as response:
+                        assert response.read() == SHELL, path
+                for path in ("/files/file-fixture", "/v1/files/file-fixture"):
+                    with request(path, method="DELETE") as response:
+                        assert json.load(response) == {"method": "DELETE", "uri": path, "host": host, "admin_key": None}
+                for path in ("/api/v1/auth/login", "/api/v1/auth/logout", "/responses?fixture=1", "/chat/completions",
+                             "/files", "/v1/files", "/api/v3/contents/generations/tasks"):
                     with request(path, method="POST", data=b'{"fixture":true}', accept="application/json") as response:
                         body = json.load(response)
                     assert body == {"method": "POST", "uri": path, "host": host, "body": '{"fixture":true}', "admin_key": None}, body

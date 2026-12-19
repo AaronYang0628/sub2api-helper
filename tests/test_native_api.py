@@ -144,6 +144,7 @@ class NativeApiTests(unittest.TestCase):
                  ("get", "/_helper/api/users/7", None),
                  ("post", "/_helper/api/users/7/email", {"subject": "Hi", "body": "Hi"}),
                  ("get", "/_helper/api/status", None),
+                 ("get", "/_helper/api/status?include_mail=false", None),
                  ("get", "/_helper/api/accounts/schedule-summaries?account_id=1", None)]
         for method, path, body in calls:
             with self.subTest(method=method, path=path):
@@ -154,6 +155,27 @@ class NativeApiTests(unittest.TestCase):
     def test_status_has_capabilities_without_credentials(self):
         self.assertEqual(self.client.get("/_helper/api/status").json(),
                          {"timezone": "Asia/Shanghai", "mail_configured": True, "mail_problem_text": None})
+
+    def test_status_timezone_only_never_resolves_mail_readiness(self):
+        # The account list reads this variant for the default timezone alone: no mail status is
+        # resolved, so nothing on the upstream SMTP settings path is touched. The plain read and the
+        # users page keep the full answer and still pay for the live check.
+        original = self.engine.mail_status
+        calls = []
+
+        async def spy():
+            calls.append(1)
+            return await original()
+
+        self.engine.mail_status = spy
+        response = self.client.get("/_helper/api/status", params={"include_mail": "false"})
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(response.json(), {"timezone": "Asia/Shanghai"})
+        self.assertEqual(calls, [])
+        for query in ("", "?include_mail=true", "?include_mail=yes"):
+            with self.subTest(query=query):
+                self.assertEqual(self.client.get("/_helper/api/status" + query).json()["mail_configured"], True)
+        self.assertEqual(len(calls), 3)
 
     def test_friday_window_still_applies_on_saturday_in_shanghai(self):
         # Saturday 08:00 CST belongs to Friday's 23:00 opening day.
@@ -390,7 +412,7 @@ class NativeApiTests(unittest.TestCase):
         self.assertEqual(updated["account_ids"], [])
         self.assertFalse(updated["enabled"])
 
-    def test_schedule_summaries_read_one_listing_and_one_plan_snapshot_per_batch(self):
+    def test_schedule_summaries_read_one_listing_and_recheck_plans_after_it(self):
         self.plan(name="夜间主力账号", weekdays=[4])
         rule = self.plan(owner="setup", native_account_id=None, account_ids=[2, 3], name="共享夜间",
                          start="22:00", end="08:00", weekdays=[0, 4], timezone="Asia/Tokyo")
@@ -413,7 +435,9 @@ class NativeApiTests(unittest.TestCase):
              "timezone": "Asia/Tokyo", "weekdays": [0, 4]},
         ]})
         self.assertEqual(self.upstream.account_reads, 1)
-        self.assertEqual(listing.call_count, 1)
+        # The plans decide first, and the snapshot is read again after the listing returns so a plan
+        # edited while it was in flight cannot produce a stale marker.
+        self.assertEqual(listing.call_count, 2)
         self.assertEqual(self.store.list("schedules"), before)
         self.assertEqual(self.upstream.writes, [])
         self.assertEqual(self.store.audits(), [])
@@ -421,6 +445,9 @@ class NativeApiTests(unittest.TestCase):
         self.upstream.accounts = [row for row in self.upstream.accounts if row["id"] != 1]
         self.assertEqual([item["account_id"] for item in self.summaries(1, 2).json()["items"]], [2])
         self.assertEqual(self.upstream.account_reads, 2)
+        # An account the listing hides answers nothing, but the read is still the live one.
+        self.assertEqual(self.summaries(1).json(), {"items": []})
+        self.assertEqual(self.upstream.account_reads, 3)
 
     def test_schedule_summaries_name_plans_with_the_same_fallbacks_as_the_panel(self):
         self.plan(name="")
@@ -520,9 +547,10 @@ class NativeApiTests(unittest.TestCase):
                 self.assertEqual(self.client.get(path + query).status_code, 422)
         self.assertEqual(self.upstream.account_reads, 2)
         # The largest ID JavaScript represents exactly is in range; unknown IDs are simply omitted.
+        # Nothing in this batch could produce a marker, so no account listing is paged at all.
         edge = path + "account_id=9007199254740991&account_id=2&other=ignored"
         self.assertEqual(self.client.get(edge).json(), {"items": []})
-        self.assertEqual(self.upstream.account_reads, 3)
+        self.assertEqual(self.upstream.account_reads, 2)
 
     def test_schedule_summaries_require_a_verified_administrator(self):
         self.plan()
@@ -542,6 +570,9 @@ class NativeApiTests(unittest.TestCase):
 
         spy = LockSpy()
         self.engine._tick_lock = spy
+        # Neither the early return without candidates nor the read with one waits on the tick lock.
+        self.assertEqual(self.summaries(1).status_code, 200)
+        self.plan()
         self.assertEqual(self.summaries(1).status_code, 200)
         self.assertEqual(spy.entered, 0)
         # The per-account panel read keeps serialising with the engine, as before.
@@ -561,6 +592,81 @@ class NativeApiTests(unittest.TestCase):
         self.assertEqual(response.status_code, 500)
         self.assertNotIn("items", response.text)
         self.assertNotIn("secret", response.text)
+
+    def test_schedule_summaries_without_candidates_never_page_the_account_listing(self):
+        # Nothing in these batches could ever produce a marker, so the upstream account list is not
+        # read at all: that is the whole point of asking the local plans first.
+        for label, setups in (
+            ("no plans at all", []),
+            ("plans for other accounts only",
+             [partial(self.plan, account_ids=[2], native_account_id=2)]),
+            ("switched-off own plan", [partial(self.plan, enabled=False)]),
+            ("invalid own plan", [partial(self.plan, start="09:00", end="09:00")]),
+            ("conflicting own plan and rule",
+             [partial(self.plan), partial(self.plan, owner="setup", native_account_id=None)]),
+        ):
+            with self.subTest(label):
+                self.clear_schedules()
+                for setup in setups:
+                    setup()
+                before = self.upstream.account_reads
+                self.assertEqual(self.summaries(1).json(), {"items": []})
+                self.assertEqual(self.upstream.account_reads, before)
+        # As soon as one valid candidate exists in the batch, the live listing is read once.
+        self.assertEqual(self.upstream.writes, [])
+        self.assertEqual(self.store.audits(), [])
+        self.clear_schedules()
+        self.plan(account_ids=[2], native_account_id=2)
+        before = self.upstream.account_reads
+        self.assertEqual([item["account_id"] for item in self.summaries(2).json()["items"]], [2])
+        self.assertEqual(self.upstream.account_reads, before + 1)
+
+    def test_schedule_summaries_recheck_plans_edited_while_the_listing_is_in_flight(self):
+        # The first snapshot names a candidate, so the listing is read. Everything the answer reports
+        # is judged again against the plans saved after that listing, never the stale first snapshot.
+        blocking = asyncio.Event()
+
+        async def slow():
+            blocking.set()
+            await asyncio.sleep(0.05)
+            return deepcopy(self.upstream.accounts)
+
+        async def run(mutate):
+            blocking.clear()
+            self.upstream.list_accounts = slow
+
+            async def edit():
+                await blocking.wait()
+                mutate()
+
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=self.app), base_url="http://t",
+                                         headers={"Authorization": "Bearer verified-admin"}) as client:
+                reading = asyncio.create_task(client.get(self.summaries_path + "?account_id=1&account_id=2"))
+                editing = asyncio.create_task(edit())
+                response = await reading
+                await editing
+            return response
+
+        self.plan(native_account_id=1, account_ids=[1], name="夜间主力账号")
+
+        def disable():
+            plan = next(row for row in self.store.list("schedules") if row.get("native_account_id") == 1)
+            self.store.update("schedules", plan["id"], {"enabled": False})
+
+        response = asyncio.run(run(disable))
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(response.json(), {"items": []}, "the switched-off plan is no marker")
+
+        self.clear_schedules()
+        self.plan(native_account_id=1, account_ids=[1], name="夜间主力账号")
+
+        def create():
+            self.plan(native_account_id=2, account_ids=[2], name="新增夜间")
+
+        response = asyncio.run(run(create))
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual([item["account_id"] for item in response.json()["items"]], [1, 2],
+                         "the plan saved during the wait is honoured as well")
 
     def test_schedule_summaries_follow_the_saved_schedule_without_a_stale_marker(self):
         rule = self.plan(owner="setup", native_account_id=None, account_ids=[2], name="夜间规则")

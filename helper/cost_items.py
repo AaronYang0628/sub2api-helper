@@ -15,6 +15,7 @@ from typing import Literal
 
 from pydantic import Field, ValidationError
 
+from .group_costs import GroupCosts
 from .operations import CashbookError, UNCLASSIFIED
 from .schemas import BillingDay, BillingMonth, CostCategoryId, CostItem, Input, PricingSettings, SubscriptionPlatform
 from .store import utcnow
@@ -171,12 +172,20 @@ class CostSettings:
                     return plan['next_due']
             return self._first_due(site, value.cost_id, value.billing_day, self._today(), value.billing_month)
 
-    def _read(self, site, key):
+    def _saved(self, key):
         try:
             value = PricingSettings.model_validate(self.store.get_setting(key, {}))
         except (ValidationError, json.JSONDecodeError):
             value = PricingSettings()
-        data = value.model_dump(mode='json')
+        return value.model_dump(mode='json')
+
+    def saved(self):
+        """Pricing and estimates need the saved document, not receipt/plan lookups for each cost."""
+        with self.store._lock:
+            return self._saved(self._document_key(self._site(), bind=False))
+
+    def _read(self, site, key):
+        data = self._saved(key)
         for i, row in enumerate(data['cost_items']):
             if not row['currency']:
                 data['cost_items'][i] = {k: row[k] for k in LEGACY}
@@ -399,6 +408,11 @@ class CostSettings:
                     self.db.execute('UPDATE cost_plans SET next_due=NULL,note=NULL WHERE scope=? AND cost_id=?', (site, r['cost_id']))
             if unidentified_change and any(r.get('entry_id') for r in removed):
                 raise CashbookError('无法区分新增成本与已入账付款的更正，请刷新后保留成本项标识再保存', 409)
+            # A change away from a monthly currency template retires its allocations even if
+            # the same template is changed back to monthly before anyone opens analytics.
+            previous_monthly = {r['cost_id'] for r in old_rows if r['period'] == 'month' and r.get('currency')}
+            current_monthly = {r['cost_id'] for r in doc['cost_items'] if r['period'] == 'month' and r.get('currency')}
+            GroupCosts.invalidate_removed(self.store, site, previous_monthly - current_monthly)
             # Do not call Store.set_setting or Cashbook's stand-alone writes here: their
             # connection context managers commit separately, breaking multi-row rollback.
             self.db.execute('INSERT INTO settings(key,value) VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value',

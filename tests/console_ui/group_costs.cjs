@@ -1,0 +1,363 @@
+/* Standalone offline regression for the group-cost editor and the shared break-even summary.
+ * The harness page loads only group-costs.js, its stylesheet and the shared built styles, then drives
+ * the component against a stateful mock of GET/PUT /group-costs. The real backend is being integrated
+ * in parallel and is not required here; no upstream, credentials or network are involved. */
+'use strict';
+const assert = require('node:assert/strict');
+const fs = require('node:fs/promises');
+const http = require('node:http');
+const os = require('node:os');
+const path = require('node:path');
+const { createRequire } = require('node:module');
+const root = path.resolve(__dirname, '../..');
+const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.env.HELPER_PLAYWRIGHT_PATH || 'playwright-core');
+
+(async () => {
+  const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'helper-group-costs-'));
+  const xssText = '<img src=x onerror=window.__xss=1>';
+  const initial = () => ({
+    groups: [
+      { id: 1, name: '主力按量分组' },
+      { id: 2, name: `${xssText}恶意分组` },
+      { id: 3, name: '备用分组' },
+    ],
+    items: [
+      { cost_id: 'c1', name: 'Claude 团队订阅', cny_amount: '500.00' },
+      { cost_id: 'c2', name: `${xssText}恶意成本项`, cny_amount: '200.00' },
+    ],
+    allocations: [
+      { group_id: 1, fixed_cny: '300.00', shares: [] },
+      { group_id: 2, fixed_cny: null, shares: [{ cost_id: 'c1', percent: '30' }, { cost_id: 'c2', percent: '60' }] },
+      { group_id: 99, fixed_cny: '88.00', shares: [{ cost_id: 'gone1', percent: '40' }] },
+    ],
+  });
+  let config = initial();
+  let version = 1;
+  const mode = { failGet: false, conflict: false, noEtag: false, failPut: 0 };
+  const writes = [], requests = [], errors = [], resources = [];
+  const etag = () => `"v${version}"`;
+  const snapshot = () => JSON.parse(JSON.stringify(config));
+
+  const server = http.createServer(async (req, res) => {
+    const url = new URL(req.url, 'http://localhost');
+    if (url.pathname === '/_helper/api/admin/group-costs') {
+      requests.push({ method: req.method, ifMatch: req.headers['if-match'] });
+      let result = {}, code = 200, extra = {};
+      if (req.method === 'GET') {
+        if (mode.failGet) { code = 503; result = { detail: '分组成本配置暂不可用' }; }
+        else { result = snapshot(); if (!mode.noEtag) extra.ETag = etag(); }
+      } else if (req.method === 'PUT') {
+        const parts = []; for await (const part of req) parts.push(part);
+        const body = JSON.parse(Buffer.concat(parts).toString('utf8'));
+        writes.push({ body, ifMatch: req.headers['if-match'] });
+        if (mode.failPut) { code = mode.failPut; result = { detail: '写入暂时失败' }; mode.failPut = 0; }
+        else if (mode.conflict || req.headers['if-match'] !== etag()) { code = 412; result = { detail: '分组成本配置已被其他管理员修改，请重新读取后再保存' }; mode.conflict = false; }
+        else {
+          const entry = { group_id: body.group_id, fixed_cny: body.fixed_cny ?? null, shares: Array.isArray(body.shares) ? body.shares : [] };
+          const rest = config.allocations.filter(row => Number(row.group_id) !== Number(body.group_id));
+          config.allocations = entry.fixed_cny === null && !entry.shares.length ? rest : [...rest, entry];
+          version += 1;
+          result = snapshot();
+          if (!mode.noEtag) extra.ETag = etag();
+        }
+      }
+      res.writeHead(code, { 'Content-Type': 'application/json', ...extra });
+      res.end(JSON.stringify(result));
+      return;
+    }
+    if (url.pathname === '/gc-harness') {
+      res.writeHead(200, { 'Content-Type': 'text/html', 'Content-Security-Policy': "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; object-src 'none'" });
+      res.end('<!doctype html><html lang="zh-CN"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1">'
+        + '<script src="/_helper/static/group-costs.js" defer></script>'
+        + '<link rel="stylesheet" href="/_helper/static/group-costs.css"><link rel="stylesheet" href="/_helper/static/style.css">'
+        + '</head><body><main style="max-width:52rem;margin:0 auto;padding:1rem"><section class="card" style="padding:1rem">'
+        + '<div id="editor-root"></div></section><section class="card" style="padding:0;margin-top:1rem"><div id="summary-root"></div></section></main></body></html>');
+      return;
+    }
+    if (url.pathname === '/favicon.ico') { res.writeHead(204); res.end(); return; }
+    if (url.pathname.startsWith('/_helper/static/')) {
+      try {
+        const content = await fs.readFile(path.join(root, 'helper/static', path.basename(url.pathname)));
+        res.writeHead(200, { 'Content-Type': url.pathname.endsWith('.js') ? 'text/javascript' : 'text/css' });
+        res.end(content);
+      } catch (_) {
+        res.writeHead(404); res.end('missing');
+      }
+      return;
+    }
+    res.writeHead(404); res.end('not found');
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  const origin = `http://127.0.0.1:${server.address().port}`;
+  const browser = await chromium.launch({ executablePath: process.env.HELPER_CHROMIUM_PATH || '/usr/bin/chromium', headless: true, args: ['--no-sandbox', '--disable-dev-shm-usage'] });
+  try {
+    const page = await browser.newPage({ viewport: { width: 1280, height: 1000 }, locale: 'zh-CN' });
+    page.on('pageerror', error => errors.push(error.message));
+    page.on('console', item => { if (item.type() === 'error' && !/Failed to load resource/.test(item.text())) errors.push(item.text()); });
+    page.on('response', response => { if (response.url().includes('/_helper/static/')) resources.push({ status: response.status(), url: response.url() }); });
+    page.on('request', request => assert.equal(new URL(request.url()).origin, origin, 'the component never requests external origins'));
+    let confirmDialogs = true;
+    page.on('dialog', dialog => confirmDialogs ? dialog.accept() : dialog.dismiss());
+
+    await page.goto(origin + '/gc-harness');
+    await page.waitForFunction(() => window.helperGroupCosts?.editor && window.helperGroupCosts?.summary);
+    // The host wires its own authenticated api exactly like app.js does; onSaved counts statistics refreshes.
+    await page.evaluate(() => {
+      const api = async (path, method = 'GET', body, options = {}) => {
+        const headers = { 'Content-Type': 'application/json' };
+        Object.assign(headers, options.headers || {});
+        const response = await fetch(`/_helper/api/admin${path}`, { method, headers, ...(body !== undefined ? { body: JSON.stringify(body) } : {}) });
+        let data = null;
+        try { data = await response.json(); } catch (_) { /* handled below */ }
+        if (!response.ok) throw Object.assign(new Error(typeof data?.detail === 'string' ? data.detail : `请求失败 (${response.status})`), { status: response.status });
+        return options.etag ? { data, etag: response.headers.get('etag') } : data;
+      };
+      window.savedCount = 0;
+      window.helperGroupCosts.editor(document.getElementById('editor-root'), api, () => { window.savedCount += 1; });
+    });
+    const editor = page.locator('#editor-root .helper-gc');
+    const openButton = editor.getByRole('button', { name: '编辑分组成本', exact: true });
+    await openButton.waitFor();
+    // Lazy by contract: instantiating the editor and painting the entry point reads nothing.
+    assert.equal(requests.length, 0, 'the collapsed editor never reads the configuration');
+    assert.equal(await editor.getByRole('select').count(), 0, 'the collapsed editor shows only the entry point');
+    await openButton.click();
+    const picker = editor.getByRole('combobox', { name: '选择分组' });
+    await picker.waitFor();
+    assert.deepEqual(requests.map(r => r.method), ['GET'], 'opening the editor reads the configuration exactly once');
+
+    // Names arrive as text: the malicious group and cost item render literally and inertly.
+    assert.equal(await page.evaluate(() => window.__xss || 0), 0, 'no injected handler ever runs');
+    assert.equal(await editor.locator('img, script, iframe').count(), 0, 'names never become elements');
+    const shareNames = await editor.locator('.gc-share-name').allTextContents();
+    assert(shareNames.some(name => name.includes(xssText)), 'the cost item name survives as literal text');
+    assert((await picker.locator('option').allTextContents()).some(name => name.includes(xssText)), 'the group name survives as literal text');
+
+    const fixedInput = editor.getByRole('textbox', { name: '固定人民币月费' });
+    assert.equal(await fixedInput.inputValue(), '300.00');
+    await editor.getByText('已保存：固定 ¥300.00/月', { exact: true }).waitFor();
+
+    // The cross-group reference excludes the edited group and lists the stale one with an unlink action.
+    const reference = editor.locator('.gc-ref');
+    await reference.locator('summary').click();
+    const refText = await reference.textContent();
+    assert(refText.includes('恶意分组') && refText.includes('Claude 团队订阅 30%'), 'other groups are shown for reference');
+    assert(!refText.includes('固定 ¥300.00/月'), 'the edited group is excluded from the reference');
+    assert(refText.includes('已下线分组 #99'), 'a decommissioned group stays visible so it can be unlinked');
+    assert.equal(await reference.locator('.gc-ref-item', { hasText: '主力按量分组' }).count(), 0);
+
+    // Editing the fixed fee and saving carries the etag; the answer re-arms the next write.
+    await fixedInput.fill('450.5');
+    await editor.getByRole('button', { name: '保存', exact: true }).click();
+    await page.waitForFunction(() => window.savedCount === 1);
+    assert.equal(writes.length, 1);
+    assert.equal(writes[0].ifMatch, '"v1"', 'the first write carries the read version');
+    assert.deepEqual(writes[0].body, { group_id: 1, fixed_cny: '450.5', shares: [] });
+    await editor.getByText('已保存：固定 ¥450.5/月', { exact: true }).waitFor();
+    // A second save without any further read must carry the new version the write answered.
+    await fixedInput.fill('460');
+    await editor.getByRole('button', { name: '保存', exact: true }).click();
+    await page.waitForFunction(() => window.savedCount === 2);
+    assert.equal(writes.at(-1).ifMatch, '"v2"', 'the answered version arms the next write');
+    assert.equal(writes.at(-1).body.fixed_cny, '460');
+
+    // The share budget excludes the current group: c1 is at 30% elsewhere, so 80% here overflows.
+    const c1Row = editor.locator('.gc-share', { hasText: 'Claude 团队订阅' });
+    const c1Percent = c1Row.getByRole('textbox', { name: /Claude 团队订阅 在本组的占比/ });
+    await c1Row.getByText('其他分组已分配 30%', { exact: true }).waitFor();
+    await c1Row.getByText('本组最多 70%', { exact: true }).waitFor();
+    await c1Row.getByRole('checkbox').check();
+    await editor.getByText(/固定月费和关联成本项只能选一种/).waitFor();
+    assert.equal(await editor.getByRole('button', { name: '保存', exact: true }).isDisabled(), true);
+    await fixedInput.fill('');
+    await c1Percent.fill('0.123');
+    await editor.getByText(/占比.*最多两位小数/).waitFor();
+    await c1Percent.fill('80');
+    await editor.getByText('该成本项其他分组已分配 30%，本组最多 70%', { exact: true }).waitFor();
+    assert.equal(await editor.getByRole('button', { name: '保存', exact: true }).isDisabled(), true, 'an overflowing share blocks the save');
+    assert.equal(writes.length, 2, 'client-side validation never writes');
+    await c1Percent.fill('40');
+    await page.waitForFunction(() => !document.querySelector('.gc-feedback')?.textContent.includes('最多'));
+    assert.equal(await editor.getByRole('button', { name: '保存', exact: true }).isEnabled(), true);
+    // Decimal-string sums, not floats: 33.33 + 33.33 elsewhere leaves exactly 33.34 here. A float
+    // implementation would compute 33.339999999999996 and wrongly reject the exact boundary value.
+    const invalidRow = editor.locator('.gc-invalid');
+    Object.assign(config.allocations.find(row => row.group_id === 1), { fixed_cny: null, shares: [{ cost_id: 'c1', percent: '30' }, { cost_id: 'gone2', percent: '25', invalid: true }] });
+    config.allocations.find(row => row.group_id === 2).shares = [{ cost_id: 'c1', percent: '33.33' }, { cost_id: 'c2', percent: '60' }];
+    config.allocations.push({ group_id: 3, fixed_cny: null, shares: [{ cost_id: 'c1', percent: '33.33' }] });
+    await editor.getByRole('button', { name: '重新读取', exact: true }).click();
+    await editor.getByText('其他分组已分配 66.66%', { exact: true }).waitFor();
+    await invalidRow.getByText('需重新关联', { exact: true }).waitFor();
+    assert((await invalidRow.locator('.gc-share-name').textContent()).includes('gone2'));
+    await invalidRow.getByRole('button', { name: '解除', exact: true }).click();
+    await c1Percent.fill('33.35');
+    await editor.getByText('该成本项其他分组已分配 66.66%，本组最多 33.34%', { exact: true }).waitFor();
+    assert.equal(await editor.getByRole('button', { name: '保存', exact: true }).isDisabled(), true, 'one hundredth over the exact budget is rejected');
+    await c1Percent.fill('33.34');
+    assert.equal(await editor.getByRole('button', { name: '保存', exact: true }).isEnabled(), true, 'the exact boundary passes because shares sum in decimal, not float');
+    await c1Percent.fill('33.33');
+
+    // Unlinking the invalid association drops it from the next write while everything else stays.
+    assert.equal(await editor.locator('.gc-invalid').count(), 0, 'the invalid row leaves the draft');
+    await editor.getByRole('button', { name: '保存', exact: true }).click();
+    await page.waitForFunction(() => window.savedCount === 3);
+    assert.deepEqual(writes.at(-1).body.shares, [{ cost_id: 'c1', percent: '33.33' }], 'the unlinked invalid association is gone from the write');
+
+    // A conflict keeps the draft, states it in place, and never fires onSaved; 重新读取 reloads.
+    mode.conflict = true;
+    const beforeConflict = writes.length;
+    await c1Row.getByRole('checkbox').uncheck();
+    await fixedInput.fill('470');
+    await editor.getByRole('button', { name: '保存', exact: true }).click();
+    await editor.getByText(/已被其他管理员修改/, { exact: false }).waitFor();
+    assert.equal(await page.evaluate(() => window.savedCount), 3, 'a rejected write never reports success');
+    assert.equal(await fixedInput.inputValue(), '470', 'the conflicting draft survives for the administrator');
+    await editor.getByRole('button', { name: '重新读取', exact: true }).click();
+    await page.waitForFunction(() => document.querySelector('.gc-fixed')?.value === '');
+    assert.equal(await fixedInput.inputValue(), '', 're-reading restores the linked allocation instead of the unsaved fixed fee');
+    assert.equal(await c1Percent.inputValue(), '33.33');
+    assert(writes.length > beforeConflict, 'the conflicting write did reach the server once');
+
+    // Switching groups discards a dirty draft only after confirmation; cancelling keeps it.
+    await fixedInput.fill('499');
+    confirmDialogs = false;
+    await picker.selectOption('2');
+    assert.equal(await picker.inputValue(), '1', 'cancelling keeps the current group');
+    assert.equal(await fixedInput.inputValue(), '499', 'cancelling keeps the draft');
+    confirmDialogs = true;
+    await picker.selectOption('2');
+    await page.waitForFunction(() => document.querySelector('.gc-fixed')?.value === '');
+    assert.equal(await fixedInput.inputValue(), '', 'group 2 has no fixed fee saved');
+    await editor.getByText('已保存：Claude 团队订阅 33.33% +', { exact: false }).waitFor();
+    // Emptying both dimensions unlinks the group: fixed cleared, every share unchecked. Unchecking
+    // shrinks the live match set, so each step re-targets the first remaining checked box.
+    const checkedShares = editor.locator('.gc-share input[type=checkbox]:checked');
+    while (await checkedShares.count() > 0) await checkedShares.first().uncheck();
+    await editor.getByText('保存后该分组不参与成本分摊。', { exact: true }).waitFor();
+    await editor.getByRole('button', { name: '保存', exact: true }).click();
+    await page.waitForFunction(() => window.savedCount === 4);
+    assert.deepEqual(writes.at(-1).body, { group_id: 2, fixed_cny: null, shares: [] }, 'two empty dimensions mean unlink');
+    assert(!config.allocations.some(row => row.group_id === 2), 'the empty write removes the allocation');
+    await editor.getByText('该分组尚未分摊成本', { exact: true }).waitFor();
+
+    // The stale group in the reference can be unlinked immediately, with confirmation, as its own write.
+    await reference.locator('summary').click();
+    // Unsaved edits of the group on screen survive the immediate write for the stale one.
+    const group2C1Box = editor.locator('.gc-share', { hasText: 'Claude 团队订阅' }).locator('input[type=checkbox]');
+    await group2C1Box.check();
+    const staleWriteCount = writes.length;
+    // A proxy can strip the PUT version; even the fallback GET must not wipe this draft.
+    mode.noEtag = true;
+    await reference.locator('.gc-ref-stale').getByRole('button', { name: '解除', exact: true }).click();
+    await page.waitForFunction(() => window.savedCount === 5);
+    mode.noEtag = false;
+    assert.equal(requests.at(-1).method, 'GET');
+    assert.equal(writes.length, staleWriteCount + 1);
+    assert.deepEqual(writes.at(-1).body, { group_id: 99, fixed_cny: null, shares: [] }, 'unlinking a stale group is an immediate empty write');
+    assert(!config.allocations.some(row => row.group_id === 99));
+    await reference.locator('.gc-ref-stale').waitFor({ state: 'detached' });
+    assert.equal(await group2C1Box.isChecked(), true, 'the write for another group never discards unsaved edits of the group on screen');
+    await group2C1Box.uncheck();
+
+    // The read failing is stated in place with a retry; recovery never duplicates requests.
+    await editor.getByRole('button', { name: '收起', exact: true }).click();
+    await openButton.waitFor();
+    mode.failGet = true;
+    const beforeFailedGet = requests.length;
+    await openButton.click();
+    await editor.getByText('分组成本配置读取失败：分组成本配置暂不可用', { exact: true }).waitFor();
+    mode.failGet = false;
+    await editor.getByRole('button', { name: '重试', exact: true }).click();
+    await picker.waitFor();
+    assert.deepEqual(requests.slice(beforeFailedGet).map(r => r.method), ['GET', 'GET'], 'a failed read plus one retry, nothing more');
+
+    // Without a version header the configuration is read-only: the save is blocked and explained.
+    mode.noEtag = true;
+    await editor.getByRole('button', { name: '重新读取', exact: true }).click();
+    await editor.getByText('缺少配置版本号，无法保存；请重新读取。', { exact: true }).waitFor();
+    assert.equal(await editor.getByRole('button', { name: '保存', exact: true }).isDisabled(), true);
+    mode.noEtag = false;
+    await editor.getByRole('button', { name: '重新读取', exact: true }).click();
+    await page.waitForFunction(() => !document.querySelector('.gc-feedback')?.textContent.includes('版本号'));
+    assert.equal(await editor.getByRole('button', { name: '保存', exact: true }).isEnabled(), true);
+
+    // No groups at all: the editor explains itself and still offers the stale-allocation reference.
+    const savedConfig = snapshot();
+    config.groups = [];
+    config.allocations.push({ group_id: 98, fixed_cny: null, shares: [{ cost_id: 'c2', percent: '10' }] });
+    await editor.getByRole('button', { name: '重新读取', exact: true }).click();
+    await editor.getByText('暂无可用于价格统计的公开按量分组。', { exact: true }).waitFor();
+    assert.equal(await editor.getByRole('button', { name: '保存', exact: true }).count(), 0);
+    assert((await editor.textContent()).includes('仍有历史分摊记录'), 'stale allocations stay reachable without groups');
+    // A failed unlink of a stale allocation is stated even though no draft exists at all. Without
+    // groups the reference renders without its collapsible details wrapper.
+    mode.failPut = 409;
+    await editor.locator('.gc-ref-stale').first().getByRole('button', { name: '解除', exact: true }).click();
+    await editor.getByText('保存失败：写入暂时失败', { exact: true }).waitFor();
+    config = savedConfig;
+    await editor.getByRole('button', { name: '重新读取', exact: true }).click();
+    await picker.waitFor();
+
+    // The shared break-even summary renders figures, reasons and derivations without any request.
+    const beforeSummary = requests.length;
+    const renderSummary = data => page.evaluate(input => {
+      const host = document.getElementById('summary-root');
+      host.replaceChildren(window.helperGroupCosts.summary(input));
+    }, data);
+    await renderSummary({ monthly_cny: '300.00', standard_credits: '6000', effective_multiplier: '1.20', break_even_multiplier: '0.50', reason: '' });
+    const summaryPanel = page.locator('.helper-gc-summary');
+    await summaryPanel.getByText('0.50×', { exact: true }).waitFor();
+    const summaryText = await summaryPanel.textContent();
+    for (const expected of ['保本有效倍率', '同期实际有效倍率', '1.20×', '¥300.00/月', '6000 额度', '近 30 天', '非实收', '不代表利润']) {
+      assert(summaryText.includes(expected), `summary mentions ${expected}`);
+    }
+    assert.equal(await summaryPanel.locator('.gc-sum-detail p').first().isVisible(), false, 'the derivation stays collapsed');
+    await summaryPanel.locator('.gc-sum-detail summary').click();
+    const derivation = await summaryPanel.locator('.gc-sum-detail').textContent();
+    assert(derivation.includes('保本有效倍率 = 分组月费（¥300.00/月）× 每元额度'), 'the derivation shows the actual figures');
+    assert(derivation.includes('6000 额度'), 'the derivation shows the usage total');
+    // Zero is a figure, null is missing; a bare reason renders without a single number.
+    await renderSummary({ monthly_cny: null, standard_credits: null, effective_multiplier: '0', break_even_multiplier: null, reason: `${xssText}未配置分组月费` });
+    await summaryPanel.getByText('0×', { exact: true }).waitFor();
+    assert.equal((await summaryPanel.locator('dd').allTextContents()).filter(value => value === '—').length, 3, 'null values render as missing');
+    assert((await summaryPanel.textContent()).includes('未配置分组月费'), 'the server reason is shown');
+    assert.equal(await summaryPanel.locator('img, script').count(), 0, 'the reason never becomes markup');
+    assert.equal(await page.evaluate(() => window.__xss || 0), 0);
+    await renderSummary(undefined);
+    assert.equal((await summaryPanel.locator('dd').allTextContents()).every(value => value === '—'), true, 'a missing payload renders an inert panel');
+    assert.equal(requests.length, beforeSummary, 'the summary never reads anything');
+
+    // Dark mode recolors the component and a phone width never overflows the page. Large
+    // stylesheets in this chromium invalidate lazily, so the recolor assertions poll instead of
+    // reading the computed style once.
+    const shareColor = () => page.evaluate(() => {
+      const node = document.querySelector('.gc-share-name');
+      return node ? getComputedStyle(node).color : '';
+    });
+    const light = await shareColor();
+    await page.evaluate(() => document.documentElement.classList.add('dark'));
+    await page.waitForFunction(before => {
+      const node = document.querySelector('.gc-share-name');
+      return node && getComputedStyle(node).color !== before;
+    }, light, { timeout: 10000 });
+    const dark = await shareColor();
+    assert(light && dark && light !== dark, `dark mode recolors the editor (${light} → ${dark})`);
+    for (const width of [390, 320]) {
+      await page.setViewportSize({ width, height: 844 });
+      assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), `the editor never overflows ${width}px`);
+    }
+    await page.setViewportSize({ width: 1280, height: 1000 });
+    await page.waitForTimeout(400);
+    await page.screenshot({ path: path.join(directory, 'group-costs-dark.png'), fullPage: true });
+
+    assert.equal(errors.length, 0, `no page errors: ${errors.join(' | ')}`);
+    assert(resources.every(resource => resource.status === 200), `every static resource resolves: ${JSON.stringify(resources.filter(r => r.status !== 200))}`);
+    console.log(`group_costs.cjs: all assertions passed (screenshots in ${directory})`);
+  } finally {
+    await browser.close();
+    server.close();
+  }
+})().catch(error => {
+  console.error('group_costs.cjs FAILED:', error);
+  process.exit(1);
+});

@@ -205,6 +205,25 @@ async function checkGuideCaching(browser, pageURL, apiURL, imageURL) {
   }
 }
 
+// The keys chapter's second step carries Markdown the administrator saved verbatim. Every reader
+// (public, signed-in, phone, dark) must render the same safe subset: paired markers become
+// bold/italic/code/list nodes, everything else stays text, never a script, an image or an anchor.
+async function assertMarkdownStep(step, label) {
+  await step.locator('.onb-md').waitFor();
+  assert.deepEqual(await step.locator('strong').allTextContents(), ['名称', '遮住'], `${label}: paired ** renders bold, inside paragraphs and list items alike`);
+  assert.deepEqual(await step.locator('em').allTextContents(), ['分组'], `${label}: paired single asterisks render italic`);
+  assert.deepEqual(await step.locator('code').allTextContents(), ['sk-demo', '*'], `${label}: backticks render inline code, asterisks inside stay literal`);
+  assert.deepEqual(await step.locator('ul.onb-md-list li').allTextContents(), ['遮住密钥', '命令 * 原样'], `${label}: dash lines become one unordered list`);
+  assert.deepEqual(await step.locator('ol.onb-md-list li').allTextContents(), ['第一步', '第二步'], `${label}: numbered lines become one ordered list`);
+  assert.equal(await step.locator('script').count(), 0, `${label}: raw HTML never becomes an element`);
+  assert.equal(await step.locator('img').count(), 0, `${label}: image syntax never builds a request`);
+  assert.equal(await step.locator('a').count(), 0, `${label}: link syntax never builds an anchor`);
+  const text = await step.textContent();
+  for (const verbatim of ['<script>alert("x")</script>', '![图](https://evil.example.test/x.png)', '[链接](https://evil.example.test)', '未闭合 **标记', '2 * 3 * 4', '***三星***', '跨行 **标记\n换行后** 保持原文']) {
+    assert(text.includes(verbatim), `${label}: unsupported or unclosed syntax stays verbatim: ${verbatim}`);
+  }
+}
+
 async function checkPublicGuide(browser, backendOrigin, siteOrigin, guideAuth, handbookDoc, uploadId) {
   const pageURL = backendOrigin + '/_helper/guide';
   const apiURL = backendOrigin + '/_helper/api/public/guide';
@@ -263,6 +282,10 @@ async function checkPublicGuide(browser, backendOrigin, siteOrigin, guideAuth, h
     const lightTitleColor = await firstTitle.evaluate(node => getComputedStyle(node).color);
     await reader.locator('[data-onb-chapter="keys"] [data-gh-step="reader"]').first().waitFor();
     assert(!traffic.some(request => request.url() === imageURL), 'a referenced upload is not fetched on entry');
+    const publicMarkdownStep = reader.locator('[data-onb-chapter="keys"] [data-gh-step="reader"]').nth(1);
+    await assertMarkdownStep(publicMarkdownStep, 'public guide');
+    assert(!traffic.some(request => /evil\.example\.test/.test(request.url())), 'verbatim URL syntax never reaches the network');
+    assert.deepEqual(errors, [], 'malicious markdown text throws no script error');
 
     const [picture] = await Promise.all([page.waitForResponse(imageURL), reader.getByRole('tab', { name: /查找可用模型/ }).click()]);
     assert.equal(picture.status(), 200);
@@ -284,6 +307,7 @@ async function checkPublicGuide(browser, backendOrigin, siteOrigin, guideAuth, h
     const picker = reader.getByRole('combobox', { name: '选择章节' });
     await picker.waitFor();
     assert.notEqual(await firstTitle.evaluate(node => getComputedStyle(node).color), lightTitleColor, 'the reader follows the OS dark preference without a theme URL');
+    await assertMarkdownStep(reader.locator('[data-onb-chapter="keys"] [data-gh-step="reader"]').nth(1), 'public guide phone dark');
     await picker.selectOption('4');
     await reader.locator('[data-onb-chapter="errors"]').getByRole('heading', { name: /400 \/ 404/ }).waitFor();
     assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), 'the standalone reader fits a phone');
@@ -580,9 +604,10 @@ async function checkPublicGuide(browser, backendOrigin, siteOrigin, guideAuth, h
       else if (url.pathname === '/_helper/api/portal/models') {
         modelQueries.push(url.search);
         const group = url.searchParams.get('group_id') ?? '1'; // The backend selects the first eligible group on initial load.
-        const base = { start_date: url.searchParams.get('start_date'), end_date: url.searchParams.get('end_date'), group_id: Number(group), catalog: true,
+        const base = { start_date: url.searchParams.get('start_date') || '2026-11-01', end_date: url.searchParams.get('end_date') || '2026-11-30', group_id: Number(group), catalog: true,
           groups: [{ id: 1, name: 'OpenAI 主力', platform: 'openai', subscription_type: 'standard' }, { id: 2, name: 'Claude 专线', platform: 'anthropic', subscription_type: 'standard' }] };
-        if (req.headers['x-portal-session'] === 'fixture-admin-session') value = { ...base, ...adminPricingContract(group) };
+        if (req.headers['x-portal-session'] === 'fixture-admin-session') value = { ...base, ...adminPricingContract(group),
+          group_estimate: { monthly_cny: '300.00', standard_credits: '6000', break_even_multiplier: '0.5', effective_multiplier: '0.6', reason: '' } };
         else if (pricingEmpty) value = { ...base, models: [] };
         else { const contract = pricingContract(group === '2' ? 3 : 25, pricingMode || 'standard'); value = { ...base, ...(Array.isArray(contract) ? { models: contract } : contract) }; }
       }
@@ -807,6 +832,10 @@ async function checkPublicGuide(browser, backendOrigin, siteOrigin, guideAuth, h
     nextAt = new Date((await mockNow()) + 30000).toISOString();
     await page.goto(origin + '/_helper/features/benchmark?token=fixture-jwt&theme=light');
     await page.getByRole('button', { name: '查看作品：白鹭单车 1', exact: true }).waitFor();
+    // A visible card only proves the summary arrived. Advancing 31s while its lazy
+    // preview is loading also fires the preview's 30s request timeout. Keep the exact
+    // mounted node so the later assertion cannot pass with a replacement iframe.
+    const deadlinePreview = await firstWork.locator('iframe').first().elementHandle();
     const deadlineAt = feeds().length;
     await page.clock.fastForward(31000); await settle(3);
     assert(feeds().length > deadlineAt, 'passing the next-run time triggers the due check');
@@ -827,7 +856,7 @@ async function checkPublicGuide(browser, backendOrigin, siteOrigin, guideAuth, h
     await page.clock.fastForward(60000); await settle(2);
     assert.equal(feeds().length, dueQuiet, 'the supplementary checks stop once nothing is running');
     assert.equal(await page.locator('.helper-gallery-work').count(), 4);
-    assert.equal(await page.locator('.helper-gallery-work[data-config-id="1"] iframe').first().evaluate(node => node.isConnected), true, 'unchanged deadline answers keep the live previews');
+    assert.equal(await deadlinePreview.evaluate(node => node.isConnected), true, 'unchanged deadline answers keep the live previews');
     await page.setViewportSize({ width: 390, height: 844 }); await page.evaluate(() => document.documentElement.classList.add('dark')); await page.waitForTimeout(350);
     assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), 'flat feed fits a narrow embedded page');
     await page.screenshot({ path: path.join(directory, 'gallery-mobile-dark.png'), fullPage: true });
@@ -1400,7 +1429,15 @@ async function checkPublicGuide(browser, backendOrigin, siteOrigin, guideAuth, h
     await pricingRows.first().waitFor();
     await checkHead(true);
     await nothingPaid();
+    assert(!calls.some(path => path.endsWith('/modules')), 'portal data checks access without an extra preflight');
+    assert.equal(new URLSearchParams(modelQueries.at(-1)).has('start_date'), false, 'admin 30 days follow site timezone');
     assert.equal(await page.locator('.fv-pricing-stats,.grid > .card').count(), 0);
+    assert.match(await page.locator('.helper-gc-summary').innerText(), /保本有效倍率\s*0\.5×/);
+    await dateFilter.selectOption('7');
+    await page.getByText('切换到「近 30 天」查看分组保本倍率。', { exact: true }).waitFor();
+    assert.equal(await page.locator('.helper-gc-summary').count(), 0);
+    await dateFilter.selectOption('30');
+    await page.locator('.helper-gc-summary').waitFor();
     for (const word of ['净盈亏', '实际结余', '盈利', '亏损']) assert.equal(await page.locator('#feature-main').getByText(word, { exact: false }).count(), 0, `the old margin vocabulary (${word}) is gone`);
     assert.equal(await groupSelect().inputValue(), '1');
     assert.match(await text(compare().locator('.fv-cmp-scope')), /^比较范围：OpenAI 主力 · \d{4}-\d{2}-\d{2} 至 \d{4}-\d{2}-\d{2} · 全部用量 · [^·]*取价 2026-11-28 02:00$/);
@@ -1718,6 +1755,10 @@ async function checkPublicGuide(browser, backendOrigin, siteOrigin, guideAuth, h
     assert.equal(upload.status, 200);
     const uploadId = (await upload.json()).id;
     handbookDoc.chapters.find(ch => ch.id === 'models').steps[0].image = uploadId;
+    // The second keys step carries the Markdown subset end to end: paired markers render, stray
+    // ones stay verbatim, and HTML/URL syntax never becomes an element — in every reader alike.
+    const markdownSample = '确认**名称**与*分组*；查看 `sk-demo` 变量。\n注意：\n- **遮住**密钥\n- 命令 `*` 原样\n1. 第一步\n2. 第二步\n未闭合 **标记 和算式 2 * 3 * 4 保持原文。\n***三星*** 不成对；跨行 **标记\n换行后** 保持原文。\n<script>alert("x")</script> 与 ![图](https://evil.example.test/x.png) 与 [链接](https://evil.example.test) 按文本显示。';
+    handbookDoc.chapters.find(ch => ch.id === 'keys').steps[1].text = markdownSample;
     const changedGuide = await fetch(guideEndpoint, { method: 'PUT', body: JSON.stringify(handbookDoc),
       headers: { ...guideAuth, 'If-Match': draft.headers.get('etag'), 'Content-Type': 'application/json' } });
     assert.equal(changedGuide.status, 200);
@@ -1728,6 +1769,7 @@ async function checkPublicGuide(browser, backendOrigin, siteOrigin, guideAuth, h
     const handbook = menu().locator('[data-onb="reader"]');
     await handbook.getByText('为一个客户端创建一把密钥', { exact: true }).waitFor();
     assert.equal(await handbook.getByRole('tab').count(), 5);
+    await assertMarkdownStep(handbook.locator('[data-onb-chapter="keys"] [data-gh-step="reader"]').nth(1), 'signed-in guide');
     const firstImage = handbook.locator('[data-onb-chapter="keys"] img').first();
     await firstImage.scrollIntoViewIfNeeded();
     await firstImage.evaluate(image => image.decode());
@@ -1763,6 +1805,7 @@ async function checkPublicGuide(browser, backendOrigin, siteOrigin, guideAuth, h
     await livePage.setViewportSize({ width: 390, height: 812 });
     await livePage.goto(parentOrigin + '/real-menu?mode=cross&auth=user&feature=guide&theme=dark');
     const picker = handbook.getByRole('combobox', { name: '选择章节' });
+    await assertMarkdownStep(handbook.locator('[data-onb-chapter="keys"] [data-gh-step="reader"]').nth(1), 'signed-in guide phone dark');
     await picker.selectOption('4');
     await trouble.getByRole('heading', { name: /400 \/ 404/ }).waitFor();
     assert(await picker.evaluate(select => document.documentElement.classList.contains('dark') && document.documentElement.scrollWidth <= innerWidth));

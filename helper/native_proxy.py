@@ -30,7 +30,7 @@ DOCUMENT_TIMEOUT = 5
 # Mirrors upstream embed_on.go/gateway.go, plus static and helper namespaces.
 NON_DOCUMENT_ROOTS = {
     "api", "v1", "v1beta", "backend-api", "antigravity", "responses", "models",
-    "images", "videos", "tts", "stt", "realtime", "custom-voices", "messages",
+    "images", "videos", "files", "tts", "stt", "realtime", "custom-voices", "messages",
     "embeddings", "web_search", "x_search", "contents", "v3", "live", "systemone",
     "_helper", ".well-known", "assets", "static", "fonts", "src", "health", "healthz",
     "ready", "readyz", "readiness", "liveness", "metrics", "openapi.json", "docs", "redoc",

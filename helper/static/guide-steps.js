@@ -4,6 +4,11 @@
  * the request. Vanilla DOM only: text always goes in through textContent, and nothing
  * here reads a key, a token, a URL query or credentials of any kind.
  *
+ * Step text is verbatim unless the host explicitly opts in: io.renderText(text, h) may
+ * build whitelist nodes for the reader, and io.markdownTools/markdownHint/markdownPlaceholder
+ * decorate the editor's 说明 field. Without them the step stays plain text end to end,
+ * which is what the per-group key guides keep.
+ *
  * A step is {kind: 'step', title, text, image, caption}: the title is trimmed 1..60
  * visible characters, the text at most 2000, the caption at most 200, and text or image
  * is required. The image is '', 'builtin:<slug>' of a whitelist (served as a local
@@ -165,6 +170,9 @@
   }
 
   // ---- What a reader sees --------------------------------------------------------------------------
+  // The text stays plain unless the host hands in an explicit io.renderText callback (the 使用前必读
+  // handbook's safe Markdown subset). The callback must build whitelist nodes itself; anything it
+  // does not return or that throws falls back to the verbatim text, and nothing here ever parses HTML.
   function render(step, io) {
     io = io && typeof io === 'object' ? io : {};
     const root = h('div', { class: 'gh-step', 'data-gh-step': 'reader' });
@@ -172,8 +180,16 @@
     const text = str(step?.text);
     const caption = str(step?.caption).trim();
     const ref = reference(step?.image);
+    const plain = () => h('p', { class: 'gh-step-text', text });
+    const rich = () => {
+      if (typeof io.renderText !== 'function') return plain();
+      try {
+        const node = io.renderText(text, h);
+        return node instanceof Node ? node : plain();
+      } catch (_) { return plain(); }
+    };
     if (title) root.append(h('h3', { class: 'gh-step-title', text: title }));
-    if (text.trim()) root.append(h('p', { class: 'gh-step-text', text }));
+    if (text.trim()) root.append(rich());
     if (ref.kind !== 'none') root.append(figure(ref, caption, io, title ? `放大图片：${title}` : '放大图片'));
     if (!title && !text.trim() && ref.kind === 'none') root.append(h('p', { class: 'gh-step-empty', role: 'note', text: '此步骤还没有内容' }));
     return root;
@@ -194,8 +210,29 @@
       return h('div', { class: 'gh-step-field' }, h('label', { class: 'input-label', for: control.id }, label), control, hint ? h('small', { class: 'input-hint' }, hint) : null);
     };
     const rows = value => Math.min(10, Math.max(3, value.split('\n').length + 1));
+    // Only hosts that render a text subset (the handbook, via io.renderText + io.markdownTools)
+    // decorate the 说明 field; the toolbar, its behavior and the hint belong to the host, so the
+    // shared editor (and the native key-guide bundle) carries none of the markup logic.
+    const markdown = typeof io.renderText === 'function' && typeof io.markdownTools === 'function';
     const title = h('input', { class: 'input', value: str(step.title), placeholder: '这一步做什么，例如：创建密钥', autocomplete: 'off', oninput: () => { step.title = title.value; touch(); } });
-    const text = h('textarea', { class: 'input gh-step-text-input', value: str(step.text), rows: rows(str(step.text)), placeholder: '要做什么、怎么做；保留换行，按纯文本显示。', oninput: () => { step.text = text.value; text.rows = rows(text.value); touch(); } });
+    const sync = () => { step.text = text.value; text.rows = rows(text.value); touch(); };
+    const text = h('textarea', {
+      class: 'input gh-step-text-input', value: str(step.text), rows: rows(str(step.text)), oninput: sync,
+      placeholder: markdown && typeof io.markdownPlaceholder === 'string' ? io.markdownPlaceholder : '要做什么、怎么做；保留换行，按纯文本显示。',
+    });
+    const textField = markdown ? (() => {
+      text.id = uid('field');
+      let tools = null;
+      try {
+        const made = io.markdownTools(text, sync, io, h);
+        if (made instanceof Node) tools = made;
+      } catch (_) { /* a broken host helper must never break editing */ }
+      const hint = typeof io.markdownHint === 'string' ? io.markdownHint : '';
+      return h('div', { class: 'gh-step-field' },
+        h('div', { class: 'onb-md-head' }, h('label', { class: 'input-label', for: text.id }, '说明'), tools),
+        text,
+        hint ? h('small', { class: 'input-hint' }, hint) : null);
+    })() : field('说明', text);
     const caption = h('input', { class: 'input', value: str(step.caption), placeholder: '图片下方的小字说明（可选）', autocomplete: 'off', oninput: () => { step.caption = caption.value; touch(); } });
 
     const picker = h('input', { type: 'file', accept: 'image/png,image/jpeg,image/webp', hidden: true, 'aria-hidden': 'true', tabIndex: -1 });
@@ -265,7 +302,7 @@
 
     const root = h('div', { class: 'gh-step-edit', 'data-gh-step': 'editor' },
       field('步骤标题', title),
-      field('说明', text),
+      textField,
       h('div', { class: 'gh-step-field' },
         h('span', { class: 'input-label' }, '配图'),
         preview,

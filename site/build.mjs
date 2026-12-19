@@ -15,7 +15,7 @@ await mkdir(assets, { recursive: true });
 // Production files, copied as they are: the lists, the feature pages and the gallery. The management
 // console (index.html, app.js and its parts) is not among them, and no page of the demo opens it.
 for (const name of ['icons.js', 'style.css', 'native.css', 'gallery-view.js', 'gallery-view.css', 'benchmark-results.js', 'benchmark-results.css',
-  'price-detail.js', 'price-detail.css', 'feature-view.css', 'feature.js',
+  'price-detail.js', 'price-detail.css', 'group-costs.js', 'group-costs.css', 'feature-view.css', 'feature.js',
   'guide-steps.js', 'guide-steps.css', 'onboarding.js', 'onboarding.css']) await cp(join(root, 'helper/static', name), join(assets, name));
 // The green icons of the Helper's entries in the custom menu.
 await mkdir(join(assets, 'feature-icons'));
@@ -101,7 +101,7 @@ await feature('../../', 'catalog', 'demo-catalog', `  <div class="feature-shell"
   </div>`, ['demo-adapter.js', 'feature.js'], ['style.css', 'feature-view.css'], '可用模型');
 await feature('../../', 'pricing', 'demo-pricing', `  <div class="feature-shell">
     <main id="feature-main" class="feature-main"></main>
-  </div>`, ['price-detail.js', 'demo-adapter.js', 'feature.js'], ['style.css', 'feature-view.css', 'price-detail.css'], '模型价格统计');
+  </div>`, ['price-detail.js', 'group-costs.js', 'demo-adapter.js', 'feature.js'], ['style.css', 'feature-view.css', 'price-detail.css', 'group-costs.css'], '模型价格统计');
 await feature('../../', 'benchmark', 'demo-gallery', `  <div class="feature-shell">
     <main class="feature-main">
       <div class="demo-feature-bar"><a class="btn btn-secondary btn-sm" href="../../results.html" target="_top">固定题集结果</a></div>

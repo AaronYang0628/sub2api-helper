@@ -23,4 +23,6 @@ SUBSCRIPTION_PLATFORMS = {
     # so upstream's own order is preserved verbatim ahead of them.
     'ollama': 'Ollama',
     'devin': 'Devin',
+    'opendesign': 'OpenDesign',
+    'openscale': 'OpenScale',
 }

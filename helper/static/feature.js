@@ -10,7 +10,17 @@ history.replaceState(null, '', location.pathname);
 let portalSession = '';
 const featureMain = document.querySelector('#feature-main');
 const feature = location.pathname.split('/').filter(Boolean).pop();
-const titles = { benchmark: '智商检测', pricing: '模型价格统计', ranking: '用户用量排名', catalog: '可用模型', operations: '站点收支公开', guide: '使用前必读' };
+const titles = { benchmark: '智商检测', pricing: '模型价格统计', ranking: '用户用量排名', catalog: '可用模型', operations: '站点收支公开', guide: '使用前必读', polls: '公告投票' };
+// sub2api embeds the outer custom-menu URL as src_url. It is a scroll hint,
+// never an identity, a destination for a request, or an authorization grant.
+function focusPoll() {
+  try {
+    const source = new URL(params.get('src_url'));
+    const id = source.searchParams.get('poll');
+    if (source.pathname === '/custom/sub2api-helper-polls' && /^[0-9a-f]{32}$/.test(id)) return id;
+  } catch (_) { /* Opened through the menu without a deep link. */ }
+  return '';
+}
 function node(tag, attrs = {}, ...children) {
   const result = document.createElement(tag);
   for (const [key, value] of Object.entries(attrs)) {
@@ -26,7 +36,7 @@ function node(tag, attrs = {}, ...children) {
 const quickerFeature = feature === 'benchmark' || feature === 'catalog';
 let lifetime = new AbortController(), portalRole = '';
 const openingLabels = { benchmark: '正在加载作品…', catalog: '正在加载可用模型…', pricing: '正在加载价格统计…', ranking: '正在加载用量排名…',
-  operations: '正在加载收支流水…', guide: '正在加载教程…' };
+  operations: '正在加载收支流水…', guide: '正在加载教程…', polls: '正在加载公告投票…' };
 function portalError(message, status = 0) { return Object.assign(new Error(message), { status }); }
 function accessStopped(error) { return [401, 403, 404, 409].includes(error?.status); }
 function loadingStatus(text) {
@@ -361,6 +371,10 @@ async function pricing(admin) {
     const summary = comparisonSummary(response, models, admin, state);
     output.replaceChildren();
     if (summary) output.append(summary);
+    if (admin && groups.length) {
+      if (state.range !== '30') output.append(node('p', { class: 'fv-muted' }, '切换到「近 30 天」查看分组保本倍率。'));
+      else if (response.group_estimate) output.append(helperGroupCosts.summary(response.group_estimate));
+    }
     if (!models.length) { output.append(node('p', { class: 'fv-muted' }, groups.length ? '当前条件下暂无使用记录' : admin ? '暂无可用于价格统计的公开按量分组' : '你的 API Key 未绑定可用于价格统计的公开按量分组')); return; }
     output.append(node('section', { class: 'card fv-pricing-card' },
       table(node('tbody', {}, models.slice((state.page - 1) * state.pageSize, state.page * state.pageSize).map(row => pricingRow(row, admin, context))), context),
@@ -395,9 +409,12 @@ async function pricing(admin) {
     strip.hidden = true;
     output.replaceChildren(loading());
     state.page = 1;
-    const query = new URLSearchParams({ start_date: state.start_date, end_date: state.end_date, ...(state.group_id ? { group_id: state.group_id } : {}) });
+    // For the administrator's monthly estimate let the server define today
+    // in the site's timezone, even when this browser is across midnight.
+    const range = admin && state.range === '30' ? {} : { start_date: state.start_date, end_date: state.end_date };
+    const query = new URLSearchParams({ ...range, ...(state.group_id ? { group_id: state.group_id } : {}) });
     try {
-      const data = await request(`/models?${query}`);
+      const data = await request(`/models${query.size ? `?${query}` : ''}`);
       if (pending !== sequence) return;
       // An administrator's projection may carry the comparison inside its summary instead of at the top.
       const source = data && typeof data === 'object' ? data : {};
@@ -877,9 +894,10 @@ async function initialize() {
       featureMain.replaceChildren(helperOnboarding.render(handbook, request));
       return;
     }
-    const modules = await request('/modules');
-    if (signal.aborted) return;
-    if (!modules[feature]) throw new Error('此功能尚未上线，或已被管理员关闭。');
+    if (feature === 'polls') {
+      await helperPolls.portal(featureMain, request, focusPoll());
+      return;
+    }
     if (feature === 'operations') {
       const container = node('div'); featureMain.replaceChildren(container);
       const admin = portalRole === 'admin';

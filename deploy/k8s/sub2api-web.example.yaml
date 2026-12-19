@@ -26,14 +26,14 @@
 #      test mail, generation or cashbook entries saved "for a test" are production writes.
 #      Do not scale it to 0, or run a second Helper on that volume, to watch failure
 #      handling; that belongs in a separate environment.
-#   4. Add five paths to the existing Ingress of that host, each `pathType: Exact` with
+#   4. Add six paths to the existing Ingress of that host, each `pathType: Exact` with
 #      backend `sub2api-web:80`: /login, /keys, /admin/accounts, /admin/users,
-#      /admin/groups. Leave its `/`, `/_helper`, host, TLS secret, cert-manager issuer
+#      /admin/groups, /admin/announcements. Leave `/`, `/_helper`, host, TLS secret, issuer
 #      and annotations untouched. Trailing-slash forms and every other page stay on
 #      sub2api without the buttons. First confirm (nginx -T in the controller) that no
 #      Ingress of that host uses use-regex or rewrite-target: both turn every path into a
 #      case-insensitive prefix regex, and `/keys/` would then reach this pod and get 404.
-#   Rollback: delete those five paths. Page loads after that are no longer injected;
+#   Rollback: delete those six paths. Page loads after that are no longer injected;
 #   already open SPA tabs keep the script until they are fully reloaded.
 apiVersion: v1
 kind: ConfigMap
@@ -107,20 +107,20 @@ data:
         /openapi.json 0;
         ~^/\.well-known(?:/|$) 0;
         ~^/(?:health|healthz|models|responses|embeddings|realtime|tts|stt|web_search|x_search|custom-voices)(?:/|$) 0;
-        ~^/(?:images|videos)(?:/|$) 0;
+        ~^/(?:images|videos|files)(?:/|$) 0;
         ~^/(?:chat/completions|messages/count_tokens|alpha/search)(?:/|$) 0;
         ~^/(?:contents/generations/tasks|v3/contents/generations/tasks)(?:/|$) 0;
         ~^/setup/ 0;
         ~*\.(?:css|js|mjs|map|json|webmanifest|ico|png|jpe?g|gif|webp|svg|avif|woff2?|ttf|otf|txt|xml|pdf|zip|gz|mp4|webm|mp3|wav)$ 0;
     }
 
-    # Pages this pod may serve: the four list pages native.js enhances plus /login,
+    # Pages this pod may serve: the five list pages native.js enhances plus /login,
     # where an admin session usually starts. This mirrors the Exact paths of the
     # Ingress and nothing more: a trailing slash, another case or anything below a
     # page is not an Exact match, so it is refused like every other path (header).
     map $uri $helper_listed_page {
         default 0;
-        ~^/(?:login|keys|admin/(?:accounts|users|groups))$ 1;
+        ~^/(?:login|keys|admin/(?:accounts|users|groups|announcements))$ 1;
     }
 
     map "$helper_injection_enabled:$request_method:$helper_document_accept:$helper_document_route:$helper_document_destination:$helper_document_no_upgrade:$helper_document_no_websocket_key" $helper_document_target {

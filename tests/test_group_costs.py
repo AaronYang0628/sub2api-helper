@@ -1,0 +1,493 @@
+"""Offline tests for helper/group_costs.py.
+
+A standalone FastAPI router with a fake upstream and in-memory store: these tests do not
+depend on the create_app() wiring, which is integrated separately. No real network.
+"""
+
+import asyncio
+from decimal import Decimal
+import unittest
+
+from fastapi import APIRouter, FastAPI, Header, HTTPException
+from fastapi.testclient import TestClient
+
+from helper.cost_items import CostSettings
+from helper.group_costs import GroupCosts
+from helper.operations import Cashbook
+from helper.schemas import PricingSettings
+from helper.store import Store
+
+TOKEN = 'group-costs-test-token'
+SITE = 'https://sub2api.example.test'
+OTHER_SITE = 'https://other.example.test'
+ADMIN = '/_helper/api/admin/group-costs'
+
+GROUPS = [
+    {'id': 3, 'name': '按量分组', 'platform': 'openai', 'status': 'active', 'subscription_type': 'standard', 'is_exclusive': False},
+    {'id': 4, 'name': '第二分组', 'platform': 'openai', 'status': 'active', 'subscription_type': 'standard', 'is_exclusive': False},
+    {'id': 5, 'name': '订阅分组', 'platform': 'openai', 'status': 'active', 'subscription_type': 'subscription', 'is_exclusive': False},
+    {'id': 6, 'name': '专属分组', 'platform': 'openai', 'status': 'active', 'subscription_type': 'standard', 'is_exclusive': True},
+    {'id': 7, 'name': '停用分组', 'platform': 'openai', 'status': 'disabled', 'subscription_type': 'standard', 'is_exclusive': False},
+]
+
+
+def public_pricing_groups(rows):
+    # Same projection helper/app.py applies before any pricing or cost view.
+    return [{key: row.get(key) for key in ('id', 'name', 'platform', 'subscription_type')}
+            for row in rows if isinstance(row, dict) and type(row.get('id')) is int and row['id'] > 0
+            and row.get('status') == 'active' and row.get('subscription_type') == 'standard'
+            and row.get('is_exclusive') is False]
+
+
+class FakeUpstream:
+    def __init__(self, groups=None):
+        self.groups = list(GROUPS if groups is None else groups)
+
+    async def list_groups(self):
+        return [dict(row) for row in self.groups]
+
+
+def monthly(name='订阅月费', amount='300', currency='CNY', **change):
+    row = {'name': name, 'category': 'subscription', 'subscription_platform': 'opendesign',
+           'period': 'month', 'currency': currency, 'original_amount': amount}
+    row.update(change)
+    return row
+
+
+class Harness:
+    def __init__(self):
+        self.store = Store(':memory:')
+        self.site = [SITE]
+        self.book = Cashbook(self.store, lambda: self.site[0], lambda: 'Asia/Shanghai')
+        self.basis = {'credits_per_cny': '10', 'cny_per_usd': '7.25'}
+        self.costs = CostSettings(self.store, self.book, lambda: self.site[0], lambda: self.basis)
+        self.group_costs = GroupCosts(self.store, self.costs, lambda: self.site[0])
+        self.upstream = FakeUpstream()
+        self.generation = [0]
+
+        def admin(authorization: str = Header(default='')):
+            if authorization != 'Bearer ' + TOKEN:
+                raise HTTPException(401, 'unauthorized')
+
+        def limit(request, category, count=30, seconds=60):
+            return None
+
+        admin_api = APIRouter()
+        self.group_costs.install(admin_api, admin, self.upstream, public_pricing_groups,
+                                 asyncio.Lock(), limit, lambda: self.generation[0])
+        app = FastAPI()
+        app.include_router(admin_api, prefix='/_helper/api/admin')
+        # All concurrent HTTP calls must share the application event loop and its asyncio.Lock.
+        self.client = TestClient(app, raise_server_exceptions=False)
+        self.client.__enter__()
+
+    def close(self):
+        self.client.__exit__(None, None, None)
+        self.store.close()
+
+    def save_costs(self, rows):
+        # CostSettings.save calls GroupCosts.invalidate_removed inside its own transaction,
+        # so these tests exercise the same invalidation lifecycle production has.
+        return self.costs.save(PricingSettings.model_validate({'cost_items': rows}))
+
+    def monthly_cost_id(self, name='订阅月费', amount='300', currency='CNY'):
+        doc = self.save_costs([monthly(name, amount, currency)])
+        return doc['cost_items'][0]['cost_id']
+
+    def rewrite_item(self, cost_id, **changes):
+        rows = []
+        for row in self.costs.read()['cost_items']:
+            rows.append({**row, **changes} if row['cost_id'] == cost_id else row)
+        return self.save_costs(rows)
+
+
+class GroupCostsTests(unittest.TestCase):
+    def setUp(self):
+        self.h = Harness()
+        self.client = self.h.client
+        self.auth = {'Authorization': 'Bearer ' + TOKEN}
+
+    def tearDown(self):
+        self.h.close()
+
+    def get(self, code=200, headers=None):
+        resp = self.client.get(ADMIN, headers={**self.auth, **(headers or {})})
+        self.assertEqual(resp.status_code, code, resp.text)
+        return resp
+
+    def put(self, body, tag='use-get', code=200, auth=True):
+        headers = dict(self.auth) if auth else {}
+        if tag == 'use-get':
+            tag = self.get().headers['etag']
+        if tag is not None:
+            headers['If-Match'] = tag
+        resp = self.client.put(ADMIN, headers=headers, json=body)
+        self.assertEqual(resp.status_code, code, resp.text)
+        return resp
+
+    def link(self, group_id, cost_id=None, percent='100', fixed=None):
+        shares = [] if cost_id is None else [{'cost_id': cost_id, 'percent': percent}]
+        return self.put({'group_id': group_id, 'fixed_cny': fixed, 'shares': shares})
+
+    def allocation(self, group_id):
+        body = self.get().json()
+        return next((row for row in body['allocations'] if row['group_id'] == group_id), None)
+
+    def summary(self, group_id, stats, basis=None):
+        basis = {'credits_per_cny': '10', 'cny_per_usd': '7.25', 'effective_at': None} if basis is None else basis
+        return self.h.group_costs.summary(group_id, stats, basis)
+
+    def test_break_even_example_from_the_plan(self):
+        cost_id = self.h.monthly_cost_id()
+        self.link(3, cost_id)
+        rows = [{'model': 'a', 'cost': 4000, 'actual_cost': 2400}, {'model': 'b', 'cost': 2000, 'actual_cost': 600}]
+        result = self.summary(3, rows)
+        # 300 yuan x 10 credits per yuan / 6000 standard credits = 0.5; actual is 3000 / 6000.
+        self.assertEqual(result, {'monthly_cny': '300.00', 'standard_credits': '6000.00',
+                                  'effective_multiplier': '0.5', 'break_even_multiplier': '0.5', 'reason': ''})
+
+    def test_multiple_shares_add_up_but_fixed_cannot_duplicate_linked_costs(self):
+        items = self.h.save_costs([monthly(), monthly('另一份月费', '100')])['cost_items']
+        shares = [{'cost_id': item['cost_id'], 'percent': pct} for item, pct in zip(items, ['50', '100'])]
+        self.put({'group_id': 3, 'fixed_cny': '150', 'shares': shares}, code=422)
+        self.put({'group_id': 3, 'fixed_cny': None, 'shares': shares})
+        result = self.summary(3, [{'model': 'a', 'cost': 5000, 'actual_cost': 5000}])
+        self.assertEqual(result['monthly_cny'], '250.00')
+        self.assertEqual(result['break_even_multiplier'], '0.5')
+        self.assertEqual(result['effective_multiplier'], '1')
+
+    def test_summary_without_any_configuration_still_explains_itself(self):
+        rows = [{'model': 'a', 'cost': 100, 'actual_cost': 50}]
+        for group_id in (3, 4):
+            result = self.summary(group_id, rows)
+            self.assertIsNone(result['monthly_cny'])
+            self.assertIsNone(result['break_even_multiplier'])
+            self.assertEqual(result['effective_multiplier'], '0.5')
+            self.assertEqual(result['standard_credits'], '100.00')
+            self.assertEqual(result['reason'], '未配置该分组的月费')
+
+    def test_missing_basis_blocks_only_the_break_even_multiplier(self):
+        cost_id = self.h.monthly_cost_id()
+        self.link(3, cost_id)
+        rows = [{'model': 'a', 'cost': 100, 'actual_cost': 50}]
+        result = self.summary(3, rows, basis={'credits_per_cny': None, 'cny_per_usd': None, 'effective_at': None})
+        self.assertEqual(result['monthly_cny'], '300.00')
+        self.assertEqual(result['effective_multiplier'], '0.5')
+        self.assertIsNone(result['break_even_multiplier'])
+        self.assertEqual(result['reason'], '未设置每元额度换算基准')
+
+    def test_no_usage_and_zero_cost_never_divide_by_zero(self):
+        cost_id = self.h.monthly_cost_id()
+        self.link(3, cost_id)
+        for rows in ([], [{'model': 'a', 'cost': 0, 'actual_cost': 0}], [{'model': 'a', 'cost': 0, 'actual_cost': 5}]):
+            with self.subTest(rows=rows):
+                result = self.summary(3, rows)
+                self.assertEqual(result['standard_credits'], '0.00')
+                self.assertIsNone(result['effective_multiplier'])
+                self.assertIsNone(result['break_even_multiplier'])
+                self.assertEqual(result['reason'], '统计期间没有计费用量，无法计算倍率')
+
+    def test_abnormal_or_incomplete_stats_null_everything_derived_from_them(self):
+        cost_id = self.h.monthly_cost_id()
+        self.link(3, cost_id)
+        bad_rows = [
+            [{'model': 'a', 'cost': -1, 'actual_cost': 0}],
+            [{'model': 'a', 'cost': 1}],
+            [{'model': 'a', 'cost': 1, 'actual_cost': None}],
+            [{'model': 'a', 'cost': float('nan'), 'actual_cost': 0}],
+            [{'model': 'a', 'cost': 1, 'actual_cost': float('inf')}],
+            [{'model': 'a', 'cost': True, 'actual_cost': 0}],
+            [{'model': 'a', 'cost': '100', 'actual_cost': 0}],
+            ['not-a-dict'],
+        ]
+        for rows in bad_rows:
+            with self.subTest(rows=rows):
+                result = self.summary(3, rows)
+                self.assertIsNone(result['standard_credits'])
+                self.assertIsNone(result['effective_multiplier'])
+                self.assertIsNone(result['break_even_multiplier'])
+                self.assertIn('用量统计数据异常或不完整', result['reason'])
+                self.assertEqual(result['monthly_cny'], '300.00')  # the fee itself is still known
+
+    def test_decimal_summation_does_not_inherit_float_error(self):
+        cost_id = self.h.monthly_cost_id()
+        self.link(3, cost_id)
+        rows = [{'model': 'a', 'cost': 0.1, 'actual_cost': 0.05}, {'model': 'b', 'cost': 0.2, 'actual_cost': 0.1}]
+        result = self.summary(3, rows)
+        self.assertEqual(result['standard_credits'], '0.30')
+        self.assertEqual(result['effective_multiplier'], '0.5')
+        # 300 x 10 / 0.3 = 10000 exactly; models without reference prices stay in the sum.
+        self.assertEqual(result['break_even_multiplier'], '10000')
+
+    def test_reason_combines_independent_gaps_in_a_fixed_order(self):
+        cost_id = self.h.monthly_cost_id()
+        self.link(3, cost_id)
+        self.h.rewrite_item(cost_id, period='year')
+        result = self.summary(3, [], basis={'credits_per_cny': None, 'cny_per_usd': None, 'effective_at': None})
+        self.assertEqual(result['reason'], '存在已失效的成本关联，需重新关联后才能计算月费；统计期间没有计费用量，无法计算倍率')
+        self.assertIsNone(result['monthly_cny'])
+
+    def test_get_shape_lists_only_public_standard_groups_and_monthly_templates(self):
+        self.h.save_costs([
+            monthly(),
+            monthly('年费模板', period='year'),
+            monthly('日费模板', period='day', paid_at='2025-03-05'),
+            monthly('美元月费', amount='100', currency='USD'),
+        ])
+        body = self.get().json()
+        self.assertEqual(set(body), {'groups', 'items', 'allocations'})
+        self.assertEqual([group['id'] for group in body['groups']], [3, 4])
+        for group in body['groups']:
+            self.assertEqual(set(group), {'id', 'name'})
+        names = {item['name'] for item in body['items']}
+        self.assertEqual(names, {'订阅月费', '美元月费'})
+        for item in body['items']:
+            self.assertEqual(set(item), {'cost_id', 'name', 'cny_amount'})
+        usd = next(item for item in body['items'] if item['name'] == '美元月费')
+        self.assertEqual(usd['cny_amount'], '725.00')
+        self.assertEqual(body['allocations'], [])
+        self.assertIn('"', self.get().headers['etag'])
+
+    def test_put_requires_if_match_and_rejects_stale_versions(self):
+        cost_id = self.h.monthly_cost_id()
+        body = {'group_id': 3, 'fixed_cny': None, 'shares': [{'cost_id': cost_id, 'percent': '100'}]}
+        resp = self.client.put(ADMIN, headers=self.auth, json=body)
+        self.assertEqual(resp.status_code, 428, resp.text)
+        self.assertIsNotNone(self.put(body, tag='"obsolete"', code=412))
+        stale = self.get().headers['etag']
+        saved = self.put(body)
+        self.assertIn('ETag', saved.headers)
+        self.assertNotEqual(saved.headers['etag'], stale)
+        fresh = self.get().headers['etag']
+        self.assertEqual(saved.headers['etag'], fresh)
+        # The response carries the complete configuration, exactly as GET projects it.
+        self.assertEqual(saved.json(), self.get().json())
+        self.put({'group_id': 3, 'fixed_cny': '50', 'shares': []}, tag=stale, code=412)
+        self.assertIsNotNone(self.put({'group_id': 3, 'fixed_cny': '50', 'shares': []}, tag=fresh))
+
+    def test_etag_covers_cost_item_versions(self):
+        cost_id = self.h.monthly_cost_id()
+        stale = self.get().headers['etag']
+        self.h.rewrite_item(cost_id, original_amount='450')
+        self.assertNotEqual(self.get().headers['etag'], stale)
+        self.put({'group_id': 3, 'fixed_cny': '50', 'shares': []}, tag=stale, code=412)
+
+    def test_estimate_never_loads_receipts_or_plans_for_each_monthly_item(self):
+        from unittest.mock import patch
+        items = self.h.save_costs([monthly(f'成本 {n}') for n in range(35)])['cost_items']
+        self.link(3, items[0]['cost_id'])
+        with patch.object(self.h.book, '_cost_receipt', side_effect=AssertionError('not a receipt query')), \
+                patch.object(self.h.costs, '_plan', side_effect=AssertionError('not a schedule query')):
+            self.assertEqual(self.summary(3, [{'cost': 6000, 'actual_cost': 3000}])['break_even_multiplier'], '0.5')
+            self.assertEqual(len(self.get().json()['items']), 35)
+
+    def test_template_amount_change_recomputes_without_relinking(self):
+        cost_id = self.h.monthly_cost_id()
+        self.link(3, cost_id)
+        self.h.rewrite_item(cost_id, original_amount='450')
+        share = self.allocation(3)['shares'][0]
+        self.assertNotIn('invalid', share)
+        result = self.summary(3, [{'model': 'a', 'cost': 1000, 'actual_cost': 500}])
+        self.assertEqual(result['monthly_cny'], '450.00')
+
+    def test_invalidated_share_needs_relinking_and_never_revives_quietly(self):
+        cost_id = self.h.monthly_cost_id()
+        self.link(3, cost_id)
+        self.assertNotIn('invalid', self.allocation(3)['shares'][0])
+        self.h.rewrite_item(cost_id, period='year')
+        share = self.allocation(3)['shares'][0]
+        self.assertEqual((share['cost_id'], share['percent'], share.get('invalid')), (cost_id, '100', True))
+        result = self.summary(3, [{'model': 'a', 'cost': 1000, 'actual_cost': 500}])
+        self.assertIsNone(result['monthly_cny'])
+        self.assertIsNone(result['break_even_multiplier'])
+        self.assertEqual(result['effective_multiplier'], '0.5')
+        self.assertEqual(result['reason'], '存在已失效的成本关联，需重新关联后才能计算月费')
+        # Back to a monthly template: the item itself is valid again, the association is not.
+        self.h.rewrite_item(cost_id, period='month', billing_month=None)
+        self.assertTrue(self.allocation(3)['shares'][0].get('invalid'))
+        self.assertIsNone(self.summary(3, [{'model': 'a', 'cost': 1000, 'actual_cost': 500}])['monthly_cny'])
+        # Only an explicit re-association restores it.
+        self.link(3, cost_id)
+        self.assertNotIn('invalid', self.allocation(3)['shares'][0])
+        self.assertEqual(self.summary(3, [{'model': 'a', 'cost': 1000, 'actual_cost': 500}])['monthly_cny'], '300.00')
+
+    def test_unobserved_flip_flop_still_requires_relinking(self):
+        # No read of any kind happens between the two template edits: the invalidation is
+        # written inside the save transaction itself, so the round trip cannot revive the share.
+        cost_id = self.h.monthly_cost_id()
+        self.link(3, cost_id)
+        self.h.rewrite_item(cost_id, period='year')
+        self.h.rewrite_item(cost_id, period='month')
+        share = self.allocation(3)['shares'][0]
+        self.assertTrue(share.get('invalid'))
+        rows = [{'model': 'a', 'cost': 1000, 'actual_cost': 500}]
+        self.assertIsNone(self.summary(3, rows)['monthly_cny'])
+        self.assertIn('需重新关联', self.summary(3, rows)['reason'])
+        self.link(3, cost_id)  # explicit re-association is the only way back
+        self.assertNotIn('invalid', self.allocation(3)['shares'][0])
+        self.assertEqual(self.summary(3, rows)['monthly_cny'], '300.00')
+
+    def test_broken_shares_free_their_budget_but_block_relinking_sums(self):
+        cost_id = self.h.monthly_cost_id()
+        self.link(3, cost_id, percent='60')
+        self.h.rewrite_item(cost_id, period='year')
+        self.assertTrue(self.allocation(3)['shares'][0].get('invalid'))  # observed while invalid: sticky
+        self.h.rewrite_item(cost_id, period='month', billing_month=None)  # broken but linkable again
+        # A broken share contributes nothing, so group 4 may use the item's full budget.
+        self.link(4, cost_id, percent='100')
+        # Re-associating group 3 is now validated against group 4's effective share.
+        self.put({'group_id': 3, 'fixed_cny': None, 'shares': [{'cost_id': cost_id, 'percent': '60'}]}, code=409)
+        self.put({'group_id': 3, 'fixed_cny': None, 'shares': []}, code=200)  # unlinking stays allowed
+
+    def test_deleted_item_cannot_be_kept_or_recreated_under_the_old_association(self):
+        cost_id = self.h.monthly_cost_id()
+        self.link(3, cost_id)
+        self.h.save_costs([])
+        share = self.allocation(3)['shares'][0]
+        self.assertTrue(share.get('invalid'))
+        self.assertIsNone(self.summary(3, [{'model': 'a', 'cost': 1, 'actual_cost': 1}])['monthly_cny'])
+        # Keeping the deleted id in a write is rejected; removing the dead link works.
+        self.put({'group_id': 3, 'fixed_cny': None, 'shares': [{'cost_id': cost_id, 'percent': '100'}]}, code=422)
+        self.put({'group_id': 3, 'fixed_cny': None, 'shares': []})
+        self.assertIsNone(self.allocation(3))
+        # An identical new template may not inherit the old cost id, so it can never revive either.
+        with self.assertRaises(Exception) as failure:
+            self.h.save_costs([monthly()])
+        self.assertIn('成本项标识已使用', str(failure.exception))
+
+    def test_shared_item_budget_across_groups_is_capped_at_100_percent(self):
+        cost_id = self.h.monthly_cost_id()
+        self.link(3, cost_id, percent='60')
+        self.put({'group_id': 4, 'fixed_cny': None, 'shares': [{'cost_id': cost_id, 'percent': '50'}]}, code=409)
+        self.assertIsNone(self.allocation(4))
+        self.link(4, cost_id, percent='40')
+        # Exactly 100 percent across the two groups is allowed.
+        self.assertEqual(self.allocation(4)['shares'][0]['percent'], '40')
+        # Updating one group re-checks the sum excluding its own previous shares.
+        self.link(3, cost_id, percent='60')
+        self.put({'group_id': 3, 'fixed_cny': None, 'shares': [{'cost_id': cost_id, 'percent': '61'}]}, code=409)
+
+    def test_only_public_standard_groups_are_writable(self):
+        for group_id in (5, 6, 7, 999):
+            with self.subTest(group_id=group_id):
+                self.put({'group_id': group_id, 'fixed_cny': '100', 'shares': []}, code=403)
+        self.assertIsNotNone(self.link(3, fixed='100'))
+
+    def test_stale_group_allocation_can_only_be_unlinked(self):
+        self.link(3, fixed='100')
+        self.h.upstream.groups = [row for row in self.h.upstream.groups if row['id'] != 3]
+        # The allocation survives in the projection so the administrator can clean it up.
+        self.assertEqual(self.allocation(3)['fixed_cny'], '100.00')
+        self.put({'group_id': 3, 'fixed_cny': '200', 'shares': []}, code=403)
+        # A group without a stored allocation is not confirmed as ever belonging here.
+        self.put({'group_id': 3, 'fixed_cny': None, 'shares': []}, code=200)  # complete unlink of the stored row
+        self.assertIsNone(self.allocation(3))
+        self.put({'group_id': 3, 'fixed_cny': None, 'shares': []}, code=403)  # nothing left to unlink
+
+    def test_input_validation(self):
+        cost_id = self.h.monthly_cost_id()
+        share = {'cost_id': cost_id, 'percent': '100'}
+        for body in (
+            {'group_id': 3, 'fixed_cny': 0, 'shares': []},
+            {'group_id': 3, 'fixed_cny': -1, 'shares': []},
+            {'group_id': 3, 'fixed_cny': '10.001', 'shares': []},
+            {'group_id': 3, 'fixed_cny': None, 'shares': [{**share, 'percent': 0}]},
+            {'group_id': 3, 'fixed_cny': None, 'shares': [{**share, 'percent': -5}]},
+            {'group_id': 3, 'fixed_cny': None, 'shares': [{**share, 'percent': 101}]},
+            {'group_id': 3, 'fixed_cny': None, 'shares': [{**share, 'percent': '33.333'}]},
+            {'group_id': 3, 'fixed_cny': None, 'shares': [share, share]},
+            {'group_id': 3, 'fixed_cny': None, 'shares': [{'cost_id': 'bad id!', 'percent': '100'}]},
+            {'group_id': 3.5, 'fixed_cny': None, 'shares': []},
+            {'group_id': 3, 'fixed_cny': None, 'shares': [], 'unexpected': 1},
+        ):
+            with self.subTest(body=body):
+                self.put(body, code=422)
+        self.assertEqual(self.get().json()['allocations'], [])
+
+    def test_switching_to_fixed_replaces_links(self):
+        cost_id = self.h.monthly_cost_id()
+        self.link(3, cost_id)
+        self.put({'group_id': 3, 'fixed_cny': '100', 'shares': []})
+        allocation = self.allocation(3)
+        self.assertEqual((allocation['fixed_cny'], allocation['shares']), ('100.00', []))
+        self.assertEqual(self.summary(3, [{'model': 'a', 'cost': 100, 'actual_cost': 10}])['monthly_cny'], '100.00')
+
+    def test_repeated_identical_writes_are_idempotent_and_audited_once(self):
+        cost_id = self.h.monthly_cost_id()
+        body = {'group_id': 3, 'fixed_cny': None, 'shares': [{'cost_id': cost_id, 'percent': '100'}]}
+        first = self.put(body).headers['etag']
+        self.assertEqual(self.put(body).headers['etag'], first)
+        audits = [row for row in self.h.store.audits() if row['action'] == 'group_costs.update']
+        self.assertEqual(len(audits), 1)
+        self.assertEqual(audits[0]['target'], '3')
+
+    def test_configuration_is_scoped_to_the_bound_site(self):
+        cost_id = self.h.monthly_cost_id()
+        self.link(3, cost_id)
+        self.h.site[0] = OTHER_SITE
+        body = self.get().json()
+        self.assertEqual(body['allocations'], [])
+        self.assertEqual(body['items'], [])  # cost items of the other site are not adopted either
+        self.link(3, fixed='88')  # a fixed fee needs no cost items of this site
+        self.h.site[0] = SITE
+        self.assertEqual(self.allocation(3)['shares'][0]['cost_id'], cost_id)
+        self.assertIsNone(self.allocation(3)['fixed_cny'])
+        self.h.site[0] = OTHER_SITE
+        self.assertEqual(self.allocation(3)['fixed_cny'], '88.00')
+        self.h.site[0] = ''
+        self.get(code=409)
+
+    def test_management_requires_the_admin_dependency(self):
+        self.assertEqual(self.client.get(ADMIN).status_code, 401)
+        self.assertEqual(self.client.put(ADMIN, json={'group_id': 3, 'fixed_cny': '1', 'shares': []}).status_code, 401)
+
+    def test_concurrent_writes_with_one_version_leave_the_budget_intact(self):
+        import threading
+        cost_id = self.h.monthly_cost_id()
+        tag = self.get().headers['etag']
+        body = lambda group_id: {'group_id': group_id, 'fixed_cny': None, 'shares': [{'cost_id': cost_id, 'percent': '60'}]}
+        results = {}
+
+        def write(group_id):
+            results[group_id] = self.client.put(ADMIN, headers={**self.auth, 'If-Match': tag}, json=body(group_id))
+
+        threads = [threading.Thread(target=write, args=(group_id,)) for group_id in (3, 4)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        statuses = sorted(results[group_id].status_code for group_id in (3, 4))
+        self.assertEqual(statuses, [200, 412], {group_id: results[group_id].text for group_id in results})
+        total = sum(Decimal(share['percent']) for group_id in (3, 4)
+                    for share in (self.allocation(group_id) or {'shares': []})['shares'])
+        self.assertLessEqual(total, Decimal(100))
+        # The losing write changed nothing at all.
+        loser = 4 if results[3].status_code == 200 else 3
+        self.assertIsNone(self.allocation(loser))
+
+    def test_binding_generation_change_rejects_in_flight_requests(self):
+        self.h.monthly_cost_id()
+        tag = self.get().headers['etag']
+        original = self.h.upstream.list_groups
+
+        async def rebinding_list_groups():
+            self.h.generation[0] += 1  # the rebind lands while the group directory is read
+            return await original()
+
+        self.h.upstream.list_groups = rebinding_list_groups
+        self.get(code=409)
+        self.put({'group_id': 3, 'fixed_cny': '100', 'shares': []}, tag=tag, code=409)
+        self.h.upstream.list_groups = original
+        # A request begun entirely after the rebind is consistent and must go through.
+        self.assertEqual(self.get().status_code, 200)
+
+    def test_summary_of_an_unconfigured_group_does_not_read_other_groups(self):
+        cost_id = self.h.monthly_cost_id()
+        self.link(3, cost_id)
+        result = self.summary(4, [{'model': 'a', 'cost': 100, 'actual_cost': 50}])
+        self.assertEqual(result['reason'], '未配置该分组的月费')
+        self.assertIsNone(result['monthly_cny'])
+
+
+if __name__ == '__main__':
+    unittest.main()

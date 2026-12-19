@@ -64,7 +64,7 @@ RAW = {
     KEY_FOUR: {"object": "list", "data": []},
     KEY_FIVE: {"object": "list", "data": [GROK_ITEM, {"id": "unknown-custom-model"}]},
 }
-GROUPS = {"benchmark": False, "pricing": False, "ranking": False, "catalog": False, "operations": False, "guide": False}  # every module off
+GROUPS = {"benchmark": False, "pricing": False, "ranking": False, "catalog": False, "operations": False, "guide": False, "polls": False}  # every module off
 
 
 class ListingTests(unittest.IsolatedAsyncioTestCase):
@@ -94,6 +94,21 @@ class ListingTests(unittest.IsolatedAsyncioTestCase):
             with self.subTest(key=key):
                 adapter, _ = await self.adapter(httpx.Response(200, json=raw))
                 self.assertEqual(await adapter.list_models(key), LISTINGS[key])
+
+    async def test_oauth_image_alias_and_window_metadata_stay_within_the_public_projection(self):
+        # v0.2.30: a pinned /v1/models can include both image aliases and Codex windows.
+        rows = [{"id": "custom-img", "owned_by": "openai"},
+                {"id": "gpt-6.3-astra", "context_window": 272000, "max_context_window": 1050000},
+                {"id": "gpt-image-2"}, {"id": "custom-img"}]
+        adapter, seen = await self.adapter(httpx.Response(200, json={"object": "list", "data": rows}))
+        listed = await adapter.list_models(KEY_THREE)
+        self.assertEqual(listed, [{"name": name} for name in ("custom-img", "gpt-6.3-astra", "gpt-image-2")])
+        self.assertEqual(model_profile(None, listed[0])["output_modalities"], [])
+        # A gateway window is not a verified max_input_tokens or an output limit.
+        profile = model_profile(None, listed[1])
+        self.assertIsNone(profile["context_tokens"])
+        self.assertIsNone(profile["max_output_tokens"])
+        self.assertEqual([r.url.path for r in seen], ["/v1/models"])
 
     async def test_empty_listing_is_a_valid_answer(self):
         adapter, _ = await self.adapter(httpx.Response(200, json={"object": "list", "data": []}))
@@ -1112,7 +1127,7 @@ class CatalogApiTests(unittest.TestCase):
         for path in ("/catalog", "/ranking", "/models", "/gallery"):
             with self.subTest(path=path):
                 self.assertEqual(self.client.get("/_helper/api/portal" + path, headers=admin).status_code, 200)
-        self.assertEqual(self.client.get("/_helper/api/portal/modules", headers=admin).json(), {**self.modules, "operations": False, "guide": False})
+        self.assertEqual(self.client.get("/_helper/api/portal/modules", headers=admin).json(), {**self.modules, "operations": False, "guide": False, "polls": False})
         reads = len(self.upstream.fake.reads)
         self.client.get("/_helper/api/portal/catalog", headers=session)
         self.assertEqual(len(self.upstream.fake.reads), reads, "a refused request reads no group listing")
@@ -1132,7 +1147,7 @@ class CatalogApiTests(unittest.TestCase):
             client.__exit__(None, None, None)
 
     def test_partial_updates_keep_settings_an_older_client_cannot_know(self):
-        moved = {"benchmark": "user", "pricing": "user", "ranking": "admin", "catalog": "admin", "operations": "admin", "guide": "user"}
+        moved = {"benchmark": "user", "pricing": "user", "ranking": "admin", "catalog": "admin", "operations": "admin", "guide": "user", "polls": "user"}
         self.store.set_setting("modules", {**self.modules, "catalog_prices": False, "ranking_admins": False, "visibility": moved})
         # An older console states the three original switches only.
         response = self.client.put("/_helper/api/admin/modules", json={"benchmark": True, "pricing": True, "ranking": True}, headers=self.auth)
@@ -1145,7 +1160,7 @@ class CatalogApiTests(unittest.TestCase):
         self.assertEqual((stored["benchmark"], stored["pricing"], stored["ranking"]), (False, False, False))
         self.assertEqual((stored["catalog"], stored["visibility"]["catalog"]), (True, "admin"))
         response = self.client.put("/_helper/api/admin/modules", json={"catalog": True, "visibility": {"catalog": "user"}}, headers=self.auth)
-        self.assertEqual(response.json()["visibility"], {"benchmark": "user", "pricing": "user", "ranking": "admin", "catalog": "user", "operations": "admin", "guide": "user"})
+        self.assertEqual(response.json()["visibility"], {"benchmark": "user", "pricing": "user", "ranking": "admin", "catalog": "user", "operations": "admin", "guide": "user", "polls": "user"})
         self.assertEqual(response.json()["catalog_prices"], False)
         self.assertIs(response.json()["ranking_admins"], False)
         for body in ({"ranking_admins": "false"}, {"catalog_prices": 2}, {"visibility": {"catalog": "everyone"}}, {"visibility": {"unknown": "admin"}}, {"visibility": []}, {"catalog": None}):

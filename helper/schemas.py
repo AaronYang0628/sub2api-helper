@@ -126,6 +126,11 @@ class ModuleVisibility(Input):
     catalog: Literal["user", "admin"] = "user"
     operations: Literal["user", "admin"] = "admin"
     guide: Literal["user", "admin"] = "user"
+    polls: Literal["user", "admin"] = "user"
+
+
+class UpdatePolicy(Input):
+    skip_automatic: bool = Field(strict=True)
 
 
 class Modules(Input):
@@ -135,6 +140,7 @@ class Modules(Input):
     catalog: bool = False
     operations: bool = Field(default=False, strict=True)
     guide: bool = Field(default=False, strict=True)
+    polls: bool = Field(default=False, strict=True)
     # Guest access is an explicit local grant, never another upstream menu item.
     guide_public: bool = Field(default=False, strict=True)
     # Show public or administrator-entered reference prices on 可用模型, never site billing rates.

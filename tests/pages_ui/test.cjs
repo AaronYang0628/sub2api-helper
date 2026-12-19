@@ -76,6 +76,14 @@ const base = 'https://example.invalid/sub2api-helper/';
     await catalogPage.keyboard.press('Escape');
     assert(!(await catalogPage.locator('body').innerText()).includes('sk-demo_0003-'));
 
+    await page.goto(base + 'custom/pricing/');
+    const pricing = page.frameLocator('iframe');
+    const estimate = pricing.locator('.helper-gc-summary');
+    await estimate.getByText('保本有效倍率', { exact: true }).waitFor();
+    assert.match(await estimate.innerText(), /7882\.25 额度/);
+    await pricing.getByRole('combobox', { name: '时间段' }).selectOption('7');
+    await pricing.getByText('切换到「近 30 天」查看分组保本倍率。').waitFor();
+    assert.equal(await estimate.count(), 0);
     await page.goto(base + 'custom/benchmark/');
     const galleryFrame = page.frameLocator('iframe');
     const gallery = galleryFrame.locator('.helper-gallery');

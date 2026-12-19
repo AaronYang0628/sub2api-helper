@@ -47,7 +47,7 @@ class SubscriptionPlatformApiTests(unittest.TestCase):
                 with client.app.state.store._db as db:
                     db.execute('UPDATE cashbook_entries SET subscription_platform=NULL WHERE id=?', (ident,))
                 url = f'{ops}/entries/{ident}/cost-category'
-                change = {'revision': 1, 'category': 'subscription', 'subscription_platform': 'opencode_go'}
+                change = {'revision': 1, 'category': 'subscription', 'subscription_platform': 'opendesign'}
                 self.assertEqual(client.put(url, json=change).status_code, 401)
                 wrong = client.put(url, json={**change, 'subscription_platform': 'private note'}, headers=auth)
                 self.assertEqual(wrong.status_code, 422)
@@ -55,7 +55,7 @@ class SubscriptionPlatformApiTests(unittest.TestCase):
                 fixed = client.put(url, json=change, headers=auth)
                 self.assertEqual(fixed.status_code, 200, fixed.text)
                 self.assertEqual((fixed.json()['id'], fixed.json()['revision'], fixed.json()['subscription_platform_label']),
-                                 (ident, 2, 'OpenCode'))
+                                 (ident, 2, 'OpenDesign'))
                 self.assertEqual(client.put(url, json=change, headers=auth).status_code, 409)
 
 
@@ -251,8 +251,12 @@ class PublicCashbookTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(ValidationError):
             Entry(**fields, subscription_platform='private comment')
         self.assertEqual(set(SUBSCRIPTION_PLATFORMS), {'openai','gemini','anthropic','antigravity','grok','kimi',
-                         'zhipu','deepseek','minimax','opencode_go','typesafe','command_code','cline','ollama_cloud','ollama','devin'})
+                         'zhipu','deepseek','minimax','opencode_go','typesafe','command_code','cline','ollama_cloud','ollama','devin',
+                         'opendesign','openscale'})
         self.assertEqual(SUBSCRIPTION_PLATFORMS['ollama_cloud'], 'Ollama Cloud')
+        # Helper additions stay appended at the end, upstream order untouched ahead of them.
+        self.assertEqual(list(SUBSCRIPTION_PLATFORMS)[-4:], ['ollama', 'devin', 'opendesign', 'openscale'])
+        self.assertEqual((SUBSCRIPTION_PLATFORMS['opendesign'], SUBSCRIPTION_PLATFORMS['openscale']), ('OpenDesign', 'OpenScale'))
         item = Entry(**fields, subscription_platform='opencode_go')
         manual = await self.book.create(item, 'picked')
         self.assertEqual((manual['subscription_platform'], manual['subscription_platform_label']), ('opencode_go', 'OpenCode'))
@@ -269,6 +273,11 @@ class PublicCashbookTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(CashbookError):
             await self.book.update(manual['id'], EntryChange(**fields, revision=3, reason='restore'))
         self.assertEqual((await self.book.history(manual['id']))[-1]['old']['subscription_platform'], 'opencode_go')
+        # Every whitelisted platform, the helper additions included, validates, stores and projects with its label.
+        for platform in SUBSCRIPTION_PLATFORMS:
+            with self.subTest(platform=platform):
+                entry = await self.add('every-' + platform, '2026-12-20', 'expense', '1.00', 'subscription', subscription_platform=platform)
+                self.assertEqual((entry['subscription_platform'], entry['subscription_platform_label']), (platform, SUBSCRIPTION_PLATFORMS[platform]))
 
     async def test_public_planned_marker_and_historical_receipt_backfill_do_not_expose_private_fields(self):
         self.store.set_setting('price_basis', {'cny_per_usd': '7.20'})
@@ -479,6 +488,22 @@ class PublicCashbookTests(unittest.IsolatedAsyncioTestCase):
         history = (await self.book.history(marked['id']))[0]['new']
         self.assertEqual((history['payment_icon'], history['payment_method'], history['person'], history['public_person']),
                          ('wechat', wording, name, None))
+
+
+class SubscriptionPlatformMarkTests(unittest.TestCase):
+    def test_every_whitelisted_platform_is_drawn_by_the_page_script(self):
+        # The server publishes the whitelist ids; the badge script must draw a distinct mark for each.
+        source = (Path(__file__).resolve().parents[1] / 'helper' / 'static' / 'subscription-platform.js').read_text(encoding='utf-8')
+        marks = re.findall(r'^\s+\["([a-z][a-z0-9_]*)",\[', source, re.MULTILINE)
+        self.assertEqual(len(marks), len(set(marks)))
+        self.assertEqual(set(marks), set(SUBSCRIPTION_PLATFORMS))
+        # The helper additions are drawn by single-path marks in the shared 24x24 box.
+        for platform in ('opendesign', 'openscale'):
+            entries = re.findall(r'\["' + platform + r'",\[\{"viewBox":"0 0 24 24"\},\["path",\{"d":"[^"]+"\}\]\]\]', source)
+            self.assertEqual(len(entries), 1, platform)
+        # An unlisted id never reuses a mark, and a missing label never echoes back raw text.
+        self.assertIn("marks.get(id)", source)
+        self.assertIn("'平台未记录'", source)
 
 
 class PaymentMarkTests(unittest.TestCase):
