@@ -832,6 +832,10 @@ async function checkPublicGuide(browser, backendOrigin, siteOrigin, guideAuth, h
     nextAt = new Date((await mockNow()) + 30000).toISOString();
     await page.goto(origin + '/_helper/features/benchmark?token=fixture-jwt&theme=light');
     await page.getByRole('button', { name: '查看作品：白鹭单车 1', exact: true }).waitFor();
+    // A visible card only proves the summary arrived. Advancing 31s while its lazy
+    // preview is loading also fires the preview's 30s request timeout. Keep the exact
+    // mounted node so the later assertion cannot pass with a replacement iframe.
+    const deadlinePreview = await firstWork.locator('iframe').first().elementHandle();
     const deadlineAt = feeds().length;
     await page.clock.fastForward(31000); await settle(3);
     assert(feeds().length > deadlineAt, 'passing the next-run time triggers the due check');
@@ -852,7 +856,7 @@ async function checkPublicGuide(browser, backendOrigin, siteOrigin, guideAuth, h
     await page.clock.fastForward(60000); await settle(2);
     assert.equal(feeds().length, dueQuiet, 'the supplementary checks stop once nothing is running');
     assert.equal(await page.locator('.helper-gallery-work').count(), 4);
-    assert.equal(await page.locator('.helper-gallery-work[data-config-id="1"] iframe').first().evaluate(node => node.isConnected), true, 'unchanged deadline answers keep the live previews');
+    assert.equal(await deadlinePreview.evaluate(node => node.isConnected), true, 'unchanged deadline answers keep the live previews');
     await page.setViewportSize({ width: 390, height: 844 }); await page.evaluate(() => document.documentElement.classList.add('dark')); await page.waitForTimeout(350);
     assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), 'flat feed fits a narrow embedded page');
     await page.screenshot({ path: path.join(directory, 'gallery-mobile-dark.png'), fullPage: true });
