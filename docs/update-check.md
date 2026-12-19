@@ -1,6 +1,6 @@
 # 跳过自动检查更新（可选）
 
-「运行与系统 → 兼容性检查 → 跳过自动检查更新」默认关闭，按 Helper 绑定的站点保存。开启后，Helper 的定时任务继续检查账号、用户、设置等本地接口，但不再查 GitHub 或 `/api/v1/admin/system/version`（v0.2.29 中这个接口也会查 GitHub）。「立即检查」不受影响。
+「运行与系统 → 兼容性检查 → 跳过自动检查更新」默认关闭，按 Helper 绑定的站点保存。开启后，Helper 的定时任务继续检查账号、用户、设置等本地接口，但不再查 GitHub 或 `/api/v1/admin/system/version`（v0.2.30 中这个接口也会查 GitHub）。「立即检查」不受影响。
 
 **要同时跳过原站侧栏的自动检查，需要在原入口安装下面的规则。** 单独升级 Helper 或只启用网页注入不会改变原站 API 路由。原站仍会发出请求；入口在核实会话后回答「未检查」，避免上游缓存未命中时等待 GitHub。上游成功结果缓存约 20 分钟，失败不缓存，GitHub 客户端超时 30 秒。这个请求在后台发起，减少它的等待时间并不保证整个页面同比提速。
 
@@ -31,7 +31,7 @@
 用原站管理员登录，打开浏览器开发者工具的 Network，筛选 `check-updates`。不要把 JWT 复制到命令行、工单或 HAR。
 
 - 完整刷新页面，自动请求应返回 `HTTP 200`、`Cache-Control: no-store`、`Server-Timing: helper-skip-update;dur=0`。响应体的 `reason` 为 `HELPER_AUTO_UPDATE_CHECK_SKIPPED`，`code` 非零，不伪造 `data`、版本号、构建类型或 `has_update`。
-- v0.2.29 的 Axios 把非零业务码当作未成功查询；`fetchVersion` 会在浏览器控制台输出 `Failed to fetch version`，不会因此刷新身份、登出或自动重试。已注入且支持资源计时的页面会提示「未自动检查更新」。**未注入时原站可能仍显示默认的「已是最新版本」，这不是检查结果。**
+- v0.2.30 的 Axios 把非零业务码当作未成功查询；`fetchVersion` 会在浏览器控制台输出 `Failed to fetch version`，不会因此刷新身份、登出或自动重试。已注入且支持资源计时的页面会提示「未自动检查更新」。**未注入时原站可能仍显示默认的「已是最新版本」，这不是检查结果。**
 - 点原站版本下拉的刷新按钮。带 `force=true` 的手动请求应走原站，不带跳过标记；手动检查后才有真实的版本和构建信息。查询失败不能证明没有更新。关闭开关再刷新，自动请求也应恢复原站行为。
 - 离线验收：构建测试镜像后运行 `python tests/update_ingress_smoke.py sub2api-helper:test`。使用临时网络、真实 Nginx、假上游和测试 Helper，不要在生产环境停服务模拟故障。
 
@@ -39,5 +39,5 @@
 
 1. 仅匹配原路径 `/api/v1/admin/system/check-updates`、无正文的 GET、原站管理 UI 标记 `X-Admin-UI-Request: 1`、Bearer 登录且不带 API Key，查询串为空或只有一个 `timezone`。有 `force`、陌生或重复参数、升级头或其他请求方法均直达。不会拦截更新、回滚、重启 POST，不改网关、SSE 或 WebSocket。
 2. 入口剥离客户端请求头、参数和正文，向 `GET /_helper/internal/auto-update-policy` 询问一位策略。仅 `204` 且 `X-Helper-Skip-Auto-Update: 1` 视为启用，连接超时 300 ms、读取超时 500 ms；否则走原站。启用后才进行下一步。即使开关关闭，装了规则的自动请求仍会多一次策略探测。
-3. 核验子请求在原入口直达 sub2api 的 `GET /api/v1/admin/usage/search-users`，固定无参数。v0.2.29 的 `usage_handler.go:SearchUsers` 在 `q` 为空时不查用户，立即返回空数组；与更新检查共用管理员鉴权、面板限流、合规等中间件。只接受 HTTP 200、`code: 0` 且 `data` 是空数组；不转发成功探测数据。401、403、423、429 保留状态、正文和必要的响应头，不重复鉴权。探测超时、其他状态或格式异常一律回原站，此时可能有第二次鉴权或限流开销。普通 `auth_request` 不能直接保留 423/429 和合规响应体，因此此处用 njs。
+3. 核验子请求在原入口直达 sub2api 的 `GET /api/v1/admin/usage/search-users`，固定无参数。v0.2.30 的 `usage_handler.go:SearchUsers` 在 `q` 为空时不查用户，立即返回空数组；与更新检查共用管理员鉴权、面板限流、合规等中间件。只接受 HTTP 200、`code: 0` 且 `data` 是空数组；不转发成功探测数据。401、403、423、429 保留状态、正文和必要的响应头，不重复鉴权。探测超时、其他状态或格式异常一律回原站，此时可能有第二次鉴权或限流开销。普通 `auth_request` 不能直接保留 423/429 和合规响应体，因此此处用 njs。
 4. 跟版时重新核对上述空查询、管理员中间件链、`VersionBadge.vue`、`stores/app.ts`、`api/admin/system.ts`、`api/client.ts`、`system_handler.go` 和 `update_service.go`。契约不明时先撤下规则。

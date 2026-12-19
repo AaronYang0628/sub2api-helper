@@ -16,7 +16,7 @@
  *      parameterless probe GET /api/v1/admin/usage/search-users, which shares
  *      the exact middleware chain of the real endpoint (admin JWT auth, panel
  *      rate limit, compliance guard, audit) and answers an empty array for an
- *      empty query in v0.2.29 without touching user data. Client headers are
+ *      empty query in v0.2.30 without touching user data. Client headers are
  *      inherited, so session binding sees the same UA/address inputs.
  *      - 200: the caller is an authenticated admin in good standing; answer
  *        the honest "not checked" business status instead of querying GitHub.
@@ -85,7 +85,7 @@ function eligible(r) {
     if (args === '') {
         return true;
     }
-    return /^timezone=(?:[A-Za-z0-9_-]|%[0-9A-Fa-f]{2}){2,60}$/.test(args);
+    return /^timezone=(?:[A-Za-z0-9_-]|%2[FfBb]){2,60}$/.test(args);
 }
 
 function relay(r, reply) {

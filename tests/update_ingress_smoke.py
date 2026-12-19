@@ -8,7 +8,7 @@ sub2api-helper.conf plus the optional deploy/nginx/skip-auto-updates.*
 fragment exactly as documented. Nothing touches a real sub2api, a real
 Helper, the network outside the container net, or any existing container.
 
-The upstream/auth contract emulated here is v0.2.29: GET search-users with an
+The upstream/auth contract emulated here is v0.2.30: GET search-users with an
 empty query shares the admin middleware chain of check-updates and answers an
 empty array without reading user rows.
 """
@@ -62,7 +62,7 @@ def envelope(code, message, data=None, reason=None):
         body["data"] = data
     return json.dumps(body).encode()
 
-# Token contract of the fake upstream, mirroring the v0.2.29 admin middleware
+# Token contract of the fake upstream, mirroring the v0.2.30 admin middleware
 # chain outcomes (auth -> panel rate limit -> compliance -> handler).
 def authenticate(headers):
     if headers.get("X-Api-Key"):
@@ -102,8 +102,8 @@ def real_update_payload():
         "code": 0,
         "message": "success",
         "data": {
-            "current_version": "0.2.29",
-            "latest_version": "0.2.29",
+            "current_version": "0.2.30",
+            "latest_version": "0.2.30",
             "has_update": False,
             "cached": True,
             "build_type": "release",
@@ -172,7 +172,7 @@ class UpstreamHandler(BaseHTTPRequestHandler):
             if extra.pop("probe_badjson", False):
                 self.send_raw(200, b"this-is-not-json-at-all", {})
                 return
-            # v0.2.29: empty q answers immediately without touching user rows.
+            # v0.2.30: empty q answers immediately without touching user rows.
             if query == "" or "q=" not in query:
                 self.send_raw(200, json.dumps({"code": 0, "message": "success", "data": []}).encode(), {})
                 return
@@ -469,6 +469,8 @@ def main():
                 ("duplicated timezone", CHECK_PATH + "?timezone=UTC&timezone=UTC", eligible_headers(), "GET", None),
                 ("empty timezone", CHECK_PATH + "?timezone=", eligible_headers(), "GET", None),
                 ("malformed percent triplet", CHECK_PATH + "?timezone=Asia%zzShanghai", eligible_headers(), "GET", None),
+                ("encoded space in timezone", CHECK_PATH + "?timezone=Asia%20Shanghai", eligible_headers(), "GET", None),
+                ("encoded query separator", CHECK_PATH + "?timezone=UTC%26force%3Dtrue", eligible_headers(), "GET", None),
                 ("raw plus sign in timezone", CHECK_PATH + "?timezone=Etc/GMT+8", eligible_headers(), "GET", None),
                 ("missing admin ui marker", CHECK_PATH, {"Authorization": "Bearer tok-admin"}, "GET", None),
                 ("wrong marker value", CHECK_PATH, {"Authorization": "Bearer tok-admin", "X-Admin-UI-Request": "yes"}, "GET", None),
