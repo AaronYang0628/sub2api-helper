@@ -263,7 +263,13 @@ class PolicyHandler(BaseHTTPRequestHandler):
 
 
 def serve(handler, port):
-    ThreadingHTTPServer(("0.0.0.0", port), handler).serve_forever()
+    server = ThreadingHTTPServer(("0.0.0.0", port), handler)
+    # The constructor has bound and activated the listening socket. Signal readiness
+    # out of band so startup probes cannot pollute the request-count assertions.
+    if handler is PolicyHandler:
+        with open('/control/policy.ready', 'w'):
+            pass
+    server.serve_forever()
 
 
 role = sys.argv[1] if len(sys.argv) > 1 else "both"
@@ -385,6 +391,19 @@ def main():
             else:
                 raise AssertionError("nginx did not become ready: " + docker("logs", nginx))
 
+            # /admin/users only proves nginx and the fake upstream are ready. The
+            # policy container starts independently and a refused probe fails open.
+            policy_ready = control / 'policy.ready'
+
+            def wait_for_policy():
+                deadline = time.monotonic() + 15
+                while not policy_ready.exists():
+                    if time.monotonic() >= deadline:
+                        raise AssertionError('policy fixture did not start listening on port 8001')
+                    time.sleep(0.05)
+
+            wait_for_policy()
+
             def eligible_headers(token="tok-admin"):
                 return {"Authorization": "Bearer " + token, "X-Admin-UI-Request": "1", "Accept": "application/json",
                         "User-Agent": "smoke-test-client", "Cookie": "ui=fixture", "X-Forwarded-For": "192.0.2.25"}
@@ -408,6 +427,8 @@ def main():
             check("policy off: real endpoint hit exactly once", len(check_hits) - len(before[0]) == 1, len(check_hits))
             check("policy off: verify probe not used", len(probe_hits) - len(before[1]) == 0, len(probe_hits))
             check("policy off: policy probed once", len(policy_hits) - len(before[2]) == 1, len(policy_hits))
+            if len(policy_hits) <= len(before[2]):
+                raise AssertionError('missing policy probe after fixture became ready')
             last_policy = policy_hits[-1]
             check("policy probe carries no authorization", last_policy["authorization"] is None, last_policy)
             check("policy probe carries no cookie", last_policy["cookie"] is None, last_policy)
@@ -580,8 +601,10 @@ def main():
             post_check, _, _ = counts()
             check("helper down: real endpoint answered", status == 200 and json.loads(body)["data"]["endpoint"] == "check-updates", (status, body[:120]))
             check("helper down: passed through once", len(post_check) - len(pre_check) == 1, len(post_check))
-            docker("start", policy)
+            policy_ready.unlink()
             set_policy("on")
+            docker("start", policy)
+            wait_for_policy()
             # podman may assign a fresh address on start; point the entry at it
             # again exactly like the rollback reload in tests/ingress_smoke.py.
             write_ingress_config()
