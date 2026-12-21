@@ -400,13 +400,22 @@
     const judged = source => rows.filter(row => row.comparison.source === source), official = judged('catalog'), custom = judged('custom');
     const standard = rows.reduce((sum, row) => sum + row.cost, 0);
     const paid = rows.reduce((sum, row) => sum + row.actual_cost, 0);
-    const monthly = group_id === 3 ? 300 : 180;
+    // Example: the two groups share one annual and one monthly platform.
+    const costs = [
+      { platform: 'openai', name: 'OpenAI', annual: true, entries: 1, paid_cny: '4800.00', monthly_cny: '400.00', shares: [[3, 60], [5, 40]] },
+      { platform: 'gemini', name: 'Gemini', annual: false, entries: 2, paid_cny: '80.00', monthly_cny: '80.00', shares: [[3, 75], [5, 25]] },
+    ];
+    const cost_breakdown = costs.map(({ shares, ...item }) => ({ ...item, allocations: shares.map(([id, percent]) => ({
+      group_id: id, group_name: eligible.find(g => g.id === id)?.name, current: id === group_id,
+      percent: operand(percent), amount_cny: fixed(Number(item.monthly_cny) * percent / 100),
+    })) }));
+    const monthly = cost_breakdown.reduce((sum, item) => sum + Number(item.allocations.find(a => a.current).amount_cny), 0);
     const ratio = monthly * CREDITS / standard, lower = 0.35, upper = 0.45;
     // The production administrator page now leaves the rolling 30-day range to the site.
     const day = offset => new Date(Date.now() + 8 * 3600000 - offset * 86400000).toISOString().slice(0, 10);
     return { start_date: query.get('start_date') || day(29), end_date: query.get('end_date') || day(0), group_id,
       group_estimate: query.has('start_date') || !standard ? null : { monthly_cny: fixed(monthly), standard_credits: operand(standard),
-        source: 'paid', credits_per_cny: String(CREDITS), actual_credits: operand(paid),
+        source: 'paid', cost_breakdown, credits_per_cny: String(CREDITS), actual_credits: operand(paid),
         lower_multiplier: String(lower), upper_multiplier: String(upper), status: ratio < lower ? 'profit' : ratio > upper ? 'loss' : 'balanced',
         effective_multiplier: operand(paid / standard), break_even_multiplier: operand(ratio), reason: '' },
       groups: eligible.map(({ id, name, platform, subscription_type }) => ({ id, name, platform, subscription_type })), catalog: true,

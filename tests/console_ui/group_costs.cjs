@@ -21,10 +21,11 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
       { id: 2, name: `${xssText}恶意分组` },
       { id: 3, name: '备用分组' },
     ],
-    start_date: '2026-11-22', end_date: '2026-12-21',
+    start_date: '2026-11-22', end_date: '2026-12-21', annual_start_date: '2025-12-22',
     subscriptions: [
-      { platform: 'openai', name: 'OpenAI', paid_cny: '300.00', entries: 2 },
-      { platform: 'gemini', name: 'Gemini', paid_cny: null, entries: 0 },
+      { platform: 'openai', name: 'OpenAI', paid_cny: '300.00', entries: 2, annual: false, annual_paid_cny: '1200.00', annual_entries: 3 },
+      { platform: 'gemini', name: 'Gemini', paid_cny: null, entries: 0, annual: false, annual_paid_cny: null, annual_entries: 0 },
+      { platform: 'kimi', name: 'Kimi', paid_cny: null, entries: 0, annual: false, annual_paid_cny: '1000.00', annual_entries: 1 },
     ],
     items: [
       { cost_id: 'c1', name: 'Claude 团队订阅', cny_amount: '500.00' },
@@ -61,6 +62,15 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
           const entry = { ...body };
           const rest = config.allocations.filter(row => Number(row.group_id) !== Number(body.group_id));
           config.allocations = entry.fixed_cny === null && !entry.shares.length && !entry.platforms.length ? rest : [...rest, entry];
+          for (const part of entry.platforms) {
+            if ('annual' in part) config.subscriptions.find(row => row.platform === part.platform).annual = part.annual;
+          }
+          for (const allocation of config.allocations) {
+            allocation.platforms = (allocation.platforms || []).map(part => {
+              const { platform, percent } = part;
+              return { platform, percent, ...(config.subscriptions.find(row => row.platform === platform).annual ? { annual: true } : {}) };
+            });
+          }
           version += 1;
           result = snapshot();
           if (!mode.noEtag) extra.ETag = etag();
@@ -323,7 +333,38 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
     await editor.getByRole('checkbox', { name: /OpenAI/ }).check();
     await editor.getByText('该平台其他分组已分配 60%，本组最多 40%').waitFor();
     assert.equal(await save.isDisabled(), true);
+    await editor.getByRole('textbox', { name: /OpenAI 在本组/ }).fill('40');
+    const annual = editor.getByRole('switch', { name: 'OpenAI 年付' });
+    await annual.check();
+    await editor.getByText('¥1200.00 · 3 笔 ÷ 12 ≈ ¥100.00/月').waitFor();
+    await editor.getByText('本组折合月费：¥40.00').waitFor();
+    const beforeAnnual = writes.length;
+    confirmDialogs = false;
+    await save.click();
+    assert.equal(writes.length, beforeAnnual, 'a shared cycle change requires confirmation');
+    confirmDialogs = true;
+    await save.click();
+    await editor.getByText('已保存：OpenAI 年付折月 40%').waitFor();
+    assert.deepEqual(writes.at(-1).body.platforms, [{ platform: 'openai', percent: '40', annual: true }]);
     await picker.selectOption('2');
+    assert(await annual.isChecked());
+    await editor.getByText('本组折合月费：¥60.00').waitFor();
+    await annual.uncheck();
+    await editor.getByText('本组近 30 天分摊实付：¥199.998').waitFor();
+    await save.click();
+    await editor.getByText('已保存：OpenAI 实付 60%').waitFor();
+    assert.equal(writes.at(-1).body.platforms[0].annual, false);
+    // A payment older than 30 days is discoverable, with exact annual amortization.
+    const kimi = editor.getByRole('checkbox', { name: /Kimi/ });
+    const kimiAnnual = editor.getByRole('switch', { name: 'Kimi 年付' });
+    assert(await kimiAnnual.isDisabled());
+    await kimi.check(); await kimiAnnual.check();
+    await kimi.uncheck(); await kimi.check();
+    assert(await kimiAnnual.isChecked(), 'temporary deselection keeps the unsaved annual cycle');
+    await editor.getByText('本组折合月费：¥283.33133333').waitFor();
+    await kimi.uncheck();
+    await annual.check(); await save.click();
+    await editor.getByText('已保存：OpenAI 年付折月 60%').waitFor();
 
     // No groups at all: the editor explains itself and still offers the stale-allocation reference.
     const savedConfig = snapshot();
@@ -381,7 +422,19 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
       await meter.locator('.gc-tooltip').waitFor();
     }
     await picker.selectOption('2');
+    const annualSummary = { ...bands, monthly_cny: '60.00', standard_credits: '1200', actual_credits: '600', effective_multiplier: '0.5',
+      cost_breakdown: [{ name: 'OpenAI', platform: 'openai', annual: true, entries: 3, paid_cny: '1200.00', monthly_cny: '100.00',
+        allocations: [{ group_id: 1, group_name: xssText, current: false, percent: '40', amount_cny: '40.00' },
+          { group_id: 2, group_name: '主力组', current: true, percent: '60', amount_cny: '60.00' }] }] };
+    await renderSummary(annualSummary);
     await summaryPanel.locator('.gc-sum-detail summary').click();
+    const breakdown = summaryPanel.locator('.gc-cost-breakdown');
+    await breakdown.getByText(/3 笔实付 ¥1200.00 ÷ 12 ≈ ¥100.00/).waitFor();
+    assert.match(await breakdown.locator('li').first().textContent(), /主力组本组60%¥60.00/);
+    assert((await breakdown.locator('li').last().textContent()).includes(xssText));
+    assert.equal(await breakdown.locator('img').count(), 0);
+    assert.equal(await breakdown.locator('.gc-cost-total strong').last().textContent(), '¥60.00');
+    assert((await summaryPanel.locator('.gc-equation').nth(1).textContent()).includes('60.00 × 10'));
     await page.screenshot({ path: path.join(directory, 'group-costs-light.png'), fullPage: true });
     assert.equal(requests.length, beforeSummary, 'the summary never reads anything');
 

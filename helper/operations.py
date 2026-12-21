@@ -708,19 +708,35 @@ class Cashbook:
 
     # ---- reading ----
 
-    def subscription_payments(self, site, start, end):
-        """Recorded purchases by platform, inclusive local dates. Never count a scheduled
-        posting as proof of payment. Zero paid after discount is distinct from no receipt."""
+    @staticmethod
+    def annual_payment_start(end):
+        """Earliest local payment date still covered today, excluding the anniversary.
+        A Feb 29 purchase expires on Feb 28 next year, like the annual reminder."""
+        today = date.fromisoformat(end)
+        if today.month == 2 and today.day >= 28:
+            return date(today.year - 1, 3, 1).isoformat()
+        return (today.replace(year=today.year - 1) + timedelta(days=1)).isoformat()
+
+    def subscription_payments(self, site, start, end, *, include_annual):
+        """Batch both windows in one indexed pass. A fully discounted receipt counts;
+        a scheduled posting is not proof of payment. All amounts are frozen CNY fen."""
+        first = self.annual_payment_start(end) if include_annual else start
         with self._lock:
             if site != self._site():
                 raise CashbookError('站点已变更，请重新读取分组成本', 409)
             rows = self._db.execute('''
-                SELECT subscription_platform, SUM(COALESCE(discounted_amount, amount)) AS paid, COUNT(*) AS entries
+                SELECT subscription_platform,
+                       SUM(CASE WHEN date>=? THEN COALESCE(discounted_amount, amount) END) AS paid,
+                       COUNT(CASE WHEN date>=? THEN 1 END) AS entries,
+                       SUM(COALESCE(discounted_amount, amount)) AS all_paid, COUNT(*) AS all_entries
                 FROM cashbook_entries WHERE scope=? AND date BETWEEN ? AND ? AND state='valid'
                   AND direction='expense' AND category='subscription' AND source IN ('manual','cost_item','import')
-                GROUP BY subscription_platform''', (site, start, end))
-            return {row['subscription_platform']: (Decimal(row['paid']) / 100, row['entries'])
-                    for row in rows if row['subscription_platform'] in SUBSCRIPTION_PLATFORMS}
+                GROUP BY subscription_platform''', (start, start, site, first, end))
+            return {row['subscription_platform']: {
+                'paid_cny': Decimal(row['paid']) / 100 if row['entries'] else None, 'entries': row['entries'],
+                'annual_paid_cny': Decimal(row['all_paid']) / 100 if include_annual else None,
+                'annual_entries': row['all_entries'] if include_annual else 0,
+            } for row in rows if row['subscription_platform'] in SUBSCRIPTION_PLATFORMS}
 
     async def view(self, period, page=1, page_size=DEFAULT_PAGE_SIZE, *, public=False, include_voided=False):
         '''The whole range's totals and one page of entries, read on one snapshot. `public`

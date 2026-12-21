@@ -61,7 +61,7 @@
 
 以下接口均以 `/_helper/api/admin` 为前缀，只供管理会话：
 
-- `GET/PUT /group-costs` 按站点、分组 ID 选择平台实付 `platforms`、固定月费 `fixed_cny` 或订阅月费模板 `shares`。`If-Match` 同时核对日期、实付汇总、模板、区间和各组占比。只有管理员的模型统计返回 `group_estimate`，使用站点近 30 天、`billing_type=0` 的整组原始聚合 `Σcost` 作倍率分母（v0.2.30 `usage_log_repo_trend.go` 以 `SUM(total_cost)` 返回，按模型汇总、无分页），不限定有官方参考价的行。`Σactual_cost / Σcost` 是历史实际有效倍率，不能用当前倍率反推标准用量。实付读取本地已记账的官方订阅有效支出（折后优先），不计计划，不增删流水或修改参考价比较。
+- `GET/PUT /group-costs` 按站点、分组 ID 选择平台实付 `platforms`、固定月费 `fixed_cny` 或订阅月费模板 `shares`。`platforms[].annual` 严格布尔，省略时沿用本站该平台的周期（默认月付）。年付按付款日起一年有效的实付合计除以 12 后分摊，月付取近 30 天。`If-Match` 同时核对两种日期窗口、平台周期、实付汇总、模板、区间和各组占比。只有管理员的模型统计返回 `group_estimate`；其中实付来源的 `cost_breakdown` 按平台列出折月金额和各组承担额，使用现有分组目录，不读单笔凭证或逐组请求上游。倍率计算使用站点近 30 天、`billing_type=0` 的整组原始聚合 `Σcost` 作倍率分母（v0.2.30 `usage_log_repo_trend.go` 以 `SUM(total_cost)` 返回，按模型汇总、无分页），不限定有官方参考价的行。`Σactual_cost / Σcost` 是历史实际有效倍率，不能用当前倍率反推标准用量。实付读取本地已记账的官方订阅有效支出（折后优先），不计计划，不增删流水或修改参考价比较。
 - 只有管理员为该组设置上下限并明确开启 `public_meter`，获准且有当前密钥绑定的普通成员才可在 `/_helper/api/portal/models` 读取 `group_meter`（仅 `break_even_multiplier`、`lower_multiplier`、`upper_multiplier`、`status`）。**个人表仍用本人 JWT**。分母另用独立的管理接口 `GET /api/v1/admin/dashboard/models` 取整组聚合，按绑定代次、站点、日期和分组合并并发读取；只复用用量合计，不缓存公开授权、成本、用户身份和个人数据。
 - `PUT /compatibility/update-policy` 只改本站自动检查策略。`GET /compatibility` 中 `skip_automatic` 是策略，`update_skipped` 是最近一次探测结果；`POST /compatibility/check` 始终手动检查。
 

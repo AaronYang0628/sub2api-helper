@@ -1100,6 +1100,51 @@ class AppTests(unittest.TestCase):
         self.assertIsNone(admin['break_even_multiplier'])
         self.assertIn('OpenAI', admin['reason'])
 
+    def test_annual_breakdown_uses_admin_directory_without_leaking_it_to_members(self):
+        self.enable_modules(pricing=True)
+        self.set_basis()
+        path = '/_helper/api/admin/group-costs'
+        portal = '/_helper/api/portal/models?group_id=3'
+        directory = [{'id': ident, 'status': 'active', 'name': f'原名 {ident}', 'is_exclusive': False,
+                      'subscription_type': 'standard', 'platform': 'openai', 'i18n': {'en': {'name': name}}}
+                     for ident, name in ((3, 'Group A'), (4, 'Private peer B'))]
+        self.upstream.list_groups = AsyncMock(return_value=directory)
+        config = self.client.get(path, headers=self.auth).json()
+        paid_at = date.fromisoformat(config['end_date']) - timedelta(days=90)
+        payment = self.client.post('/_helper/api/admin/operations/entries',
+            headers={**self.auth, 'Idempotency-Key': 'yearly-subscription'}, json={
+                'date': paid_at.isoformat(), 'direction': 'expense', 'category': 'subscription',
+                'subscription_platform': 'openai', 'amount': '1200', 'note': 'never-expose-receipt'})
+        self.assertEqual(payment.status_code, 200, payment.text)
+        for group_id, part in ((3, {'percent': '60'}), (4, {'percent': '40', 'annual': True})):
+            tag = self.client.get(path, headers=self.auth).headers['etag']
+            answer = self.client.put(path, headers={**self.auth, 'If-Match': tag}, json={
+                'group_id': group_id, 'platforms': [{'platform': 'openai', **part}],
+                'lower_multiplier': '0.4', 'upper_multiplier': '0.6', 'public_meter': True})
+            self.assertEqual(answer.status_code, 200, answer.text)
+        self.upstream.models = AsyncMock(return_value={'models': [self.usage('sample', 600, cost=1200)]})
+        self.upstream.list_groups.reset_mock()
+        for url, headers in (('/_helper/api/admin/analytics/models?group_id=3', self.auth), (portal, self.portal('admin-jwt'))):
+            result = self.client.get(url, headers={**headers, 'X-Locale': 'en'})
+            estimate = result.json()['group_estimate']
+            self.assertEqual((estimate['monthly_cny'], estimate['break_even_multiplier']), ('60.00', '0.5'))
+            row, = estimate['cost_breakdown']
+            self.assertEqual((row['name'], row['annual'], row['paid_cny'], row['monthly_cny']), ('OpenAI', True, '1200.00', '100.00'))
+            self.assertEqual([(s['group_name'], s['amount_cny'], s['current']) for s in row['allocations']],
+                             [('Group A', '60.00', True), ('Private peer B', '40.00', False)])
+            self.assertNotIn('never-expose-receipt', result.text)
+        self.assertEqual(self.upstream.list_groups.await_count, 2, 'no extra group directory lookup for the breakdown')
+        self.assertEqual(self.upstream.models.await_count, 2, 'never query an unrelated group for its share')
+        self.upstream.models = AsyncMock(return_value={'models': []})
+        result = self.client.get(portal, headers=self.portal())
+        self.assertEqual(result.json()['group_meter'], {'status': 'balanced', 'lower_multiplier': '0.4',
+                                                       'upper_multiplier': '0.6', 'break_even_multiplier': '0.5'})
+        for private in ('annual', 'allocations', 'cost_breakdown', 'monthly_cny', 'paid_cny', 'Private peer B',
+                        'never-expose-receipt', '1200.00'):
+            self.assertNotIn(private, result.text)
+        self.assertEqual(self.upstream.list_groups.await_count, 2)
+        self.assertEqual(self.upstream.models.await_count, 1)
+
     def test_member_meter_failure_is_optional_and_custom_period_skips_lookup(self):
         self.enable_modules(pricing=True)
         self.set_basis()

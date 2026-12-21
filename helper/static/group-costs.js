@@ -56,10 +56,17 @@
   const money = value => present(value) ? `¥${value.trim()}` : '—';
   const times = value => present(value) ? `${value.trim()}×` : '—';
 
+  // Each cent × a two-decimal percent is exact in millionths. Sum in twelfths
+  // of a millionth so ¥1,000 / 12 retains its full precision during allocation.
+  function monthlyText(twelfths) {
+    const digits = ((twelfths * 100n + 6n) / 12n).toString().padStart(9, '0');
+    return `${digits.slice(0, -8)}.${digits.slice(-8).replace(/0+$/, '').padEnd(2, '0')}`;
+  }
+
   function editor(container, api, onSaved) {
     const state = {
       phase: 'collapsed', // collapsed | loading | ready | error
-      groups: [], items: [], subscriptions: [], period: '', allocations: [], etag: '',
+      groups: [], items: [], subscriptions: [], period: '', annualPeriod: '', allocations: [], etag: '',
       groupId: null, draft: null, dirty: false, saving: false, error: '', loadError: '',
     };
     const root = el('div', { class: 'helper-gc' });
@@ -85,7 +92,7 @@
       if (!entry) return '未分摊';
       const parts = [];
       if (present(String(entry.fixed_cny ?? ''))) parts.push(`固定 ${money(String(entry.fixed_cny))}/月`);
-      for (const part of entry.platforms || []) parts.push(`${platformById(part.platform)?.name || '未知平台'} 实付 ${part.percent}%`);
+      for (const part of entry.platforms || []) parts.push(`${platformById(part.platform)?.name || '未知平台'} ${part.annual ? '年付折月' : '实付'} ${part.percent}%`);
       const shares = (Array.isArray(entry.shares) ? entry.shares : []).map(share => {
         const item = state.items.find(candidate => String(candidate.cost_id) === String(share?.cost_id));
         const name = item ? item.name : `失效成本项 ${text(share?.cost_id)}`;
@@ -101,7 +108,9 @@
         if (share?.cost_id != null) shares.set(String(share.cost_id), { percent: text(share.percent) || '100', invalid: Boolean(share.invalid) || !itemIds().has(String(share.cost_id)) });
       }
       const fixed = text(entry?.fixed_cny);
-      const platforms = new Map((entry?.platforms || []).map(p => [p.platform, { percent: text(p.percent) }]));
+      const platforms = new Map((entry?.platforms || []).map(p => [p.platform, {
+        percent: text(p.percent), annual: platformById(p.platform)?.annual === true,
+      }]));
       return { fixed, shares, platforms, source: fixed ? 'fixed' : shares.size ? 'template' : 'paid',
         low: text(entry?.lower_multiplier), high: text(entry?.upper_multiplier), publish: entry?.public_meter === true };
     }
@@ -110,7 +119,9 @@
       return {
         fixed_cny: draft.source === 'fixed' ? draft.fixed.trim() || null : null,
         shares: draft.source === 'template' ? [...draft.shares].map(([cost_id, s]) => ({ cost_id, percent: s.percent.trim() })) : [],
-        platforms: draft.source === 'paid' ? [...draft.platforms].map(([platform, s]) => ({ platform, percent: s.percent.trim() })) : [],
+        platforms: draft.source === 'paid' ? [...draft.platforms].map(([platform, s]) => ({
+          platform, percent: s.percent.trim(), ...(s.annual !== (platformById(platform)?.annual === true) ? { annual: s.annual } : {}),
+        })) : [],
         lower_multiplier: draft.low.trim() || null, upper_multiplier: draft.high.trim() || null, public_meter: draft.publish,
       };
     }
@@ -182,6 +193,7 @@
         if (Array.isArray(data.items)) state.items = data.items;
         if (Array.isArray(data.subscriptions)) state.subscriptions = data.subscriptions;
         state.period = `${data.start_date} 至 ${data.end_date}`;
+        state.annualPeriod = data.annual_start_date ? `${data.annual_start_date} 至 ${data.end_date}` : '';
         if (Array.isArray(data.allocations)) state.allocations = data.allocations;
       }
       // A write answer without a version header cannot arm the next write: read it back once.
@@ -244,36 +256,60 @@
         value: selected.get(id)?.percent ?? '100', disabled: !selected.has(id) || state.saving,
         oninput: () => { selected.get(id).percent = percent.value; changed(); },
       });
+      const amount = el('span', { class: 'gc-share-amount' });
+      const annual = paid && state.annualPeriod ? el('input', {
+        type: 'checkbox', role: 'switch', 'aria-label': `${item.name} 年付`,
+        checked: selected.get(id)?.annual ?? item.annual === true, disabled: percent.disabled,
+        onchange: () => {
+          selected.get(id).annual = annual.checked;
+          amount.textContent = receiptLabel(item, annual.checked);
+          changed();
+        },
+      }) : null;
+      amount.textContent = paid ? receiptLabel(item, annual?.checked) : `${money(text(item.cny_amount))}/月`;
       const box = el('input', { type: 'checkbox', class: 'gc-check', checked: selected.has(id), disabled: state.saving,
         onchange: () => {
-          if (box.checked) selected.set(id, { percent: percent.value });
+          if (box.checked) selected.set(id, { percent: percent.value, annual: annual?.checked === true });
           else selected.delete(id);
           percent.disabled = !box.checked;
+          // Preserve both unsaved inputs when temporarily deselecting a platform.
+          // Only selected platforms are serialized, so this cannot change a peer by itself.
+          if (annual) annual.disabled = !box.checked;
           changed();
         } });
       return el('li', { class: 'gc-share' },
         el('label', { class: 'gc-share-main' }, box,
-          el('span', { class: 'gc-share-name' }, text(item.name)),
-          el('span', { class: 'gc-share-amount' }, paid ? receiptLabel(item) : `${money(text(item.cny_amount))}/月`)),
+          el('span', { class: 'gc-share-name' }, text(item.name)), amount),
         el('span', { class: 'gc-share-input' }, percent, el('span', { 'aria-hidden': 'true' }, '%')),
+        annual ? el('label', { class: 'helper-switch' }, annual,
+          el('span', { class: 'switch', 'aria-hidden': 'true' }, el('span', { class: 'switch-thumb' })), '年付') : null,
         elsewhere !== '0' ? el('small', { class: 'gc-share-hint' }, `其他分组已分配 ${elsewhere}%`) : null,
         elsewhere !== '0' ? el('small', { class: 'gc-share-budget' }, `本组最多 ${budget}%`) : null);
     }
-    function receiptLabel(row) {
-      return present(row.paid_cny) ? `${money(row.paid_cny)} · ${row.entries} 笔` : '暂无实付';
+    function receiptLabel(row, annual) {
+      if (annual) {
+        const value = scaled(row.annual_paid_cny);
+        return value === null ? '暂无有效年付' : `${money(row.annual_paid_cny)} · ${row.annual_entries} 笔 ÷ 12 ≈ ¥${monthlyText(value)}/月`;
+      }
+      if (row.entries) return `${money(row.paid_cny)} · ${row.entries} 笔`;
+      return state.annualPeriod && row.annual_entries ? '近 30 天无实付，可切换年付' : '暂无实付';
     }
     function paymentFields() {
-      // Show paid platforms and existing monitors first, not a wall of empty checkboxes.
-      const visible = state.subscriptions.filter(row => row.entries || state.draft.platforms.has(row.platform));
-      const others = state.subscriptions.filter(row => !row.entries && !state.draft.platforms.has(row.platform));
+      // Don't hide a still-active annual payment just because it left the 30-day window.
+      const visible = [], others = [];
+      for (const row of state.subscriptions) {
+        const show = row.entries || row.annual_entries || row.annual || state.draft.platforms.has(row.platform);
+        (show ? visible : others).push(row);
+      }
       return el('div', { class: 'field' },
         el('span', {}, '跟踪官方订阅实付'),
-        el('small', {}, `${state.period} · 按折扣后实付分摊，不含未核实的定期流水、电费等公共开支。`),
+        el('small', {}, `月付：近 30 天（${state.period}）的实付。`),
+        state.annualPeriod ? el('small', {}, `年付：付款日起一年内有效（当前纳入 ${state.annualPeriod} 的实付），先除以 12 再分摊。同一平台的所有分组共用此开关。`) : null,
         visible.length ? el('ul', { class: 'gc-shares' }, visible.map(row => shareRow(row, true))) : null,
         others.length ? el('details', { class: 'gc-other', open: !visible.length },
           el('summary', {}, '添加暂无实付的平台'),
           el('ul', { class: 'gc-shares' }, others.map(row => shareRow(row, true)))) : null,
-        el('small', { class: 'gc-share-note' }, '可选多个平台。同一平台各组占比合计最多 100%。新增、更正或作废流水后，统计自动重算。'));
+        el('small', { class: 'gc-share-note' }, '按折扣后实付计算，不含未核实的定期流水和公共开支。同一平台各组占比合计最多 100%。'));
     }
     function preview(draft) {
       if (draft.source !== 'paid') return '';
@@ -281,13 +317,13 @@
       let total = 0n;
       for (const [id, share] of draft.platforms) {
         const row = platformById(id);
-        const paid = scaled(row?.paid_cny);
+        const paid = scaled(share.annual ? row?.annual_paid_cny : row?.paid_cny);
         if (paid === null) missing.push(row?.name || '未知平台');
-        else total += paid * scaled(share.percent) / (100n * SCALE);
+        else total += paid * scaled(share.percent) * (share.annual ? 1n : 12n) / (100n * SCALE);
       }
       if (missing.length) return `${missing.join('、')} 暂无实付。可先保存，有流水后再计算。`;
-      const [whole, fraction = ''] = trimDecimal(total).split('.');
-      return `本组近 30 天分摊实付：¥${whole}.${fraction.padEnd(2, '0')}`;
+      const annual = [...draft.platforms.values()].some(part => part.annual);
+      return `${annual ? '本组折合月费' : '本组近 30 天分摊实付'}：¥${monthlyText(total)}`;
     }
     function invalidRow(costId, share) {
       const unlink = el('button', { type: 'button', class: 'button small gc-unlink', disabled: state.saving, onclick: () => { state.draft.shares.delete(costId); state.dirty = true; paint(); } }, '解除');
@@ -349,7 +385,7 @@
       const draft = state.draft;
       const source = el('select', { class: 'input', 'aria-label': '成本来源', disabled: state.saving,
         onchange: () => { draft.source = source.value; state.dirty = true; state.error = ''; paint(); } },
-        [['paid', '官方订阅实付 · 近 30 天'], ['fixed', '固定人民币月费'], ['template', '官方订阅月费预算'],
+        [['paid', '官方订阅实付'], ['fixed', '固定人民币月费'], ['template', '官方订阅月费预算'],
           ...(allocationFor(state.groupId) ? [['clear', '解除本组配置']] : [])].map(([value, label]) => el('option', { value }, label)));
       source.value = draft?.source || 'paid';
       function numeric(key, label, placeholder) {
@@ -399,7 +435,13 @@
         state.error = '';
         const verdict = validate();
         if (!verdict.ok) { refreshFoot(); return; }
-        save(state.groupId, serialized(state.draft));
+        const payload = serialized(state.draft);
+        const changes = payload.platforms.filter(part => 'annual' in part && sharesElsewhere(part.platform, true) !== '0');
+        if (changes.length) {
+          const list = changes.map(part => `${platformById(part.platform).name} → ${part.annual ? '年付' : '月付'}`).join('、');
+          if (!window.confirm(`${list}。此修改会同时改变该平台其他关联分组的成本和保本倍率，不修改流水。确认保存？`)) return;
+        }
+        save(state.groupId, payload);
       } }, state.saving ? '正在保存…' : '保存');
       const reloadButton = el('button', { type: 'button', class: 'button ghost small', disabled: state.saving, onclick: async () => {
         if (state.dirty && !window.confirm('重新读取将丢弃未保存的修改。确认重新读取？')) return;
@@ -495,10 +537,32 @@
     return el('div', { class: 'gc-equation' }, equation);
   }
 
+  function costBreakdown(rows, total) {
+    const platforms = rows.map(row => {
+      const cycle = row.annual ? '年付' : '月付';
+      const period = row.annual ? '一年有效期内' : '近 30 天';
+      const calculation = present(row.paid_cny)
+        ? `${period} ${row.entries} 笔实付 ${money(row.paid_cny)}${row.annual ? ` ÷ 12 ≈ ${money(row.monthly_cny)}/月` : ''}`
+        : `${period}暂无实付，不按零元计算`;
+      const shares = [...row.allocations].sort((a, b) => Number(b.current) - Number(a.current));
+      return el('section', { class: 'gc-cost-platform' },
+        el('div', { class: 'gc-cost-title' }, el('strong', {}, row.name), el('span', {}, cycle)),
+        el('p', {}, calculation),
+        el('ul', {}, shares.map(share => el('li', { class: share.current ? 'gc-cost-current' : '' },
+          el('span', {}, share.group_name || `已下线分组 #${share.group_id}`, share.current ? el('b', {}, '本组') : null),
+          el('span', {}, `${share.percent}%`), el('span', {}, money(share.amount_cny))))));
+    });
+    return el('div', { class: 'gc-cost-breakdown' }, el('strong', {}, '订阅成本分摊'), platforms,
+      el('div', { class: 'gc-cost-total' }, el('strong', {}, '本组折合月费合计'), el('strong', {}, money(total))),
+      el('p', {}, '仅将标记为「本组」的金额计入保本倍率。其他分组仅供核对，分摊时不提前取整。'));
+  }
+
   function summary(data, { member = false } = {}) {
     const v = data || {}, band = Object.hasOwn(bands, v.status) ? bands[v.status] : null;
     const paid = v.source === 'paid';
-    const costLabel = paid ? '分摊实付' : v.source === 'template' ? '月费预算' : '分组月费';
+    const breakdown = !member && paid && Array.isArray(v.cost_breakdown) ? v.cost_breakdown : [];
+    const annual = breakdown.some(row => row.annual);
+    const costLabel = paid ? (annual ? '本组折合月费' : '分摊实付') : v.source === 'template' ? '月费预算' : '分组月费';
     const figures = member ? [] : [
       ['同期实际有效倍率', times(v.effective_multiplier)],
       [costLabel, present(v.monthly_cny) ? money(v.monthly_cny) + (paid ? '' : '/月') : '—'],
@@ -506,6 +570,7 @@
     ];
     const term = (label, figure) => el('div', { class: 'gc-sum-item' }, el('dt', {}, label), el('dd', {}, figure));
     const details = el('details', { class: 'gc-sum-detail' }, el('summary', {}, '计算过程'),
+      breakdown.length ? costBreakdown(breakdown, v.monthly_cny) : null,
       formula('保本倍率', '分组成本 × 每元额度', '全组标准用量'),
       !member && present(v.break_even_multiplier) && present(v.credits_per_cny)
         ? formula('代入', `${v.monthly_cny} × ${v.credits_per_cny}`, v.standard_credits, v.break_even_multiplier) : null,
@@ -513,7 +578,7 @@
       !member && present(v.effective_multiplier) && present(v.actual_credits)
         ? formula('代入', v.actual_credits, v.standard_credits, v.effective_multiplier) : null,
       el('p', {}, '按全组近 30 天的余额扣费统计。标准用量是倍率前的计费额度，包含未收录参考价的模型。'),
-      !member ? el('p', {}, paid ? '分组成本取同期官方订阅实付，按平台占比分摊，不含未核实的定期流水。' : '分组成本按一份月费估算，不按模型重复计入。') : null,
+      !member ? el('p', {}, paid ? '月付取近 30 天实付，年付取仍在一年有效期内的实付除以 12，再乘各组占比。未核实的定期流水不计入。' : '分组成本按一份月费估算，不按模型重复计入。') : null,
       band ? el('p', {}, '保本倍率低于下限表示盈利倾向，高于上限表示亏损倾向，等于上下限或在两者之间表示平衡。') : null);
     return el('section', { class: 'helper-gc-summary', 'aria-label': '分组保本估算' },
       el('div', { class: 'gc-heading' },

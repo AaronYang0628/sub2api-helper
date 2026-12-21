@@ -588,7 +588,17 @@ window.controller=helperGalleryAdmin(document.getElementById('admin'),{request})
     let releaseAgain, readHeldAgain; const heldAgain = new Promise(resolve => { releaseAgain = resolve; }), inFlightAgain = new Promise(resolve => { readHeldAgain = resolve; });
     await page.route('**/_helper/api/admin/gallery/configs/1', async route => { const response = await route.fetch(); readHeldAgain(); await heldAgain; await route.fulfill({ response }); }, { times: 1 });
     await inFlightAgain;
-    rejectPause = true; await toggle.uncheck(); await page.getByText('暂停失败，请稍后重试。', { exact: true }).waitFor(); rejectPause = false;
+    // A fast 503 can restore the switch before uncheck() verifies its transient state.
+    // Check the rejected request and the actual rollback instead.
+    rejectPause = true;
+    const [rejected] = await Promise.all([
+      page.waitForResponse(r => r.url().endsWith('/gallery/configs/1/pause') && r.request().method() === 'POST'),
+      toggle.click(),
+    ]);
+    assert.equal(rejected.status(), 503);
+    await page.getByText('暂停失败，请稍后重试。', { exact: true }).waitFor();
+    assert.equal(await toggle.isChecked(), true, 'a failed pause restores the switch before the next poll');
+    rejectPause = false;
     releaseAgain();
     await page.getByText('本轮生成已结束，可在下方查看作品。', { exact: true }).waitFor({ timeout: 8000 });
     assert.equal(await toggle.isChecked(), true, 'the failed pause leaves the schedule as it was');

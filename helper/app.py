@@ -1568,10 +1568,11 @@ def create_app(config=None, upstream=None, store=None, mailer=None, background=T
     def comparison_for(scope, available):
         return PriceComparison(price_catalog, costs.saved()["model_prices"], available, price_basis(), scope)
 
-    def group_estimate(group_id, payload, span):
+    def group_estimate(group_id, payload, span, groups):
         if group_id is None or span != dates():
             return None
-        return group_costs.admin_summary(group_id, payload, span, binding_generation[0])
+        # Reuse the authorized, localized directory already loaded for this view.
+        return group_costs.admin_summary(group_id, payload, span, binding_generation[0], groups)
 
     @admin_api.get("/analytics/models", dependencies=[Depends(admin)])
     async def models(start_date: str | None = None, end_date: str | None = None,
@@ -1593,7 +1594,7 @@ def create_app(config=None, upstream=None, store=None, mailer=None, background=T
         check_portal_binding(generation)
         body = console_analytics(payload, available, comparison_for(scope, available))
         return {**body, "groups": groups, "group_id": group_id, "start_date": span[0], "end_date": span[1],
-                "group_estimate": group_estimate(group_id, payload, span)}
+                "group_estimate": group_estimate(group_id, payload, span, groups)}
 
     @admin_api.get("/pricing-models", dependencies=[Depends(admin)])
     async def pricing_models():
@@ -1785,7 +1786,7 @@ def create_app(config=None, upstream=None, store=None, mailer=None, background=T
         response = {"start_date": start, "end_date": end, "group_id": group_id, "groups": groups, "catalog": has_catalog}
         if is_admin:
             models, response["summary"] = admin_models(stats, price_catalog, has_catalog, comparison)
-            response['group_estimate'] = group_estimate(group_id, result, (start, end))
+            response['group_estimate'] = group_estimate(group_id, result, (start, end), groups)
         else:
             if meter is not None:
                 response['group_meter'] = meter

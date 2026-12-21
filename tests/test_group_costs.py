@@ -159,7 +159,7 @@ class GroupCostsTests(unittest.TestCase):
 
     def summary(self, group_id, stats, basis=None):
         basis = {'credits_per_cny': '10', 'cny_per_usd': '7.25', 'effective_at': None} if basis is None else basis
-        return self.h.group_costs.summary(group_id, stats, basis)
+        return self.h.group_costs.summary(group_id, stats, basis, public_pricing_groups(self.h.upstream.groups))
 
     # ---- cash book fixtures: real entries through the local Cashbook, never raw SQL ----
 
@@ -284,8 +284,12 @@ class GroupCostsTests(unittest.TestCase):
             monthly('电费月费', category='electricity', subscription_platform=None),
         ])
         body = self.get().json()
-        self.assertEqual(set(body), {'groups', 'items', 'allocations', 'start_date', 'end_date', 'subscriptions'})
+        self.assertEqual(set(body), {'groups', 'items', 'allocations', 'start_date', 'end_date', 'subscriptions',
+                                     'annual_start_date'})
         self.assertEqual((body['start_date'], body['end_date']), (START, END))
+        # Earliest payment date still inside its annual coverage today: 2026-12-31 minus one
+        # year plus one day, because the anniversary itself is already expired.
+        self.assertEqual(body['annual_start_date'], '2026-01-01')
         self.assertEqual([group['id'] for group in body['groups']], [3, 4])
         for group in body['groups']:
             self.assertEqual(set(group), {'id', 'name'})
@@ -300,6 +304,10 @@ class GroupCostsTests(unittest.TestCase):
         self.assertEqual([row['platform'] for row in body['subscriptions']], list(SUBSCRIPTION_PLATFORMS))
         self.assertEqual({row['platform']: (row['name'], row['paid_cny'], row['entries']) for row in body['subscriptions']},
                          {key: (name, None, 0) for key, name in SUBSCRIPTION_PLATFORMS.items()})
+        # The annual fields are always present even before anything is configured or paid.
+        self.assertEqual({row['platform']: (row['annual'], row['annual_paid_cny'], row['annual_entries'])
+                          for row in body['subscriptions']},
+                         {key: (False, None, 0) for key in SUBSCRIPTION_PLATFORMS})
         self.assertIn('"', self.get().headers['etag'])
 
     def test_put_requires_if_match_and_rejects_stale_versions(self):
@@ -475,6 +483,11 @@ class GroupCostsTests(unittest.TestCase):
             {'group_id': 3, 'platforms': [platform], 'lower_multiplier': '0.4', 'upper_multiplier': '0.6', 'public_meter': 1},
             {'group_id': 3, 'platforms': [platform], 'lower_multiplier': '0.4', 'upper_multiplier': '0.6', 'public_meter': 'true'},
             {'group_id': 3, 'fixed_cny': '100', 'public_meter': True},  # a public meter needs the band
+            # The annual cycle flag is a strict boolean: coercion from numbers, text or null never passes.
+            {'group_id': 3, 'platforms': [{**platform, 'annual': 1}]},
+            {'group_id': 3, 'platforms': [{**platform, 'annual': 0}]},
+            {'group_id': 3, 'platforms': [{**platform, 'annual': 'true'}]},
+            {'group_id': 3, 'platforms': [{**platform, 'annual': None}]},
         ):
             with self.subTest(body=body):
                 self.put(body, code=422)
@@ -743,6 +756,146 @@ class GroupCostsTests(unittest.TestCase):
         self.assertNotEqual(result['break_even_multiplier'], '0.4')
         self.assertLess(Decimal(result['break_even_multiplier']), Decimal('0.4'))
         self.assertGreater(Decimal(result['break_even_multiplier']), Decimal('0.39999999'))
+
+    # ---- annual subscriptions: one shared cycle per site and platform ----
+
+    def annual_row(self, result, platform):
+        return next(row for row in result['cost_breakdown'] if row['platform'] == platform)
+
+    def test_annual_coverage_crosses_the_year_and_ignores_the_30_day_window(self):
+        # Coverage runs from the payment date to the same date next year, exclusive: paid on
+        # 2026-01-01 it ends before 2027-01-01, and paid on 2025-12-31 it is already gone today.
+        self.pay('200', date='2026-01-01')   # still covered today: first day of the annual window
+        self.pay('100', date='2025-12-31')   # its anniversary is today: expired
+        self.pay('300', date='2027-01-01')   # a future payment never counts
+        self.pay('50', date=START)           # inside the rolling month as well as the annual window
+        row = self.platform_row('openai')
+        # The 30-day fields are unchanged: only the December payment is inside the rolling window.
+        self.assertEqual((row['paid_cny'], row['entries']), ('50.00', 1))
+        # The annual fields are the coverage-window total itself — never divided by twelve.
+        self.assertEqual((row['annual_paid_cny'], row['annual_entries']), ('250.00', 2))
+        self.assertIs(row['annual'], False)  # amounts do not depend on the cycle being enabled
+        self.link(3, platforms=[{'platform': 'openai', 'percent': '100', 'annual': True}])
+        self.assertIs(self.platform_row('openai')['annual'], True)
+        self.assertEqual((self.platform_row('openai')['annual_paid_cny'], self.platform_row('openai')['annual_entries']),
+                         ('250.00', 2))
+
+    def test_leap_day_payment_expires_on_february_28_next_year(self):
+        self.pay('120', date='2024-02-29')
+        self.link(3, platforms=[{'platform': 'openai', 'percent': '100', 'annual': True}])
+        usage = [{'model': 'a', 'cost': 100, 'actual_cost': 50}]
+        # Still valid on 2025-02-27 local time, one day before the substituted anniversary:
+        # 120 yuan over twelve months amortizes to exactly 10, so 10 x 10 / 100 = 1.
+        self.h.now = datetime(2025, 2, 26, 16, tzinfo=timezone.utc)
+        row = self.platform_row('openai')
+        self.assertEqual((row['annual_paid_cny'], row['annual_entries']), ('120.00', 1))
+        self.assertEqual(self.get().json()['annual_start_date'], '2024-02-28')
+        result = self.summary(3, usage)
+        self.assertEqual((result['monthly_cny'], result['break_even_multiplier']), ('10.00', '1'))
+        # On 2025-02-28 local time the payment is already expired, like the annual reminder.
+        self.h.now = datetime(2025, 2, 27, 16, tzinfo=timezone.utc)
+        row = self.platform_row('openai')
+        self.assertEqual((row['annual_paid_cny'], row['annual_entries']), (None, 0))
+        self.assertEqual(self.get().json()['annual_start_date'], '2024-03-01')
+        result = self.summary(3, usage)  # an expired receipt blocks the estimate like a missing one
+        self.assertEqual((result['source'], result['monthly_cny'], result['break_even_multiplier']), ('paid', None, None))
+        self.assertTrue(result['reason'])
+
+    def test_annual_allocation_amortizes_across_groups_platforms_and_discounts(self):
+        # 240 for the year, corrected down from 300, a discounted 120 that becomes 60, a voided
+        # 999 that never counts: 300 covered yuan for openai, amortized to exactly 25 per month.
+        self.correct(self.pay('300', date='2026-06-15'), '实际年付金额', amount='240')
+        self.pay('120', date='2026-06-20', discounted_amount='60')
+        self.void(self.pay('999', date='2026-06-21'))
+        self.pay('600', date='2026-12-10', platform='gemini')  # monthly platform inside the window
+        self.link(3, platforms=[{'platform': 'openai', 'percent': '60', 'annual': True},
+                                {'platform': 'gemini', 'percent': '50'}])
+        self.link(4, platforms=[{'platform': 'openai', 'percent': '40'}])  # inherits the shared annual cycle
+        usage = [{'model': 'a', 'cost': 1000, 'actual_cost': 500}]
+        result = self.summary(3, usage)
+        # openai 25 x 60% + gemini 600 x 50% = 315 yuan monthly; 3150 / 1000 = 3.15.
+        self.assertEqual((result['source'], result['monthly_cny'], result['break_even_multiplier']),
+                         ('paid', '315.00', '3.15'))
+        row = self.annual_row(result, 'openai')
+        self.assertEqual((row['name'], row['annual']), ('OpenAI', True))
+        self.assertEqual((row['paid_cny'], row['entries'], row['monthly_cny']), ('300.00', 2, '25.00'))
+        by_group = {part['group_id']: part for part in row['allocations']}
+        self.assertEqual((by_group[3]['group_name'], by_group[3]['percent'], by_group[3]['amount_cny'], by_group[3]['current']),
+                         ('按量分组', '60', '15.00', True))
+        self.assertEqual((by_group[4]['group_name'], by_group[4]['percent'], by_group[4]['amount_cny'], by_group[4]['current']),
+                         ('第二分组', '40', '10.00', False))
+        gemini = self.annual_row(result, 'gemini')
+        self.assertEqual((gemini['annual'], gemini['paid_cny'], gemini['monthly_cny']), (False, '600.00', '600.00'))
+        # Group 4 sees the same shared receipt with its own share flagged as current.
+        other = self.annual_row(self.summary(4, usage), 'openai')
+        mine = next(part for part in other['allocations'] if part['group_id'] == 4)
+        self.assertEqual((mine['amount_cny'], mine['current']), ('10.00', True))
+        result = self.summary(4, usage)  # 25 x 40% = 10 yuan monthly; 100 / 1000 = 0.1
+        self.assertEqual((result['monthly_cny'], result['break_even_multiplier']), ('10.00', '0.1'))
+        # An annual receipt never needs the rolling window: 40 days later nothing of openai is
+        # inside the 30 days, yet the coverage window still carries the full 300 for the estimate.
+        self.h.now = self.h.now + timedelta(days=40)
+        self.assertEqual((self.platform_row('openai')['paid_cny'], self.platform_row('openai')['entries']), (None, 0))
+        self.assertEqual((self.platform_row('openai')['annual_paid_cny'], self.platform_row('openai')['annual_entries']),
+                         ('300.00', 2))
+        result = self.summary(3, usage)  # gemini aged out of its own monthly window: no partial sum
+        self.assertEqual((result['source'], result['monthly_cny']), ('paid', None))
+        self.assertTrue(result['reason'])
+
+    def test_annual_amount_precision_and_meter_thresholds(self):
+        # 1000 yuan per year never divides evenly: the amortized text keeps full precision
+        # instead of rounding to cents, so no verdict is computed on a rounded fee.
+        self.pay('1000', date='2026-06-15')
+        self.put({'group_id': 3, 'platforms': [{'platform': 'openai', 'percent': '100', 'annual': True}],
+                  'lower_multiplier': '0.8', 'upper_multiplier': '0.9'})
+        result = self.summary(3, [{'model': 'a', 'cost': 1000, 'actual_cost': 500}])
+        self.assertEqual(self.annual_row(result, 'openai')['monthly_cny'], '83.33333333')
+        self.assertEqual(result['monthly_cny'], '83.33333333')
+        ratio = Decimal(result['monthly_cny']) * 10 / 1000
+        self.assertEqual((result['break_even_multiplier'], result['status']), ('0.833333', 'balanced'))
+        self.assertLess(ratio, Decimal('0.9'))
+        self.assertGreater(ratio, Decimal('0.8'))
+        # An exact terminating share still lands on the band edge: 720 x 100% / 12 = 60 yuan.
+        self.pay('720', date='2026-12-10', platform='gemini')
+        self.put({'group_id': 3, 'platforms': [{'platform': 'gemini', 'percent': '100', 'annual': True}],
+                  'lower_multiplier': '0.6', 'upper_multiplier': '0.7'})
+        result = self.summary(3, [{'model': 'a', 'cost': 1000, 'actual_cost': 500}])
+        self.assertEqual((result['monthly_cny'], result['break_even_multiplier'], result['status']),
+                         ('60.00', '0.6', 'balanced'))
+        result = self.summary(3, [{'model': 'a', 'cost': 857, 'actual_cost': 1}])  # 600 / 857 > 0.7 exactly
+        self.assertEqual((result['status'], result['break_even_multiplier']), ('loss', '0.700117'))
+
+    def test_shared_cycle_switching_inheritance_and_site_isolation(self):
+        self.link(3, platforms=[{'platform': 'openai', 'percent': '60', 'annual': True}])
+        # The cycle is shared per site and platform: group 4 never named annual and still follows it.
+        self.link(4, platforms=[{'platform': 'openai', 'percent': '40'}])
+        self.assertEqual(self.allocation(4)['platforms'], [{'platform': 'openai', 'percent': '40', 'annual': True}])
+        self.assertIs(self.platform_row('openai')['annual'], True)
+        self.assertEqual(self.allocation(3)['platforms'], [{'platform': 'openai', 'percent': '60', 'annual': True}])
+        # Rewriting a share without the flag inherits again instead of resetting to monthly,
+        # so a console that pre-dates annual billing cannot silently downgrade the cycle.
+        self.link(3, platforms=[{'platform': 'openai', 'percent': '50'}])
+        self.assertEqual(self.allocation(3)['platforms'], [{'platform': 'openai', 'percent': '50', 'annual': True}])
+        # Only an explicit false turns the shared cycle back to monthly, for every group at once.
+        self.link(4, platforms=[{'platform': 'openai', 'percent': '50', 'annual': False}])
+        for group_id in (3, 4):
+            self.assertNotIn('annual', self.allocation(group_id)['platforms'][0])  # old shape for monthly rows
+        self.assertIs(self.platform_row('openai')['annual'], False)
+        # Receipts inside the annual coverage window feed the version, even outside the 30 days.
+        stale = self.get().headers['etag']
+        self.pay('100', date='2026-06-15')
+        self.assertNotEqual(self.get().headers['etag'], stale)
+        self.put({'group_id': 3, 'platforms': [{'platform': 'openai', 'percent': '50', 'annual': True}]}, tag=stale, code=412)
+        # The cycle and the coverage window are scoped to the bound site like everything else.
+        self.link(3, platforms=[{'platform': 'openai', 'percent': '50', 'annual': True}])
+        self.assertIs(self.platform_row('openai')['annual'], True)
+        self.h.site[0] = OTHER_SITE
+        self.assertIs(self.platform_row('openai')['annual'], False)
+        self.assertEqual((self.platform_row('openai')['annual_paid_cny'], self.platform_row('openai')['annual_entries']),
+                         (None, 0))
+        self.h.site[0] = SITE
+        self.assertEqual((self.platform_row('openai')['annual_paid_cny'], self.platform_row('openai')['annual_entries']),
+                         ('100.00', 1))
 
     def test_receipt_only_backfill_cannot_resurrect_a_legacy_budget_link(self):
         item = self.h.save_costs([monthly(paid_at=END)])['cost_items'][0]
