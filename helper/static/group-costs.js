@@ -251,32 +251,43 @@
       const selected = paid ? state.draft.platforms : state.draft.shares;
       const elsewhere = sharesElsewhere(id, paid);
       const budget = trimDecimal(100n * SCALE - scaled(elsewhere));
+      const fullyAllocated = paid && budget === '0' && !selected.has(id);
+      const locked = state.saving || fullyAllocated;
       const percent = el('input', {
         class: 'gc-percent input', type: 'text', inputmode: 'decimal', 'aria-label': `${item.name} 在本组的占比（%）`,
-        value: selected.get(id)?.percent ?? '100', disabled: !selected.has(id) || state.saving,
+        value: selected.get(id)?.percent ?? (paid ? budget : '100'), disabled: !selected.has(id) || locked,
         oninput: () => { selected.get(id).percent = percent.value; changed(); },
       });
       const amount = el('span', { class: 'gc-share-amount' });
+      const box = el('input', { type: 'checkbox', class: 'gc-check', checked: selected.has(id), disabled: locked,
+        onchange: updateSelection });
+      // An annual receipt may be the only one on file. Let the user start with
+      // the cycle switch, even when the 30-day amount and the share are empty.
+      const directCycle = item.annual_entries > 0 || item.annual === true;
       const annual = paid && state.annualPeriod ? el('input', {
         type: 'checkbox', role: 'switch', 'aria-label': `${item.name} 年付`,
-        checked: selected.get(id)?.annual ?? item.annual === true, disabled: percent.disabled,
+        checked: selected.get(id)?.annual ?? (item.annual === true), disabled: locked || (!box.checked && !directCycle),
         onchange: () => {
-          selected.get(id).annual = annual.checked;
-          amount.textContent = receiptLabel(item, annual.checked);
-          changed();
+          box.checked = true;
+          updateSelection();
         },
       }) : null;
-      amount.textContent = paid ? receiptLabel(item, annual?.checked) : `${money(text(item.cny_amount))}/月`;
-      const box = el('input', { type: 'checkbox', class: 'gc-check', checked: selected.has(id), disabled: state.saving,
-        onchange: () => {
-          if (box.checked) selected.set(id, { percent: percent.value, annual: annual?.checked === true });
-          else selected.delete(id);
-          percent.disabled = !box.checked;
-          // Preserve both unsaved inputs when temporarily deselecting a platform.
-          // Only selected platforms are serialized, so this cannot change a peer by itself.
-          if (annual) annual.disabled = !box.checked;
-          changed();
-        } });
+      function showAmount() {
+        if (!paid) return `${money(text(item.cny_amount))}/月`;
+        if (annual?.checked && !box.checked && !fullyAllocated) {
+          return item.annual ? '平台已设年付，勾选后参与本组分摊' : '已选年付，勾选后参与本组分摊';
+        }
+        return receiptLabel(item, annual?.checked, fullyAllocated);
+      }
+      function updateSelection() {
+        if (box.checked) selected.set(id, { percent: percent.value, annual: annual?.checked === true });
+        else selected.delete(id);
+        percent.disabled = !box.checked || locked;
+        if (annual) annual.disabled = locked || (!box.checked && !directCycle);
+        amount.textContent = showAmount();
+        changed();
+      }
+      amount.textContent = showAmount();
       return el('li', { class: 'gc-share' },
         el('label', { class: 'gc-share-main' }, box,
           el('span', { class: 'gc-share-name' }, text(item.name)), amount),
@@ -284,15 +295,19 @@
         annual ? el('label', { class: 'helper-switch' }, annual,
           el('span', { class: 'switch', 'aria-hidden': 'true' }, el('span', { class: 'switch-thumb' })), '年付') : null,
         elsewhere !== '0' ? el('small', { class: 'gc-share-hint' }, `其他分组已分配 ${elsewhere}%`) : null,
-        elsewhere !== '0' ? el('small', { class: 'gc-share-budget' }, `本组最多 ${budget}%`) : null);
+        elsewhere !== '0' ? el('small', { class: 'gc-share-budget' }, fullyAllocated ? '请先调低其他分组的占比' : `本组最多 ${budget}%`) : null);
     }
-    function receiptLabel(row, annual) {
+    function receiptLabel(row, annual, fullyAllocated) {
       if (annual) {
         const value = scaled(row.annual_paid_cny);
         return value === null ? '暂无有效年付' : `${money(row.annual_paid_cny)} · ${row.annual_entries} 笔 ÷ 12 ≈ ¥${monthlyText(value)}/月`;
       }
       if (row.entries) return `${money(row.paid_cny)} · ${row.entries} 笔`;
-      return state.annualPeriod && row.annual_entries ? '近 30 天无实付，可切换年付' : '暂无实付';
+      if (state.annualPeriod && row.annual_entries > 0) {
+        const yearly = `近一年 ${row.annual_entries} 笔实付 ${money(row.annual_paid_cny)}`;
+        return fullyAllocated ? yearly : `近 30 天无实付，${yearly}，可直接开启年付`;
+      }
+      return '暂无实付';
     }
     function paymentFields() {
       // Don't hide a still-active annual payment just because it left the 30-day window.

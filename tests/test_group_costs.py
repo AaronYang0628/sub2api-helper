@@ -762,6 +762,20 @@ class GroupCostsTests(unittest.TestCase):
     def annual_row(self, result, platform):
         return next(row for row in result['cost_breakdown'] if row['platform'] == platform)
 
+    def test_september_glm_receipt_is_available_before_enabling_annual_in_december(self):
+        self.h.now = datetime(2026, 12, 21, 4, tzinfo=timezone.utc)
+        self.pay('1200', date='2026-09-15', platform='zhipu')
+        row = self.platform_row('zhipu')
+        self.assertEqual((row['name'], row['entries'], row['paid_cny']), ('智谱 GLM', 0, None))
+        self.assertEqual((row['annual'], row['annual_entries'], row['annual_paid_cny']), (False, 1, '1200.00'))
+        usage = [{'cost': 1200, 'actual_cost': 600}]
+        share = {'platform': 'zhipu', 'percent': '60'}
+        self.link(3, platforms=[{**share, 'annual': True}])
+        result = self.summary(3, usage)
+        self.assertEqual((result['monthly_cny'], result['break_even_multiplier']), ('60.00', '0.5'))
+        self.link(3, platforms=[{**share, 'annual': False}])
+        self.assertIsNone(self.summary(3, usage)['monthly_cny'], 'monthly still requires a payment in the last 30 days')
+
     def test_annual_coverage_crosses_the_year_and_ignores_the_30_day_window(self):
         # Coverage runs from the payment date to the same date next year, exclusive: paid on
         # 2026-01-01 it ends before 2027-01-01, and paid on 2025-12-31 it is already gone today.

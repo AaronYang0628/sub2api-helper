@@ -26,6 +26,8 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
       { platform: 'openai', name: 'OpenAI', paid_cny: '300.00', entries: 2, annual: false, annual_paid_cny: '1200.00', annual_entries: 3 },
       { platform: 'gemini', name: 'Gemini', paid_cny: null, entries: 0, annual: false, annual_paid_cny: null, annual_entries: 0 },
       { platform: 'kimi', name: 'Kimi', paid_cny: null, entries: 0, annual: false, annual_paid_cny: '1000.00', annual_entries: 1 },
+      // A September receipt is inside the Dec 21 annual window but not the last 30 days.
+      { platform: 'zhipu', name: '智谱 GLM', paid_cny: null, entries: 0, annual: false, annual_paid_cny: '1200.00', annual_entries: 1 },
     ],
     items: [
       { cost_id: 'c1', name: 'Claude 团队订阅', cny_amount: '500.00' },
@@ -305,13 +307,47 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
     const publish = editor.getByRole('checkbox', { name: '向本组用户展示倍率与状态' });
     assert.equal(await publish.isChecked(), false);
     await source.selectOption('paid');
+    const glm = editor.getByRole('checkbox', { name: /智谱 GLM/ });
+    const glmAnnual = editor.getByRole('switch', { name: '智谱 GLM 年付' });
+    const glmPercent = editor.getByRole('textbox', { name: /智谱 GLM 在本组/ });
+    assert.equal(await glm.isChecked(), false);
+    assert(await glmAnnual.isEnabled(), 'September GLM payment: annual toggle must be usable before selecting the platform');
+    await editor.getByText('近 30 天无实付，近一年 1 笔实付 ¥1200.00，可直接开启年付').waitFor();
+    const beforeGLM = writes.length;
+    await glmAnnual.click();
+    assert(await glm.isChecked() && await glmPercent.isEnabled());
+    assert.equal(await glmPercent.inputValue(), '100');
+    await editor.getByText('本组折合月费：¥100.00').waitFor();
+    assert.equal(writes.length, beforeGLM, 'switching only edits the local draft');
+    await glmPercent.fill('60');
+    await editor.getByText('本组折合月费：¥60.00').waitFor();
+    await save.click();
+    await editor.getByText('已保存：智谱 GLM 年付折月 60%').waitFor();
+    assert.deepEqual(writes.at(-1).body.platforms, [{ platform: 'zhipu', percent: '60', annual: true }]);
+    await editor.getByRole('button', { name: '重新读取配置与流水' }).click();
+    await editor.getByText('本组折合月费：¥60.00').waitFor();
+    assert(await glmAnnual.isChecked());
+    await picker.selectOption('1'); await source.selectOption('paid');
+    assert(await glmAnnual.isChecked(), 'group 1 inherits the annual cycle from group 2');
+    assert.equal(await glm.isChecked(), false, 'a shared annual cycle does not link the current group');
+    await editor.getByText('平台已设年付，勾选后参与本组分摊').waitFor();
+    await glm.check();
+    assert.equal(await glmPercent.inputValue(), '40', 'new allocations default to the remaining share');
+    await editor.getByText('本组折合月费：¥40.00').waitFor();
+    await picker.selectOption('2');
+    await glmAnnual.uncheck();
+    await editor.getByText(/智谱 GLM 暂无实付/).waitFor();
+    await glm.uncheck();
     await editor.getByText('¥300.00 · 2 笔', { exact: true }).waitFor();
     await editor.getByRole('checkbox', { name: /OpenAI/ }).check();
     await editor.getByRole('textbox', { name: /OpenAI 在本组/ }).fill('60');
     await editor.getByText('本组近 30 天分摊实付：¥180.00').waitFor();
     await editor.getByText('添加暂无实付的平台').click();
     const gemini = editor.getByRole('checkbox', { name: /Gemini/ });
+    const geminiAnnual = editor.getByRole('switch', { name: 'Gemini 年付' });
+    assert(await geminiAnnual.isDisabled(), 'no receipt or selection: do not link a platform implicitly');
     await gemini.check();
+    assert(await geminiAnnual.isEnabled(), 'explicit selection still permits setting up a future annual subscription');
     await editor.getByText(/Gemini 暂无实付/).waitFor();
     await gemini.uncheck();
     await publish.check();
@@ -331,6 +367,8 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
     await picker.selectOption('1');
     await source.selectOption('paid');
     await editor.getByRole('checkbox', { name: /OpenAI/ }).check();
+    assert.equal(await editor.getByRole('textbox', { name: /OpenAI 在本组/ }).inputValue(), '40');
+    await editor.getByRole('textbox', { name: /OpenAI 在本组/ }).fill('41');
     await editor.getByText('该平台其他分组已分配 60%，本组最多 40%').waitFor();
     assert.equal(await save.isDisabled(), true);
     await editor.getByRole('textbox', { name: /OpenAI 在本组/ }).fill('40');
@@ -357,14 +395,19 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
     // A payment older than 30 days is discoverable, with exact annual amortization.
     const kimi = editor.getByRole('checkbox', { name: /Kimi/ });
     const kimiAnnual = editor.getByRole('switch', { name: 'Kimi 年付' });
-    assert(await kimiAnnual.isDisabled());
-    await kimi.check(); await kimiAnnual.check();
+    assert(await kimiAnnual.isEnabled());
+    await kimiAnnual.check();
+    assert(await kimi.isChecked());
     await kimi.uncheck(); await kimi.check();
     assert(await kimiAnnual.isChecked(), 'temporary deselection keeps the unsaved annual cycle');
     await editor.getByText('本组折合月费：¥283.33133333').waitFor();
     await kimi.uncheck();
     await annual.check(); await save.click();
     await editor.getByText('已保存：OpenAI 年付折月 60%').waitFor();
+    await picker.selectOption('3'); await source.selectOption('paid');
+    assert(await annual.isDisabled(), 'the two linked groups have allocated 100%');
+    await editor.getByText('请先调低其他分组的占比').waitFor();
+    await picker.selectOption('2');
 
     // No groups at all: the editor explains itself and still offers the stale-allocation reference.
     const savedConfig = snapshot();
