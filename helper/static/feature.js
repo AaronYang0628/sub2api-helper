@@ -343,7 +343,7 @@ async function pricing(admin) {
   const state = { group_id: '', range: '30', page: 1, pageSize: 20, ...presetRange('30') };
   const controls = node('div', { class: 'fv-toolbar' }), strip = node('div', { hidden: true }), output = node('div', { class: 'fv' });
   featureMain.replaceChildren(node('section', { class: 'fv' }, controls, strip, output));
-  let models = [], groups = [], response = null, comparison = null, sequence = 0;
+  let models = [], groups = [], response = null, comparison = null, sequence = 0, meterGroup = null;
   const current = () => ({ summary: comparison, scope: String(comparison?.scope || ''), catalog: response?.catalog,
     account: models.some(row => row.account_cost !== undefined && row.account_cost !== null) });
   const usageLabels = ['请求数', '总 Token', '站内扣费'];
@@ -371,9 +371,12 @@ async function pricing(admin) {
     const summary = comparisonSummary(response, models, admin, state);
     output.replaceChildren();
     if (summary) output.append(summary);
-    if (admin && groups.length) {
-      if (state.range !== '30') output.append(node('p', { class: 'fv-muted' }, '切换到「近 30 天」查看分组保本倍率。'));
-      else if (response.group_estimate) output.append(helperGroupCosts.summary(response.group_estimate));
+    if (groups.length && state.range === '30') {
+      const estimate = admin ? response.group_estimate : response.group_meter;
+      meterGroup = estimate ? state.group_id : null;
+      if (estimate) output.append(helperGroupCosts.summary(estimate, { member: !admin }));
+    } else if (groups.length && (admin || meterGroup === state.group_id)) {
+      output.append(node('p', { class: 'fv-muted' }, '切换到「近 30 天」查看分组保本倍率。'));
     }
     if (!models.length) { output.append(node('p', { class: 'fv-muted' }, groups.length ? '当前条件下暂无使用记录' : admin ? '暂无可用于价格统计的公开按量分组' : '你的 API Key 未绑定可用于价格统计的公开按量分组')); return; }
     output.append(node('section', { class: 'card fv-pricing-card' },
@@ -409,9 +412,8 @@ async function pricing(admin) {
     strip.hidden = true;
     output.replaceChildren(loading());
     state.page = 1;
-    // For the administrator's monthly estimate let the server define today
-    // in the site's timezone, even when this browser is across midnight.
-    const range = admin && state.range === '30' ? {} : { start_date: state.start_date, end_date: state.end_date };
+    // The group meter and personal usage must share the site's rolling window.
+    const range = state.range === '30' ? {} : { start_date: state.start_date, end_date: state.end_date };
     const query = new URLSearchParams({ ...range, ...(state.group_id ? { group_id: state.group_id } : {}) });
     try {
       const data = await request(`/models${query.size ? `?${query}` : ''}`);

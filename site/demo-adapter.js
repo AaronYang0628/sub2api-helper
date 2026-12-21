@@ -401,11 +401,14 @@
     const standard = rows.reduce((sum, row) => sum + row.cost, 0);
     const paid = rows.reduce((sum, row) => sum + row.actual_cost, 0);
     const monthly = group_id === 3 ? 300 : 180;
+    const ratio = monthly * CREDITS / standard, lower = 0.35, upper = 0.45;
     // The production administrator page now leaves the rolling 30-day range to the site.
     const day = offset => new Date(Date.now() + 8 * 3600000 - offset * 86400000).toISOString().slice(0, 10);
     return { start_date: query.get('start_date') || day(29), end_date: query.get('end_date') || day(0), group_id,
       group_estimate: query.has('start_date') || !standard ? null : { monthly_cny: fixed(monthly), standard_credits: operand(standard),
-        effective_multiplier: operand(paid / standard), break_even_multiplier: operand(monthly * CREDITS / standard), reason: '' },
+        source: 'paid', credits_per_cny: String(CREDITS), actual_credits: operand(paid),
+        lower_multiplier: String(lower), upper_multiplier: String(upper), status: ratio < lower ? 'profit' : ratio > upper ? 'loss' : 'balanced',
+        effective_multiplier: operand(paid / standard), break_even_multiplier: operand(ratio), reason: '' },
       groups: eligible.map(({ id, name, platform, subscription_type }) => ({ id, name, platform, subscription_type })), catalog: true,
       models: rows, summary: { rows: rows.length, unpriced: rows.length - official.length - custom.length, estimated: 0,
         actual_cost: fixed([...official, ...custom].reduce((sum, row) => sum + row.actual_cost, 0)), net: null, coverage: 'ok' },

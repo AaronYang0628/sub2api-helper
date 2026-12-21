@@ -1,9 +1,8 @@
 """Per-group monthly cost allocation and the break-even multiplier.
 
-Administrators attribute subscription-style monthly costs to each public pay-as-you-go
-group: either a fixed yuan amount or shares of monthly cost templates from 运营流水.
-Nothing here creates ledger entries or reads payment history;
-the configured monthly fee is only an assumption for the break-even estimate:
+Administrators choose one cost basis per public pay-as-you-go group: recorded subscription
+payments over the same rolling window, a fixed yuan amount or monthly subscription budgets.
+Reading the estimate never writes to the ledger:
 
     break-even effective multiplier = monthly fee (yuan) x credits per yuan / sum(cost)
     actual effective multiplier     = sum(actual_cost) / sum(cost)
@@ -22,7 +21,10 @@ Cost item ids are single-use upstream of this module, so a deleted item can neve
 replaced by another one inheriting the association.
 """
 
+import asyncio
+from datetime import timedelta
 from decimal import Decimal, ROUND_HALF_UP, InvalidOperation
+from time import monotonic
 import hashlib
 import json
 import math
@@ -32,9 +34,10 @@ from pydantic import Field, model_validator
 
 from .operations import CashbookError
 from .pricing_catalog import basis_decimals, comparable_amount, money_text
-from .schemas import Input
+from .schemas import Input, SubscriptionPlatform
 from .store import utcnow
-from .upstream import localized_group_name, safe_locale
+from .subscription_platforms import SUBSCRIPTION_PLATFORMS
+from .upstream import UpstreamError, localized_group_name, safe_locale
 
 MAX_CNY = Decimal('1000000000')
 CENT = Decimal('0.01')
@@ -97,19 +100,33 @@ class CostShare(Input):
     percent: Decimal = Field(gt=0, le=100, max_digits=7, decimal_places=2)
 
 
+class PlatformShare(Input):
+    platform: SubscriptionPlatform
+    percent: Decimal = Field(gt=0, le=100, max_digits=7, decimal_places=2)
+
+
 class GroupCostWrite(Input):
-    """A complete replacement of one group's allocation. Both fields empty means unlink."""
+    """A complete replacement of one group's allocation. No source means unlink."""
     group_id: int = Field(gt=0, lt=2**63, strict=True)
     fixed_cny: Decimal | None = Field(default=None, gt=0, le=MAX_CNY, decimal_places=2)
     shares: list[CostShare] = Field(default_factory=list, max_length=50)
+    platforms: list[PlatformShare] = Field(default_factory=list, max_length=len(SUBSCRIPTION_PLATFORMS))
+    lower_multiplier: Decimal | None = Field(default=None, ge=0, le=10**9, decimal_places=6)
+    upper_multiplier: Decimal | None = Field(default=None, gt=0, le=10**9, decimal_places=6)
+    public_meter: bool = Field(default=False, strict=True)
 
     @model_validator(mode='after')
     def distinct_costs(self):
-        if self.fixed_cny is not None and self.shares:
-            raise ValueError('固定月费和关联月费成本项只能选择一种')
-        ids = [share.cost_id for share in self.shares]
-        if len(set(ids)) != len(ids):
-            raise ValueError('同一成本项在一个分组内只能分摊一次')
+        sources = sum((self.fixed_cny is not None, bool(self.shares), bool(self.platforms)))
+        if sources > 1:
+            raise ValueError('订阅实付、固定月费和订阅预算只能选择一种')
+        if (len({s.cost_id for s in self.shares}) != len(self.shares)
+                or len({s.platform for s in self.platforms}) != len(self.platforms)):
+            raise ValueError('同一来源在一个分组内只能分摊一次')
+        low, high = self.lower_multiplier, self.upper_multiplier
+        if low is not None or high is not None or self.public_meter:
+            if not sources or low is None or high is None or low >= high:
+                raise ValueError('请配置分组成本，并填写从小到大的倍率上下限')
         return self
 
 
@@ -117,14 +134,16 @@ class GroupCosts:
     def __init__(self, store, costs, site):
         self.store, self.costs = store, costs
         self.site = site
+        # Only aggregate usage, never JWTs, permissions, rates or cost data, is shared.
+        self._usage = {}
+        self._flights = {}
 
     def _site(self):
         return (self.site() or '').strip().rstrip('/')
 
     @staticmethod
     def _key(site):
-        # No legacy data exists for this feature: every site, the first one included,
-        # uses its own digest key, and rebinding away and back finds the old rows intact.
+        # Keep the original site key so fixed and monthly subscription budgets survive upgrades.
         return 'group_costs:' + _digest(site)[:32]
 
     def _document(self, site):
@@ -141,7 +160,7 @@ class GroupCosts:
         linkable = {}
         for row in data.get('cost_items', []):
             if (not isinstance(row, dict) or not row.get('cost_id') or row.get('period') != 'month'
-                    or row.get('currency') not in ('CNY', 'USD')):
+                    or row.get('category') != 'subscription' or row.get('currency') not in ('CNY', 'USD')):
                 continue
             amount = _decimal(row.get('cny_amount'))
             if amount is not None and 0 < amount <= MAX_CNY:
@@ -174,8 +193,19 @@ class GroupCosts:
         if changed:
             store._db.execute('UPDATE settings SET value=? WHERE key=?', (json.dumps(document, ensure_ascii=False), key))
 
+    def _span(self):
+        today = self.costs._today()
+        return (today - timedelta(days=29)).isoformat(), today.isoformat()
+
     def _snapshot(self, site):
-        return self._document(site), self._items(site)
+        start, end = self._span()
+        paid = self.costs.book.subscription_payments(site, start, end)
+        subscriptions = [{'platform': key, 'name': name,
+                          'paid_cny': _money(paid[key][0]) if key in paid else None,
+                          'entries': paid[key][1] if key in paid else 0}
+                         for key, name in SUBSCRIPTION_PLATFORMS.items()]
+        return self._document(site), self._items(site), {
+            'start_date': start, 'end_date': end, 'subscriptions': subscriptions}
 
     @staticmethod
     def _share_effective(share, linkable):
@@ -204,7 +234,10 @@ class GroupCosts:
                 shares.append(row)
             allocations.append({'group_id': int(key),
                                 'fixed_cny': _money(fixed) if fixed is not None else None,
-                                'shares': shares})
+                                'shares': shares, 'platforms': entry.get('platforms', []),
+                                'lower_multiplier': entry.get('lower_multiplier'),
+                                'upper_multiplier': entry.get('upper_multiplier'),
+                                'public_meter': entry.get('public_meter') is True})
         items = [{'cost_id': item['cost_id'], 'name': item['name'], 'cny_amount': _money(item['cny_amount'])}
                  for _, item in sorted(linkable.items())]
         return {'groups': [{'id': group['id'], 'name': group.get('name')} for group in groups],
@@ -221,8 +254,8 @@ class GroupCosts:
         if not site:
             raise CashbookError('请先连接 sub2api，再核对分组成本', 409)
         with self.store._lock:
-            document, linkable = self._snapshot(site)
-            projection = self._project(document, linkable, group_rows)
+            document, linkable, payments = self._snapshot(site)
+            projection = self._project(document, linkable, group_rows) | payments
             return projection, self._etag(site, projection)
 
     def write(self, value, group_rows, valid_ids, expected):
@@ -236,15 +269,18 @@ class GroupCosts:
         site = self._site()
         if not site:
             raise CashbookError('请先连接 sub2api，再核对分组成本', 409)
-        unlink = value.fixed_cny is None and not value.shares
+        unlink = value.fixed_cny is None and not value.shares and not value.platforms
         with self.store._lock, self.store._db:
             self.store._db.execute('BEGIN IMMEDIATE')
-            document, linkable = self._snapshot(site)
-            projection = self._project(document, linkable, group_rows)
+            document, linkable, payments = self._snapshot(site)
+            projection = self._project(document, linkable, group_rows) | payments
             if expected.strip() != self._etag(site, projection):
-                raise CashbookError('分组成本配置已被其他管理员修改，请重新打开页面后重试', 412)
+                raise CashbookError('分组配置或近 30 天的实付流水已变动，请重新读取后核对', 412)
             key = str(value.group_id)
             existing = document['allocations'].get(key)
+            if existing and (existing.get('platforms') or existing.get('lower_multiplier') is not None) and not (
+                    {'platforms', 'lower_multiplier', 'upper_multiplier', 'public_meter'} & value.model_fields_set):
+                raise CashbookError('请刷新控制台后再编辑含订阅实付或倍率区间的配置', 409)
             if value.group_id not in valid_ids and not (unlink and isinstance(existing, dict)):
                 raise CashbookError('该分组不是启用的公开按量分组，不能配置成本', 403)
             shares = []
@@ -253,26 +289,31 @@ class GroupCosts:
                 if item is None:
                     raise CashbookError('成本项不存在或已不是有效的月费模板，请刷新后重新关联', 422)
                 shares.append({'cost_id': share.cost_id, 'percent': _plain(share.percent)})
-            # The budget of one cost item is shared across groups. Only effective shares
-            # count: a broken or invalid one contributes nothing to any fee, and a later
-            # re-association is validated against the sums current at that time.
-            for share in shares:
-                total = Decimal(share['percent'])
-                for other_key, entry in document['allocations'].items():
-                    if other_key == key:
+            platforms = [{'platform': part.platform, 'percent': _plain(part.percent)} for part in value.platforms]
+            # A platform allocation remains reserved even when its last payment ages out.
+            # Broken template links, by contrast, always require a fresh association.
+            for field, ident, selected in [('shares', 'cost_id', shares), ('platforms', 'platform', platforms)]:
+                if not selected:
+                    continue
+                totals = {part[ident]: Decimal(part['percent']) for part in selected}
+                for other in projection['allocations']:
+                    if other['group_id'] == value.group_id:
                         continue
-                    for other in self._shares_of(entry):
-                        if other.get('cost_id') == share['cost_id'] and self._share_effective(other, linkable):
-                            amount = _decimal(other.get('percent'))
-                            if amount is not None:
-                                total += amount
-                if total > 100:
-                    raise CashbookError('同一成本项在各分组的分摊合计不能超过 100%', 409)
+                    for part in other[field]:
+                        if not part.get('invalid') and part[ident] in totals:
+                            totals[part[ident]] += Decimal(part['percent'])
+                if any(total > 100 for total in totals.values()):
+                    raise CashbookError('同一平台或成本项在各分组的分摊合计不能超过 100%', 409)
             allocations = dict(document['allocations'])
             if unlink:
                 allocations.pop(key, None)
             else:
                 entry = {'shares': shares}
+                if platforms:
+                    entry['platforms'] = platforms
+                if value.lower_multiplier is not None:
+                    entry.update(lower_multiplier=_plain(value.lower_multiplier), upper_multiplier=_plain(value.upper_multiplier),
+                                 public_meter=value.public_meter)
                 if value.fixed_cny is not None:
                     entry['fixed_cny'] = _money(value.fixed_cny)
                 allocations[key] = entry
@@ -280,90 +321,157 @@ class GroupCosts:
                 document = {'allocations': allocations}
                 self.store._db.execute('INSERT INTO settings(key,value) VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value',
                                        (self._key(site), json.dumps(document, ensure_ascii=False)))
-                detail = 'cleared' if unlink else f"fixed_cny={entry.get('fixed_cny')}, shares={len(shares)}"
+                detail = 'cleared' if unlink else f'platforms={len(platforms)}, shares={len(shares)}, public={value.public_meter}'
                 self.store._db.execute("INSERT INTO audit(at,action,target,status,detail) VALUES (?,'group_costs.update',?,'ok',?)",
                                        (utcnow(), key, detail))
                 # Same rolling bound as every other audit writer: keep roughly ten thousand rows.
                 self.store._db.execute('DELETE FROM audit WHERE id <= (SELECT COALESCE(MAX(id),0)-10000 FROM audit)')
-            projection = self._project(document, linkable, group_rows)
+            projection = self._project(document, linkable, group_rows) | payments
             return projection, self._etag(site, projection)
 
-    def monthly_cny(self, site, group_id):
-        """(total, state) of one group's configured monthly fee in yuan.
+    def _amount(self, site, entry, span):
+        """Partial sums are not break-even estimates. Missing receipts are not free purchases."""
+        if not entry:
+            return None, None, '未配置该分组的月费'
+        platforms = entry.get('platforms', [])
+        if platforms:
+            payments = self.costs.book.subscription_payments(site, *span)
+            missing = [SUBSCRIPTION_PLATFORMS[p['platform']] for p in platforms if p['platform'] not in payments]
+            if missing:
+                return None, 'paid', f'近 30 天暂无{"、".join(missing)} 的官方订阅实付流水，无法估算'
+            total = sum(payments[p['platform']][0] * Decimal(p['percent']) / 100 for p in platforms)
+            return total, 'paid', ''
+        fixed = _decimal(entry.get('fixed_cny'))
+        shares = self._shares_of(entry)
+        if fixed is not None and fixed > 0 and not shares:
+            return fixed, 'fixed', ''
+        linkable = self._items(site)
+        if (not shares or fixed is not None or any(not self._share_effective(s, linkable)
+                or not _decimal(s.get('percent')) for s in shares)):
+            return None, 'template', '存在已失效的成本关联，需重新关联后才能计算月费'
+        total = sum(linkable[s['cost_id']]['cny_amount'] * Decimal(s['percent']) / 100 for s in shares)
+        return total, 'template', ''
 
-        total is the exact Decimal only when every configured share is effective; state is
-        one of 'none' (nothing configured), 'invalid' (at least one broken or invalid
-        association — the total is unknown, never a partial sum) or 'ok'."""
-        with self.store._lock:
-            entry = self._document(site)['allocations'].get(str(group_id))
-            if not isinstance(entry, dict):
-                return None, 'none'
-            fixed = _decimal(entry.get('fixed_cny'))
-            shares = self._shares_of(entry)
-            if not shares:
-                return (fixed, 'ok') if fixed is not None and fixed > 0 else (None, 'invalid')
-            if fixed is not None:
-                return None, 'invalid'
-            linkable = self._items(site)
-        total = Decimal(0)
-        for share in shares:
-            if not self._share_effective(share, linkable):
-                return None, 'invalid'
-            percent = _decimal(share.get('percent'))
-            if percent is None:
-                return None, 'invalid'
-            total += linkable[share['cost_id']]['cny_amount'] * percent / 100
-        return total, 'ok'
-
-    def summary(self, group_id, stats, basis):
-        """Break-even and actual effective multipliers of one group's raw usage rows.
-
-        stats is the unfiltered models row list of one balance-only upstream query, basis
-        the raw price_basis() document. Every amount is a decimal string or None, and
-        reason explains in Chinese what is missing — including when nothing is configured
-        at all. Unknown is never zero: incomplete usage, a broken association or a missing
-        rate nulls exactly the values that depend on it."""
-        rows = stats if isinstance(stats, list) else []
-        cost_total, actual_total, stats_invalid = Decimal(0), Decimal(0), False
-        for row in rows:
+    @staticmethod
+    def _totals(stats):
+        if not isinstance(stats, list):
+            return None
+        standard, paid = Decimal(0), Decimal(0)
+        for row in stats:
             if not isinstance(row, dict):
-                stats_invalid = True
-                break
+                return None
             cost, actual = _stat_amount(row.get('cost')), _stat_amount(row.get('actual_cost'))
             if cost is None or actual is None:
-                stats_invalid = True
-                break
-            cost_total += cost
-            actual_total += actual
+                return None
+            standard += cost
+            paid += actual
+        return standard, paid
 
-        monthly, state = self.monthly_cny(self._site(), int(group_id))
+    def summary(self, group_id, stats, basis):
+        return self._estimate(group_id, self._totals(stats), basis, self._span())
+
+    def _estimate(self, group_id, totals, basis, span, *, member=False):
+        with self.store._lock:
+            site = self._site()
+            entry = self._document(site)['allocations'].get(str(group_id), {})
+            if member and entry.get('public_meter') is not True:
+                return None
+            monthly, source, reason = self._amount(site, entry, span)
         credits = basis_decimals(basis).get('credits_per_cny')
-
-        standard_credits = None if stats_invalid else comparable_amount(cost_total)
-        effective = None
-        if not stats_invalid and cost_total > 0:
-            effective = _ratio_text(actual_total / cost_total)
-
-        break_even = None
-        reasons = []
-        if state == 'none':
-            reasons.append('未配置该分组的月费')
-        elif state == 'invalid':
-            reasons.append('存在已失效的成本关联，需重新关联后才能计算月费')
-        if state == 'ok' and credits is None:
+        standard, actual = totals or (None, None)
+        low, high = _decimal(entry.get('lower_multiplier')), _decimal(entry.get('upper_multiplier'))
+        reasons = [reason] if reason else []
+        if monthly is not None and credits is None:
             reasons.append('未设置每元额度换算基准')
-        if stats_invalid:
+        if totals is None:
             reasons.append('用量统计数据异常或不完整')
-        elif cost_total == 0:
+        elif standard == 0:
             reasons.append('统计期间没有计费用量，无法计算倍率')
-        if state == 'ok' and credits is not None and not stats_invalid and cost_total > 0:
-            break_even = _ratio_text(monthly * credits / cost_total)
-
-        return {'monthly_cny': money_text(monthly) if state == 'ok' else None,
-                'standard_credits': standard_credits,
-                'effective_multiplier': effective,
-                'break_even_multiplier': break_even,
+        break_even = status = None
+        if not reasons:
+            ratio = monthly * credits / standard
+            break_even = _ratio_text(ratio)
+            if low is not None and high is not None and low < high:
+                status = 'profit' if ratio < low else 'loss' if ratio > high else 'balanced'
+                # Never show a rounded threshold value with an out-of-range verdict.
+                if status != 'balanced' and Decimal(break_even) in (low, high):
+                    break_even = _plain(ratio)
+        meter = {'break_even_multiplier': break_even, 'lower_multiplier': entry.get('lower_multiplier'),
+                 'upper_multiplier': entry.get('upper_multiplier'), 'status': status}
+        if member:
+            # Fixed allowlist. Even diagnostics can contain platform names or reveal a missing receipt.
+            return meter if status else None
+        return {**meter, 'source': source, 'monthly_cny': money_text(monthly) if monthly is not None else None,
+                'credits_per_cny': _plain(credits) if credits is not None else None,
+                'standard_credits': comparable_amount(standard) if totals else None,
+                'actual_credits': comparable_amount(actual) if totals else None,
+                'effective_multiplier': _ratio_text(actual / standard) if standard else None,
                 'reason': '；'.join(reasons)}
+
+    @staticmethod
+    def complete(payload, span):
+        return (isinstance(payload, dict) and isinstance(payload.get('models'), list)
+                and not payload.get('truncated') and not payload.get('incomplete')
+                and (payload.get('start_date', span[0]), payload.get('end_date', span[1])) == span)
+
+    def _remember(self, key, totals):
+        if key not in self._usage and len(self._usage) >= 256:
+            self._usage.pop(next(iter(self._usage)))
+        self._usage[key] = (monotonic() + (60 if totals else 10), totals)
+
+    def admin_summary(self, group_id, payload, span, generation):
+        # A fresh administrator view can also warm the member meter's denominator.
+        totals = self._totals(payload['models']) if self.complete(payload, span) else None
+        self._remember((generation, self._site(), span, group_id), totals)
+        if totals is None:
+            return {'reason': '上游统计不完整或日期不符，无法估算保本倍率'}
+        return self._estimate(group_id, totals, self.costs.basis(), span)
+
+    async def member_summary(self, group_id, span, upstream, generation):
+        """Use whole-group usage, not the caller's personal price table. Require current
+        visibility both before and after any wait. Failure must not break personal pricing."""
+        site = self._site()
+        key = (generation(), site, span, group_id)
+        def published():
+            return (key[0] == generation() and self._site() == site
+                    and self._document(site)['allocations'].get(str(group_id), {}).get('public_meter') is True)
+
+        if not published():
+            return None
+        previous = self._usage.get(key)
+        expires, totals = previous or (0, None)
+        if expires <= monotonic():
+            # Bound both latency and concurrent optional admin requests; no per-user loop.
+            async def load():
+                try:
+                    if not published():
+                        return None
+                    async with asyncio.timeout(2):
+                        data = await upstream.models(*span, group_id=group_id, balance_only=True)
+                    result = self._totals(data['models']) if self.complete(data, span) else None
+                except (UpstreamError, TimeoutError):
+                    result = None
+                finally:
+                    self._flights.pop(key, None)
+                # A newer admin read may have warmed the entry while this request
+                # was blocked. An older answer (even a timeout) must not replace it.
+                newer = self._usage.get(key)
+                if newer is not None and newer is not previous:
+                    return newer[1]
+                if generation() == key[0]:
+                    self._remember(key, result)
+                return result
+
+            flight = self._flights.get(key)
+            if flight is None:
+                if len(self._flights) >= 4:
+                    return None
+                flight = self._flights[key] = asyncio.create_task(load())
+                flight.add_done_callback(lambda done: done.cancelled() or done.exception())
+            totals = await asyncio.shield(flight)
+        if not totals or key[0] != generation() or span != self._span():
+            return None
+        return self._estimate(group_id, totals, self.costs.basis(), span, member=True)
 
     def install(self, admin_api, admin, upstream, public_pricing_groups, mutations, limit, generation):
         """Register GET/PUT /group-costs on the admin router.

@@ -185,7 +185,9 @@ class CostSettings:
             return self._saved(self._document_key(self._site(), bind=False))
 
     def _read(self, site, key):
-        data = self._saved(key)
+        return self._with_receipts(site, self._saved(key))
+
+    def _with_receipts(self, site, data):
         for i, row in enumerate(data['cost_items']):
             if not row['currency']:
                 data['cost_items'][i] = {k: row[k] for k in LEGACY}
@@ -305,7 +307,14 @@ class CostSettings:
         with self.store._lock, self.db:
             self.db.execute('BEGIN IMMEDIATE')
             key = self._document_key(site)
-            old = self._read(site, key)
+            # Test eligibility against the persisted template, before a receipt-only
+            # classification is projected onto the editor's copy by _with_receipts.
+            def subscriptions(rows):
+                return {r['cost_id'] for r in rows if r['period'] == 'month' and r.get('currency')
+                        and r.get('category') == 'subscription'}
+            old = self._saved(key)
+            previous_subscriptions = subscriptions(old['cost_items'])
+            self._with_receipts(site, old)
             if expected is not None and expected.strip() != self.etag(old):
                 raise CashbookError('定价设置已被其他管理员修改，请重新打开页面后重试', 412)
             old_rows = list(self._rows(old, site))
@@ -408,11 +417,10 @@ class CostSettings:
                     self.db.execute('UPDATE cost_plans SET next_due=NULL,note=NULL WHERE scope=? AND cost_id=?', (site, r['cost_id']))
             if unidentified_change and any(r.get('entry_id') for r in removed):
                 raise CashbookError('无法区分新增成本与已入账付款的更正，请刷新后保留成本项标识再保存', 409)
-            # A change away from a monthly currency template retires its allocations even if
-            # the same template is changed back to monthly before anyone opens analytics.
-            previous_monthly = {r['cost_id'] for r in old_rows if r['period'] == 'month' and r.get('currency')}
-            current_monthly = {r['cost_id'] for r in doc['cost_items'] if r['period'] == 'month' and r.get('currency')}
-            GroupCosts.invalidate_removed(self.store, site, previous_monthly - current_monthly)
+            # A non-subscription (including an old link to a site-wide expense) must not
+            # silently turn into a valid allocation when recategorised as a subscription.
+            GroupCosts.invalidate_removed(self.store, site, set(by_id) - (
+                previous_subscriptions & subscriptions(doc['cost_items'])))
             # Do not call Store.set_setting or Cashbook's stand-alone writes here: their
             # connection context managers commit separately, breaking multi-row rollback.
             self.db.execute('INSERT INTO settings(key,value) VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value',

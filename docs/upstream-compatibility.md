@@ -61,7 +61,8 @@
 
 以下接口均以 `/_helper/api/admin` 为前缀，只供管理会话：
 
-- `GET/PUT /group-costs` 管理按站点、分组 ID 保存的采购月费假设，条件更新同时核对月费模板和已分配比例。只有管理员的模型统计返回 `group_estimate`，使用站点近 30 天、`billing_type=0` 的整组原始聚合 `Σcost` 作倍率分母（v0.2.30 `usage_log_repo_trend.go` 以 `SUM(total_cost)` 返回，按模型汇总、无分页），不限定有官方参考价的行。`Σactual_cost / Σcost` 是历史实际有效倍率，不能用当前倍率反推标准用量；固定费用不参与参考价比较或收支流水。
+- `GET/PUT /group-costs` 按站点、分组 ID 选择平台实付 `platforms`、固定月费 `fixed_cny` 或订阅月费模板 `shares`。`If-Match` 同时核对日期、实付汇总、模板、区间和各组占比。只有管理员的模型统计返回 `group_estimate`，使用站点近 30 天、`billing_type=0` 的整组原始聚合 `Σcost` 作倍率分母（v0.2.30 `usage_log_repo_trend.go` 以 `SUM(total_cost)` 返回，按模型汇总、无分页），不限定有官方参考价的行。`Σactual_cost / Σcost` 是历史实际有效倍率，不能用当前倍率反推标准用量。实付读取本地已记账的官方订阅有效支出（折后优先），不计计划，不增删流水或修改参考价比较。
+- 只有管理员为该组设置上下限并明确开启 `public_meter`，获准且有当前密钥绑定的普通成员才可在 `/_helper/api/portal/models` 读取 `group_meter`（仅 `break_even_multiplier`、`lower_multiplier`、`upper_multiplier`、`status`）。**个人表仍用本人 JWT**。分母另用独立的管理接口 `GET /api/v1/admin/dashboard/models` 取整组聚合，按绑定代次、站点、日期和分组合并并发读取；只复用用量合计，不缓存公开授权、成本、用户身份和个人数据。
 - `PUT /compatibility/update-policy` 只改本站自动检查策略。`GET /compatibility` 中 `skip_automatic` 是策略，`update_skipped` 是最近一次探测结果；`POST /compatibility/check` 始终手动检查。
 
 - `GET /analytics/models` 保留上游行，并与门户 `/portal/models` 共用 `comparison`。每行标明参考来源和可比状态；可比时返回 `site_cny`、`reference_usd`、`reference_cny`、`difference_cny` 及 `percent`（参考价为零时为 `null`）。按当前基准用 Decimal 折算同一批用量：`site_cny = actual_cost / credits_per_cny`；`reference_cny = Σ(各类 Token × 对应美元单价 / 10⁶) × cny_per_usd`；价差为前者减后者。`comparison.official` 与 `.custom` 各自先加总可比行，再求百分比，不平均各行百分比；`excluded` 标明未计入的行数。订阅、混合或未知范围不比较，缺计数、无效扣费或已使用的 Token 缺单价整行排除。缺折算基准时保留可计算的额度和美元值。`pricing.coverage` 只说明公开库是否可用；`cost` 和 `account_cost` 不进入价差。旧门户管理员 `summary.net` 固定为 `null`，不再计算或返回旧口径的净盈亏金额。

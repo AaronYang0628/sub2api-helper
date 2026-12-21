@@ -1039,6 +1039,89 @@ class AppTests(unittest.TestCase):
         self.assertTrue(invalid['reason'])
         self.assertIsNone(invalid.get('break_even_multiplier'))
 
+    def test_member_meter_uses_group_denominator_and_live_receipts_but_no_private_operands(self):
+        self.enable_modules(pricing=True)
+        self.set_basis()
+        path = '/_helper/api/admin/group-costs'
+        portal = '/_helper/api/portal/models'
+        payment = '/_helper/api/admin/operations/entries'
+        member = self.portal()
+        def configure(visible):
+            tag = self.client.get(path, headers=self.auth).headers['etag']
+            saved = self.client.put(path, headers={**self.auth, 'If-Match': tag}, json={
+                'group_id': 3, 'platforms': [{'platform': 'openai', 'percent': '60'}],
+                'lower_multiplier': '0.4', 'upper_multiplier': '0.6', 'public_meter': visible})
+            self.assertEqual(saved.status_code, 200, saved.text)
+
+        day = self.client.get(path, headers=self.auth).json()['end_date']
+        entry = {'date': day, 'direction': 'expense', 'category': 'subscription', 'subscription_platform': 'openai',
+                 'amount': '500', 'discounted_amount': '300', 'note': 'private-receipt'}
+        created = self.client.post(payment, headers={**self.auth, 'Idempotency-Key': 'meter-purchase'}, json=entry)
+        self.assertEqual(created.status_code, 200, created.text)
+        url = f"{payment}/{created.json()['id']}"
+        async def rows(start, end, token=None, group_id=None, *, balance_only=False):
+            self.assertEqual((group_id, balance_only), (3, True))
+            self.assertEqual((date.fromisoformat(end) - date.fromisoformat(start)).days, 29)
+            self.upstream.model_tokens.append(token)
+            return {'models': [self.usage('private-group-model', 2500, cost=3600)] if token is None else
+                    [self.usage('personal-' + str(token == 'user-jwt'), 5, cost=7)]}
+        self.upstream.models = rows
+        configure(False)
+        self.assertNotIn('group_meter', self.client.get(portal, headers=member).json())
+        self.assertEqual(self.upstream.model_tokens, ['user-jwt'])
+        configure(True)
+        for token in ('user-jwt', 'other-user-jwt'):
+            response = self.client.get(portal, headers=self.portal(token))
+            self.assertEqual(response.status_code, 200, response.text)
+            data = response.json()
+            self.assertEqual(data['models'][0]['model'], 'personal-' + str(token == 'user-jwt'))
+            self.assertEqual(data['group_meter'], {'break_even_multiplier': '0.5', 'lower_multiplier': '0.4',
+                                                   'upper_multiplier': '0.6', 'status': 'balanced'})
+            for private in ('group_estimate', 'monthly_cny', 'standard_credits', 'actual_credits', 'effective_multiplier',
+                            'private-receipt', 'private-group-model', 'discounted_amount', '180.00', '3600', '2500'):
+                self.assertNotIn(private, response.text)
+        self.assertEqual(self.upstream.model_tokens, ['user-jwt', 'user-jwt', None, 'other-user-jwt'])
+        corrected = self.client.put(url, headers=self.auth, json={**entry, 'discounted_amount': '450',
+                                                                  'revision': 1, 'reason': '更正凭证'})
+        self.assertEqual(corrected.status_code, 200, corrected.text)
+        self.assertEqual(self.client.get(portal, headers=member).json()['group_meter']['status'], 'loss')
+        self.set_basis('4')
+        self.assertEqual(self.client.get(portal, headers=member).json()['group_meter']['status'], 'profit')
+        self.assertEqual(self.upstream.model_tokens.count(None), 1, 'only raw usage totals are shared')
+        with patch.object(self.upstream, 'user_key_group_ids', AsyncMock(return_value=set())):
+            self.assertEqual(self.client.get(portal + '?group_id=3', headers=member).status_code, 403)
+        configure(False)
+        self.assertNotIn('group_meter', self.client.get(portal, headers=member).json())
+        configure(True)
+        voided = self.client.post(url + '/void', json={'revision': 2, 'reason': '撤销凭证'}, headers=self.auth)
+        self.assertEqual(voided.status_code, 200, voided.text)
+        self.assertNotIn('group_meter', self.client.get(portal, headers=member).json())
+        admin = self.client.get(portal, headers=self.portal('admin-jwt')).json()['group_estimate']
+        self.assertIsNone(admin['break_even_multiplier'])
+        self.assertIn('OpenAI', admin['reason'])
+
+    def test_member_meter_failure_is_optional_and_custom_period_skips_lookup(self):
+        self.enable_modules(pricing=True)
+        self.set_basis()
+        path = '/_helper/api/admin/group-costs'
+        member = self.portal()
+        tag = self.client.get(path, headers=self.auth).headers['etag']
+        saved = self.client.put(path, headers={**self.auth, 'If-Match': tag}, json={
+            'group_id': 3, 'fixed_cny': '100', 'lower_multiplier': '0', 'upper_multiplier': '1', 'public_meter': True})
+        self.assertEqual(saved.status_code, 200, saved.text)
+        async def broken(start, end, token=None, group_id=None, *, balance_only=False):
+            self.upstream.model_tokens.append(token)
+            if token is None:
+                raise UpstreamError('private-error', 403)
+            return {'models': [self.usage('mine', 11)]}
+        self.upstream.models = broken
+        for query in ('?start_date=2026-01-01&end_date=2026-01-07', '', ''):
+            response = self.client.get('/_helper/api/portal/models' + query, headers=member)
+            self.assertEqual(response.json()['models'][0]['model'], 'mine')
+            self.assertNotIn('group_meter', response.json())
+            self.assertNotIn('private-error', response.text)
+        self.assertEqual(self.upstream.model_tokens, ['user-jwt', 'user-jwt', None, 'user-jwt'])
+
     def test_console_analytics_sanitizes_invalid_costs_and_nested_nonfinite_values(self):
         stat = {"model": "gpt-sample", "input_tokens": 100, "output_tokens": 0, "cache_read_tokens": 0,
                 "cache_creation_tokens": 0, "unknown": [1, {"a": float("-inf")}], "account_cost": 99}
@@ -2011,6 +2094,59 @@ class PortalReadConcurrencyTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(response.status_code, 409)
                     self.assertEqual(set(response.json()), {'detail'})
                     self.assertEqual(len(self.upstream.profile_tokens) - before, int(method == 'profile'))
+
+    async def test_member_meter_shares_only_group_totals_and_rechecks_publication_after_wait(self):
+        self.store.set_setting('price_basis', {'credits_per_cny': '10'})
+        key = '/_helper/api/admin/group-costs'
+        headers = {'Authorization': 'Bearer ' + self.config.admin_token}
+        async def publish(visible):
+            tag = (await self.client.get(key, headers=headers)).headers['etag']
+            response = await self.client.put(key, headers={**headers, 'If-Match': tag}, json={
+                'group_id': 3, 'fixed_cny': '300', 'lower_multiplier': '0.4', 'upper_multiplier': '0.6', 'public_meter': visible})
+            self.assertEqual(response.status_code, 200, response.text)
+
+        await publish(True)
+        for change, status in [('success', 200), ('private', 200), ('hide', 403), ('disable', 404), ('rebind', 409), ('admin_refresh', 200)]:
+            with self.subTest(change=change):
+                self.store.set_setting('modules', {'pricing': True})
+                await self.rebind()
+                await publish(True)
+                member = {'X-Portal-Session': (await self.login()).json()['session']}
+                started, resume, joined = asyncio.Event(), asyncio.Event(), asyncio.Event()
+                calls = []
+                async def models(start, end, token=None, group_id=None, *, balance_only=False):
+                    calls.append(token)
+                    if token is None:
+                        if not started.is_set():
+                            started.set()
+                            await resume.wait()
+                            if change == 'admin_refresh':
+                                raise TimeoutError()
+                        return {'models': [{'model': 'hidden', 'cost': 6000, 'actual_cost': 4000}]}
+                    if calls.count('other-user-jwt') == 2:
+                        joined.set()
+                    return {'models': []}
+                self.upstream.models = models
+                requests = [asyncio.create_task(self.client.get('/_helper/api/portal/models', headers=member)) for _ in range(2)]
+                try:
+                    await asyncio.wait_for(asyncio.gather(started.wait(), joined.wait()), 1)
+                    if change == 'admin_refresh':
+                        answer = await self.client.get('/_helper/api/admin/analytics/models', headers=headers)
+                        self.assertEqual(answer.json()['group_estimate']['status'], 'balanced')
+                    elif change == 'private':
+                        await publish(False)
+                    elif change == 'rebind':
+                        await self.rebind()
+                    elif change in ('disable', 'hide'):
+                        self.store.set_setting('modules', {'pricing': change != 'disable', 'visibility': {'pricing': 'admin'}})
+                finally:
+                    resume.set()
+                for result in await asyncio.gather(*requests):
+                    self.assertEqual(result.status_code, status, result.text)
+                    self.assertEqual('group_meter' in result.json(), change in ('success', 'admin_refresh'))
+                    self.assertNotIn('hidden', result.text)
+                self.assertEqual(calls.count(None), 2 if change == 'admin_refresh' else 1)
+                self.assertEqual(calls.count('other-user-jwt'), 2)
 
     async def test_catalog_overlaps_independent_reads_and_projects_current_access(self):
         headers = {'X-Portal-Session': (await self.login()).json()['session']}

@@ -1571,13 +1571,7 @@ def create_app(config=None, upstream=None, store=None, mailer=None, background=T
     def group_estimate(group_id, payload, span):
         if group_id is None or span != dates():
             return None
-        # Unlike the reference-price comparison, the denominator includes
-        # unpriced models too. Never use a partial or differently dated result.
-        stats = payload['models'] or []
-        if (payload.get('truncated') or payload.get('incomplete')
-                or (payload.get('start_date', span[0]), payload.get('end_date', span[1])) != span):
-            return {'reason': '上游统计不完整或日期不符，无法估算保本倍率'}
-        return group_costs.summary(group_id, stats, price_basis())
+        return group_costs.admin_summary(group_id, payload, span, binding_generation[0])
 
     @admin_api.get("/analytics/models", dependencies=[Depends(admin)])
     async def models(start_date: str | None = None, end_date: str | None = None,
@@ -1761,9 +1755,14 @@ def create_app(config=None, upstream=None, store=None, mailer=None, background=T
         groups = public_pricing_groups(await named_groups(identity, x_locale, require_directory=True))
         # Admin usage is site-wide. For members intersect current bindings with current authorization;
         # usage itself stays grouped by the binding recorded when each request was billed.
+        def check_access():
+            check_portal_binding(identity['generation'])
+            module_access('pricing', identity)
+
         if groups and not is_admin:
             bound = await upstream.user_key_group_ids(identity['token'], identity['profile']['id'])
             groups = [group for group in groups if group['id'] in bound]
+        check_access()
         groups, group_id = pricing_selection(groups, group_id)
         scope = "standard" if group_id is not None else "unknown"
         result = (await upstream.models(start, end, token=None if is_admin else identity["token"], group_id=group_id,
@@ -1775,8 +1774,11 @@ def create_app(config=None, upstream=None, store=None, mailer=None, background=T
                          or (stats is not None and not isinstance(stats, list))):
             raise HTTPException(502, "上游用量统计响应不兼容，请稍后重试")
         has_catalog = await price_catalog.ensure()
-        check_portal_binding(identity['generation'])
-        module_access('pricing', identity)
+        check_access()
+        meter = None
+        if not is_admin and group_id is not None and (start, end) == dates():
+            meter = await group_costs.member_summary(group_id, (start, end), upstream, lambda: binding_generation[0])
+            check_access()
         stats = [stat for stat in stats or [] if isinstance(stat, dict)]
         # The same usage rows are converted with the basis current now, under the basis shown in the response.
         comparison = comparison_for(scope, has_catalog)
@@ -1785,6 +1787,8 @@ def create_app(config=None, upstream=None, store=None, mailer=None, background=T
             models, response["summary"] = admin_models(stats, price_catalog, has_catalog, comparison)
             response['group_estimate'] = group_estimate(group_id, result, (start, end))
         else:
+            if meter is not None:
+                response['group_meter'] = meter
             models = [model_row(stat, price_catalog, comparison) for stat in stats]
         models.sort(key=lambda row: (row["actual_cost"] is None, -(row["actual_cost"] or 0), row["model"]))
         response["comparison"] = comparison.summary()

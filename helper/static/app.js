@@ -771,7 +771,7 @@ function monthlyAmount({ amount, period }) {
 async function changePricing(apply) {
   const { data: settings, etag } = await api('/pricing-settings', 'GET', undefined, { etag: true });
   if (apply(settings) === false) return; // A retry confirmed that this exact payment was already saved.
-  return api('/pricing-settings', 'PUT', settings, { headers: etag ? { 'If-Match': etag } : {} });
+  return api('/pricing-settings', 'PUT', settings, { etag: true, headers: etag ? { 'If-Match': etag } : {} });
 }
 function costChange(original, index, replacement) {
   return changePricing(({ cost_items }) => {
@@ -973,18 +973,16 @@ function modelPriceChange(original, price, name, replacement) {
     settings.model_prices = { ...prices, [name]: replacement };
   });
 }
-async function syncModel(model, getEtag, control) {
+async function syncModel(model, getEtag, control, refresh) {
   if (control) control.disabled = true;
   try {
     let etag = getEtag?.();
     if (!etag) etag = (await api('/pricing-settings', 'GET', undefined, { etag: true })).etag;
-    const result = await api('/pricing-settings/sync-model', 'POST', { model }, { headers: etag ? { 'If-Match': etag } : {} });
-    if (result?.status === 'removed') {
-      toast(`「${model}」官方信息已收录，已切换为官方数据`);
-      await render();
-    } else if (result?.status === 'updated') {
-      toast(`「${model}」已同步官方信息，保留官方缺失项`);
-      await render();
+    const { data: result, etag: nextTag } = await api('/pricing-settings/sync-model', 'POST', { model },
+      { etag: true, headers: etag ? { 'If-Match': etag } : {} });
+    if (result?.status === 'removed' || result?.status === 'updated') {
+      toast(result.status === 'removed' ? `「${model}」官方信息已收录，已切换为官方数据` : `「${model}」已同步官方信息，保留官方缺失项`);
+      refresh({ data: result.settings, etag: nextTag });
     } else {
       toast(`官方目录暂未公布「${model}」的补录项，已保留当前补录`);
     }
@@ -994,7 +992,7 @@ async function syncModel(model, getEtag, control) {
     if (control && control.isConnected) control.disabled = false;
   }
 }
-async function editModelPrice(model, price) {
+async function editModelPrice(model, price, afterSave) {
   const adding = model === undefined;
   const modelField = adding ? el('select', { name: 'model', required: true, disabled: true }, el('option', { value: '' }, '选择模型')) : input('model', model, 'text', { readonly: true });
   const status = el('div', { role: 'status', class: 'caption' }, '正在读取模型清单…');
@@ -1042,7 +1040,7 @@ async function editModelPrice(model, price) {
       el('div', { class: 'field' }, el('span', {}, '输出模态'), modalityChecklist('output_modalities', price?.output_modalities))),
     field('思考支持', reasoningMode),
     el('div', { class: 'field' }, el('span', {}, '思考强度档位'), effortList),
-  ], form => {
+  ], async form => {
     const data = new FormData(form);
     const intOrNull = key => {
       const raw = String(data.get(key) ?? '').trim();
@@ -1073,8 +1071,9 @@ async function editModelPrice(model, price) {
     };
     // The server answers this with a field-level validation list; say it here in plain words.
     if (Object.values(replacement).every(value => value === null)) throw new Error('至少填写一种单价或模型信息');
-    return modelPriceChange(model, price, model ?? data.get('model').trim(), replacement);
-  });
+    const target = model ?? data.get('model').trim();
+    afterSave(await modelPriceChange(model, price, target, replacement), target);
+  }, '保存', false);
   if (!adding) return;
   submit.disabled = true;
   try {
@@ -1136,28 +1135,96 @@ function costItemsCard(version, load, refresh) {
           item.amount, monthlyAmount(item), costPaymentCell(item), item.paid_at || '—', schedule, actions]);
       })) : empty('暂无成本项'), [], button('＋ 新增成本项', () => editCostItem(null, null, refresh), 'primary'));
 }
-function modelInfoActions(model, info, getEtag) {
-  const syncBtn = button('刷新同步', () => syncModel(model, getEtag, syncBtn), 'link');
-  const group = pricingActions(model, () => editModelPrice(model, info), () => modelPriceChange(model, info));
-  group.prepend(syncBtn);
-  return group;
+// Same window as upstream Pagination.vue: first, …, current ± 2, …, last.
+function pageNumbers(current, last) {
+  if (last <= 7) return Array.from({ length: last }, (_, i) => i + 1);
+  const start = Math.max(2, current - 2), stop = Math.min(last - 1, current + 2);
+  return [1, ...(start > 2 ? ['…'] : []), ...Array.from({ length: stop - start + 1 }, (_, i) => start + i), ...(stop < last - 1 ? ['…'] : []), last];
+}
+// Supplements list as compact rows: name and actions visible at a glance, the four info groups
+// unfold inside. Paging repaints these three rows only, so other cards keep their data and state.
+function modelSupplementsCard(version, refreshModels) {
+  const SIZE = 3;
+  const view = { entries: [], etag: '', page: 1, open: new Set() };
+  const body = el('div', {}, el('div', { class: 'loading' }, el('span', { class: 'spinner' }), '正在读取补录模型信息…'));
+  const pagerWrap = el('div');
+  const current = () => version === generation && authorized;
+  function actionsFor(model, info) {
+    const syncBtn = button('刷新同步', () => syncModel(model, () => view.etag, syncBtn, refresh), 'link');
+    const group = pricingActions(model, () => editModelPrice(model, info, refresh),
+      async () => refresh(await modelPriceChange(model, info)), false);
+    group.prepend(syncBtn);
+    return group;
+  }
+  function supplementRow(model, info) {
+    const detailFields = [['单价 ($ / 1M)', formatModelPrices(info)], ['上下文 / 最大输出', formatTokenLimits(info)], ['模态', formatModelModalities(info)], ['思考强度', formatModelReasoning(info)]];
+    const details = el('details', { class: 'supplement-item', ...(view.open.has(model) ? { open: true } : {}) },
+      el('summary', { class: 'supplement-summary', title: model }, helperIcon('chevronRight', 'supplement-chevron'), el('span', { class: 'supplement-name' }, model)),
+      el('dl', { class: 'detail-grid supplement-detail' }, detailFields.map(([label, value]) => el('div', { class: 'detail-item' }, el('dt', {}, label), el('dd', {}, value)))));
+    details.addEventListener('toggle', () => { if (details.open) view.open.add(model); else view.open.delete(model); });
+    return el('div', { class: 'supplement-row' }, details, el('div', { class: 'supplement-actions' }, actionsFor(model, info)));
+  }
+  function paint() {
+    const total = view.entries.length;
+    if (!total) { body.replaceChildren(empty('暂无补录模型信息')); pagerWrap.replaceChildren(); return; }
+    const last = Math.max(1, Math.ceil(total / SIZE));
+    view.page = Math.min(Math.max(1, view.page), last);
+    const from = (view.page - 1) * SIZE, slice = view.entries.slice(from, from + SIZE);
+    body.replaceChildren(el('div', { class: 'supplement-list' }, slice.map(([model, info]) => supplementRow(model, info))));
+    if (total <= SIZE) { pagerWrap.replaceChildren(); return; }
+    const refocus = pagerWrap.contains(document.activeElement);
+    const summary = el('p', { class: 'table-pagination-summary' }, '显示第 ', el('span', {}, from + 1), ' 到 ', el('span', {}, from + slice.length), ' 条，共 ', el('span', {}, total), ' 条');
+    const turn = page => { view.page = page; paint(); };
+    const previous = el('button', { type: 'button', 'aria-label': '上一页', disabled: view.page === 1, onclick: () => turn(view.page - 1) }, helperIcon('chevronRight', 'table-page-chevron table-page-chevron-previous'));
+    const next = el('button', { type: 'button', 'aria-label': '下一页', disabled: view.page === last, onclick: () => turn(view.page + 1) }, helperIcon('chevronRight', 'table-page-chevron'));
+    const visible = pageNumbers(view.page, last);
+    const numbers = el('span', { class: 'table-page-numbers' }, visible.map(n => typeof n === 'number'
+      ? el('button', { type: 'button', 'data-page': n, ...(n === view.page ? { 'aria-current': 'page' } : {}), onclick: () => turn(n) }, n)
+      : el('span', { class: 'table-page-ellipsis' }, n)));
+    pagerWrap.replaceChildren(el('div', { class: 'table-pagination' }, el('div', { class: 'table-pagination-info' }, summary),
+      el('nav', { class: 'table-page-nav', 'aria-label': '补录模型分页' }, previous, numbers, next)));
+    if (refocus) pagerWrap.querySelector('[aria-current="page"]')?.focus({ preventScroll: true });
+  }
+  // Editing moves a model to the end (the delete-and-append write), so after save the entry is
+  // revealed by name rather than by its old position; removals just clamp the current page.
+  function applySettings(data, reveal) {
+    view.entries = Object.entries(data?.model_prices || {});
+    if (reveal) {
+      const index = view.entries.findIndex(([key]) => key === reveal);
+      if (index >= 0) view.page = Math.floor(index / SIZE) + 1;
+    }
+    paint();
+  }
+  // Both write endpoints already return the authoritative whole document and version.
+  // Do not fetch it twice, and never let a slower initial GET replace a newer save.
+  let written = false;
+  function refresh({ data, etag }, reveal) {
+    if (!current()) return;
+    written = true;
+    view.etag = etag || '';
+    applySettings(data, reveal);
+    refreshModels?.();
+  }
+  api('/pricing-settings', 'GET', undefined, { etag: true }).then(({ data, etag }) => {
+    if (written || !current()) return;
+    view.etag = etag || '';
+    applySettings(data);
+  }).catch(error => {
+    if (version !== generation) return;
+    if (!authorized) { render(); return; }
+    if (!written) body.replaceChildren(el('div', { class: 'card-body' }, notice(errorText(error), 'error')));
+  });
+  return card('模型官方信息补录', '展开模型查看单价、上下文、模态和思考强度。官方收录后可刷新同步。', [body, pagerWrap],
+    button('＋ 补录模型信息', () => editModelPrice(undefined, undefined, refresh), 'primary'));
 }
 function pricingSection(version, refreshModels) {
-  let currentEtag = '';
   const costs = el('div', { class: 'card-body' });
   helperGroupCosts.editor(costs, api, refreshModels);
-  const load = () => api('/pricing-settings', 'GET', undefined, { etag: true }).then(({ data, etag }) => { currentEtag = etag || ''; return data; });
   return el('section', { id: 'rewards-pricing', class: 'rules-section' },
     el('div', { class: 'rules-section-head' }, el('div', {}, el('h2', {}, '定价设置'), el('p', {}, '折算基准用于模型价格比较、成本项和外币流水，不改变站点计费。'))),
     el('div', { class: 'overview-grid' }, comparisonBasisCard(version),
-      lazyCard(version, '模型官方信息补录', '补录可用模型缺失的单价（$ / 1M）、上下文、模态与思考强度；均为选填，官方收录后可刷新同步。', '正在读取补录模型信息…', load, ({ model_prices }) => {
-        const entries = Object.entries(model_prices || {});
-        return entries.length ? table(['模型', '单价 ($ / 1M)', '上下文 / 最大输出', '模态', '思考强度', '操作'], entries.map(([model, info]) => row([
-          model, formatModelPrices(info), formatTokenLimits(info), formatModelModalities(info), formatModelReasoning(info),
-          modelInfoActions(model, info, () => currentEtag)
-        ]))) : empty('暂无补录模型信息');
-      }, [], button('＋ 补录模型信息', () => editModelPrice(), 'primary'))),
-    card('分组月费', '用于估算近 30 天的保本倍率，不会生成支出流水。', costs));
+      modelSupplementsCard(version, refreshModels)),
+    card('分组月费', '按官方订阅实付或预算估算近 30 天保本倍率，不改费率，不生成流水。', costs));
 }
 function modelMetricsCard(version) {
   const body = el('div', {}, el('div', { class: 'loading' }, el('span', { class: 'spinner' }), '正在读取统计数据…'));
@@ -1187,8 +1254,13 @@ function modelMetricsCard(version) {
       if (version === generation && current === sequence) body.replaceChildren(el('div', { class: 'card-body' }, notice(errorText(error), 'error')));
     }
   }
-  function refresh() {
+  function refresh(groupId) {
     if (version !== generation || !authorized) return;
+    // Show the edited group's meter rather than refreshing another group's estimate.
+    if (groupId && Array.from(group.options).some(option => option.value === String(groupId))) {
+      group.value = String(groupId);
+      state.modelMetricSelection = { site: state.status.upstream_url, group: group.value };
+    }
     body.replaceChildren(el('div', { class: 'loading' }, el('span', { class: 'spinner' }), '正在读取统计数据…'));
     return load();
   }
@@ -1785,13 +1857,7 @@ function metricsTable(data, kind, groupName) {
     summary.replaceChildren('显示第 ', el('span', {}, from + 1), ' 到 ', el('span', {}, from + slice.length), ' 条，共 ', el('span', {}, total), ' 条');
     pageSize.value = String(view.size);
     previous.disabled = view.page === 1; next.disabled = view.page === last;
-    // Same window as upstream Pagination.vue: first, …, current ± 2, …, last.
-    const visible = [];
-    if (last <= 7) for (let n = 1; n <= last; n++) visible.push(n);
-    else {
-      const start = Math.max(2, view.page - 2), end = Math.min(last - 1, view.page + 2);
-      visible.push(1, ...(start > 2 ? ['…'] : []), ...Array.from({ length: end - start + 1 }, (_, i) => start + i), ...(end < last - 1 ? ['…'] : []), last);
-    }
+    const visible = pageNumbers(view.page, last);
     const refocus = numbers.contains(document.activeElement);
     numbers.replaceChildren(...visible.map(n => typeof n === 'number'
       ? el('button', { type: 'button', 'data-page': n, ...(n === view.page ? { 'aria-current': 'page' } : {}), onclick: () => turn(n) }, n)
@@ -1855,12 +1921,7 @@ function mailHistoryCard(version) {
     sizeSelect.addEventListener('change', () => loadPage(1, Number(sizeSelect.value)));
     const previous = el('button', { type: 'button', 'aria-label': '上一页', disabled: current === 1, onclick: () => loadPage(current - 1, view.size) }, helperIcon('chevronRight', 'table-page-chevron table-page-chevron-previous'));
     const next = el('button', { type: 'button', 'aria-label': '下一页', disabled: current === last, onclick: () => loadPage(current + 1, view.size) }, helperIcon('chevronRight', 'table-page-chevron'));
-    const visible = [];
-    if (last <= 7) for (let n = 1; n <= last; n++) visible.push(n);
-    else {
-      const start = Math.max(2, current - 2), stop = Math.min(last - 1, current + 2);
-      visible.push(1, ...(start > 2 ? ['…'] : []), ...Array.from({ length: stop - start + 1 }, (_, i) => start + i), ...(stop < last - 1 ? ['…'] : []), last);
-    }
+    const visible = pageNumbers(current, last);
     const numbers = el('span', { class: 'table-page-numbers' }, visible.map(n => typeof n === 'number'
       ? el('button', { type: 'button', 'data-page': n, ...(n === current ? { 'aria-current': 'page' } : {}), onclick: () => loadPage(n, view.size) }, n)
       : el('span', { class: 'table-page-ellipsis' }, n)));
@@ -2147,12 +2208,7 @@ function auditCard(initialData, initialErr) {
     const previous = el('button', { type: 'button', 'aria-label': '上一页', disabled: current === 1, onclick: () => turn(current - 1) }, helperIcon('chevronRight', 'table-page-chevron table-page-chevron-previous'));
     const next = el('button', { type: 'button', 'aria-label': '下一页', disabled: current === last, onclick: () => turn(current + 1) }, helperIcon('chevronRight', 'table-page-chevron'));
     // Same window as upstream Pagination.vue: first, …, current ± 2, …, last.
-    const visible = [];
-    if (last <= 7) for (let n = 1; n <= last; n++) visible.push(n);
-    else {
-      const start = Math.max(2, current - 2), stop = Math.min(last - 1, current + 2);
-      visible.push(1, ...(start > 2 ? ['…'] : []), ...Array.from({ length: stop - start + 1 }, (_, i) => start + i), ...(stop < last - 1 ? ['…'] : []), last);
-    }
+    const visible = pageNumbers(current, last);
     const numbers = el('span', { class: 'table-page-numbers' }, visible.map(n => typeof n === 'number'
       ? el('button', { type: 'button', 'data-page': n, ...(n === current ? { 'aria-current': 'page' } : {}), onclick: () => turn(n) }, n)
       : el('span', { class: 'table-page-ellipsis' }, n)));

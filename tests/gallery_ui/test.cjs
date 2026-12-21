@@ -608,7 +608,8 @@ async function checkPublicGuide(browser, backendOrigin, siteOrigin, guideAuth, h
           groups: [{ id: 1, name: 'OpenAI 主力', platform: 'openai', subscription_type: 'standard' }, { id: 2, name: 'Claude 专线', platform: 'anthropic', subscription_type: 'standard' }] };
         if (req.headers['x-portal-session'] === 'fixture-admin-session') value = { ...base, ...adminPricingContract(group),
           group_estimate: { monthly_cny: '300.00', standard_credits: '6000', break_even_multiplier: '0.5', effective_multiplier: '0.6', reason: '' } };
-        else if (pricingEmpty) value = { ...base, models: [] };
+        else if (pricingEmpty) value = { ...base, models: [], group_meter: { break_even_multiplier: '0.8',
+          lower_multiplier: '0.4', upper_multiplier: '0.6', status: 'loss' } };
         else { const contract = pricingContract(group === '2' ? 3 : 25, pricingMode || 'standard'); value = { ...base, ...(Array.isArray(contract) ? { models: contract } : contract) }; }
       }
       else if (url.pathname === '/_helper/api/portal/ranking') {
@@ -1363,7 +1364,7 @@ async function checkPublicGuide(browser, backendOrigin, siteOrigin, guideAuth, h
     assert.deepEqual(await moneyCells(pricingRows.first()), ['无折算数据', '暂无法比较', '无折算数据']);
     assert.deepEqual(await rowCells(pricingRows.first()), ['gpt-sample', '1.0K', '1.5M', '72 额度', '无折算数据', '暂无法比较', '$2', '$8', '$0.2', '—', '无折算数据']);
     // A compact server fixture exercises each direction at headline level, independent of table pagination.
-    const pricePath = '**/_helper/api/portal/models?*';
+    const pricePath = /\/_helper\/api\/portal\/models(?:\?.*)?$/;
     const dateFilter = page.getByRole('combobox', { name: '时间段' });
     const contract = pricingContract(25);
     const sampleTotals = { ...judged(72, 1.25), rows: 1, actual_cost: '72.00' };
@@ -1418,6 +1419,17 @@ async function checkPublicGuide(browser, backendOrigin, siteOrigin, guideAuth, h
     pricingMode = ''; pricingEmpty = true;
     await page.goto(origin + '/_helper/features/pricing?token=x');
     await page.getByText('当前条件下暂无使用记录', { exact: true }).waitFor();
+    assert.equal(new URLSearchParams(modelQueries.at(-1)).has('start_date'), false, 'members also use the site rolling window');
+    const memberMeter = page.locator('.helper-gc-summary');
+    await memberMeter.getByText(/站点亏损倾向/).waitFor();
+    assert.match(await memberMeter.innerText(), /0\.8×/);
+    await memberMeter.locator('summary').click();
+    assert.equal(await memberMeter.locator('math mfrac').count(), 1);
+    assert.doesNotMatch(await memberMeter.textContent(), /¥|同期实际有效倍率|分摊实付|代入/);
+    await dateFilter.selectOption('7');
+    await page.getByText('当前条件下暂无使用记录', { exact: true }).waitFor();
+    assert.equal(await memberMeter.count(), 0);
+    await page.getByText('切换到「近 30 天」查看分组保本倍率。').waitFor();
     pricingEmpty = false;
     await page.goto(origin + '/_helper/features/pricing?token=x&theme=dark');
     await pricingRows.first().waitFor();

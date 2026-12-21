@@ -59,7 +59,7 @@
   function editor(container, api, onSaved) {
     const state = {
       phase: 'collapsed', // collapsed | loading | ready | error
-      groups: [], items: [], allocations: [], etag: '',
+      groups: [], items: [], subscriptions: [], period: '', allocations: [], etag: '',
       groupId: null, draft: null, dirty: false, saving: false, error: '', loadError: '',
     };
     const root = el('div', { class: 'helper-gc' });
@@ -70,20 +70,22 @@
     const groupIds = () => new Set(state.groups.map(group => Number(group.id)));
     // Shares of one cost item across every group except the one being edited: the reference the
     // administrator compares against, and the budget the input is validated within.
-    function sharesElsewhere(costId, exceptGroupId) {
+    const platformById = id => state.subscriptions.find(row => row.platform === id);
+    function sharesElsewhere(id, paid = false) {
       const parts = [];
       for (const entry of state.allocations) {
-        if (Number(entry?.group_id) === Number(exceptGroupId)) continue;
-        for (const share of Array.isArray(entry?.shares) ? entry.shares : []) {
-          if (!share.invalid && String(share?.cost_id) === String(costId) && present(String(share?.percent ?? ''))) parts.push(String(share.percent));
+        if (Number(entry.group_id) === state.groupId) continue;
+        for (const share of (paid ? entry.platforms : entry.shares) || []) {
+          if (!share.invalid && (paid ? share.platform : share.cost_id) === id) parts.push(String(share.percent));
         }
       }
-      return parts.length ? sumDecimals(parts) : '0';
+      return sumDecimals(parts) || '0';
     }
     function describeAllocation(entry) {
       if (!entry) return '未分摊';
       const parts = [];
       if (present(String(entry.fixed_cny ?? ''))) parts.push(`固定 ${money(String(entry.fixed_cny))}/月`);
+      for (const part of entry.platforms || []) parts.push(`${platformById(part.platform)?.name || '未知平台'} 实付 ${part.percent}%`);
       const shares = (Array.isArray(entry.shares) ? entry.shares : []).map(share => {
         const item = state.items.find(candidate => String(candidate.cost_id) === String(share?.cost_id));
         const name = item ? item.name : `失效成本项 ${text(share?.cost_id)}`;
@@ -98,32 +100,45 @@
       for (const share of entry && Array.isArray(entry.shares) ? entry.shares : []) {
         if (share?.cost_id != null) shares.set(String(share.cost_id), { percent: text(share.percent) || '100', invalid: Boolean(share.invalid) || !itemIds().has(String(share.cost_id)) });
       }
-      return { fixed: present(String(entry?.fixed_cny ?? '')) ? String(entry.fixed_cny).trim() : '', shares };
+      const fixed = text(entry?.fixed_cny);
+      const platforms = new Map((entry?.platforms || []).map(p => [p.platform, { percent: text(p.percent) }]));
+      return { fixed, shares, platforms, source: fixed ? 'fixed' : shares.size ? 'template' : 'paid',
+        low: text(entry?.lower_multiplier), high: text(entry?.upper_multiplier), publish: entry?.public_meter === true };
     }
     function serialized(draft) {
+      if (draft.source === 'clear') return { fixed_cny: null, shares: [], platforms: [], public_meter: false };
       return {
-        fixed_cny: draft.fixed.trim() === '' ? null : draft.fixed.trim(),
-        shares: [...draft.shares].map(([cost_id, share]) => ({ cost_id, percent: share.percent.trim() })),
+        fixed_cny: draft.source === 'fixed' ? draft.fixed.trim() || null : null,
+        shares: draft.source === 'template' ? [...draft.shares].map(([cost_id, s]) => ({ cost_id, percent: s.percent.trim() })) : [],
+        platforms: draft.source === 'paid' ? [...draft.platforms].map(([platform, s]) => ({ platform, percent: s.percent.trim() })) : [],
+        lower_multiplier: draft.low.trim() || null, upper_multiplier: draft.high.trim() || null, public_meter: draft.publish,
       };
     }
 
     function validate() {
       if (!state.draft) return { ok: false, message: '' };
-      const draft = state.draft;
-      if (draft.fixed.trim() && serialized(draft).shares.length) {
-        return { ok: false, message: '固定月费和关联成本项只能选一种，请清空金额或取消关联。' };
+      const draft = state.draft, paid = draft.source === 'paid';
+      if (draft.source === 'clear') return { ok: true };
+      if (draft.source === 'fixed') {
+        const amount = MONEY.test(draft.fixed.trim()) ? scaled(draft.fixed) : null;
+        if (!amount || amount > 1000000000n * SCALE) return { ok: false, message: '固定月费需大于 0 且不超过 10 亿元，最多两位小数' };
+      } else {
+        const selected = paid ? draft.platforms : draft.shares;
+        if (!selected.size) return { ok: false, message: paid ? '请选择要跟踪实付的订阅平台。' : '请选择月费预算。' };
+        for (const [id, share] of selected) {
+          if (share.invalid) return { ok: false, message: '请先解除失效关联，再选择有效订阅月费。' };
+          const value = share.percent.trim();
+          const parsed = MONEY.test(value) ? scaled(value) : null;
+          if (!parsed || parsed > 100n * SCALE) return { ok: false, message: '占比需大于 0 且不超过 100%，最多两位小数' };
+          const elsewhere = scaled(sharesElsewhere(id, paid)), budget = 100n * SCALE - elsewhere;
+          if (parsed > budget) return { ok: false, message: `该${paid ? '平台' : '成本项'}其他分组已分配 ${trimDecimal(elsewhere)}%，本组最多 ${trimDecimal(budget)}%` };
+        }
       }
-      if (draft.fixed.trim() !== '') {
-        if (!MONEY.test(draft.fixed.trim()) || scaled(draft.fixed.trim()) <= 0n) return { ok: false, message: '固定月费需为大于 0 的人民币金额，最多两位小数' };
-      }
-      for (const [costId, share] of draft.shares) {
-        if (share.invalid) return { ok: false, message: '请先解除失效关联，再选择有效月费成本项。' };
-        const value = share.percent.trim();
-        const parsed = MONEY.test(value) ? scaled(value) : null;
-        if (parsed === null || parsed <= 0n || parsed > 100n * SCALE) return { ok: false, message: '占比需大于 0 且不超过 100%，最多两位小数' };
-        const elsewhere = scaled(sharesElsewhere(costId, state.groupId) || '0') ?? 0n;
-        const budget = 100n * SCALE - elsewhere;
-        if (parsed > budget) return { ok: false, message: `该成本项其他分组已分配 ${trimDecimal(elsewhere)}%，本组最多 ${trimDecimal(budget)}%` };
+      if (draft.low.trim() || draft.high.trim() || draft.publish) {
+        const low = scaled(draft.low), high = scaled(draft.high);
+        if (low === null || high === null || low >= high || high > 1000000000n * SCALE) {
+          return { ok: false, message: '请填写倍率区间：0 ≤ 下限 < 上限 ≤ 10 亿，最多 6 位小数。' };
+        }
       }
       return { ok: true, message: '' };
     }
@@ -143,7 +158,7 @@
       state.saving = false;
       if (failure) {
         state.error = failure?.status === 412
-          ? `${failure.message || '分组成本配置已被其他管理员修改'}；请点「重新读取」核对后再保存，当前填写内容已保留。`
+          ? `${failure.message || '分组成本配置已被其他管理员修改'}。请点「重新读取配置与流水」核对后再保存，当前填写内容已保留。`
           : `保存失败：${failure?.message || failure}`;
         paint();
         return;
@@ -158,13 +173,15 @@
         state.draft = state.groupId != null ? freshDraft(state.groupId) : null;
       }
       paint();
-      if (typeof onSaved === 'function') onSaved();
+      onSaved?.(state.groupId);
     }
     function applySnapshot(result) {
       const data = result?.data && typeof result.data === 'object' ? result.data : result;
       if (data && typeof data === 'object') {
         if (Array.isArray(data.groups)) state.groups = data.groups;
         if (Array.isArray(data.items)) state.items = data.items;
+        if (Array.isArray(data.subscriptions)) state.subscriptions = data.subscriptions;
+        state.period = `${data.start_date} 至 ${data.end_date}`;
         if (Array.isArray(data.allocations)) state.allocations = data.allocations;
       }
       // A write answer without a version header cannot arm the next write: read it back once.
@@ -184,7 +201,8 @@
       paint();
       try {
         const result = await api('/group-costs', 'GET', undefined, { etag: true });
-        if (!['groups', 'items', 'allocations'].every(key => Array.isArray(result?.data?.[key]))) throw new Error('配置响应不完整');
+        if (!['groups', 'items', 'allocations', 'subscriptions'].every(key => Array.isArray(result?.data?.[key]))
+            || !result.data.start_date || !result.data.end_date) throw new Error('配置响应不完整');
         applySnapshot(result);
         if (!groupIds().has(state.groupId)) state.groupId = state.groups.length ? Number(state.groups[0].id) : null;
         state.draft = state.groupId != null ? freshDraft(state.groupId) : null;
@@ -211,48 +229,65 @@
       paint();
     }
 
-    function shareRow(item) {
-      const id = String(item.cost_id);
-      const share = state.draft.shares.get(id) || { percent: '100', invalid: false };
-      const elsewhere = sharesElsewhere(id, state.groupId);
-      const elsewhereScaled = scaled(elsewhere || '0');
-      const budget = elsewhereScaled !== null ? trimDecimal(100n * SCALE - elsewhereScaled) : null;
+    function changed() {
+      state.dirty = true;
+      state.error = '';
+      refreshFoot();
+    }
+    function shareRow(item, paid = false) {
+      const id = paid ? item.platform : item.cost_id;
+      const selected = paid ? state.draft.platforms : state.draft.shares;
+      const elsewhere = sharesElsewhere(id, paid);
+      const budget = trimDecimal(100n * SCALE - scaled(elsewhere));
       const percent = el('input', {
         class: 'gc-percent input', type: 'text', inputmode: 'decimal', 'aria-label': `${item.name} 在本组的占比（%）`,
-        value: share.percent,
+        value: selected.get(id)?.percent ?? '100', disabled: !selected.has(id) || state.saving,
+        oninput: () => { selected.get(id).percent = percent.value; changed(); },
       });
-      const box = el('input', { type: 'checkbox', class: 'gc-check', checked: state.draft.shares.has(id), disabled: state.saving });
-      const hint = el('small', { class: 'gc-share-hint' });
-      const updateHint = () => {
-        const elsewhereNow = sharesElsewhere(id, state.groupId);
-        hint.textContent = elsewhereNow && elsewhereNow !== '0' ? `其他分组已分配 ${elsewhereNow}%` : '';
-      };
-      box.addEventListener('change', () => {
-        if (box.checked) {
-          state.draft.shares.set(id, { percent: percent.value.trim() || '100', invalid: false });
-          percent.disabled = false;
-        } else {
-          state.draft.shares.delete(id);
-          percent.disabled = true;
-        }
-        state.dirty = true;
-        updateHint();
-        refreshFoot();
-      });
-      percent.addEventListener('input', () => {
-        if (box.checked && state.draft.shares.has(id)) state.draft.shares.get(id).percent = percent.value;
-        state.dirty = true;
-        refreshFoot();
-      });
-      percent.disabled = !(state.draft.shares.has(id)) || state.saving;
-      updateHint();
+      const box = el('input', { type: 'checkbox', class: 'gc-check', checked: selected.has(id), disabled: state.saving,
+        onchange: () => {
+          if (box.checked) selected.set(id, { percent: percent.value });
+          else selected.delete(id);
+          percent.disabled = !box.checked;
+          changed();
+        } });
       return el('li', { class: 'gc-share' },
         el('label', { class: 'gc-share-main' }, box,
           el('span', { class: 'gc-share-name' }, text(item.name)),
-          el('span', { class: 'gc-share-amount' }, `${money(text(item.cny_amount))}/月`)),
+          el('span', { class: 'gc-share-amount' }, paid ? receiptLabel(item) : `${money(text(item.cny_amount))}/月`)),
         el('span', { class: 'gc-share-input' }, percent, el('span', { 'aria-hidden': 'true' }, '%')),
-        hint,
-        budget !== null && elsewhere !== '0' ? el('small', { class: 'gc-share-budget' }, `本组最多 ${budget}%`) : null);
+        elsewhere !== '0' ? el('small', { class: 'gc-share-hint' }, `其他分组已分配 ${elsewhere}%`) : null,
+        elsewhere !== '0' ? el('small', { class: 'gc-share-budget' }, `本组最多 ${budget}%`) : null);
+    }
+    function receiptLabel(row) {
+      return present(row.paid_cny) ? `${money(row.paid_cny)} · ${row.entries} 笔` : '暂无实付';
+    }
+    function paymentFields() {
+      // Show paid platforms and existing monitors first, not a wall of empty checkboxes.
+      const visible = state.subscriptions.filter(row => row.entries || state.draft.platforms.has(row.platform));
+      const others = state.subscriptions.filter(row => !row.entries && !state.draft.platforms.has(row.platform));
+      return el('div', { class: 'field' },
+        el('span', {}, '跟踪官方订阅实付'),
+        el('small', {}, `${state.period} · 按折扣后实付分摊，不含未核实的定期流水、电费等公共开支。`),
+        visible.length ? el('ul', { class: 'gc-shares' }, visible.map(row => shareRow(row, true))) : null,
+        others.length ? el('details', { class: 'gc-other', open: !visible.length },
+          el('summary', {}, '添加暂无实付的平台'),
+          el('ul', { class: 'gc-shares' }, others.map(row => shareRow(row, true)))) : null,
+        el('small', { class: 'gc-share-note' }, '可选多个平台。同一平台各组占比合计最多 100%。新增、更正或作废流水后，统计自动重算。'));
+    }
+    function preview(draft) {
+      if (draft.source !== 'paid') return '';
+      const missing = [];
+      let total = 0n;
+      for (const [id, share] of draft.platforms) {
+        const row = platformById(id);
+        const paid = scaled(row?.paid_cny);
+        if (paid === null) missing.push(row?.name || '未知平台');
+        else total += paid * scaled(share.percent) / (100n * SCALE);
+      }
+      if (missing.length) return `${missing.join('、')} 暂无实付。可先保存，有流水后再计算。`;
+      const [whole, fraction = ''] = trimDecimal(total).split('.');
+      return `本组近 30 天分摊实付：¥${whole}.${fraction.padEnd(2, '0')}`;
     }
     function invalidRow(costId, share) {
       const unlink = el('button', { type: 'button', class: 'button small gc-unlink', disabled: state.saving, onclick: () => { state.draft.shares.delete(costId); state.dirty = true; paint(); } }, '解除');
@@ -261,7 +296,7 @@
           el('span', { class: 'pill amber' }, '需重新关联'),
           el('span', { class: 'gc-share-name' }, `失效成本项 ${costId}`)),
         el('span', { class: 'gc-share-input' }, `${share.percent}%`),
-        el('small', { class: 'gc-share-hint' }, '成本项已删除或不再是月费。请解除后重新选择并保存。'),
+        el('small', { class: 'gc-share-hint' }, '成本项已删除或不再是官方订阅月费。请重新选择，或在成本来源中解除本组配置。'),
         unlink);
     }
 
@@ -274,12 +309,11 @@
       if (state.error) { feedback.textContent = state.error; feedback.className = 'gc-feedback gc-error'; return; }
       if (!state.draft) return;
       const verdict = validate();
-      const empty = serialized(state.draft).fixed_cny === null && !serialized(state.draft).shares.length;
       saveButton.disabled = state.saving || !verdict.ok || !state.etag;
       if (!state.etag) { feedback.textContent = '缺少配置版本号，无法保存；请重新读取。'; feedback.className = 'gc-feedback gc-error'; }
-      else if (!verdict.ok && state.dirty) { feedback.textContent = verdict.message; feedback.className = 'gc-feedback gc-error'; }
+      else if (!verdict.ok) { feedback.textContent = verdict.message; feedback.className = state.dirty ? 'gc-feedback gc-error' : 'gc-feedback'; }
       else {
-        feedback.textContent = empty ? '保存后该分组不参与成本分摊。' : '';
+        feedback.textContent = state.draft.source === 'clear' ? '保存后将解除分摊、清除区间并关闭用户展示。' : preview(state.draft);
         feedback.className = 'gc-feedback';
       }
       status.textContent = allocationFor(state.groupId) ? `已保存：${describeAllocation(allocationFor(state.groupId))}` : '该分组尚未分摊成本';
@@ -290,7 +324,7 @@
       if (state.phase === 'collapsed') {
         root.replaceChildren(
           el('button', { type: 'button', class: 'button small gc-open', onclick: open }, '编辑分组成本'),
-          el('p', { class: 'caption gc-caption' }, '按分组登记固定月费或关联月费成本项，用于估算保本倍率；只影响统计展示，不改变计费、不产生流水。'));
+          el('p', { class: 'caption gc-caption' }, '可按平台跟踪「运营流水 → 官方订阅」的实付支出，并设置用户可见的保本区间。'));
         return;
       }
       if (state.phase === 'loading') {
@@ -306,25 +340,43 @@
         return;
       }
 
-      // Ready: the group picker first, then the fixed fee, the share checklist, the cross-group
-      // reference (excluding the edited group) and the save row.
+      // The three sources are mutually exclusive. Keep the inactive drafts until save.
       const picker = el('select', { class: 'input gc-group', 'aria-label': '选择分组', disabled: state.saving },
         state.groups.map(group => el('option', { value: String(group.id) }, text(group.name) || `分组 #${group.id}`)));
       picker.value = String(state.groupId ?? '');
       picker.addEventListener('change', () => switchGroup(picker.value));
 
-      const fixed = el('input', { class: 'input gc-fixed', type: 'text', inputmode: 'decimal', placeholder: '留空表示无固定月费', disabled: state.saving, value: state.draft?.fixed ?? '', 'aria-label': '固定人民币月费' });
-      fixed.addEventListener('input', () => { if (!state.draft) return; state.draft.fixed = fixed.value; state.dirty = true; refreshFoot(); });
-
-      // Without a selectable group there is no draft at all; the editing inputs never exist then,
-      // only the explanation and the stale-allocation reference below.
-      const invalidShares = state.draft ? [...state.draft.shares.entries()].filter(([, share]) => share.invalid) : [];
-      const checklist = !state.draft ? null
-        : state.items.length
-          ? el('ul', { class: 'gc-shares' }, state.items.filter(item => !state.draft.shares.get(item.cost_id)?.invalid).map(shareRow), invalidShares.map(([costId, share]) => invalidRow(costId, share)))
-          : invalidShares.length
-            ? el('ul', { class: 'gc-shares' }, invalidShares.map(([costId, share]) => invalidRow(costId, share)))
-            : null;
+      const draft = state.draft;
+      const source = el('select', { class: 'input', 'aria-label': '成本来源', disabled: state.saving,
+        onchange: () => { draft.source = source.value; state.dirty = true; state.error = ''; paint(); } },
+        [['paid', '官方订阅实付 · 近 30 天'], ['fixed', '固定人民币月费'], ['template', '官方订阅月费预算'],
+          ...(allocationFor(state.groupId) ? [['clear', '解除本组配置']] : [])].map(([value, label]) => el('option', { value }, label)));
+      source.value = draft?.source || 'paid';
+      function numeric(key, label, placeholder) {
+        return el('label', { class: `field gc-field-${key}` }, el('span', {}, label),
+          el('input', { class: `input gc-${key}`, type: 'text', inputmode: 'decimal', 'aria-label': label,
+            maxlength: 20, placeholder, disabled: state.saving, value: draft[key],
+            oninput: event => { draft[key] = event.target.value; changed(); } }));
+      }
+      function sourceFields() {
+        if (draft.source === 'paid') return paymentFields();
+        if (draft.source === 'fixed') return numeric('fixed', '固定人民币月费', '元 / 月');
+        if (draft.source !== 'template') return null;
+        const invalid = [...draft.shares].filter(([, share]) => share.invalid);
+        return el('div', { class: 'field' }, el('span', {}, '官方订阅月费预算'),
+          el('small', {}, '按月费模板的金额分摊，不代表已付款。只列官方订阅，不含电费等公共开支。'),
+          el('ul', { class: 'gc-shares' }, state.items.filter(item => !draft.shares.get(item.cost_id)?.invalid).map(item => shareRow(item)),
+            invalid.map(([id, share]) => invalidRow(id, share))),
+          !state.items.length && !invalid.length ? el('small', {}, '暂无可关联的官方订阅月费模板。') : null);
+      }
+      function meterFields() {
+        const notice = el('small', { hidden: !draft.publish }, '用户可见保本倍率、上下限和状态，不展示实付金额、全组用量或扣费。');
+        return el('div', { class: 'gc-limits' },
+          el('div', { class: 'gc-row' }, numeric('low', '倍率下限', '例如 0.4'), numeric('high', '倍率上限', '例如 0.6'),
+            el('label', { class: 'gc-publish' }, el('input', { type: 'checkbox', checked: draft.publish, disabled: state.saving,
+              onchange: event => { draft.publish = event.target.checked; notice.hidden = !draft.publish; changed(); } }), '向本组用户展示倍率与状态')),
+          el('small', {}, '低于下限为盈利倾向，高于上限为亏损倾向，含上下限为平衡。向用户展示时须填写两项，否则可同时留空。'), notice);
+      }
 
       const referenceEntries = state.allocations.filter(entry => Number(entry?.group_id) !== Number(state.groupId));
       const reference = referenceEntries.length ? el('ul', { class: 'gc-ref-list' }, referenceEntries.map(entry => {
@@ -334,7 +386,7 @@
           type: 'button', class: 'button small gc-unlink', disabled: state.saving || !state.etag,
           onclick: async () => {
             if (!window.confirm(`确认解除「${name}」的全部分摊？该操作立即保存。`)) return;
-            await save(Number(entry.group_id), { fixed_cny: null, shares: [] });
+            await save(Number(entry.group_id), serialized({ source: 'clear' }));
           },
         }, '解除');
         return el('li', { class: known ? 'gc-ref-item' : 'gc-ref-item gc-ref-stale' },
@@ -352,7 +404,8 @@
       const reloadButton = el('button', { type: 'button', class: 'button ghost small', disabled: state.saving, onclick: async () => {
         if (state.dirty && !window.confirm('重新读取将丢弃未保存的修改。确认重新读取？')) return;
         await open();
-      } }, '重新读取');
+        if (state.phase === 'ready') onSaved?.(state.groupId);
+      } }, '重新读取配置与流水');
       const feedback = el('p', { class: 'gc-feedback', role: 'status' });
       const status = el('p', { class: 'caption gc-caption gc-status' });
       footNodes = { saveButton, feedback, status };
@@ -360,12 +413,8 @@
       const body = state.groups.length ? [
         el('div', { class: 'gc-row' },
           el('label', { class: 'field gc-field-group' }, el('span', {}, '分组'), picker),
-          status),
-        el('label', { class: 'field gc-field-fixed' }, el('span', {}, '固定人民币月费（元/月）'), fixed,
-          el('small', {}, '固定金额和下方的月费成本项二选一；两项都留空可解除分摊。')),
-        el('div', { class: 'field' }, el('span', {}, '关联月费成本项'),
-          checklist || el('p', { class: 'caption gc-caption' }, '暂无可关联的月费成本项。'),
-          state.items.length ? el('small', { class: 'gc-share-note' }, '勾选后填写本组承担占比，默认 100%；同一成本项各组占比合计不得超过 100%。') : null),
+          el('label', { class: 'field gc-field-group' }, el('span', {}, '成本来源'), source), status),
+        sourceFields(), draft.source === 'clear' ? null : meterFields(),
         el('details', { class: 'gc-ref' },
           el('summary', {}, '其他分组分摊参考'),
           reference),
@@ -389,31 +438,92 @@
     return { reload: () => { if (state.phase === 'ready' || state.phase === 'error') { state.phase = 'collapsed'; paint(); } }, root };
   }
 
-  /* Read-only break-even panel shared by the console metrics and the administrator portal. Renders
-   * exactly what the server computed — zero is a figure, null is missing — plus the derivation in a
-   * collapsed details block. Ordinary users never receive this payload, so the panel never asks for it. */
-  function summary(data) {
-    const value = data && typeof data === 'object' ? data : {};
-    const reason = typeof value.reason === 'string' ? value.reason.trim() : '';
-    const figures = [
-      ['保本有效倍率', times(value.break_even_multiplier)],
-      ['同期实际有效倍率', times(value.effective_multiplier)],
-      ['分组月费', present(value.monthly_cny) ? `${money(value.monthly_cny)}/月` : '—'],
-      ['近 30 天标准用量', present(value.standard_credits) ? `${value.standard_credits.trim()} 额度` : '—'],
+  const bands = {
+    profit: ['🌱', '站点盈利倾向', '低于下限'], balanced: ['⚖️', '处于平衡区间', '在区间内'], loss: ['📉', '站点亏损倾向', '高于上限'],
+  };
+
+  // A linear scale centred on the configured interval. Clamp outliers to the edge,
+  // not the threshold; the headline and accessible description always give the true value.
+  function meter(value, band) {
+    const amounts = [value.lower_multiplier, value.upper_multiplier, value.break_even_multiplier];
+    if (!band || !amounts.every(present)) return null;
+    const [low, high, current] = amounts.map(Number);
+    if (!(high > low && low >= 0 && current >= 0)) return null;
+    const width = high - low, start = Math.max(0, low - width), end = high + width;
+    const pos = v => 100 * (Math.max(start, Math.min(end, v)) - start) / (end - start);
+    const svg = (tag, attrs) => {
+      const element = document.createElementNS('http://www.w3.org/2000/svg', tag);
+      for (const [name, val] of Object.entries(attrs)) element.setAttribute(name, val);
+      return element;
+    };
+    const lower = times(value.lower_multiplier), upper = times(value.upper_multiplier), now = times(value.break_even_multiplier);
+    // Keep long decimal labels in a wrapping key instead of overlapping on phones.
+    const longLabels = Math.max(lower.length, upper.length) > 5;
+    const track = svg('svg', { width: '100%', height: longLabels ? 28 : 44, 'aria-hidden': 'true' });
+    for (const [name, from, to] of [['profit', start, low], ['balanced', low, high], ['loss', high, end]]) {
+      if (to > from) track.append(svg('rect', { class: `gc-band-${name}`, x: `${pos(from)}%`, width: `${pos(to) - pos(from)}%`, y: 10, height: 8, rx: 3 }));
+    }
+    for (const [boundary, label] of [[low, `下限 ${lower}`], [high, `上限 ${upper}`]]) {
+      const x = `${pos(boundary)}%`;
+      track.append(svg('line', { class: 'gc-bound', x1: x, x2: x, y1: 5, y2: 23 }));
+      if (!longLabels) {
+        const tick = svg('text', { class: 'gc-tick', x, y: 39, 'text-anchor': pos(low) < 20 ? 'start' : 'middle' });
+        tick.textContent = label;
+        track.append(tick);
+      }
+    }
+    track.append(svg('circle', { class: 'gc-pin', cx: `${pos(current)}%`, cy: 14, r: 7 }));
+    const hint = `${now} · ${band[2]}${current < start || current > end ? '（超出图示范围）' : ''}`;
+    return el('div', { class: 'gc-meter', role: 'img', tabindex: 0,
+      'aria-label': `保本倍率 ${hint}，下限 ${lower}，上限 ${upper}，${band[1]}` }, track,
+      longLabels ? el('div', { class: 'gc-scale' }, el('span', {}, `下限 ${lower}`), el('span', {}, `上限 ${upper}`)) : null,
+      el('span', { class: 'gc-tooltip', 'aria-hidden': 'true' }, hint));
+  }
+
+  // Typeset fixed, trusted formula structures using native MathML. No scripts, fonts,
+  // TeX parser, external assets, or substitution of private figures on member pages.
+  function formula(label, numerator, denominator, result) {
+    const math = (tag, ...children) => {
+      const node = document.createElementNS('http://www.w3.org/1998/Math/MathML', tag);
+      node.append(...children);
+      return node;
+    };
+    const fraction = math('mfrac', math('mtext', numerator), math('mtext', denominator));
+    const equation = math('math', math('mtext', label), math('mo', '='), fraction);
+    if (present(result)) equation.append(math('mo', '≈'), math('mtext', times(result)));
+    equation.setAttribute('display', 'block');
+    return el('div', { class: 'gc-equation' }, equation);
+  }
+
+  function summary(data, { member = false } = {}) {
+    const v = data || {}, band = Object.hasOwn(bands, v.status) ? bands[v.status] : null;
+    const paid = v.source === 'paid';
+    const costLabel = paid ? '分摊实付' : v.source === 'template' ? '月费预算' : '分组月费';
+    const figures = member ? [] : [
+      ['同期实际有效倍率', times(v.effective_multiplier)],
+      [costLabel, present(v.monthly_cny) ? money(v.monthly_cny) + (paid ? '' : '/月') : '—'],
+      ['近 30 天标准用量', present(v.standard_credits) ? `${v.standard_credits} 额度` : '—'],
     ];
-    const grid = el('dl', { class: 'gc-sum-grid' }, figures.map(([label, figure]) => el('div', { class: 'gc-sum-item' }, el('dt', {}, label), el('dd', { class: figure === '—' ? 'gc-sum-missing' : '' }, figure))));
-    const monthly = present(value.monthly_cny) ? money(value.monthly_cny) : '分组月费';
-    const credits = present(value.standard_credits) ? `${value.standard_credits.trim()} 额度` : '近 30 天该组标准用量';
-    const derivation = el('details', { class: 'gc-sum-detail' },
-      el('summary', {}, '计算过程'),
-      el('p', {}, `保本有效倍率 = 分组月费（${monthly}/月）× 每元额度 ÷ 近 30 天该组标准用量（${credits}）。`),
-      el('p', {}, '同期实际有效倍率 = 同期实际扣费合计 ÷ 同期标准用量合计。标准用量是倍率前的计费额度，包含未收录参考价的模型。'),
-      el('p', {}, '月费按整月假设一次性对比近 30 天用量，不按模型重复计入；这是估算，不是实收，不代表利润，也不会修改任何费率。'));
-    return el('div', { class: 'helper-gc-summary' },
-      grid,
-      reason ? el('p', { class: 'caption gc-caption gc-sum-reason' }, reason) : null,
-      el('p', { class: 'caption gc-caption' }, '近 30 天估算 · 非实收 · 不代表利润'),
-      derivation);
+    const term = (label, figure) => el('div', { class: 'gc-sum-item' }, el('dt', {}, label), el('dd', {}, figure));
+    const details = el('details', { class: 'gc-sum-detail' }, el('summary', {}, '计算过程'),
+      formula('保本倍率', '分组成本 × 每元额度', '全组标准用量'),
+      !member && present(v.break_even_multiplier) && present(v.credits_per_cny)
+        ? formula('代入', `${v.monthly_cny} × ${v.credits_per_cny}`, v.standard_credits, v.break_even_multiplier) : null,
+      !member ? formula('实际倍率', '全组实际扣费', '全组标准用量') : null,
+      !member && present(v.effective_multiplier) && present(v.actual_credits)
+        ? formula('代入', v.actual_credits, v.standard_credits, v.effective_multiplier) : null,
+      el('p', {}, '按全组近 30 天的余额扣费统计。标准用量是倍率前的计费额度，包含未收录参考价的模型。'),
+      !member ? el('p', {}, paid ? '分组成本取同期官方订阅实付，按平台占比分摊，不含未核实的定期流水。' : '分组成本按一份月费估算，不按模型重复计入。') : null,
+      band ? el('p', {}, '保本倍率低于下限表示盈利倾向，高于上限表示亏损倾向，等于上下限或在两者之间表示平衡。') : null);
+    return el('section', { class: 'helper-gc-summary', 'aria-label': '分组保本估算' },
+      el('div', { class: 'gc-heading' },
+        el('dl', { class: 'gc-headline' }, term('保本有效倍率', times(v.break_even_multiplier))),
+        band ? el('span', { class: `gc-status-label gc-${v.status}` }, el('span', { 'aria-hidden': 'true' }, band[0]), band[1]) : null,
+        !member && figures.length ? el('dl', { class: 'gc-sum-grid' }, figures.map(pair => term(...pair))) : null),
+      meter(v, band),
+      !member && v.reason ? el('p', { class: 'gc-caption gc-sum-reason' }, v.reason) : null,
+      !member && !v.reason && !band ? el('p', { class: 'gc-caption' }, '在「分组月费」中设置倍率上下限后显示区间条。') : null,
+      el('div', { class: 'gc-foot' }, el('p', { class: 'gc-caption' }, band ? '近 30 天 · 按管理员区间估算，不代表实际利润' : '近 30 天估算 · 非实收 · 不代表利润'), details));
   }
 
   window.helperGroupCosts = { editor, summary };

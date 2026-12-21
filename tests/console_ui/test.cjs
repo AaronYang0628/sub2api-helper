@@ -1714,7 +1714,11 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
     await dialog.getByRole('button', { name: '取消', exact: true }).click();
     pricingSettings.cost_items[0].paid_at = cost.paid_at;
     await openPrices();
-    const alpha = priceCard.locator('tr').filter({ hasText: 'fixture-alpha' });
+    const supplementRow = name => priceCard.locator('.supplement-row').filter({ has: page.locator('.supplement-name').filter({ hasText: new RegExp(`^${name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`) }) });
+    const expandSupplement = async row => {
+      if (!await row.locator('details').evaluate(node => node.open)) await row.locator('.supplement-summary').click();
+    };
+    const alpha = supplementRow('fixture-alpha');
     await alpha.getByRole('button', { name: '编辑' }).click();
     const editedModel = dialog.getByRole('textbox', { name: '模型', exact: true });
     assert.equal(await editedModel.inputValue(), 'fixture-alpha');
@@ -1778,8 +1782,12 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
     };
     const withCapOnly = { ...changedPrices, 'fixture-empty': capOnly };
     assert.deepEqual(lastPricingPut().model_prices, withCapOnly, 'capability-only model info saves without any prices');
-    const capRowCells = await priceCard.locator('tbody tr').filter({ hasText: 'fixture-empty' }).locator('td').allTextContents();
-    assert.deepEqual(capRowCells.slice(0, 5), ['fixture-empty', '—', '200K / 64K', '文本 图片 → 文本', 'low / high']);
+    const capRow = supplementRow('fixture-empty');
+    assert.equal(await capRow.locator('details').evaluate(node => node.open), false, 'supplement rows start collapsed');
+    assert.equal(await capRow.locator('details .detail-item').first().isVisible(), false, 'collapsed rows hide the detail grid');
+    await expandSupplement(capRow);
+    assert.deepEqual(await capRow.locator('.supplement-detail dt').allTextContents(), ['单价 ($ / 1M)', '上下文 / 最大输出', '模态', '思考强度'], 'expanded rows keep all four info groups');
+    assert.deepEqual(await capRow.locator('.supplement-detail dd').allTextContents(), ['—', '200K / 64K', '文本 图片 → 文本', 'low / high']);
     await openCosts(); await costCard.getByText('0.83333333', { exact: true }).waitFor();
     // A newly inserted cost may shift the index of the item about to be deleted.
     const monthly = { name: '存储', period: 'month', amount: '8.00' };
@@ -1812,8 +1820,9 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
     await dialog.locator('[name=max_output_tokens]').fill('128000');
     await submitPricing(); await priceCard.getByText('fixture-other', { exact: true }).waitFor();
     assert.deepEqual(lastPricingPut().model_prices, { ...withCapOnly, 'fixture-other': { input: '1.75', output: null, cache_read: null, cache_write: null, context_tokens: 400000, max_output_tokens: 128000, input_modalities: null, output_modalities: null, reasoning_efforts: null, supports_reasoning: null } }, 'saving mixed entry uses the selected model name');
-    const otherRow = priceCard.locator('tbody tr').filter({ hasText: 'fixture-other' });
-    assert.deepEqual((await otherRow.locator('td').allTextContents()).slice(0, 3), ['fixture-other', '输入 1.75', '400K / 128K']);
+    const otherRow = supplementRow('fixture-other');
+    await expandSupplement(otherRow);
+    assert.deepEqual((await otherRow.locator('.supplement-detail dd').allTextContents()).slice(0, 2), ['输入 1.75', '400K / 128K']);
     // 1) unchanged -> toast, no page reload
     syncModelMode = 'unchanged';
     requests.length = 0;
@@ -1821,11 +1830,12 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
     await page.getByText('官方目录暂未公布「fixture-other」的补录项，已保留当前补录', { exact: true }).waitFor();
     assert.deepEqual(requests.map(r => r.method + ' ' + r.path), ['POST /pricing-settings/sync-model'], 'unchanged sync does not reload page');
     assert.match(writes.at(-1).ifMatch, /^"[0-9a-f]{32}"$/, 'sync-model sends current If-Match ETag');
-    // 2) updated -> toast, reloads and updates displayed limits
+    // 2) updated -> toast, repaints only this card and keeps the expanded state
     syncModelMode = 'updated';
     await otherRow.getByRole('button', { name: '刷新同步', exact: true }).click();
     await page.getByText('「fixture-other」已同步官方信息，保留官方缺失项', { exact: true }).waitFor();
     await otherRow.getByText('— / 128K', { exact: true }).waitFor();
+    assert.equal(await otherRow.locator('details').evaluate(node => node.open), true, 'a sync repaint keeps the row expanded');
     // 3) 502 error -> error toast, local entry untouched
     syncModelMode = 'error';
     await otherRow.getByRole('button', { name: '刷新同步', exact: true }).click();
@@ -1846,6 +1856,99 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
     await addPrice.click(); await dialog.getByText('模型清单读取失败：模型清单请求失败', { exact: true }).waitFor();
     assert.equal(await savePrice.isDisabled(), true);
     await dialog.getByRole('button', { name: '取消', exact: true }).click(); catalogFailed = false;
+    // Compact supplement rows: a fixed page of three, expandable details, and client-side paging
+    // that neither re-reads the server nor repaints the neighbouring cards.
+    const longModel = `fixture-long-${'x'.repeat(120)}`;
+    pricingSettings.model_prices = {
+      'fixture-alpha': { input: '2.00', output: '4.25', cache_read: null, cache_write: null },
+      'fixture-beta': { input: '1.00', output: '4.25', cache_read: null, cache_write: null },
+      'fixture-gamma': { input: null, output: null, cache_read: null, cache_write: null, context_tokens: 200000 },
+      [longModel]: { input: '3.50', output: null, cache_read: null, cache_write: null },
+    };
+    // Already on #rewards: a same-fragment navigation would not re-read this fixture.
+    await page.reload();
+    await priceCard.getByText('显示第 1 到 3 条，共 4 条', { exact: true }).waitFor();
+    assert.equal(await priceCard.locator('.supplement-row').count(), 3, 'the first page shows exactly three rows');
+    assert.deepEqual(await priceCard.locator('.table-page-nav button').evaluateAll(nodes => nodes.map(node => node.getAttribute('aria-label') || node.textContent)), ['上一页', '1', '2', '下一页']);
+    assert.deepEqual(await priceCard.locator('.supplement-row details').evaluateAll(nodes => nodes.map(node => node.open)), [false, false, false], 'the detail grids start collapsed');
+    assert.equal(await priceCard.getByRole('combobox', { name: '每页条数' }).count(), 0, 'the supplement page size is fixed');
+    const groupCosts = pricing.locator('.helper-gc');
+    const groupSnapshot = { groups: [{ id: 1, name: '按量分组' }, { id: 2, name: '公开备用' }], items: [], allocations: [],
+      subscriptions: [{ platform: 'openai', name: 'OpenAI', paid_cny: '300.00', entries: 2 }], start_date: '2026-11-01', end_date: '2026-11-30' };
+    await page.route('**/_helper/api/admin/group-costs', async route => {
+      const request = route.request();
+      if (request.method() === 'PUT') {
+        assert.equal(request.headers()['if-match'], '"cost-v1"');
+        groupSnapshot.allocations = [request.postDataJSON()];
+      }
+      await route.fulfill({ headers: { ETag: groupSnapshot.allocations.length ? '"cost-v2"' : '"cost-v1"' }, json: groupSnapshot });
+    });
+    await groupCosts.getByRole('button', { name: '编辑分组成本' }).click();
+    await groupCosts.getByLabel('选择分组').selectOption('2');
+    await groupCosts.getByRole('checkbox', { name: /OpenAI/ }).check();
+    await groupCosts.getByLabel(/OpenAI 在本组/).fill('60');
+    await groupCosts.getByText('本组近 30 天分摊实付：¥180.00').waitFor();
+    const metricRow = await modelsCard.locator('tbody tr').first().elementHandle();
+    const settlementRow = await records.locator('tbody tr').first().elementHandle();
+    await rankingCard.locator('tbody tr').first().waitFor();
+    requests.length = 0;
+    await supplementRow('fixture-alpha').locator('.supplement-summary').click();
+    await priceCard.getByRole('button', { name: '下一页', exact: true }).click();
+    await priceCard.getByText('显示第 4 到 4 条，共 4 条', { exact: true }).waitFor();
+    assert.equal(await priceCard.locator('.supplement-row').count(), 1);
+    assert.equal(await priceCard.locator('.table-page-nav [aria-current="page"]').textContent(), '2');
+    await page.waitForTimeout(150);
+    assert.deepEqual(requests.map(r => r.method + ' ' + r.path), [], 'paging the supplements makes no requests');
+    assert.equal(await metricRow.evaluate(node => node.isConnected), true, 'paging leaves the models card untouched');
+    assert.equal(await settlementRow.evaluate(node => node.isConnected), true, 'paging leaves the settlement records untouched');
+    assert.equal(await priceCard.locator('.supplement-row').filter({ hasText: 'fixture-alpha' }).count(), 0, 'paging replaces the rows instead of appending');
+    const longRow = supplementRow(longModel);
+    await expandSupplement(longRow);
+    assert.deepEqual(await longRow.locator('.supplement-detail dd').allTextContents(), ['输入 3.50', '—', '—', '—'], 'a price-only entry fills the other groups with placeholders');
+    // A long name on a narrow dark phone wraps inside the card together with its actions and pager.
+    await page.setViewportSize({ width: 320, height: 844 });
+    await page.evaluate(() => document.documentElement.classList.add('dark'));
+    await page.waitForTimeout(250);
+    assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), 'paged supplements do not overflow the page at 320px');
+    const supplementGeometry = await longRow.evaluate(node => {
+      const card = node.closest('.card').getBoundingClientRect();
+      return { cardRight: card.right,
+        nameRight: node.querySelector('.supplement-name').getBoundingClientRect().right,
+        actionsRight: node.querySelector('.supplement-actions').getBoundingClientRect().right,
+        pagerRight: node.closest('.card').querySelector('.table-page-nav').getBoundingClientRect().right };
+    });
+    for (const [part, right] of [['name', supplementGeometry.nameRight], ['actions', supplementGeometry.actionsRight], ['pager', supplementGeometry.pagerRight]]) {
+      assert(right <= supplementGeometry.cardRight + 0.5, `the long row's ${part} stays inside the card at 320px (${right} > ${supplementGeometry.cardRight})`);
+    }
+    await page.screenshot({ path: path.join(directory, 'pricing-supplements-mobile-dark.png'), fullPage: true });
+    await page.evaluate(() => document.documentElement.classList.remove('dark'));
+    await page.setViewportSize({ width: 1280, height: 1000 });
+    // Deleting the only row of the last page falls back to the rows that are left.
+    await longRow.getByRole('button', { name: '删除' }).click();
+    await priceCard.getByText('fixture-gamma', { exact: true }).waitFor();
+    assert.equal(await priceCard.locator('.supplement-row').count(), 3, 'deleting the last page falls back to the remaining rows');
+    assert.equal(await priceCard.locator('.table-pagination').count(), 0, 'three remaining rows fit one page and hide the pager');
+    assert.equal(await supplementRow(longModel).count(), 0);
+    // Adding lands on the page that shows the new entry; editing appends the entry and follows it there.
+    await addPrice.click(); await chooseModel.selectOption('fixture-other');
+    await dialog.locator('[name=input]').fill('1.75');
+    await submitPricing(); await dialog.waitFor({ state: 'hidden' });
+    await priceCard.getByText('显示第 4 到 4 条，共 4 条', { exact: true }).waitFor();
+    assert.equal(await priceCard.locator('.table-page-nav [aria-current="page"]').textContent(), '2', 'adding a supplement moves to the page that shows it');
+    assert.equal(await supplementRow('fixture-other').count(), 1);
+    await priceCard.locator('.table-page-nav').getByRole('button', { name: '1', exact: true }).click();
+    await priceCard.getByText('显示第 1 到 3 条，共 4 条', { exact: true }).waitFor();
+    await supplementRow('fixture-alpha').getByRole('button', { name: '编辑' }).click();
+    await dialog.locator('[name=output]').fill('5.00');
+    await submitPricing(); await dialog.waitFor({ state: 'hidden' });
+    await priceCard.getByText('显示第 4 到 4 条，共 4 条', { exact: true }).waitFor();
+    assert.equal(await priceCard.locator('.table-page-nav [aria-current="page"]').textContent(), '2', 'editing a supplement follows it to its new position at the end');
+    assert.deepEqual(await priceCard.locator('.supplement-row .supplement-name').allTextContents(), ['fixture-alpha'], 'the edited row is appended last');
+    assert.equal(await groupCosts.getByLabel(/OpenAI 在本组/).inputValue(), '60', 'paging, creating and editing preserve the cost draft');
+    await groupCosts.getByRole('button', { name: '保存', exact: true }).click();
+    await modelsCard.getByText('比较范围：公开备用 · 2026-11-01 至 2026-11-30 · 全站用户用量', { exact: true }).waitFor();
+    assert.equal(await modelGroup.inputValue(), '2', 'saving group 2 shows group 2 statistics');
+    assert.deepEqual(groupSnapshot.allocations[0].platforms, [{ platform: 'openai', percent: '60' }]);
     await openCosts();
     await costCard.getByRole('button', { name: '新增成本项' }).click();
     await category.selectOption('custom_hosting'); await dialog.getByRole('button', { name: '停用当前分类' }).click();

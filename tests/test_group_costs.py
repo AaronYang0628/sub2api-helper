@@ -5,7 +5,9 @@ depend on the create_app() wiring, which is integrated separately. No real netwo
 """
 
 import asyncio
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal
+from itertools import count
 import unittest
 
 from fastapi import APIRouter, FastAPI, Header, HTTPException
@@ -13,14 +15,19 @@ from fastapi.testclient import TestClient
 
 from helper.cost_items import CostSettings
 from helper.group_costs import GroupCosts
-from helper.operations import Cashbook
+from helper.operations import Cashbook, Entry, EntryChange, EntryVoid
 from helper.schemas import PricingSettings
 from helper.store import Store
+from helper.subscription_platforms import SUBSCRIPTION_PLATFORMS
 
 TOKEN = 'group-costs-test-token'
 SITE = 'https://sub2api.example.test'
 OTHER_SITE = 'https://other.example.test'
 ADMIN = '/_helper/api/admin/group-costs'
+# 2026-12-31 in Asia/Shanghai; the rolling payment window is 2026-12-02 through 2026-12-31.
+NOW = datetime(2026, 12, 30, 16, tzinfo=timezone.utc)
+START, END = '2026-12-02', '2026-12-31'
+ENTRY_KEYS = count(1)
 
 GROUPS = [
     {'id': 3, 'name': '按量分组', 'platform': 'openai', 'status': 'active', 'subscription_type': 'standard', 'is_exclusive': False},
@@ -54,13 +61,27 @@ def monthly(name='订阅月费', amount='300', currency='CNY', **change):
     return row
 
 
+def payment(amount, date=START, platform='openai', **fields):
+    # One real subscription expense of the cash book, defaulting inside the window.
+    if platform:
+        fields.setdefault('subscription_platform', platform)
+    return Entry(date=date, direction='expense', category='subscription', amount=amount, **fields)
+
+
+def correction(entry, reason, **fields):
+    base = {key: entry[key] for key in ('date', 'direction', 'category', 'amount', 'person',
+                                        'payment_icon', 'payment_method', 'note', 'reference', 'order_id')}
+    return EntryChange(**{**base, **fields}, revision=entry['revision'], reason=reason)
+
+
 class Harness:
     def __init__(self):
         self.store = Store(':memory:')
         self.site = [SITE]
+        self.now = NOW
         self.book = Cashbook(self.store, lambda: self.site[0], lambda: 'Asia/Shanghai')
         self.basis = {'credits_per_cny': '10', 'cny_per_usd': '7.25'}
-        self.costs = CostSettings(self.store, self.book, lambda: self.site[0], lambda: self.basis)
+        self.costs = CostSettings(self.store, self.book, lambda: self.site[0], lambda: self.basis, clock=lambda: self.now)
         self.group_costs = GroupCosts(self.store, self.costs, lambda: self.site[0])
         self.upstream = FakeUpstream()
         self.generation = [0]
@@ -125,9 +146,12 @@ class GroupCostsTests(unittest.TestCase):
         self.assertEqual(resp.status_code, code, resp.text)
         return resp
 
-    def link(self, group_id, cost_id=None, percent='100', fixed=None):
+    def link(self, group_id, cost_id=None, percent='100', fixed=None, platforms=None):
         shares = [] if cost_id is None else [{'cost_id': cost_id, 'percent': percent}]
-        return self.put({'group_id': group_id, 'fixed_cny': fixed, 'shares': shares})
+        body = {'group_id': group_id, 'fixed_cny': fixed, 'shares': shares}
+        if platforms is not None:
+            body['platforms'] = platforms
+        return self.put(body)
 
     def allocation(self, group_id):
         body = self.get().json()
@@ -137,14 +161,30 @@ class GroupCostsTests(unittest.TestCase):
         basis = {'credits_per_cny': '10', 'cny_per_usd': '7.25', 'effective_at': None} if basis is None else basis
         return self.h.group_costs.summary(group_id, stats, basis)
 
+    # ---- cash book fixtures: real entries through the local Cashbook, never raw SQL ----
+
+    def pay(self, amount, **fields):
+        return asyncio.run(self.h.book.create(payment(amount, **fields), 'pay-' + str(next(ENTRY_KEYS))))
+
+    def correct(self, entry, reason, **fields):
+        return asyncio.run(self.h.book.update(entry['id'], correction(entry, reason, **fields)))
+
+    def void(self, entry):
+        return asyncio.run(self.h.book.void(entry['id'], EntryVoid(revision=entry['revision'], reason='测试作废')))
+
+    def platform_row(self, platform):
+        return next(row for row in self.get().json()['subscriptions'] if row['platform'] == platform)
+
     def test_break_even_example_from_the_plan(self):
         cost_id = self.h.monthly_cost_id()
         self.link(3, cost_id)
         rows = [{'model': 'a', 'cost': 4000, 'actual_cost': 2400}, {'model': 'b', 'cost': 2000, 'actual_cost': 600}]
         result = self.summary(3, rows)
         # 300 yuan x 10 credits per yuan / 6000 standard credits = 0.5; actual is 3000 / 6000.
-        self.assertEqual(result, {'monthly_cny': '300.00', 'standard_credits': '6000.00',
-                                  'effective_multiplier': '0.5', 'break_even_multiplier': '0.5', 'reason': ''})
+        self.assertEqual(result, {'break_even_multiplier': '0.5', 'lower_multiplier': None, 'upper_multiplier': None,
+                                  'status': None, 'source': 'template', 'monthly_cny': '300.00', 'credits_per_cny': '10',
+                                  'standard_credits': '6000.00', 'actual_credits': '3000.00', 'effective_multiplier': '0.5',
+                                  'reason': ''})
 
     def test_multiple_shares_add_up_but_fixed_cannot_duplicate_linked_costs(self):
         items = self.h.save_costs([monthly(), monthly('另一份月费', '100')])['cost_items']
@@ -152,7 +192,7 @@ class GroupCostsTests(unittest.TestCase):
         self.put({'group_id': 3, 'fixed_cny': '150', 'shares': shares}, code=422)
         self.put({'group_id': 3, 'fixed_cny': None, 'shares': shares})
         result = self.summary(3, [{'model': 'a', 'cost': 5000, 'actual_cost': 5000}])
-        self.assertEqual(result['monthly_cny'], '250.00')
+        self.assertEqual((result['source'], result['monthly_cny']), ('template', '250.00'))
         self.assertEqual(result['break_even_multiplier'], '0.5')
         self.assertEqual(result['effective_multiplier'], '1')
 
@@ -160,10 +200,13 @@ class GroupCostsTests(unittest.TestCase):
         rows = [{'model': 'a', 'cost': 100, 'actual_cost': 50}]
         for group_id in (3, 4):
             result = self.summary(group_id, rows)
+            self.assertIsNone(result['source'])
             self.assertIsNone(result['monthly_cny'])
             self.assertIsNone(result['break_even_multiplier'])
+            self.assertIsNone(result['status'])
             self.assertEqual(result['effective_multiplier'], '0.5')
-            self.assertEqual(result['standard_credits'], '100.00')
+            self.assertEqual((result['standard_credits'], result['actual_credits']), ('100.00', '50.00'))
+            self.assertEqual(result['credits_per_cny'], '10')
             self.assertEqual(result['reason'], '未配置该分组的月费')
 
     def test_missing_basis_blocks_only_the_break_even_multiplier(self):
@@ -173,7 +216,9 @@ class GroupCostsTests(unittest.TestCase):
         result = self.summary(3, rows, basis={'credits_per_cny': None, 'cny_per_usd': None, 'effective_at': None})
         self.assertEqual(result['monthly_cny'], '300.00')
         self.assertEqual(result['effective_multiplier'], '0.5')
+        self.assertIsNone(result['credits_per_cny'])
         self.assertIsNone(result['break_even_multiplier'])
+        self.assertIsNone(result['status'])
         self.assertEqual(result['reason'], '未设置每元额度换算基准')
 
     def test_no_usage_and_zero_cost_never_divide_by_zero(self):
@@ -185,6 +230,7 @@ class GroupCostsTests(unittest.TestCase):
                 self.assertEqual(result['standard_credits'], '0.00')
                 self.assertIsNone(result['effective_multiplier'])
                 self.assertIsNone(result['break_even_multiplier'])
+                self.assertIsNone(result['status'])
                 self.assertEqual(result['reason'], '统计期间没有计费用量，无法计算倍率')
 
     def test_abnormal_or_incomplete_stats_null_everything_derived_from_them(self):
@@ -204,6 +250,7 @@ class GroupCostsTests(unittest.TestCase):
             with self.subTest(rows=rows):
                 result = self.summary(3, rows)
                 self.assertIsNone(result['standard_credits'])
+                self.assertIsNone(result['actual_credits'])
                 self.assertIsNone(result['effective_multiplier'])
                 self.assertIsNone(result['break_even_multiplier'])
                 self.assertIn('用量统计数据异常或不完整', result['reason'])
@@ -215,6 +262,7 @@ class GroupCostsTests(unittest.TestCase):
         rows = [{'model': 'a', 'cost': 0.1, 'actual_cost': 0.05}, {'model': 'b', 'cost': 0.2, 'actual_cost': 0.1}]
         result = self.summary(3, rows)
         self.assertEqual(result['standard_credits'], '0.30')
+        self.assertEqual(result['actual_credits'], '0.15')
         self.assertEqual(result['effective_multiplier'], '0.5')
         # 300 x 10 / 0.3 = 10000 exactly; models without reference prices stay in the sum.
         self.assertEqual(result['break_even_multiplier'], '10000')
@@ -233,19 +281,25 @@ class GroupCostsTests(unittest.TestCase):
             monthly('年费模板', period='year'),
             monthly('日费模板', period='day', paid_at='2025-03-05'),
             monthly('美元月费', amount='100', currency='USD'),
+            monthly('电费月费', category='electricity', subscription_platform=None),
         ])
         body = self.get().json()
-        self.assertEqual(set(body), {'groups', 'items', 'allocations'})
+        self.assertEqual(set(body), {'groups', 'items', 'allocations', 'start_date', 'end_date', 'subscriptions'})
+        self.assertEqual((body['start_date'], body['end_date']), (START, END))
         self.assertEqual([group['id'] for group in body['groups']], [3, 4])
         for group in body['groups']:
             self.assertEqual(set(group), {'id', 'name'})
         names = {item['name'] for item in body['items']}
-        self.assertEqual(names, {'订阅月费', '美元月费'})
+        self.assertEqual(names, {'订阅月费', '美元月费'})  # only monthly subscription templates
         for item in body['items']:
             self.assertEqual(set(item), {'cost_id', 'name', 'cny_amount'})
         usd = next(item for item in body['items'] if item['name'] == '美元月费')
         self.assertEqual(usd['cny_amount'], '725.00')
         self.assertEqual(body['allocations'], [])
+        # Every official platform is listed in the catalog order; without receipts it has no estimate.
+        self.assertEqual([row['platform'] for row in body['subscriptions']], list(SUBSCRIPTION_PLATFORMS))
+        self.assertEqual({row['platform']: (row['name'], row['paid_cny'], row['entries']) for row in body['subscriptions']},
+                         {key: (name, None, 0) for key, name in SUBSCRIPTION_PLATFORMS.items()})
         self.assertIn('"', self.get().headers['etag'])
 
     def test_put_requires_if_match_and_rejects_stale_versions(self):
@@ -387,6 +441,8 @@ class GroupCostsTests(unittest.TestCase):
     def test_input_validation(self):
         cost_id = self.h.monthly_cost_id()
         share = {'cost_id': cost_id, 'percent': '100'}
+        platform = {'platform': 'openai', 'percent': '60'}
+        meter = {'lower_multiplier': '0.4', 'upper_multiplier': '0.6'}
         for body in (
             {'group_id': 3, 'fixed_cny': 0, 'shares': []},
             {'group_id': 3, 'fixed_cny': -1, 'shares': []},
@@ -399,10 +455,42 @@ class GroupCostsTests(unittest.TestCase):
             {'group_id': 3, 'fixed_cny': None, 'shares': [{'cost_id': 'bad id!', 'percent': '100'}]},
             {'group_id': 3.5, 'fixed_cny': None, 'shares': []},
             {'group_id': 3, 'fixed_cny': None, 'shares': [], 'unexpected': 1},
+            # Platform shares: mutual exclusion, duplicates, unknown platforms and percent precision.
+            {'group_id': 3, 'fixed_cny': '100', 'platforms': [platform]},
+            {'group_id': 3, 'shares': [share], 'platforms': [platform]},
+            {'group_id': 3, 'platforms': [platform, platform]},
+            {'group_id': 3, 'platforms': [{'platform': 'not-a-platform', 'percent': '60'}]},
+            {'group_id': 3, 'platforms': [{**platform, 'percent': 0}]},
+            {'group_id': 3, 'platforms': [{**platform, 'percent': 101}]},
+            {'group_id': 3, 'platforms': [{**platform, 'percent': '33.333'}]},
+            # The meter band: paired, ordered, bounded, six decimal places, and only with a cost source.
+            {'group_id': 3, 'fixed_cny': '100', 'lower_multiplier': '0.4'},
+            {'group_id': 3, 'fixed_cny': '100', 'upper_multiplier': '0.6'},
+            {'group_id': 3, 'fixed_cny': '100', 'lower_multiplier': '0.6', 'upper_multiplier': '0.4'},
+            {'group_id': 3, 'fixed_cny': '100', 'lower_multiplier': '0.5', 'upper_multiplier': '0.5'},
+            {'group_id': 3, 'fixed_cny': '100', 'lower_multiplier': '-0.1', 'upper_multiplier': '0.6'},
+            {'group_id': 3, 'fixed_cny': '100', 'lower_multiplier': '0', 'upper_multiplier': '1000000001'},
+            {'group_id': 3, 'fixed_cny': '100', 'lower_multiplier': '0.1234567', 'upper_multiplier': '1'},
+            {'group_id': 3, **meter},  # unlink carries no band
+            {'group_id': 3, 'platforms': [platform], 'lower_multiplier': '0.4', 'upper_multiplier': '0.6', 'public_meter': 1},
+            {'group_id': 3, 'platforms': [platform], 'lower_multiplier': '0.4', 'upper_multiplier': '0.6', 'public_meter': 'true'},
+            {'group_id': 3, 'fixed_cny': '100', 'public_meter': True},  # a public meter needs the band
         ):
             with self.subTest(body=body):
                 self.put(body, code=422)
         self.assertEqual(self.get().json()['allocations'], [])
+        # Boundary values that must be accepted: zero lower bound, six places, 100 percent, trailing zeros.
+        accepted = {'group_id': 3, 'platforms': [{'platform': 'openai', 'percent': '100.00'}],
+                    'lower_multiplier': '0', 'upper_multiplier': '0.000001', 'public_meter': False}
+        self.put(accepted)
+        row = self.allocation(3)
+        self.assertEqual((row['platforms'], row['lower_multiplier'], row['upper_multiplier'], row['public_meter']),
+                         ([{'platform': 'openai', 'percent': '100'}], '0', '0.000001', False))
+        top = {'group_id': 3, 'platforms': [{'platform': 'openai', 'percent': '100'}], 'lower_multiplier': '999999999.999999',
+               'upper_multiplier': '1000000000', 'public_meter': True}
+        self.put(top)
+        row = self.allocation(3)
+        self.assertEqual((row['lower_multiplier'], row['upper_multiplier'], row['public_meter']), ('999999999.999999', '1000000000', True))
 
     def test_switching_to_fixed_replaces_links(self):
         cost_id = self.h.monthly_cost_id()
@@ -428,6 +516,7 @@ class GroupCostsTests(unittest.TestCase):
         body = self.get().json()
         self.assertEqual(body['allocations'], [])
         self.assertEqual(body['items'], [])  # cost items of the other site are not adopted either
+        self.assertTrue(all(row['paid_cny'] is None for row in body['subscriptions']))  # payments neither
         self.link(3, fixed='88')  # a fixed fee needs no cost items of this site
         self.h.site[0] = SITE
         self.assertEqual(self.allocation(3)['shares'][0]['cost_id'], cost_id)
@@ -441,11 +530,11 @@ class GroupCostsTests(unittest.TestCase):
         self.assertEqual(self.client.get(ADMIN).status_code, 401)
         self.assertEqual(self.client.put(ADMIN, json={'group_id': 3, 'fixed_cny': '1', 'shares': []}).status_code, 401)
 
-    def test_concurrent_writes_with_one_version_leave_the_budget_intact(self):
+    def concurrent_writes(self, body):
+        # Both groups write at once with the one ETag read beforehand: exactly one must win,
+        # and the losing write must change nothing at all. Returns (winner, loser) of groups 3 and 4.
         import threading
-        cost_id = self.h.monthly_cost_id()
         tag = self.get().headers['etag']
-        body = lambda group_id: {'group_id': group_id, 'fixed_cny': None, 'shares': [{'cost_id': cost_id, 'percent': '60'}]}
         results = {}
 
         def write(group_id):
@@ -458,12 +547,24 @@ class GroupCostsTests(unittest.TestCase):
             thread.join()
         statuses = sorted(results[group_id].status_code for group_id in (3, 4))
         self.assertEqual(statuses, [200, 412], {group_id: results[group_id].text for group_id in results})
-        total = sum(Decimal(share['percent']) for group_id in (3, 4)
-                    for share in (self.allocation(group_id) or {'shares': []})['shares'])
-        self.assertLessEqual(total, Decimal(100))
-        # The losing write changed nothing at all.
-        loser = 4 if results[3].status_code == 200 else 3
+        winner = 3 if results[3].status_code == 200 else 4
+        return winner, 7 - winner
+
+    def test_concurrent_writes_with_one_version_leave_the_budget_intact(self):
+        cost_id = self.h.monthly_cost_id()
+        body = lambda group_id: {'group_id': group_id, 'fixed_cny': None, 'shares': [{'cost_id': cost_id, 'percent': '60'}]}
+        winner, loser = self.concurrent_writes(body)
+        self.assertEqual(self.allocation(winner)['shares'], [{'cost_id': cost_id, 'percent': '60'}])
         self.assertIsNone(self.allocation(loser))
+
+    def test_concurrent_platform_writes_with_one_version_leave_the_budget_intact(self):
+        body = lambda group_id: {'group_id': group_id, 'platforms': [{'platform': 'openai', 'percent': '60'}]}
+        winner, loser = self.concurrent_writes(body)
+        self.assertEqual(self.allocation(winner)['platforms'], [{'platform': 'openai', 'percent': '60'}])
+        self.assertIsNone(self.allocation(loser))
+        # The winner's 60 percent is reserved even though no payment exists: 41 more never fits.
+        self.put({'group_id': loser, 'platforms': [{'platform': 'openai', 'percent': '41'}]}, code=409)
+        self.link(loser, platforms=[{'platform': 'openai', 'percent': '40'}])
 
     def test_binding_generation_change_rejects_in_flight_requests(self):
         self.h.monthly_cost_id()
@@ -487,6 +588,202 @@ class GroupCostsTests(unittest.TestCase):
         result = self.summary(4, [{'model': 'a', 'cost': 100, 'actual_cost': 50}])
         self.assertEqual(result['reason'], '未配置该分组的月费')
         self.assertIsNone(result['monthly_cny'])
+
+    # ---- subscription payments, platform allocations and the meter band ----
+
+    def test_subscriptions_aggregate_actual_payments_in_the_rolling_window(self):
+        before, after = '2026-12-01', '2027-01-01'  # one day outside the window on either side
+        corrected = self.correct(self.pay('100', date=START), '金额记错', amount='90')
+        discounted = self.pay('50', date=END, discounted_amount='30')
+        free = self.pay('20', discounted_amount='0.00')
+        self.pay('200', date=before)
+        self.pay('300', date=after)
+        self.void(self.pay('60'))  # voided entries never count
+        row = self.platform_row('openai')
+        # 90 corrected + 30 actually paid after the discount + exactly 0 free = 120.00 in 3 entries.
+        self.assertEqual((row['paid_cny'], row['entries']), ('120.00', 3))
+        self.assertEqual(corrected['amount'], '90.00')
+        self.assertEqual((free['actual_amount'], discounted['actual_amount']), ('0.00', '30.00'))
+        for other in ('gemini', 'kimi'):
+            self.assertEqual((self.platform_row(other)['paid_cny'], self.platform_row(other)['entries']), (None, 0))
+        # A platform whose only payment was fully discounted is real data: exactly zero, never missing.
+        self.pay('80', platform='kimi', discounted_amount='0.00')
+        self.assertEqual((self.platform_row('kimi')['paid_cny'], self.platform_row('kimi')['entries']), ('0.00', 1))
+        self.assertEqual(self.platform_row('gemini')['paid_cny'], None)
+
+    def test_usd_payments_convert_once_at_the_frozen_rate_and_only_their_own_site(self):
+        self.h.store.set_setting('price_basis', {'cny_per_usd': '7.00'})
+        self.pay('10', currency='USD')  # 70.00 yuan at the frozen rate
+        self.pay('10', currency='USD', discounted_amount='5')  # 70.00 booked, 35.00 actually paid at 7.00
+        self.h.store.set_setting('price_basis', {'cny_per_usd': '9.99'})
+        self.assertEqual(self.platform_row('openai')['paid_cny'], '105.00')  # a moved rate never reprices a booking
+        site = self.h.site[0]
+        self.h.site[0] = OTHER_SITE
+        asyncio.run(self.h.book.create(payment('999'), 'other-site-payment'))  # belongs to the other instance
+        self.h.site[0] = site
+        self.assertEqual((self.platform_row('openai')['paid_cny'], self.platform_row('openai')['entries']), ('105.00', 2))
+
+    def test_cost_payments_count_but_plans_and_unpaid_budgets_never_do(self):
+        rows = self.h.save_costs([
+            monthly('已付订阅', '25', subscription_platform='openai', paid_at=START),  # real receipt: counts
+            monthly('定期订阅', '50', subscription_platform='gemini', recurring=True, billing_day=31),
+            monthly('未付预算', '80', subscription_platform='kimi'),  # a budget is not a payment
+        ])['cost_items']
+        self.h.costs.tick(self.h.now)
+        planned = self.h.store._db.execute("SELECT COUNT(*) FROM cashbook_entries WHERE source='recurring_cost'").fetchone()[0]
+        self.assertEqual(planned, 1)  # the plan did post, inside the window — and still is no payment evidence
+        self.assertEqual((self.platform_row('openai')['paid_cny'], self.platform_row('openai')['entries']), ('25.00', 1))
+        for platform in ('gemini', 'kimi'):
+            self.assertEqual((self.platform_row(platform)['paid_cny'], self.platform_row(platform)['entries']), (None, 0))
+        # All three stay linkable monthly subscription templates (the item order is a storage detail).
+        self.assertEqual({item['name'] for item in self.get().json()['items']}, {row['name'] for row in rows})
+
+    def test_platform_allocation_roundtrip_and_missing_payments_block_the_estimate(self):
+        meter = {'lower_multiplier': '0.4', 'upper_multiplier': '0.6', 'public_meter': True}
+        body = {'group_id': 3, 'platforms': [{'platform': 'openai', 'percent': '60'}, {'platform': 'gemini', 'percent': '100'}], **meter}
+        self.put(body)
+        row = self.allocation(3)
+        self.assertEqual((row['platforms'], row['lower_multiplier'], row['upper_multiplier'], row['public_meter']),
+                         (body['platforms'], '0.4', '0.6', True))
+        self.assertEqual((row['fixed_cny'], row['shares']), (None, []))
+        usage = [{'model': 'a', 'cost': 6000, 'actual_cost': 3000}]
+        result = self.summary(3, usage)  # neither platform paid anything: no partial estimate
+        self.assertEqual((result['source'], result['monthly_cny'], result['break_even_multiplier'], result['status']),
+                         ('paid', None, None, None))
+        self.assertTrue(result['reason'])
+        self.pay('600', platform='openai')
+        result = self.summary(3, usage)  # gemini still missing: partial sums are not estimates
+        self.assertIsNone(result['monthly_cny'])
+        self.assertIsNone(result['status'])
+        self.pay('100', platform='gemini')
+        result = self.summary(3, usage)  # 600 x 60% + 100 x 100% = 460 yuan; 4600 / 6000 = 0.766667
+        self.assertEqual((result['source'], result['monthly_cny']), ('paid', '460.00'))
+        self.assertEqual(result['break_even_multiplier'], '0.766667')
+        self.assertEqual(result['status'], 'loss')  # above the 0.6 upper bound
+
+    def test_platform_budget_across_groups_is_capped_at_100_percent(self):
+        self.link(3, platforms=[{'platform': 'openai', 'percent': '60'}])
+        self.put({'group_id': 4, 'platforms': [{'platform': 'openai', 'percent': '50'}]}, code=409)
+        self.assertIsNone(self.allocation(4))
+        self.link(4, platforms=[{'platform': 'openai', 'percent': '40'}])  # exactly 100 across both groups
+        self.put({'group_id': 3, 'platforms': [{'platform': 'openai', 'percent': '61'}]}, code=409)
+        self.link(3, platforms=[{'platform': 'openai', 'percent': '60'}])  # re-check excludes the group's own row
+        self.assertEqual(self.allocation(3)['platforms'][0]['percent'], '60')
+
+    def test_pay_platforms_survive_their_payments_aging_out_of_the_window(self):
+        self.pay('600')
+        self.link(3, platforms=[{'platform': 'openai', 'percent': '60'}])
+        self.assertEqual(self.summary(3, [{'cost': 6000, 'actual_cost': 3000}])['monthly_cny'], '360.00')
+        self.h.now = self.h.now + timedelta(days=40)  # the receipt leaves the rolling window
+        row = self.allocation(3)
+        self.assertEqual(row['platforms'], [{'platform': 'openai', 'percent': '60'}])  # allocation never invalidates
+        self.assertNotIn('invalid', row['platforms'][0])
+        result = self.summary(3, [{'cost': 6000, 'actual_cost': 3000}])
+        self.assertEqual((result['source'], result['monthly_cny'], result['status']), ('paid', None, None))
+        self.assertTrue(result['reason'])
+
+    def test_etag_invalidates_when_the_payment_window_changes(self):
+        stale = self.get().headers['etag']
+        self.pay('100')
+        self.assertNotEqual(self.get().headers['etag'], stale)
+        self.put({'group_id': 3, 'platforms': [{'platform': 'openai', 'percent': '50'}]}, tag=stale, code=412)
+
+    def test_old_consoles_cannot_overwrite_meter_configuration_in_blind_writes(self):
+        meter = {'lower_multiplier': '0.4', 'upper_multiplier': '0.6', 'public_meter': True}
+        self.put({'group_id': 3, 'platforms': [{'platform': 'openai', 'percent': '60'}], **meter})
+        # A console that never heard of platforms or the band submits none of the new fields.
+        self.put({'group_id': 3, 'fixed_cny': '80', 'shares': []}, code=409)
+        self.assertEqual(self.allocation(3)['platforms'], [{'platform': 'openai', 'percent': '60'}])
+        # Naming the new fields is a deliberate migration: fixed replaces the platform allocation.
+        self.put({'group_id': 3, 'fixed_cny': '80', 'shares': [], 'platforms': []})
+        row = self.allocation(3)
+        self.assertEqual((row['fixed_cny'], row['platforms'], row['lower_multiplier'], row['public_meter']), ('80.00', [], None, False))
+        # Sources replace each other in every direction.
+        self.put({'group_id': 3, 'fixed_cny': None, 'shares': [], 'platforms': [{'platform': 'openai', 'percent': '50'}]})
+        row = self.allocation(3)
+        self.assertEqual((row['fixed_cny'], row['platforms']), (None, [{'platform': 'openai', 'percent': '50'}]))
+        # The same protection guards the band on any source: dropping it needs public_meter: false
+        # (or one of the other new field names); a write naming none of them is refused as blind.
+        self.put({'group_id': 4, 'fixed_cny': '100', 'shares': [], **meter})
+        self.put({'group_id': 4, 'fixed_cny': '200', 'shares': []}, code=409)
+        self.assertEqual(self.allocation(4)['lower_multiplier'], '0.4')  # unchanged by the refused write
+        self.put({'group_id': 4, 'fixed_cny': '200', 'shares': [], 'public_meter': False})
+        row = self.allocation(4)
+        self.assertEqual((row['fixed_cny'], row['lower_multiplier'], row['upper_multiplier'], row['public_meter']),
+                         ('200.00', None, None, False))
+        # An explicit empty platform list with no other source is a complete, deliberate unlink.
+        self.put({'group_id': 3, 'fixed_cny': None, 'shares': [], 'platforms': []})
+        self.assertIsNone(self.allocation(3))
+
+    def test_meter_status_compares_break_even_with_inclusive_bounds(self):
+        # 6000 standard credits at 10 credits per yuan: fixed 240/300/360 land exactly on the band edges.
+        usage = [{'model': 'a', 'cost': 6000, 'actual_cost': 3000}]
+        cases = (('239', '0.398333', 'profit'), ('240', '0.4', 'balanced'), ('300', '0.5', 'balanced'),
+                 ('360', '0.6', 'balanced'), ('361', '0.601667', 'loss'))
+        for fixed, break_even, expected in cases:
+            with self.subTest(fixed=fixed):
+                self.put({'group_id': 3, 'fixed_cny': fixed, 'shares': [], 'lower_multiplier': '0.4', 'upper_multiplier': '0.6'})
+                result = self.summary(3, usage)
+                self.assertEqual(result['break_even_multiplier'], break_even)
+                self.assertEqual(result['status'], expected)
+                self.assertEqual(result['source'], 'fixed')
+        # Clearing the band is a deliberate write that names the new fields; without them it would be
+        # refused as a blind old-console overwrite. Without thresholds there is never a verdict.
+        self.put({'group_id': 3, 'fixed_cny': '300', 'shares': [], 'public_meter': False})
+        row = self.allocation(3)
+        self.assertEqual((row['lower_multiplier'], row['upper_multiplier'], row['public_meter']), (None, None, False))
+        self.assertIsNone(self.summary(3, usage)['status'])
+
+    def test_a_verdict_never_shows_a_rounded_value_equal_to_the_threshold_it_breaks(self):
+        # 240 x 10 / 6000.0001 = 0.39999999333…: strictly below the 0.4 lower bound, so profit,
+        # but its six-place rendering would be exactly '0.4'. The exact ratio is shown instead.
+        self.put({'group_id': 3, 'fixed_cny': '240', 'shares': [], 'lower_multiplier': '0.4', 'upper_multiplier': '0.6'})
+        result = self.summary(3, [{'model': 'a', 'cost': 6000.0001, 'actual_cost': 1}])
+        self.assertEqual(result['status'], 'profit')
+        self.assertNotEqual(result['break_even_multiplier'], '0.4')
+        self.assertLess(Decimal(result['break_even_multiplier']), Decimal('0.4'))
+        self.assertGreater(Decimal(result['break_even_multiplier']), Decimal('0.39999999'))
+
+    def test_receipt_only_backfill_cannot_resurrect_a_legacy_budget_link(self):
+        item = self.h.save_costs([monthly(paid_at=END)])['cost_items'][0]
+        cost_id = item['cost_id']
+        self.link(3, cost_id)
+        # Simulate an upgrade from the old version which let an unclassified
+        # currency template be linked, then classify only its receipt.
+        saved = self.h.costs.saved()
+        saved['cost_items'][0].update(category=None, subscription_platform=None)
+        self.h.store.set_setting('pricing_settings', saved)
+        with self.h.store._db:
+            self.h.store._db.execute("UPDATE cashbook_entries SET category='unclassified', subscription_platform=NULL WHERE id=?",
+                                     (item['entry_id'],))
+        self.assertTrue(self.allocation(3)['shares'][0]['invalid'])
+        asyncio.run(self.h.book.classify_old_cost(item['entry_id'], 1, 'subscription', 'openai'))
+        self.assertEqual(self.platform_row('openai')['paid_cny'], '300.00')
+        projected = self.h.costs.read()
+        self.assertEqual(projected['cost_items'][0]['category'], 'subscription')
+        self.h.costs.save(PricingSettings.model_validate({**projected, 'model_prices': {'demo': {'input': '1'}}}))
+        self.assertTrue(self.allocation(3)['shares'][0]['invalid'])
+        self.link(3, cost_id)
+        self.assertNotIn('invalid', self.allocation(3)['shares'][0])
+
+    def test_non_subscription_templates_are_not_linkable(self):
+        rows = self.h.save_costs([monthly(), monthly('电费月费', '200', category='electricity', subscription_platform=None)])['cost_items']
+        power = next(row['cost_id'] for row in rows if row['name'] == '电费月费')
+        self.put({'group_id': 3, 'fixed_cny': None, 'shares': [{'cost_id': power, 'percent': '100'}]}, code=422)
+        subscription = next(row['cost_id'] for row in rows if row['name'] == '订阅月费')
+        self.link(3, subscription)
+        self.assertEqual(self.summary(3, [{'cost': 6000, 'actual_cost': 3000}])['monthly_cny'], '300.00')
+        # An existing link whose template stops being a subscription leaves the monthly fee unknown,
+        # and flipping the category back never revives it: only an explicit re-association does.
+        self.h.rewrite_item(subscription, category='electricity', subscription_platform=None)
+        self.assertTrue(self.allocation(3)['shares'][0].get('invalid'))
+        self.assertIsNone(self.summary(3, [{'cost': 6000, 'actual_cost': 3000}])['monthly_cny'])
+        self.h.rewrite_item(subscription, category='subscription', subscription_platform='opendesign')
+        self.assertTrue(self.allocation(3)['shares'][0].get('invalid'))
+        self.assertIsNone(self.summary(3, [{'cost': 6000, 'actual_cost': 3000}])['monthly_cny'])
+        self.link(3, subscription)
+        self.assertNotIn('invalid', self.allocation(3)['shares'][0])
+        self.assertEqual(self.summary(3, [{'cost': 6000, 'actual_cost': 3000}])['monthly_cny'], '300.00')
 
 
 if __name__ == '__main__':

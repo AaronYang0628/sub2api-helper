@@ -285,6 +285,19 @@
   .secondary-analytics-body > .card:last-child { @apply mb-0; }
   .fallback-links { @apply flex flex-wrap items-center gap-3; }
   .template-preview { @apply max-w-md whitespace-pre-wrap break-words text-xs text-gray-600 dark:text-gray-300; }
+  /* Supplement rows: the name and its actions stay on one line and wrap as a pair on a phone,
+     the four info groups unfold inside the details. Long names break instead of overflowing. */
+  .supplement-list { @apply divide-y divide-gray-100 dark:divide-dark-700; }
+  .supplement-row { @apply flex flex-wrap items-start gap-x-3 gap-y-1 px-4 py-3 sm:px-6; }
+  .supplement-item { @apply min-w-0 flex-1 basis-44; }
+  .supplement-summary { @apply flex min-w-0 cursor-pointer select-none list-none items-center gap-2 text-sm font-medium text-gray-900 dark:text-gray-100; }
+  .supplement-summary::-webkit-details-marker { display: none; }
+  .supplement-chevron { @apply h-4 w-4 shrink-0 text-gray-400 transition-transform dark:text-dark-400; }
+  .supplement-item[open] > .supplement-summary .supplement-chevron { @apply rotate-90; }
+  .supplement-name { @apply min-w-0 truncate; }
+  .supplement-item[open] .supplement-name { @apply whitespace-normal; overflow-wrap: anywhere; }
+  .supplement-detail { @apply mt-2.5 border-t border-gray-100 pt-2.5 dark:border-dark-700; }
+  .supplement-actions { @apply ml-auto shrink-0; }
   .mail-history-filter { @apply w-auto max-w-full shrink-0; }
   .user-marks { @apply mt-1 flex flex-wrap items-center gap-1.5; }
 }

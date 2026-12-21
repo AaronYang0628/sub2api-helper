@@ -13,7 +13,7 @@ module.exports = async function checkPriceDetails(page, origin) {
     ].map(([kind,tokens,unit_usd_million,subtotal_usd])=>({kind,tokens,unit_usd_million,subtotal_usd}))}};
   const summary = {scope:'standard',basis:{credits_per_cny:'10',cny_per_usd:'7.20'},break_even_credits_per_usd:'72', reference_at:'2026-12-01T10:17:00Z', reference_stale:true,
     official:{rows:1,actual_cost:'72.00', ...cmp}, custom:null,excluded:0};
-  const path = '**/_helper/api/portal/models?*';
+  const path = /\/_helper\/api\/portal\/models(?:\?.*)?$/;
   await page.route(path, route=>route.fulfill({json:{catalog:true,group_id:1,groups:[{id:1,name:'公开按量组'}],models:[row],comparison:summary}}));
   try {
     await page.goto(origin+'/_helper/features/pricing?token=x');

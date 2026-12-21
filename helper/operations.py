@@ -465,6 +465,10 @@ class Cashbook:
                                      ('discounted_original_amount', 'INTEGER'), ('discounted_amount', 'INTEGER')]:
                 if name not in columns:
                     self._db.execute(f'ALTER TABLE cashbook_entries ADD COLUMN {name} {definition}')
+            # The member meter can run on a busy book. Skip unrelated income/orders and
+            # site expenses, including when the site has no subscriptions this month.
+            self._db.execute('''CREATE INDEX IF NOT EXISTS idx_cashbook_subscriptions
+                ON cashbook_entries(scope, date) WHERE state='valid' AND direction='expense' AND category='subscription' ''')
 
     @staticmethod
     def _original_cents(entry):
@@ -703,6 +707,20 @@ class Cashbook:
         return ident
 
     # ---- reading ----
+
+    def subscription_payments(self, site, start, end):
+        """Recorded purchases by platform, inclusive local dates. Never count a scheduled
+        posting as proof of payment. Zero paid after discount is distinct from no receipt."""
+        with self._lock:
+            if site != self._site():
+                raise CashbookError('站点已变更，请重新读取分组成本', 409)
+            rows = self._db.execute('''
+                SELECT subscription_platform, SUM(COALESCE(discounted_amount, amount)) AS paid, COUNT(*) AS entries
+                FROM cashbook_entries WHERE scope=? AND date BETWEEN ? AND ? AND state='valid'
+                  AND direction='expense' AND category='subscription' AND source IN ('manual','cost_item','import')
+                GROUP BY subscription_platform''', (site, start, end))
+            return {row['subscription_platform']: (Decimal(row['paid']) / 100, row['entries'])
+                    for row in rows if row['subscription_platform'] in SUBSCRIPTION_PLATFORMS}
 
     async def view(self, period, page=1, page_size=DEFAULT_PAGE_SIZE, *, public=False, include_voided=False):
         '''The whole range's totals and one page of entries, read on one snapshot. `public`

@@ -33,7 +33,6 @@
 .gc-share-amount { font-size: .75rem; line-height: 1.25rem; color: var(--gc-ink-2); white-space: nowrap; }
 .gc-share-input { display: inline-flex; align-items: baseline; gap: .25rem; font-size: .875rem; color: var(--gc-ink-2); }
 .gc-percent { width: 5.5rem; padding: .25rem .5rem; font-size: .875rem; }
-.gc-share-hint, .gc-share-budget { flex-basis: 100%; }
 .gc-share-note { margin-top: .25rem; }
 .gc-invalid { border-style: dashed; border-color: var(--gc-warn-line); background: var(--gc-warn-bg); }
 .gc-invalid-main { cursor: default; }
@@ -56,17 +55,80 @@
 .gc-error { color: var(--gc-danger); }
 .gc-open:focus-visible, .gc-actions button:focus-visible, .gc-unlink:focus-visible { outline: 2px solid var(--gc-focus); outline-offset: 2px; }
 
-/* Read-only break-even summary, shared by the console metrics card and the administrator portal. */
-.helper-gc-summary { display: flex; flex-direction: column; gap: .5rem; min-width: 0; padding: .75rem 1.25rem; }
-.gc-sum-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 9rem), 1fr)); gap: .5rem .75rem; margin: 0; }
-.gc-sum-item dt { margin: 0; font-size: .75rem; line-height: 1rem; color: var(--gc-ink-2); }
-.gc-sum-item dd { margin: .125rem 0 0; font-size: 1.0625rem; line-height: 1.5rem; font-weight: 600; color: var(--gc-ink); font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
-.gc-sum-missing { font-weight: 400; color: var(--gc-ink-2); }
-.gc-sum-reason { color: var(--gc-ink-2); }
+.gc-limits { display: grid; gap: .375rem; padding-top: .875rem; border-top: 1px solid var(--gc-line); }
+.gc-limits .field { flex: 1 1 6rem; max-width: 11rem; }
+.gc-publish { display: flex; gap: .5rem; align-items: center; min-height: 2.5rem; font-size: .875rem; cursor: pointer; }
+.gc-other { margin-top: .5rem; font-weight: 400; }
+.gc-other summary { cursor: pointer; color: var(--gc-focus); font-size: .8125rem; }
+.gc-other .gc-shares { max-height: 13.5rem; overflow: auto; padding: 2px; }
+.gc-shares .gc-share-input input { width: 5rem; }
+.gc-editor .field { margin-bottom: 0; }
+.helper-gc .gc-feedback:not(.gc-error) { color: var(--gc-ink); }
+
+/* One horizontal interval, labelled at both breakpoints. Values and status are also
+ * available in text so the pointer and band colours never carry the verdict alone. */
+.helper-gc-summary {
+  --gc-surface: #fff; --gc-cool: #257de0; --gc-neutral: #94a3b8; --gc-hot: #ec4647;
+  --gc-ink-2: #526071; --gc-tint: #f1f5f9;
+  display: flex; flex-direction: column; gap: .6rem; min-width: 0; padding: 1rem 1.25rem;
+  background: var(--gc-surface); color: var(--gc-ink); container-type: inline-size;
+}
+.dark .helper-gc-summary {
+  --gc-surface: #1e293b; --gc-cool: #338ced; --gc-neutral: #94a3b8; --gc-hot: #eb6263;
+  --gc-ink-2: #cbd5e1; --gc-tint: #334155;
+}
+.fv > .helper-gc-summary { border: 1px solid var(--gc-line); border-radius: .875rem; }
+.gc-heading, .gc-foot { display: flex; align-items: center; gap: .75rem 1.25rem; flex-wrap: wrap; }
+.gc-headline, .gc-sum-grid { min-width: 0; margin: 0; }
+.gc-status-label { display: inline-flex; gap: .375rem; align-items: center; padding: .25rem .625rem; border-radius: 1rem; font-size: .8125rem; background: var(--gc-tint); }
+.gc-status-label.gc-profit { background: color-mix(in srgb, var(--gc-cool) 11%, var(--gc-surface)); }
+.gc-status-label.gc-loss { background: color-mix(in srgb, var(--gc-hot) 12%, var(--gc-surface)); }
+.gc-sum-grid { margin-left: auto; display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 1rem; }
+.gc-sum-item dt, .gc-scale, .gc-foot, .helper-gc-summary p { font-size: .75rem; line-height: 1.25rem; color: var(--gc-ink-2); }
+.gc-sum-item dd { margin: .125rem 0 0; font-size: 1rem; line-height: 1.4; font-weight: 600; color: var(--gc-ink); overflow-wrap: anywhere; }
+.gc-headline dd { font-size: 1.625rem; line-height: 1.2; letter-spacing: -.025em; }
+.gc-meter { position: relative; padding: 0 .55rem; }
+.gc-meter svg { display: block; overflow: visible; }
+.gc-meter rect { stroke: var(--gc-surface); stroke-width: 2; }
+.gc-band-profit { fill: var(--gc-cool); }
+.gc-band-balanced { fill: var(--gc-neutral); }
+.gc-band-loss { fill: var(--gc-hot); }
+.gc-bound { stroke: var(--gc-ink-2); stroke-width: 1.5; stroke-dasharray: 4 2; }
+.gc-pin { fill: var(--gc-ink); stroke: var(--gc-surface); stroke-width: 2; }
+.gc-tooltip { display: none; position: absolute; left: 50%; bottom: 100%; transform: translateX(-50%); width: max-content; max-width: 100%; overflow-wrap: anywhere; padding: .25rem .625rem; border-radius: .5rem; background: var(--gc-ink); color: var(--gc-surface); font-size: .75rem; pointer-events: none; }
+.gc-meter:is(:hover,:focus-visible) .gc-tooltip { display: block; }
+.gc-meter:is(:hover,:focus-visible) .gc-pin { r: 8px; }
+.gc-tick { fill: var(--gc-ink-2); font-size: .75rem; font-variant-numeric: tabular-nums; }
+.gc-scale { display: flex; justify-content: space-between; flex-wrap: wrap; gap: .25rem .75rem; overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
+.gc-foot { justify-content: space-between; gap: .25rem .75rem; }
 .gc-sum-detail { min-width: 0; }
-.gc-sum-detail summary { cursor: pointer; font-size: .75rem; line-height: 1.25rem; color: var(--gc-ink-2); min-height: 1.25rem; }
-.gc-sum-detail summary:focus-visible { outline: 2px solid var(--gc-focus); outline-offset: 2px; }
-.gc-sum-detail p { margin: .375rem 0 0; font-size: .75rem; line-height: 1.5; color: var(--gc-ink-2); overflow-wrap: anywhere; }
+.gc-sum-detail[open] { flex-basis: 100%; }
+.gc-sum-detail summary { cursor: pointer; font-size: .75rem; color: var(--gc-focus); min-height: 1.25rem; }
+.gc-meter:focus-visible, .gc-sum-detail summary:focus-visible { outline: 2px solid var(--gc-focus); outline-offset: 2px; }
+.gc-sum-detail p { margin: .375rem 0 0; overflow-wrap: anywhere; }
+.gc-equation { overflow-x: auto; background: var(--gc-tint); color: var(--gc-ink); padding: .5rem; }
+.gc-equation:first-of-type { margin-top: .5rem; border-radius: .625rem .625rem 0 0; }
+.gc-equation:last-of-type { border-radius: 0 0 .625rem .625rem; }
+.gc-equation:only-of-type { border-radius: .625rem; }
+.gc-equation math { width: max-content; min-width: 100%; font-size: 1rem; }
+.gc-equation mtext { font-family: inherit; font-size: .875rem; }
+@container (max-width: 46rem) {
+  .gc-sum-grid { margin-left: 0; flex-basis: 100%; gap: .625rem; }
+  .gc-heading { justify-content: space-between; gap: .5rem; }
+  .gc-sum-grid dd { font-size: .875rem; }
+}
+@container (max-width: 22rem) {
+  .gc-sum-grid { grid-template-columns: 1fr; gap: .25rem; }
+  .gc-sum-grid .gc-sum-item { display: flex; justify-content: space-between; gap: .5rem; }
+  .gc-sum-grid dd { margin: 0; }
+  .gc-equation math, .gc-equation mtext { font-size: .75rem; }
+}
+@media (forced-colors: active), print {
+  .gc-meter rect { fill: none; stroke: currentColor; }
+  .gc-band-profit { stroke-dasharray: 3 3; }
+  .gc-band-loss { stroke-dasharray: 8 2; }
+  .gc-pin { fill: currentColor; }
+}
 
 @media (max-width: 480px) {
   .gc-field-group, .gc-field-fixed { flex-basis: 100%; max-width: none; }
