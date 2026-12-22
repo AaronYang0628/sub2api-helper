@@ -718,17 +718,18 @@ class Cashbook:
         return (today.replace(year=today.year - 1) + timedelta(days=1)).isoformat()
 
     def subscription_payments(self, site, start, end, *, include_annual):
-        """Batch both windows in one indexed pass. A fully discounted receipt counts;
-        a scheduled posting is not proof of payment. All amounts are frozen CNY fen."""
+        """Group estimates use the original price of recorded purchases, not cash spent.
+        `amount` already includes the booking-time FX conversion, in integer CNY fen.
+        Keep the paid_cny field names for compatibility; scheduled posts are not purchases."""
         first = self.annual_payment_start(end) if include_annual else start
         with self._lock:
             if site != self._site():
                 raise CashbookError('站点已变更，请重新读取分组成本', 409)
             rows = self._db.execute('''
                 SELECT subscription_platform,
-                       SUM(CASE WHEN date>=? THEN COALESCE(discounted_amount, amount) END) AS paid,
+                       SUM(CASE WHEN date>=? THEN amount END) AS paid,
                        COUNT(CASE WHEN date>=? THEN 1 END) AS entries,
-                       SUM(COALESCE(discounted_amount, amount)) AS all_paid, COUNT(*) AS all_entries
+                       SUM(amount) AS all_paid, COUNT(*) AS all_entries
                 FROM cashbook_entries WHERE scope=? AND date BETWEEN ? AND ? AND state='valid'
                   AND direction='expense' AND category='subscription' AND source IN ('manual','cost_item','import')
                 GROUP BY subscription_platform''', (start, start, site, first, end))

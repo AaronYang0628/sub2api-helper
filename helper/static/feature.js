@@ -144,6 +144,7 @@ function creditAmount(value) {
 }
 const BASIS_HELP = [
   '本站折算价 = 这段用量已扣的站内额度 ÷ 每 ¥1 对应的额度。官方标准价：各类 Token 数分别除以 100 万，乘对应的官方定价，加总美元金额后按汇率折合人民币。',
+  '比价只合计能完整比较的模型。扣费已经乘过倍率，换算成人民币时不用再乘一次。',
   '差价 = 本站折算价 − 官方标准价；负数表示比官方便宜，正数表示更贵。百分比以官方标准价为分母，为零时不计百分比。',
   '折算估算，非个人实付：不从优惠充值、赠送额度或订阅推算实际现金成本；基准是当前设置，不重写历史扣费，也不是历史成交汇率。',
   '官方定价取自公开价格库，取价日期见汇总。没有公开价时使用管理员补录的参考价，标「管理员补录 · 未核验为官方价」，单独汇总，不计入与官方的比较。',
@@ -263,18 +264,23 @@ function comparisonSummary(data, models, admin, state) {
     }
     if (scope !== 'standard' || !(count > 0) || site === null || reference === null || difference === null) return null;
     const percent = reference > 0 ? finiteNumber(totals.percent) : null;
+    const deduction = paid === null ? null : node('p', { class: 'fv-cmp-label' }, `站内扣费 ${creditAmount(paid)}（已乘倍率）`);
     if (custom) return node('div', {}, title,
       explain(node('p', { class: 'fv-cmp-line' }, `本站折算价 ${cny(site)}`, divider(), `补录参考估算 ${cny(reference)}`)),
-      explain(node('p', { class: 'fv-cmp-line fv-cmp-verdict' }, verdictText(difference, percent, true))));
+      explain(node('p', { class: 'fv-cmp-line fv-cmp-verdict' }, verdictText(difference, percent, true))), deduction);
     const headline = difference === 0 ? '预计与官方持平' : `预计${difference < 0 ? '节省' : '多花'} ${cny(Math.abs(difference))}${percent === null ? '' : `（${percentText(percent)}）`}`;
     return node('div', {}, title, explain(node('h2', { class: 'fv-savings', 'aria-label': headline }, headline)),
-      explain(node('p', { class: 'fv-cmp-line' }, `本站折算价 ${cny(site)}`, divider(), `官方标准价 ${cny(reference)}`)));
+      explain(node('p', { class: 'fv-cmp-line' }, `本站折算价 ${cny(site)}`, divider(), `官方标准价 ${cny(reference)}`)), deduction);
   };
-  const official = block('按官方定价比较', comparison.official, false);
+  const official = block('按官方定价比较（仅可比模型）', comparison.official, false);
   const custom = block('管理员补录 · 未核验为官方价', comparison.custom, true);
   const excluded = countOf(comparison.excluded);
+  const skipped = comparison.excluded_usage;
+  const skippedCny = finiteNumber(skipped?.site_cny);
+  const skippedLine = excluded && scope === 'standard' && finiteNumber(skipped?.actual_cost) !== null
+    ? node('p', { class: 'fv-cmp-line' }, `共扣 ${creditAmount(skipped.actual_cost)}${skippedCny === null ? '' : `，折合 ${cny(skippedCny)}`}`) : null;
   const name = (data.groups || []).find(group => String(group.id) === String(state.group_id))?.name || `分组 #${data.group_id}`;
-  const scopeLine = `比较范围：${name} · ${data.start_date || state.start_date} 至 ${data.end_date || state.end_date} · ${admin ? '全部用量' : '仅本人用量'}`
+  const scopeLine = `比较范围：${name} · ${data.start_date || state.start_date} 至 ${data.end_date || state.end_date} · ${admin ? '全组用户的余额扣费' : '仅本人用量'}`
     + (comparison.reference_bundled ? ` · 内置参考价 · 快照 ${stamp(comparison.reference_at)} UTC（非实时）`
       : comparison.reference_at ? ` · 参考价取价 ${stamp(comparison.reference_at)}${comparison.reference_stale ? ' UTC（使用上次核验的缓存）' : ''}` : '');
   if (!official && !custom) {
@@ -285,7 +291,7 @@ function comparisonSummary(data, models, admin, state) {
     return node('section', { class: 'card fv-compare' },
       node('p', { class: 'fv-cmp-scope' }, scopeLine),
       node('p', { class: 'fv-cmp-notice' }, scoped ? `${comparisonNote('scope', scope)[1]}。` : `所选范围内没有可完整比较的模型（${labels.join('、')}），未按 0 计。`),
-      excluded ? node('p', { class: 'fv-cmp-label' }, `未计入 ${num(excluded)} 个模型`) : null);
+      excluded ? node('p', { class: 'fv-cmp-label' }, `未计入比价：${num(excluded)} 个模型`) : null, skippedLine);
   }
   const reasons = new Map();
   // A row waiting for a basis is already inside the totals; only rows the server left out are counted here.
@@ -302,7 +308,7 @@ function comparisonSummary(data, models, admin, state) {
     node('p', { class: 'fv-cmp-scope' }, scopeLine),
     node('div', { class: 'fv-cmp-grid' }, official, custom,
       excluded ? node('div', {},
-        node('p', { class: 'fv-cmp-label' }, `未计入 ${num(excluded)} 个模型`),
+        node('p', { class: 'fv-cmp-label' }, `未计入比价：${num(excluded)} 个模型`), skippedLine,
         explained ? listed.map(([label, count]) => node('p', { class: 'fv-cmp-line fv-cmp-reason' }, `${num(count)} 个${label}`)) : null) : null));
 }
 // Public and supplied prices are whole-model alternatives, never mixed category by category.
@@ -376,7 +382,7 @@ async function pricing(admin) {
       meterGroup = estimate ? state.group_id : null;
       if (estimate) output.append(helperGroupCosts.summary(estimate, { member: !admin }));
     } else if (groups.length && (admin || meterGroup === state.group_id)) {
-      output.append(node('p', { class: 'fv-muted' }, '切换到「近 30 天」查看分组保本倍率。'));
+      output.append(node('p', { class: 'fv-muted' }, '切换到「近 30 天」查看这个分组收多少倍能回本。'));
     }
     if (!models.length) { output.append(node('p', { class: 'fv-muted' }, groups.length ? '当前条件下暂无使用记录' : admin ? '暂无可用于价格统计的公开按量分组' : '你的 API Key 未绑定可用于价格统计的公开按量分组')); return; }
     output.append(node('section', { class: 'card fv-pricing-card' },

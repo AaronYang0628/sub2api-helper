@@ -127,7 +127,7 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
   }
   const metricReply = (route, group = '1') => route === '/analytics/models'
     ? { start_date: '2026-11-01', end_date: '2026-11-30', group_id: Number(group), groups: [{ id: 1, name: '按量分组', subscription_type: 'standard' }, { id: 2, name: '公开备用', subscription_type: 'standard' }], comparison: { scope: group ? 'standard' : 'mixed', basis: priceBasis,
-      official: group && metricCoverage === 'ok' && metricRows ? { rows: 3, site_cny: '13.20', reference_cny: '14.00', difference_cny: '-0.80', percent: '-5.71' } : null, excluded: metricCoverage === 'ok' && group ? Math.max(0, metricRows - 3) : metricRows }, pricing: { coverage: metricCoverage }, models: Array.from({ length: metricRows }, (_, index) => ({
+      official: group && metricCoverage === 'ok' && metricRows ? { rows: 3, actual_cost: '132.00', site_cny: '13.20', reference_cny: '14.00', difference_cny: '-0.80', percent: '-5.71' } : null, excluded: metricCoverage === 'ok' && group ? Math.max(0, metricRows - 3) : metricRows }, pricing: { coverage: metricCoverage }, models: Array.from({ length: metricRows }, (_, index) => ({
       requests: 1250 + index, input_tokens: 1200000 + index, output_tokens: 1100000000 + index, cache_read_tokens: 5000 + index, cache_creation_tokens: index === metricRows - 1 ? 2000 + index : 0,
       total_tokens: 1101205000 + 3 * index + (index === metricRows - 1 ? 2000 + index : 0), cost: 0.5 + index, ...modelMetric(index, group),
       ...(metricCoverage === 'ok' ? { account_cost: 0.3 + index } : {}), model: index ? `fixture-model-${index + 1}` : 'fixture-model'
@@ -1520,11 +1520,13 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
     const modelGroup = modelsCard.getByRole('combobox', { name: 'API Key 所属分组' });
     const modelHeadline = modelsCard.getByRole('heading', { name: '预计节省 ¥0.80（5.71%）', exact: true });
     await modelHeadline.waitFor();
-    await modelsCard.getByText('比较范围：按量分组 · 2026-11-01 至 2026-11-30 · 全站用户用量', { exact: true }).waitFor();
+    await modelsCard.getByText('仅 3 个可比模型：官方参考 ¥14.00 ｜ 本站折算 ¥13.20（扣 132.00 额度）', { exact: true }).waitFor();
+    await modelsCard.getByText('9 个模型未计入比价。', { exact: true }).waitFor();
+    await modelsCard.getByText('比较范围：按量分组 · 2026-11-01 至 2026-11-30 · 全组用户的余额扣费', { exact: true }).waitFor();
     assert.equal(await modelGroup.inputValue(), '1');
     assert.deepEqual(await modelGroup.locator('option').allTextContents(), ['按量分组', '公开备用']);
     await modelGroup.selectOption('2');
-    await modelsCard.getByText('比较范围：公开备用 · 2026-11-01 至 2026-11-30 · 全站用户用量', { exact: true }).waitFor();
+    await modelsCard.getByText('比较范围：公开备用 · 2026-11-01 至 2026-11-30 · 全组用户的余额扣费', { exact: true }).waitFor();
     await modelsCard.getByRole('combobox', { name: 'API Key 所属分组' }).selectOption('1');
     await modelsCard.getByText('比官方参考价便宜 ¥1.80（20%）', { exact: true }).waitFor();
     const siteTrigger = modelRows.first().locator('td').nth(8).getByRole('button');
@@ -1887,7 +1889,7 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
     await groupCosts.getByLabel('选择分组').selectOption('2');
     await groupCosts.getByRole('checkbox', { name: /OpenAI/ }).check();
     await groupCosts.getByLabel(/OpenAI 在本组/).fill('60');
-    await groupCosts.getByText('本组近 30 天分摊实付：¥180.00').waitFor();
+    await groupCosts.getByText('本组折合月费：¥180.00').waitFor();
     const metricRow = await modelsCard.locator('tbody tr').first().elementHandle();
     const settlementRow = await records.locator('tbody tr').first().elementHandle();
     await rankingCard.locator('tbody tr').first().waitFor();
@@ -1946,7 +1948,7 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
     assert.deepEqual(await priceCard.locator('.supplement-row .supplement-name').allTextContents(), ['fixture-alpha'], 'the edited row is appended last');
     assert.equal(await groupCosts.getByLabel(/OpenAI 在本组/).inputValue(), '60', 'paging, creating and editing preserve the cost draft');
     await groupCosts.getByRole('button', { name: '保存', exact: true }).click();
-    await modelsCard.getByText('比较范围：公开备用 · 2026-11-01 至 2026-11-30 · 全站用户用量', { exact: true }).waitFor();
+    await modelsCard.getByText('比较范围：公开备用 · 2026-11-01 至 2026-11-30 · 全组用户的余额扣费', { exact: true }).waitFor();
     assert.equal(await modelGroup.inputValue(), '2', 'saving group 2 shows group 2 statistics');
     assert.deepEqual(groupSnapshot.allocations[0].platforms, [{ platform: 'openai', percent: '60' }]);
     await openCosts();

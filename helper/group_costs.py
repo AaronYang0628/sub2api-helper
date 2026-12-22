@@ -1,7 +1,7 @@
 """Per-group monthly cost allocation and the break-even multiplier.
 
 Administrators choose one cost basis per public pay-as-you-go group: recorded subscription
-payments (rolling 30 days, or active annual purchases amortized over 12 months),
+prices before discounts (rolling 30 days, or active annual purchases amortized over 12 months),
 a fixed yuan amount or monthly subscription budgets.
 Reading the estimate never writes to the ledger:
 
@@ -131,7 +131,7 @@ class GroupCostWrite(Input):
     def distinct_costs(self):
         sources = sum((self.fixed_cny is not None, bool(self.shares), bool(self.platforms)))
         if sources > 1:
-            raise ValueError('订阅实付、固定月费和订阅预算只能选择一种')
+            raise ValueError('订阅原价、固定月费和订阅预算只能选择一种')
         if (len({s.cost_id for s in self.shares}) != len(self.shares)
                 or len({s.platform for s in self.platforms}) != len(self.platforms)):
             raise ValueError('同一来源在一个分组内只能分摊一次')
@@ -295,12 +295,12 @@ class GroupCosts:
             document, linkable, payments = self._snapshot(site)
             projection = self._project(document, linkable, group_rows, payments)
             if expected.strip() != self._etag(site, projection):
-                raise CashbookError('分组配置、平台周期或实付流水已变动，请重新读取后核对', 412)
+                raise CashbookError('分组配置、平台周期或订阅流水已变动，请重新读取后核对', 412)
             key = str(value.group_id)
             existing = document['allocations'].get(key)
             if existing and (existing.get('platforms') or existing.get('lower_multiplier') is not None) and not (
                     {'platforms', 'lower_multiplier', 'upper_multiplier', 'public_meter'} & value.model_fields_set):
-                raise CashbookError('请刷新控制台后再编辑含订阅实付或倍率区间的配置', 409)
+                raise CashbookError('请刷新控制台后再编辑含订阅流水或倍率区间的配置', 409)
             if value.group_id not in valid_ids and not (unlink and isinstance(existing, dict)):
                 raise CashbookError('该分组不是启用的公开按量分组，不能配置成本', 403)
             shares = []
@@ -401,7 +401,7 @@ class GroupCosts:
                                              'current': ident == str(group_id), 'percent': part['percent'],
                                              'amount_cny': _cost_text(share)})
         if missing:
-            return None, 'paid', f'{"、".join(missing)}暂无官方订阅实付流水，无法估算'
+            return None, 'paid', f'{"、".join(missing)}暂无有效的官方订阅付款记录，无法估算'
         return total, 'paid', ''
 
     def _amount(self, site, entry):
@@ -474,11 +474,17 @@ class GroupCosts:
         if member:
             # Fixed allowlist. Even diagnostics can contain platform names or reveal a missing receipt.
             return meter if status else None
-        return {**meter, 'source': source, 'monthly_cny': _cost_text(monthly),
+        # Compare the two amounts before rounding, independently of the configured meter band.
+        fee_comparison = None
+        if actual is not None and credits and monthly is not None:
+            fee_credits = Fraction(monthly) * Fraction(credits)
+            fee_comparison = '>' if actual > fee_credits else '<' if actual < fee_credits else '='
+        return {**meter, 'source': source, 'monthly_cny': _cost_text(monthly), 'fee_comparison': fee_comparison,
                 **({'cost_breakdown': breakdown} if breakdown else {}),
                 'credits_per_cny': _plain(credits) if credits is not None else None,
                 'standard_credits': comparable_amount(standard) if totals else None,
                 'actual_credits': comparable_amount(actual) if totals else None,
+                'actual_cny': comparable_amount(actual / credits) if totals and credits else None,
                 'effective_multiplier': _ratio_text(actual / standard) if standard else None,
                 'reason': '；'.join(reasons)}
 
@@ -498,7 +504,7 @@ class GroupCosts:
         totals = self._totals(payload['models']) if self.complete(payload, span) else None
         self._remember((generation, self._site(), span, group_id), totals)
         if totals is None:
-            return {'reason': '上游统计不完整或日期不符，无法估算保本倍率'}
+            return {'reason': '上游统计不完整或日期不符，无法估算回本倍率'}
         return self._estimate(group_id, totals, self.costs.basis(), span, groups=groups)
 
     async def member_summary(self, group_id, span, upstream, generation):

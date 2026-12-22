@@ -184,7 +184,19 @@ class GroupCostsTests(unittest.TestCase):
         self.assertEqual(result, {'break_even_multiplier': '0.5', 'lower_multiplier': None, 'upper_multiplier': None,
                                   'status': None, 'source': 'template', 'monthly_cny': '300.00', 'credits_per_cny': '10',
                                   'standard_credits': '6000.00', 'actual_credits': '3000.00', 'effective_multiplier': '0.5',
-                                  'reason': ''})
+                                  'actual_cny': '300.00', 'fee_comparison': '=', 'reason': ''})
+
+    def test_compare_actual_deduction_with_monthly_fee_before_rounding(self):
+        # 1000 / 12 = 83.33333333…; even amounts identical at eight places can differ.
+        self.pay('1000')
+        self.put({'group_id': 3, 'platforms': [{'platform': 'openai', 'percent': '100', 'annual': True}],
+                  'lower_multiplier': '0.8', 'upper_multiplier': '0.9'})
+        for paid, sign in [(0, '<'), (833.3333333, '<'), (833.3333334, '>'), (1000, '>')]:
+            result = self.summary(3, [{'cost': 1000, 'actual_cost': paid}])
+            self.assertEqual((result['fee_comparison'], result['status']), (sign, 'balanced'))
+        self.assertIsNone(self.summary(4, [{'cost': 1000, 'actual_cost': 800}])['fee_comparison'])
+        self.assertIsNone(self.summary(3, [{'cost': 1000, 'actual_cost': 800}], basis={})['fee_comparison'])
+        self.assertIsNone(self.summary(3, [{'cost': 1000}])['fee_comparison'])
 
     def test_multiple_shares_add_up_but_fixed_cannot_duplicate_linked_costs(self):
         items = self.h.save_costs([monthly(), monthly('另一份月费', '100')])['cost_items']
@@ -217,6 +229,7 @@ class GroupCostsTests(unittest.TestCase):
         self.assertEqual(result['monthly_cny'], '300.00')
         self.assertEqual(result['effective_multiplier'], '0.5')
         self.assertIsNone(result['credits_per_cny'])
+        self.assertIsNone(result['actual_cny'])
         self.assertIsNone(result['break_even_multiplier'])
         self.assertIsNone(result['status'])
         self.assertEqual(result['reason'], '未设置每元额度换算基准')
@@ -266,6 +279,14 @@ class GroupCostsTests(unittest.TestCase):
         self.assertEqual(result['effective_multiplier'], '0.5')
         # 300 x 10 / 0.3 = 10000 exactly; models without reference prices stay in the sum.
         self.assertEqual(result['break_even_multiplier'], '10000')
+
+    def test_group_conversion_does_not_multiply_by_the_display_rate(self):
+        # 1.2345674 rounds to 1.234567, but the missing fraction is 4 whole credits.
+        self.link(3, fixed='1000')
+        result = self.summary(3, [{'cost': 10_000_000, 'actual_cost': 12_345_674}])
+        self.assertEqual(result['effective_multiplier'], '1.234567')
+        self.assertEqual(result['actual_cny'], '1234567.40')
+        self.assertEqual(result['break_even_multiplier'], '0.001')
 
     def test_reason_combines_independent_gaps_in_a_fixed_order(self):
         cost_id = self.h.monthly_cost_id()
@@ -604,7 +625,7 @@ class GroupCostsTests(unittest.TestCase):
 
     # ---- subscription payments, platform allocations and the meter band ----
 
-    def test_subscriptions_aggregate_actual_payments_in_the_rolling_window(self):
+    def test_subscription_estimates_use_original_prices_in_the_rolling_window(self):
         before, after = '2026-12-01', '2027-01-01'  # one day outside the window on either side
         corrected = self.correct(self.pay('100', date=START), '金额记错', amount='90')
         discounted = self.pay('50', date=END, discounted_amount='30')
@@ -613,15 +634,17 @@ class GroupCostsTests(unittest.TestCase):
         self.pay('300', date=after)
         self.void(self.pay('60'))  # voided entries never count
         row = self.platform_row('openai')
-        # 90 corrected + 30 actually paid after the discount + exactly 0 free = 120.00 in 3 entries.
-        self.assertEqual((row['paid_cny'], row['entries']), ('120.00', 3))
+        # The group uses 90 + 50 + 20, even for a receipt discounted all the way to zero.
+        self.assertEqual((row['paid_cny'], row['entries']), ('160.00', 3))
+        self.link(3, platforms=[{'platform': 'openai', 'percent': '50'}])
+        self.assertEqual(self.summary(3, [{'cost': 800, 'actual_cost': 950}])['monthly_cny'], '80.00')
         self.assertEqual(corrected['amount'], '90.00')
         self.assertEqual((free['actual_amount'], discounted['actual_amount']), ('0.00', '30.00'))
         for other in ('gemini', 'kimi'):
             self.assertEqual((self.platform_row(other)['paid_cny'], self.platform_row(other)['entries']), (None, 0))
-        # A platform whose only payment was fully discounted is real data: exactly zero, never missing.
+        # A fully discounted receipt still carries the original price, unlike a missing receipt.
         self.pay('80', platform='kimi', discounted_amount='0.00')
-        self.assertEqual((self.platform_row('kimi')['paid_cny'], self.platform_row('kimi')['entries']), ('0.00', 1))
+        self.assertEqual((self.platform_row('kimi')['paid_cny'], self.platform_row('kimi')['entries']), ('80.00', 1))
         self.assertEqual(self.platform_row('gemini')['paid_cny'], None)
 
     def test_usd_payments_convert_once_at_the_frozen_rate_and_only_their_own_site(self):
@@ -629,12 +652,19 @@ class GroupCostsTests(unittest.TestCase):
         self.pay('10', currency='USD')  # 70.00 yuan at the frozen rate
         self.pay('10', currency='USD', discounted_amount='5')  # 70.00 booked, 35.00 actually paid at 7.00
         self.h.store.set_setting('price_basis', {'cny_per_usd': '9.99'})
-        self.assertEqual(self.platform_row('openai')['paid_cny'], '105.00')  # a moved rate never reprices a booking
+        self.assertEqual(self.platform_row('openai')['paid_cny'], '140.00')  # a moved rate never reprices a booking
+        self.link(3, platforms=[{'platform': 'openai', 'percent': '60', 'annual': True}])
+        result = self.summary(3, [{'cost': 100, 'actual_cost': 90}])
+        self.assertEqual((result['monthly_cny'], result['break_even_multiplier']), ('7.00', '0.7'))
+        self.assertEqual(result['cost_breakdown'][0]['paid_cny'], '140.00')
+        book = asyncio.run(self.h.book.view('2026-12'))
+        for totals in (book['summary'], book['annual_summary']):
+            self.assertEqual((totals['expense'], totals['actual_expense']), ('140.00', '105.00'))
         site = self.h.site[0]
         self.h.site[0] = OTHER_SITE
         asyncio.run(self.h.book.create(payment('999'), 'other-site-payment'))  # belongs to the other instance
         self.h.site[0] = site
-        self.assertEqual((self.platform_row('openai')['paid_cny'], self.platform_row('openai')['entries']), ('105.00', 2))
+        self.assertEqual((self.platform_row('openai')['paid_cny'], self.platform_row('openai')['entries']), ('140.00', 2))
 
     def test_cost_payments_count_but_plans_and_unpaid_budgets_never_do(self):
         rows = self.h.save_costs([
@@ -816,10 +846,10 @@ class GroupCostsTests(unittest.TestCase):
         self.assertTrue(result['reason'])
 
     def test_annual_allocation_amortizes_across_groups_platforms_and_discounts(self):
-        # 240 for the year, corrected down from 300, a discounted 120 that becomes 60, a voided
-        # 999 that never counts: 300 covered yuan for openai, amortized to exactly 25 per month.
-        self.correct(self.pay('300', date='2026-06-15'), '实际年付金额', amount='240')
-        self.pay('120', date='2026-06-20', discounted_amount='60')
+        # The corrected 240 and original 60 count even though the second receipt cost only 30.
+        # The voided 999 never counts: 300 covered yuan for openai, exactly 25 per month.
+        self.correct(self.pay('300', date='2026-06-15'), '更正年付原价', amount='240')
+        self.pay('60', date='2026-06-20', discounted_amount='30')
         self.void(self.pay('999', date='2026-06-21'))
         self.pay('600', date='2026-12-10', platform='gemini')  # monthly platform inside the window
         self.link(3, platforms=[{'platform': 'openai', 'percent': '60', 'annual': True},

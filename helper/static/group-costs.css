@@ -88,6 +88,8 @@
 .gc-sum-item dt, .gc-scale, .gc-foot, .helper-gc-summary p { font-size: .75rem; line-height: 1.25rem; color: var(--gc-ink-2); }
 .gc-sum-item dd { margin: .125rem 0 0; font-size: 1rem; line-height: 1.4; font-weight: 600; color: var(--gc-ink); overflow-wrap: anywhere; }
 .gc-headline dd { font-size: 1.625rem; line-height: 1.2; letter-spacing: -.025em; }
+.helper-gc-summary .gc-deduction { margin: 0; overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
+.gc-deduction strong { display: inline-block; max-width: 100%; color: var(--gc-ink); font-size: .875rem; font-weight: 500; word-break: keep-all; }
 .gc-meter { position: relative; padding: 0 .55rem; }
 .gc-meter svg { display: block; overflow: visible; }
 .gc-meter rect { stroke: var(--gc-surface); stroke-width: 2; }
@@ -131,8 +133,8 @@
 }
 @container (max-width: 22rem) {
   .gc-sum-grid { grid-template-columns: 1fr; gap: .25rem; }
-  .gc-sum-grid .gc-sum-item { display: flex; justify-content: space-between; gap: .5rem; }
-  .gc-sum-grid dd { margin: 0; }
+  .gc-sum-grid .gc-sum-item { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0 .5rem; }
+  .gc-sum-grid dd { margin: 0 0 0 auto; }
   .gc-cost-platform li { grid-template-columns: auto minmax(0, 1fr); gap: .125rem .625rem; }
   .gc-cost-platform li > :first-child { grid-column: 1 / -1; }
   .gc-equation math, .gc-equation mtext { font-size: .75rem; }

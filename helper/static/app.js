@@ -1224,7 +1224,7 @@ function pricingSection(version, refreshModels) {
     el('div', { class: 'rules-section-head' }, el('div', {}, el('h2', {}, '定价设置'), el('p', {}, '折算基准用于模型价格比较、成本项和外币流水，不改变站点计费。'))),
     el('div', { class: 'overview-grid' }, comparisonBasisCard(version),
       modelSupplementsCard(version, refreshModels)),
-    card('分组月费', '按官方订阅实付或预算估算近 30 天保本倍率，不改费率，不生成流水。', costs));
+    card('分组月费', '按订阅原价、固定月费或预算估算回本倍率，不改费率，不生成流水。', costs));
 }
 function modelMetricsCard(version) {
   const body = el('div', {}, el('div', { class: 'loading' }, el('span', { class: 'spinner' }), '正在读取统计数据…'));
@@ -1373,7 +1373,7 @@ function editOperation(refresh, item = null, linked = null, labels = {}) {
     discountedInput.disabled = !expense;
     if (!expense) discountedInput.value = '';
     amountCaption.textContent = expense
-      ? '原币金额按凭证填写折扣前原价（用于对外统计口径）；实付有折扣时，在折扣后金额填写同币种实际支付金额，留空默认与原币金额一致。美元按折算基准换算成人民币入账。'
+      ? '原币金额按凭证填写折扣前原价（用于对外统计和官方订阅分摊）；实付有折扣时，在折扣后金额填写同币种实际支付金额，留空默认与原币金额一致。美元按折算基准换算成人民币入账。'
       : '按凭证填写实际收到的原币金额。美元按折算基准换算成人民币入账。';
   };
   direction.addEventListener('change', syncDiscounted);
@@ -1800,28 +1800,34 @@ function metricsTable(data, kind, groupName) {
     comparison?.reference_stale && `使用上次核验的公开价格库缓存 · ${fmtTime(comparison.reference_at)}。`,
     comparison && comparison.scope !== 'standard' && '请选择可确认按量计费的分组，以比较本站与参考价。',
     comparison && !hasBasis && '未设置折算基准，暂无法比较。',
-    hasBasis && `折算基准：¥1 = ${basis.credits_per_cny} 额度，US$1 = ¥${basis.cny_per_usd}${basis.effective_at ? ` · ${fmtTime(basis.effective_at)}` : ''}`,
-    comparison?.excluded > 0 && `${comparison.excluded} 个模型未计入比较。`]
+    hasBasis && `折算基准：¥1 = ${basis.credits_per_cny} 额度，US$1 = ¥${basis.cny_per_usd}${basis.effective_at ? ` · ${fmtTime(basis.effective_at)}` : ''}`]
     .filter(Boolean).map(message => el('p', { class: 'caption px-5 py-1' }, message));
   if (!source.length) return [empty('暂无统计数据'), ...captions];
   const overview = [];
   if (comparison) {
     const range = data.start_date && data.end_date ? `${data.start_date} 至 ${data.end_date}` : '近 30 天';
-    const details = [el('p', { class: 'caption' }, `比较范围：${groupName} · ${range} · 全站用户用量`)];
+    const details = [el('p', { class: 'caption' }, `比较范围：${groupName} · ${range} · 全组用户的余额扣费`)];
     const official = comparison.official;
     const amount = v => (typeof v === 'number' || (typeof v === 'string' && v.trim() !== '')) && Number.isFinite(Number(v));
+    const deduction = totals => amount(totals.actual_cost) ? `（扣 ${totals.actual_cost} 额度）` : '';
     if (comparison.scope === 'standard' && hasBasis && official?.rows > 0 && [official.site_cny, official.reference_cny, official.difference_cny].every(amount)) {
       const diff = Number(official.difference_cny), pct = Math.abs(Number(official.percent));
       const share = Number(official.reference_cny) > 0 && amount(official.percent) ? `（${pct === 0 ? '＜0.01' : pct}%）` : '';
       const headline = diff === 0 ? '预计与官方持平' : `预计${diff < 0 ? '节省' : '多花'} ¥${String(official.difference_cny).replace(/^-/, '')}${share}`;
       details.push(el('h3', { class: 'stat-value', 'aria-label': headline }, priceDetailButton(headline, 'total', { comparison: official, price_source: 'catalog' }, comparison)),
-        el('p', { class: 'caption' }, priceDetailButton(`官方参考 ¥${official.reference_cny} ｜ 本站折算 ¥${official.site_cny} · ${official.rows} 个模型`, 'total', { comparison: official, price_source: 'catalog' }, comparison)));
+        el('p', { class: 'caption' }, priceDetailButton(`仅 ${official.rows} 个可比模型：官方参考 ¥${official.reference_cny} ｜ 本站折算 ¥${official.site_cny}${deduction(official)}`, 'total', { comparison: official, price_source: 'catalog' }, comparison)));
     } else if (comparison.scope === 'standard' && hasBasis) {
       details.push(el('p', { class: 'caption' }, '没有可与官方参考价完整比较的用量。'));
     }
     const custom = comparison.custom;
     if (comparison.scope === 'standard' && custom?.rows > 0 && amount(custom.site_cny) && amount(custom.reference_cny)) {
-      details.push(el('p', { class: 'caption' }, priceDetailButton(`管理员补录 · 未核验为官方价：补录参考 ¥${custom.reference_cny} ｜ 本站折算 ¥${custom.site_cny}（不计入官方比较）`, 'total', { comparison: custom, price_source: 'custom' }, comparison)));
+      details.push(el('p', { class: 'caption' }, priceDetailButton(`管理员补录 · 未核验为官方价：补录参考 ¥${custom.reference_cny} ｜ 本站折算 ¥${custom.site_cny}${deduction(custom)}（不计入官方比较）`, 'total', { comparison: custom, price_source: 'custom' }, comparison)));
+    }
+    if (comparison.excluded > 0) {
+      const skipped = comparison.excluded_usage;
+      const credits = comparison.scope === 'standard' && amount(skipped?.actual_cost) ? `，共扣 ${skipped.actual_cost} 额度` : '';
+      const converted = credits && amount(skipped.site_cny) ? `，折合 ¥${skipped.site_cny}` : '';
+      details.push(el('p', { class: 'caption' }, `${comparison.excluded} 个模型未计入比价${credits}${converted}。`));
     }
     overview.push(el('div', { class: 'card-body' }, details));
   }

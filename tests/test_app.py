@@ -924,6 +924,7 @@ class AppTests(unittest.TestCase):
                 self.assertNotIn(retired, row)
         self.assertEqual(body["summary"], {"rows": 4, "unpriced": 1, "estimated": 0, "actual_cost": "102.00", "net": None, "coverage": "ok"})
         self.assertEqual(body["comparison"], {"basis": basis, "break_even_credits_per_usd": "72", "reference_at": "2026-12-01T00:00:00+00:00", "excluded": 2, "scope": "standard",
+                                              "excluded_usage": {"actual_cost": "6.00", "site_cny": "0.60"},
                                               "official": {"rows": 1, "actual_cost": "72.00", "reference_usd": "1.25", "site_cny": "7.20", "reference_cny": "9.00",
                                                            "difference_cny": "-1.80", "percent": "-20.00"},
                                               "custom": {"rows": 1, "actual_cost": "30.00", "reference_usd": "3.50", "site_cny": "3.00", "reference_cny": "25.20",
@@ -969,6 +970,7 @@ class AppTests(unittest.TestCase):
         self.assertEqual((local["comparison"]["difference_cny"], local["comparison"]["percent"]), ("-22.20", "-88.10"))
         self.assertEqual(body["summary"], {"rows": 3, "unpriced": None, "estimated": 0, "actual_cost": "30.00", "net": None, "coverage": "unavailable"})
         self.assertEqual(body["comparison"], {"basis": self.store.get_setting("price_basis"), "break_even_credits_per_usd": "72", "reference_at": None, "excluded": 2, "scope": "standard",
+                                              "excluded_usage": {"actual_cost": "77.00", "site_cny": "7.70"},
                                               "official": None, "custom": {"rows": 1, "actual_cost": "30.00", "reference_usd": "3.50", "site_cny": "3.00",
                                                                           "reference_cny": "25.20", "difference_cny": "-22.20", "percent": "-88.10"}})
 
@@ -1039,6 +1041,32 @@ class AppTests(unittest.TestCase):
         self.assertTrue(invalid['reason'])
         self.assertIsNone(invalid.get('break_even_multiplier'))
 
+    def test_reconcile_pre_multiplier_usage_with_official_custom_and_excluded_deductions(self):
+        self.enable_modules(pricing=True)
+        self.set_basis()
+        self.catalog.ensure = AsyncMock(return_value=True)
+        self.store.set_setting('pricing_settings', {'model_prices': {'local': {'input': '2'}}})
+        self.catalog.models['partial'] = {'input_cost_per_token': 0.000002}
+        rows = [self.usage('gpt-sample', 120, cost=100, input_tokens=1_000_000),
+                self.usage('local', 24, cost=20, input_tokens=1_000_000),
+                self.usage('partial', 8.25, cost=7, output_tokens=10),
+                self.usage('unknown', 3.75, cost=3)]
+        self.upstream.models = AsyncMock(return_value={'models': rows})
+        portal = '/_helper/api/portal/models'
+        admin = self.portal('admin-jwt')
+        for url, headers in (('/_helper/api/admin/analytics/models', self.auth), (portal, admin)):
+            data = self.client.get(url, headers=headers).json()
+            group, cmp = data['group_estimate'], data['comparison']
+            self.assertEqual((group['standard_credits'], group['effective_multiplier']), ('130.00', '1.2'))
+            self.assertEqual((group['actual_credits'], group['actual_cny']), ('156.00', '15.60'))
+            self.assertEqual((cmp['official']['site_cny'], cmp['custom']['site_cny'], cmp['excluded']), ('12.00', '2.40', 2))
+            self.assertEqual(cmp['excluded_usage'], {'actual_cost': '12.00', 'site_cny': '1.20'})
+        self.assertEqual(self.upstream.models.await_count, 2)
+        self.upstream.models.return_value = {'models': [*rows, self.usage('bad', 1, actual_cost=None)]}
+        invalid = self.client.get(portal, headers=admin).json()
+        self.assertNotIn('excluded_usage', invalid['comparison'])
+        self.assertIsNone(invalid['group_estimate'].get('actual_cny'))
+
     def test_member_meter_uses_group_denominator_and_live_receipts_but_no_private_operands(self):
         self.enable_modules(pricing=True)
         self.set_basis()
@@ -1055,7 +1083,7 @@ class AppTests(unittest.TestCase):
 
         day = self.client.get(path, headers=self.auth).json()['end_date']
         entry = {'date': day, 'direction': 'expense', 'category': 'subscription', 'subscription_platform': 'openai',
-                 'amount': '500', 'discounted_amount': '300', 'note': 'private-receipt'}
+                 'amount': '300', 'discounted_amount': '180', 'note': 'private-receipt'}
         created = self.client.post(payment, headers={**self.auth, 'Idempotency-Key': 'meter-purchase'}, json=entry)
         self.assertEqual(created.status_code, 200, created.text)
         url = f"{payment}/{created.json()['id']}"
@@ -1078,11 +1106,20 @@ class AppTests(unittest.TestCase):
             self.assertEqual(data['group_meter'], {'break_even_multiplier': '0.5', 'lower_multiplier': '0.4',
                                                    'upper_multiplier': '0.6', 'status': 'balanced'})
             for private in ('group_estimate', 'monthly_cny', 'standard_credits', 'actual_credits', 'effective_multiplier',
-                            'private-receipt', 'private-group-model', 'discounted_amount', '180.00', '3600', '2500'):
+                            'private-receipt', 'private-group-model', 'discounted_amount', 'actual_cny', 'fee_comparison',
+                            '300.00', '180.00', '3600', '2500'):
                 self.assertNotIn(private, response.text)
         self.assertEqual(self.upstream.model_tokens, ['user-jwt', 'user-jwt', None, 'other-user-jwt'])
-        corrected = self.client.put(url, headers=self.auth, json={**entry, 'discounted_amount': '450',
-                                                                  'revision': 1, 'reason': '更正凭证'})
+        tag = self.client.get(path, headers=self.auth).headers['etag']
+        discount = self.client.put(url, headers=self.auth, json={**entry, 'discounted_amount': '0',
+                                                                 'revision': 1, 'reason': '更正折扣'})
+        self.assertEqual(discount.status_code, 200, discount.text)
+        self.assertEqual(discount.json()['actual_amount'], '0.00')
+        self.assertEqual(self.client.get(path, headers=self.auth).headers['etag'], tag)
+        self.assertEqual(self.client.get(portal, headers=member).json()['group_meter']['break_even_multiplier'], '0.5')
+        corrected = self.client.put(url, headers=self.auth, json={**entry, 'amount': '450', 'discounted_amount': '0',
+                                                                  'revision': 2, 'reason': '更正原价'})
+        self.assertNotEqual(self.client.get(path, headers=self.auth).headers['etag'], tag)
         self.assertEqual(corrected.status_code, 200, corrected.text)
         self.assertEqual(self.client.get(portal, headers=member).json()['group_meter']['status'], 'loss')
         self.set_basis('4')
@@ -1093,7 +1130,7 @@ class AppTests(unittest.TestCase):
         configure(False)
         self.assertNotIn('group_meter', self.client.get(portal, headers=member).json())
         configure(True)
-        voided = self.client.post(url + '/void', json={'revision': 2, 'reason': '撤销凭证'}, headers=self.auth)
+        voided = self.client.post(url + '/void', json={'revision': 3, 'reason': '撤销凭证'}, headers=self.auth)
         self.assertEqual(voided.status_code, 200, voided.text)
         self.assertNotIn('group_meter', self.client.get(portal, headers=member).json())
         admin = self.client.get(portal, headers=self.portal('admin-jwt')).json()['group_estimate']

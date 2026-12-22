@@ -535,7 +535,7 @@ class _Totals:
         self.usd += usd
 
     def text(self, basis: dict[str, Decimal | None]) -> dict[str, Any]:
-        return {"rows": self.rows, "actual_cost": money_text(self.paid), **_amounts(self.paid, self.usd, basis)}
+        return {"rows": self.rows, "actual_cost": comparable_amount(self.paid), **_amounts(self.paid, self.usd, basis)}
 
 
 class PriceComparison:
@@ -559,6 +559,7 @@ class PriceComparison:
             self.basis_document = {**{key: basis.get(key) for key in BASIS_KEYS}, "effective_at": basis.get("effective_at")}
         self.totals = {"catalog": _Totals(), "custom": _Totals()}
         self.excluded = self.unpriced = self.estimated = 0
+        self.excluded_paid = Decimal(0)
 
     def reference(self, stat):
         return reference_price(stat, self.catalog, self.custom, self.available)
@@ -602,6 +603,10 @@ class PriceComparison:
             status = "no_basis" if missing else "ok"
         else:
             self.excluded += 1
+            # A missing reference need not hide a known deduction. A missing deduction
+            # anywhere in this bucket, however, makes its subtotal unknowable.
+            if self.excluded_paid is not None:
+                self.excluded_paid = self.excluded_paid + paid if paid is not None else None
             if self.scope != "standard":
                 status = "scope"
             elif paid is None or invalid:
@@ -631,7 +636,13 @@ class PriceComparison:
             with localcontext() as ctx:
                 ctx.prec = max(ctx.prec, len(credits.as_tuple().digits) + len(cny.as_tuple().digits))
                 rate["break_even_credits_per_usd"] = _operand(credits * cny)
-        return {"basis": self.basis_document, **rate,
+        excluded = {}
+        if self.excluded and self.excluded_paid is not None:
+            excluded['excluded_usage'] = {
+                'actual_cost': comparable_amount(self.excluded_paid),
+                'site_cny': comparable_amount(self.excluded_paid / credits) if credits else None,
+            }
+        return {"basis": self.basis_document, **rate, **excluded,
                 "reference_at": self.catalog.reference_at if self.available else None,
                 **({"reference_stale": True} if self.available and self.catalog.stale else {}),
                 **({"reference_bundled": True} if self.available and self.catalog.bundled else {}),

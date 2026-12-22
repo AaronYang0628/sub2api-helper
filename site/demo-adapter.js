@@ -398,6 +398,8 @@
     const group_id = Number(query.get('group_id')) || eligible[0].id;
     const rows = (USAGE[group_id] || []).map(usageRow).sort((a, b) => (a.actual_cost === null) - (b.actual_cost === null) || b.actual_cost - a.actual_cost || a.model.localeCompare(b.model));
     const judged = source => rows.filter(row => row.comparison.source === source), official = judged('catalog'), custom = judged('custom');
+    const excluded = judged(null);
+    const excludedPaid = excluded.reduce((sum, row) => sum + row.actual_cost, 0);
     const standard = rows.reduce((sum, row) => sum + row.cost, 0);
     const paid = rows.reduce((sum, row) => sum + row.actual_cost, 0);
     // Example: the two groups share one annual and one monthly platform.
@@ -415,14 +417,16 @@
     const day = offset => new Date(Date.now() + 8 * 3600000 - offset * 86400000).toISOString().slice(0, 10);
     return { start_date: query.get('start_date') || day(29), end_date: query.get('end_date') || day(0), group_id,
       group_estimate: query.has('start_date') || !standard ? null : { monthly_cny: fixed(monthly), standard_credits: operand(standard),
-        source: 'paid', cost_breakdown, credits_per_cny: String(CREDITS), actual_credits: operand(paid),
+        source: 'paid', cost_breakdown, credits_per_cny: String(CREDITS), actual_credits: operand(paid), actual_cny: fixed(paid / CREDITS),
+        fee_comparison: paid > monthly * CREDITS ? '>' : paid < monthly * CREDITS ? '<' : '=',
         lower_multiplier: String(lower), upper_multiplier: String(upper), status: ratio < lower ? 'profit' : ratio > upper ? 'loss' : 'balanced',
         effective_multiplier: operand(paid / standard), break_even_multiplier: operand(ratio), reason: '' },
       groups: eligible.map(({ id, name, platform, subscription_type }) => ({ id, name, platform, subscription_type })), catalog: true,
       models: rows, summary: { rows: rows.length, unpriced: rows.length - official.length - custom.length, estimated: 0,
         actual_cost: fixed([...official, ...custom].reduce((sum, row) => sum + row.actual_cost, 0)), net: null, coverage: 'ok' },
       comparison: { basis: BASIS, break_even_credits_per_usd: String(round(CREDITS * RATE, 8)), reference_at: REFERENCE_AT,
-        official: totalsOf(official), custom: totalsOf(custom), excluded: rows.length - official.length - custom.length, scope: 'standard' } };
+        official: totalsOf(official), custom: totalsOf(custom), excluded: excluded.length, scope: 'standard',
+        ...(excluded.length ? { excluded_usage: { actual_cost: fixed(excludedPaid), site_cny: fixed(excludedPaid / CREDITS) } } : {}) } };
   }
   function node(tag, attrs = {}, ...children) {
     const element = document.createElement(tag);

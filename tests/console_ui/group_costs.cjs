@@ -307,12 +307,14 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
     const publish = editor.getByRole('checkbox', { name: '向本组用户展示倍率与状态' });
     assert.equal(await publish.isChecked(), false);
     await source.selectOption('paid');
+    assert.equal(await source.locator('option:checked').textContent(), '官方订阅原价（按流水）');
+    await editor.getByText(/美元按记账时的汇率换算，不用折扣后金额/).waitFor();
     const glm = editor.getByRole('checkbox', { name: /智谱 GLM/ });
     const glmAnnual = editor.getByRole('switch', { name: '智谱 GLM 年付' });
     const glmPercent = editor.getByRole('textbox', { name: /智谱 GLM 在本组/ });
     assert.equal(await glm.isChecked(), false);
     assert(await glmAnnual.isEnabled(), 'September GLM payment: annual toggle must be usable before selecting the platform');
-    await editor.getByText('近 30 天无实付，近一年 1 笔实付 ¥1200.00，可直接开启年付').waitFor();
+    await editor.getByText('近 30 天无付款，近一年 1 笔，原价合计 ¥1200.00，可直接开启年付').waitFor();
     const beforeGLM = writes.length;
     await glmAnnual.click();
     assert(await glm.isChecked() && await glmPercent.isEnabled());
@@ -336,19 +338,19 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
     await editor.getByText('本组折合月费：¥40.00').waitFor();
     await picker.selectOption('2');
     await glmAnnual.uncheck();
-    await editor.getByText(/智谱 GLM 暂无实付/).waitFor();
+    await editor.getByText(/智谱 GLM 暂无付款记录/).waitFor();
     await glm.uncheck();
     await editor.getByText('¥300.00 · 2 笔', { exact: true }).waitFor();
     await editor.getByRole('checkbox', { name: /OpenAI/ }).check();
     await editor.getByRole('textbox', { name: /OpenAI 在本组/ }).fill('60');
-    await editor.getByText('本组近 30 天分摊实付：¥180.00').waitFor();
-    await editor.getByText('添加暂无实付的平台').click();
+    await editor.getByText('本组折合月费：¥180.00').waitFor();
+    await editor.getByText('添加暂无付款记录的平台').click();
     const gemini = editor.getByRole('checkbox', { name: /Gemini/ });
     const geminiAnnual = editor.getByRole('switch', { name: 'Gemini 年付' });
     assert(await geminiAnnual.isDisabled(), 'no receipt or selection: do not link a platform implicitly');
     await gemini.check();
     assert(await geminiAnnual.isEnabled(), 'explicit selection still permits setting up a future annual subscription');
-    await editor.getByText(/Gemini 暂无实付/).waitFor();
+    await editor.getByText(/Gemini 暂无付款记录/).waitFor();
     await gemini.uncheck();
     await publish.check();
     assert.equal(await save.isDisabled(), true);
@@ -357,12 +359,12 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
     assert.equal(await save.isDisabled(), true);
     await editor.getByLabel('倍率上限').fill('0.6');
     await save.click();
-    await editor.getByText('已保存：OpenAI 实付 60%').waitFor();
+    await editor.getByText('已保存：OpenAI 月付原价 60%').waitFor();
     assert.deepEqual(writes.at(-1).body, { group_id: 2, fixed_cny: null, shares: [], platforms: [{ platform: 'openai', percent: '60' }],
       lower_multiplier: '0.4', upper_multiplier: '0.6', public_meter: true });
     config.subscriptions[0].paid_cny = '333.33';
     await editor.getByRole('button', { name: '重新读取配置与流水' }).click();
-    await editor.getByText('本组近 30 天分摊实付：¥199.998').waitFor();
+    await editor.getByText('本组折合月费：¥199.998').waitFor();
     assert.equal(await publish.isChecked(), true);
     await picker.selectOption('1');
     await source.selectOption('paid');
@@ -388,9 +390,9 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
     assert(await annual.isChecked());
     await editor.getByText('本组折合月费：¥60.00').waitFor();
     await annual.uncheck();
-    await editor.getByText('本组近 30 天分摊实付：¥199.998').waitFor();
+    await editor.getByText('本组折合月费：¥199.998').waitFor();
     await save.click();
-    await editor.getByText('已保存：OpenAI 实付 60%').waitFor();
+    await editor.getByText('已保存：OpenAI 月付原价 60%').waitFor();
     assert.equal(writes.at(-1).body.platforms[0].annual, false);
     // A payment older than 30 days is discoverable, with exact annual amortization.
     const kimi = editor.getByRole('checkbox', { name: /Kimi/ });
@@ -432,20 +434,40 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
       const host = document.getElementById('summary-root');
       host.replaceChildren(window.helperGroupCosts.summary(input));
     }, data);
-    const estimate = { monthly_cny: '300.00', standard_credits: '6000', actual_credits: '7200', credits_per_cny: '10',
+    const estimate = { monthly_cny: '300.00', standard_credits: '6000', actual_credits: '7200', actual_cny: '720.00', credits_per_cny: '10',
       effective_multiplier: '1.20', break_even_multiplier: '0.50', reason: '' };
     await renderSummary(estimate);
     const summaryPanel = page.locator('.helper-gc-summary');
     await summaryPanel.locator('.gc-headline').getByText('0.50×', { exact: true }).waitFor();
     const summaryText = await summaryPanel.textContent();
-    for (const expected of ['保本有效倍率', '同期实际有效倍率', '1.20×', '¥300.00/月', '6000 额度', '近 30 天', '非实收', '不代表利润']) {
+    for (const expected of ['这个分组收多少倍能回本？', '近 30 天平均收费倍率', '1.20×', '¥300.00/月', '全组用量（乘倍率前）', '6,000 额度', '不代表实际收入或利润']) {
       assert(summaryText.includes(expected), `summary mentions ${expected}`);
     }
+    assert.match(await summaryPanel.innerText(), /全组实际扣费（乘倍率后，含未比价模型）：7,200 额度 ÷ 10 额度\/元 ≈ ¥720\.00/);
     assert.equal(await summaryPanel.locator('.gc-sum-detail p').first().isVisible(), false, 'the derivation stays collapsed');
     await summaryPanel.locator('.gc-sum-detail summary').click();
     const derivation = await summaryPanel.locator('.gc-sum-detail').textContent();
     assert(derivation.includes('300.00 × 10') && derivation.includes('6000') && derivation.includes('7200'), 'both equations substitute the actual figures');
     assert.equal(await summaryPanel.locator('math mfrac').count(), 4);
+    await renderSummary({ ...estimate, standard_credits: '10000.12345678', actual_credits: '12000.14814814', actual_cny: '1200.01481481' });
+    assert.match(await summaryPanel.innerText(), /10,000\.12 额度/);
+    assert.match(await summaryPanel.innerText(), /12,000\.15 额度 ÷ 10 额度\/元 ≈ ¥1,200\.01/);
+    await summaryPanel.locator('.gc-sum-detail summary').click();
+    assert.match(await summaryPanel.innerText(), /12000\.14814814 额度 ÷ 10 额度\/元 ≈ ¥1200\.01481481/);
+    const deduction = summaryPanel.locator('.gc-deduction');
+    const paidGroup = { ...estimate, source: 'paid', monthly_cny: '5151.00', actual_credits: '68765.26', actual_cny: '6876.526', fee_comparison: '>' };
+    await renderSummary(paidGroup);
+    assert.match(await deduction.textContent(), /68,765\.26 额度 ÷ 10 额度\/元 ≈ ¥6,876\.53 > 本组折合月费 ¥5151\.00$/);
+    await renderSummary({ ...paidGroup, fee_comparison: '<', actual_credits: '51509.99', actual_cny: '5150.999' });
+    assert.match(await deduction.textContent(), /¥5150\.999 < 本组折合月费 ¥5151\.00$/);
+    await renderSummary({ ...paidGroup, actual_credits: '51510', actual_cny: '5151.00', fee_comparison: '=' });
+    assert.match(await deduction.textContent(), /¥5151\.00 = 本组折合月费 ¥5151\.00$/);
+    await renderSummary({ ...paidGroup, source: 'template' });
+    assert.match(await deduction.textContent(), /> 月费预算 ¥5151\.00$/);
+    for (const field of ['monthly_cny', 'actual_cny', 'credits_per_cny', 'fee_comparison']) {
+      await renderSummary({ ...paidGroup, [field]: null });
+      assert.doesNotMatch(await deduction.textContent(), /本组折合月费/);
+    }
     // Zero is a figure, null is missing; a bare reason renders without a single number.
     await renderSummary({ monthly_cny: null, standard_credits: null, effective_multiplier: '0', break_even_multiplier: null, reason: `${xssText}未配置分组月费` });
     await summaryPanel.getByText('0×', { exact: true }).waitFor();
@@ -456,7 +478,7 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
     await renderSummary(undefined);
     assert.equal((await summaryPanel.locator('dd').allTextContents()).every(value => value === '—'), true, 'a missing payload renders an inert panel');
     const bands = { ...estimate, source: 'paid', lower_multiplier: '0.4', upper_multiplier: '0.6', status: 'balanced' };
-    for (const [ratio, status, label, position] of [['0', 'profit', '盈利倾向', 0], ['2', 'loss', '亏损倾向', 100], ['0.50', 'balanced', '平衡区间', 50]]) {
+    for (const [ratio, status, label, position] of [['0', 'profit', '预计有结余', 0], ['2', 'loss', '可能要贴钱', 100], ['0.50', 'balanced', '基本持平', 50]]) {
       await renderSummary({ ...bands, status, break_even_multiplier: ratio });
       const meter = summaryPanel.locator('.gc-meter');
       assert((await meter.getAttribute('aria-label')).includes(label));
@@ -465,14 +487,15 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
       await meter.locator('.gc-tooltip').waitFor();
     }
     await picker.selectOption('2');
-    const annualSummary = { ...bands, monthly_cny: '60.00', standard_credits: '1200', actual_credits: '600', effective_multiplier: '0.5',
+    const annualSummary = { ...bands, monthly_cny: '60.00', standard_credits: '1200', actual_credits: '600', actual_cny: '60.00', effective_multiplier: '0.5',
       cost_breakdown: [{ name: 'OpenAI', platform: 'openai', annual: true, entries: 3, paid_cny: '1200.00', monthly_cny: '100.00',
         allocations: [{ group_id: 1, group_name: xssText, current: false, percent: '40', amount_cny: '40.00' },
           { group_id: 2, group_name: '主力组', current: true, percent: '60', amount_cny: '60.00' }] }] };
     await renderSummary(annualSummary);
     await summaryPanel.locator('.gc-sum-detail summary').click();
     const breakdown = summaryPanel.locator('.gc-cost-breakdown');
-    await breakdown.getByText(/3 笔实付 ¥1200.00 ÷ 12 ≈ ¥100.00/).waitFor();
+    await breakdown.getByText(/3 笔，原价合计 ¥1200.00 ÷ 12 ≈ ¥100.00/).waitFor();
+    await breakdown.getByText(/记账时的汇率，不计折扣/).waitFor();
     assert.match(await breakdown.locator('li').first().textContent(), /主力组本组60%¥60.00/);
     assert((await breakdown.locator('li').last().textContent()).includes(xssText));
     assert.equal(await breakdown.locator('img').count(), 0);

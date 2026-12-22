@@ -488,6 +488,18 @@ class ComparisonTests(unittest.TestCase):
         self.assertEqual((rows[0]["status"], rows[0]["reference_usd"]), ("ok", "2.00"))
         self.assertIsNone(summary["custom"])
 
+    def test_excluded_deductions_are_separate_and_converted_after_summing(self):
+        stats = [usage('unknown', 1), usage('partial', 1, output_tokens=1)]
+        _, summary = self.compare(stats, basis={'credits_per_cny': '3'})
+        self.assertEqual(summary['excluded_usage'], {'actual_cost': '2.00', 'site_cny': '0.66666667'})
+        self.assertIsNone(summary['official'])
+        self.assertIsNone(summary['custom'])
+        self.assertEqual(self.compare(stats, basis=None)[1]['excluded_usage'], {'actual_cost': '2.00', 'site_cny': None})
+        self.assertEqual(self.compare([usage('unknown', 0)])[1]['excluded_usage'], {'actual_cost': '0.00', 'site_cny': '0.00'})
+        for bad in (None, -1, False, float('nan')):
+            for rows in (stats + [stats[0] | {'actual_cost': bad}], [stats[0] | {'actual_cost': bad}] + stats):
+                self.assertNotIn('excluded_usage', self.compare(rows)[1])
+
     def test_without_a_basis_the_raw_amounts_remain_and_nothing_is_compared(self):
         stat = usage("gpt-sample", 72, input_tokens=1_000_000, output_tokens=62_500)
         raw = {"rows": 1, "actual_cost": "72.00", "reference_usd": "1.25", "site_cny": None, "reference_cny": None,
