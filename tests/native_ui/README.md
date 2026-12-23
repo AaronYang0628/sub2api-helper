@@ -14,7 +14,7 @@ HELPER_PLAYWRIGHT_PATH=/path/to/playwright-core HELPER_CHROMIUM_PATH=/usr/bin/ch
   node tests/native_ui/test.cjs
 ```
 
-With the same environment, `node tests/native_ui/polls.cjs` covers the original announcement editor, popup and bell details, and `node tests/console_ui/group_costs.cjs` exercises the monthly allocation editor. These are standalone offline suites using the production components.
+With the same environment, `node tests/native_ui/polls.cjs` covers the original announcement editor, popup and bell details, and `node tests/console_ui/group_costs.cjs` exercises the monthly allocation editor. `node tests/native_ui/campaigns.cjs` covers the signed-in activity banner and clock. `node tests/console_ui/group_ops.cjs` covers promotion scheduling and price synchronization. These are standalone offline suites using the production components.
 
 Without `HELPER_PLAYWRIGHT_PATH`, the runner tries the installed `playwright-core` package.
 Screenshots and temporary CSS are written under a new `/tmp/helper-native-ui-*`

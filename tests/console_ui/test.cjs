@@ -489,7 +489,7 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
     });
     await page.goto(origin + '/_helper/setup#modules');
     await page.getByText('上游菜单与已保存的配置一致。', { exact: true }).waitFor();
-    assert.deepEqual(await page.locator('#navigation .nav-item').evaluateAll(nodes => nodes.map(n => n.textContent.trim())), ['规则', '功能与菜单', '智商检测', '排名与奖励', '运营流水', '运行与系统'], 'setup navigation includes operations');
+    assert.deepEqual(await page.locator('#navigation .nav-item').evaluateAll(nodes => nodes.map(n => n.textContent.trim())), ['规则', '功能与菜单', '智商检测', '排名与奖励', '分组运营', '运营流水', '运行与系统'], 'setup navigation includes operations');
     assert.equal(await page.locator('#connection-summary').isVisible(), true, 'connected setup shows compact connection summary bar');
     assert.equal(await page.locator('#connection-form').isVisible(), false, 'connected setup hides credential input form by default');
     const switches = page.locator('.module-bottom .helper-switch');
@@ -518,7 +518,7 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
     assert.equal(await page.locator('img').count(), 0, 'console icons use real local inline SVG, never fake raster assets');
     // The green custom-menu icons belong to sub2api's sidebar, not either surface in the Helper console.
     for (const [selector, names] of [
-      ['#navigation .nav-item', ['clock', 'grid', 'chartBar', 'trophy', 'creditCard', 'shield']],
+      ['#navigation .nav-item', ['clock', 'grid', 'chartBar', 'trophy', 'gift', 'creditCard', 'shield']],
       ['.module-icon', ['sparkles', 'chartBar', 'trophy', 'cube', 'creditCard', 'infoCircle', 'checkCircle']],
     ]) {
       const actual = await page.locator(`${selector} svg`).evaluateAll(nodes => nodes.map(n => n.innerHTML));
@@ -2017,7 +2017,7 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
     await embedded.locator('#rewards-settlements table').waitFor(); await embedded.locator('.overview-grid tbody tr').first().waitFor();
     assert.equal(await embedded.locator('main').getAttribute('aria-label'), '排名与奖励', 'embedded console names #rewards after its tab without a duplicate heading');
     assert.equal(await embedded.locator('.page-head, main h1').count(), 0);
-    assert.equal(await embedded.locator('#navigation .nav-item').count(), 6, 'embedded console offers the same six tabs');
+    assert.equal(await embedded.locator('#navigation .nav-item').count(), 7, 'embedded console offers the same seven tabs');
     await page.goto(origin + '/_helper/setup#operations');
     await page.locator('.ov-table').waitFor();
     assert((await page.locator('.helper-ops').textContent()).includes('200.00'));

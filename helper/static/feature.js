@@ -382,7 +382,7 @@ async function pricing(admin) {
       meterGroup = estimate ? state.group_id : null;
       if (estimate) output.append(helperGroupCosts.summary(estimate, { member: !admin }));
     } else if (groups.length && (admin || meterGroup === state.group_id)) {
-      output.append(node('p', { class: 'fv-muted' }, '切换到「近 30 天」查看这个分组收多少倍能回本。'));
+      output.append(node('p', { class: 'fv-muted' }, '切换到「近 30 天」查看这个分组设置什么倍率才能回本。'));
     }
     if (!models.length) { output.append(node('p', { class: 'fv-muted' }, groups.length ? '当前条件下暂无使用记录' : admin ? '暂无可用于价格统计的公开按量分组' : '你的 API Key 未绑定可用于价格统计的公开按量分组')); return; }
     output.append(node('section', { class: 'card fv-pricing-card' },

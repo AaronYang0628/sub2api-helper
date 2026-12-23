@@ -8,8 +8,8 @@ Reading the estimate never writes to the ledger:
     break-even effective multiplier = monthly fee (yuan) x credits per yuan / sum(cost)
     actual effective multiplier     = sum(actual_cost) / sum(cost)
 
-`cost` is upstream's pre-multiplier standard billing of the same raw, unfiltered
-models rows (already restricted to balance deductions by the caller's query), summed
+`cost` is upstream's charge before applying the group/user rate, not the public
+catalog price. Use the same balance-only rows for both amounts, summed
 as Decimal over every row — including models no reference price exists for.
 
 Configuration is stored per bound site under its own settings key, so a legacy
@@ -81,6 +81,28 @@ def _ratio_text(value: Decimal) -> str:
     return text or '0'
 
 
+def _suggested_multiplier(exact: Fraction) -> str | None:
+    # The upstream form takes steps of .001; groups.rate_multiplier is DECIMAL(10,4).
+    # Ceiling the displayed six-digit estimate can still leave the fee uncovered.
+    steps = max(1, math.ceil(exact * 1000))
+    return _plain(Decimal(steps) / 1000) if steps < 1_000_000_000 else None
+
+
+def _as_decimal(value: Fraction) -> Decimal:
+    return Decimal(value.numerator) / value.denominator
+
+
+def _coverage_text(coverage: Fraction) -> str:
+    percent = _as_decimal(coverage * 100)
+    rounded = format(percent, '.2f')
+    if rounded != '100.00' or coverage == 1:
+        return rounded
+    # Show two significant digits of a tiny surplus or shortfall rather than
+    # reporting 100.00% or printing a repeating decimal (¥299.99/¥300 → 99.9967%).
+    gap = _as_decimal(abs(coverage - 1) * 100)
+    return format(percent, f'.{1 - gap.adjusted()}f')
+
+
 def _money(value: Decimal) -> str:
     return format(value.quantize(CENT, rounding=ROUND_HALF_UP), 'f')
 
@@ -89,7 +111,7 @@ def _cost_text(value):
     if value is None:
         return None
     if isinstance(value, Fraction):
-        value = Decimal(value.numerator) / value.denominator
+        value = _as_decimal(value)
     return money_text(value)
 
 
@@ -123,9 +145,11 @@ class GroupCostWrite(Input):
     fixed_cny: Decimal | None = Field(default=None, gt=0, le=MAX_CNY, decimal_places=2)
     shares: list[CostShare] = Field(default_factory=list, max_length=50)
     platforms: list[PlatformShare] = Field(default_factory=list, max_length=len(SUBSCRIPTION_PLATFORMS))
+    # Kept for old consoles only. These values never determine coverage or publication.
     lower_multiplier: Decimal | None = Field(default=None, ge=0, le=10**9, decimal_places=6)
     upper_multiplier: Decimal | None = Field(default=None, gt=0, le=10**9, decimal_places=6)
     public_meter: bool = Field(default=False, strict=True)
+    public_details: bool = Field(default=False, strict=True)
 
     @model_validator(mode='after')
     def distinct_costs(self):
@@ -136,9 +160,13 @@ class GroupCostWrite(Input):
                 or len({s.platform for s in self.platforms}) != len(self.platforms)):
             raise ValueError('同一来源在一个分组内只能分摊一次')
         low, high = self.lower_multiplier, self.upper_multiplier
-        if low is not None or high is not None or self.public_meter:
+        if low is not None or high is not None:
             if not sources or low is None or high is None or low >= high:
                 raise ValueError('请配置分组成本，并填写从小到大的倍率上下限')
+        if self.public_meter and not sources:
+            raise ValueError('请先配置分组成本再展示回本倍率')
+        if self.public_details and not self.public_meter:
+            raise ValueError('展示经营明细前须先开启回本倍率与状态')
         return self
 
 
@@ -256,7 +284,8 @@ class GroupCosts:
                                                               for p in entry.get('platforms', [])],
                                 'lower_multiplier': entry.get('lower_multiplier'),
                                 'upper_multiplier': entry.get('upper_multiplier'),
-                                'public_meter': entry.get('public_meter') is True})
+                                'public_meter': entry.get('public_meter') is True,
+                                'public_details': entry.get('public_details') is True and entry.get('public_meter') is True})
         items = [{'cost_id': item['cost_id'], 'name': item['name'], 'cny_amount': _money(item['cny_amount'])}
                  for _, item in sorted(linkable.items())]
         return {**payments, 'groups': [{'id': group['id'], 'name': group.get('name')} for group in groups],
@@ -298,9 +327,12 @@ class GroupCosts:
                 raise CashbookError('分组配置、平台周期或订阅流水已变动，请重新读取后核对', 412)
             key = str(value.group_id)
             existing = document['allocations'].get(key)
-            if existing and (existing.get('platforms') or existing.get('lower_multiplier') is not None) and not (
-                    {'platforms', 'lower_multiplier', 'upper_multiplier', 'public_meter'} & value.model_fields_set):
-                raise CashbookError('请刷新控制台后再编辑含订阅流水或倍率区间的配置', 409)
+            if existing:
+                protected = existing.get('platforms') or existing.get('lower_multiplier') is not None or existing.get('public_meter')
+                if protected and not {'platforms', 'lower_multiplier', 'upper_multiplier', 'public_meter'} & value.model_fields_set:
+                    raise CashbookError('请刷新控制台后再编辑分组成本和展示设置', 409)
+                if existing.get('public_details') and value.public_meter and 'public_details' not in value.model_fields_set:
+                    raise CashbookError('请刷新控制台后再编辑已展示经营明细的分组', 409)
             if value.group_id not in valid_ids and not (unlink and isinstance(existing, dict)):
                 raise CashbookError('该分组不是启用的公开按量分组，不能配置成本', 403)
             shares = []
@@ -328,12 +360,11 @@ class GroupCosts:
             if unlink:
                 allocations.pop(key, None)
             else:
-                entry = {'shares': shares}
+                entry = {'shares': shares, 'public_meter': value.public_meter, 'public_details': value.public_details}
                 if platforms:
                     entry['platforms'] = platforms
                 if value.lower_multiplier is not None:
-                    entry.update(lower_multiplier=_plain(value.lower_multiplier), upper_multiplier=_plain(value.upper_multiplier),
-                                 public_meter=value.public_meter)
+                    entry.update(lower_multiplier=_plain(value.lower_multiplier), upper_multiplier=_plain(value.upper_multiplier))
                 if value.fixed_cny is not None:
                     entry['fixed_cny'] = _money(value.fixed_cny)
                 allocations[key] = entry
@@ -351,7 +382,8 @@ class GroupCosts:
                 document = {**document, 'allocations': allocations, 'annual_platforms': sorted(annual)}
                 self.store._db.execute('INSERT INTO settings(key,value) VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value',
                                        (self._key(site), json.dumps(document, ensure_ascii=False)))
-                detail = 'cleared' if unlink else f'platforms={len(platforms)}, shares={len(shares)}, public={value.public_meter}'
+                detail = 'cleared' if unlink else (f'platforms={len(platforms)}, shares={len(shares)}, '
+                                                  f'public={value.public_meter}, details={value.public_details}')
                 if annual != previous:
                     detail += f', cycles_changed={len(annual ^ previous)}'
                 self.store._db.execute("INSERT INTO audit(at,action,target,status,detail) VALUES (?,'group_costs.update',?,'ok',?)",
@@ -451,41 +483,48 @@ class GroupCosts:
                 monthly, source, reason = self._amount(site, entry)
         credits = basis_decimals(basis).get('credits_per_cny')
         standard, actual = totals or (None, None)
-        low, high = _decimal(entry.get('lower_multiplier')), _decimal(entry.get('upper_multiplier'))
         reasons = [reason] if reason else []
+        if monthly is not None and monthly <= 0:
+            reasons.append('本组月费为零，无法估算回本倍率')
         if monthly is not None and credits is None:
             reasons.append('未设置每元额度换算基准')
         if totals is None:
             reasons.append('用量统计数据异常或不完整')
         elif standard == 0:
             reasons.append('统计期间没有计费用量，无法计算倍率')
-        break_even = status = None
+
+        break_even = suggestion = status = fee_comparison = difference = coverage = None
         if not reasons:
-            exact = Fraction(monthly) * Fraction(credits) / Fraction(standard)
-            ratio = Decimal(exact.numerator) / exact.denominator
-            break_even = _ratio_text(ratio)
-            if low is not None and high is not None and low < high:
-                status = 'profit' if exact < low else 'loss' if exact > high else 'balanced'
-                # Never show a rounded threshold value with an out-of-range verdict.
-                if status != 'balanced' and Decimal(break_even) in (low, high):
-                    break_even = _plain(ratio)
-        meter = {'break_even_multiplier': break_even, 'lower_multiplier': entry.get('lower_multiplier'),
-                 'upper_multiplier': entry.get('upper_multiplier'), 'status': status}
+            fee = Fraction(monthly) * Fraction(credits)
+            exact = fee / Fraction(standard)
+            break_even = _ratio_text(_as_decimal(exact))
+            suggestion = _suggested_multiplier(exact)
+            # One day of the 30-day fee separates a small surplus from profit. This
+            # never raises the suggested rate, and even a tiny deficit is a loss.
+            delta = Fraction(actual) - fee
+            fee_comparison = '>' if delta > 0 else '<' if delta < 0 else '='
+            status = 'loss' if delta < 0 else 'balanced' if 30 * delta <= fee else 'profit'
+            difference = comparable_amount(_as_decimal(delta / Fraction(credits)))
+            coverage = _coverage_text(Fraction(actual) / fee)
+
+        meter = {'break_even_multiplier': break_even, 'suggested_multiplier': suggestion, 'status': status}
+        if member and not status:
+            return None
+        if member and entry.get('public_details') is not True:
+            return meter
+        # Keep both member projections explicit. Never pass through an administrator
+        # summary: even diagnostics may contain platform names or reveal missing receipts.
+        details = {'effective_multiplier': _ratio_text(actual / standard) if standard else None,
+                   'monthly_cny': _cost_text(monthly), 'difference_cny': difference, 'coverage_percent': coverage}
         if member:
-            # Fixed allowlist. Even diagnostics can contain platform names or reveal a missing receipt.
-            return meter if status else None
-        # Compare the two amounts before rounding, independently of the configured meter band.
-        fee_comparison = None
-        if actual is not None and credits and monthly is not None:
-            fee_credits = Fraction(monthly) * Fraction(credits)
-            fee_comparison = '>' if actual > fee_credits else '<' if actual < fee_credits else '='
-        return {**meter, 'source': source, 'monthly_cny': _cost_text(monthly), 'fee_comparison': fee_comparison,
+            return {**meter, **details}
+        return {**meter, **details, 'source': source, 'fee_comparison': fee_comparison,
+                'lower_multiplier': None, 'upper_multiplier': None,
                 **({'cost_breakdown': breakdown} if breakdown else {}),
                 'credits_per_cny': _plain(credits) if credits is not None else None,
                 'standard_credits': comparable_amount(standard) if totals else None,
                 'actual_credits': comparable_amount(actual) if totals else None,
                 'actual_cny': comparable_amount(actual / credits) if totals and credits else None,
-                'effective_multiplier': _ratio_text(actual / standard) if standard else None,
                 'reason': '；'.join(reasons)}
 
     @staticmethod

@@ -1,4 +1,15 @@
 /* Layout only. Native sub2api .btn/.input/.modal-* supply controls and theme. */
+/* In the sticky site header, above (never over) the navigation. */
+.helper-campaign-banner { display: flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: .25rem .75rem; padding: .375rem .75rem; background: linear-gradient(100deg,#ecfdf5,#ccfbf1,#ecfeff); color: #115e59; text-align: center; font-size: .8125rem; font-weight: 500; line-height: 1.25rem; }
+.helper-campaign-banner > span { min-width: 0; overflow-wrap: anywhere; }
+.helper-campaign-banner > time { padding: .0625rem .5rem; border-radius: .375rem; background: #0f766e; color: #fff; font-size: .75rem; font-weight: 600; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.dark .helper-campaign-banner { background: linear-gradient(100deg,#102825,#134e4a,#102734); color: #ccfbf1; }
+.dark .helper-campaign-banner > time { background: #99f6e4; color: #134e4a; }
+header:has(> .helper-campaign-banner) + main .custom-page-layout,
+header:has(> .helper-campaign-banner) + main .table-page-layout:not(.mobile-mode) {
+  height: calc(100vh - 64px - 4rem - var(--helper-campaign-height, 0px));
+}
+
 /* A skipped version check does not warrant the upstream green check mark. */
 .sidebar-brand button[data-helper-prior-title] + div > div.p-4 > div:first-child > span.bg-green-100 { display: none; }
 dialog.helper-native-dialog { width: min(42rem, calc(100vw - 2rem)); max-height: 90vh; margin: auto; padding: 0; overflow: hidden; }

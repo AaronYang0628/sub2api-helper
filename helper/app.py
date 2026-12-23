@@ -43,6 +43,7 @@ from .gallery import Gallery, GalleryError
 from .gallery_api import install_gallery_api
 from .gallery_generation import LEGACY_OUTPUT_TOKENS, GenerationFailure, generate_artwork
 from .group_costs import GroupCosts
+from .group_ops import install_group_ops
 from .guide_images import GuideImages
 from .key_guides import install_key_guide_api
 from .onboarding import guide_options, handbook_scope, install_onboarding_api, read_handbook, revision as handbook_revision
@@ -67,7 +68,7 @@ ACCOUNT_FIELDS = {"id", "name", "platform", "type", "status", "schedulable", "gr
 USER_FIELDS = {"id", "username", "email", "role", "status", "last_used_at", "last_active_at", "created_at"}
 HELPER_API_ROOTS = {"status", "connection", "accounts", "schedules", "users", "rules", "reminder-marks", "mail-history", "mail-summaries", "email-templates", "modules", "audit", "groups",
                     "automations", "settlements", "analytics", "benchmark", "gallery", "portal", "compatibility", "menu-settings", "smtp-settings", "pricing-settings", "pricing-models", "price-comparison", "operations", "guide",
-                    "polls", "group-costs"}
+                    "polls", "group-costs", "group-ops"}
 ADMIN_SESSION_COOKIE = "helper_admin_session"
 ADMIN_SESSION_TTL = 7 * 24 * 3600
 _REAL_WALL_TIME = time.time
@@ -469,7 +470,10 @@ def create_app(config=None, upstream=None, store=None, mailer=None, background=T
         """Any signed-in active member, for routes that only read what belongs to that
         identity. The verified JWT is handed back for the caller's own user-scoped
         upstream requests; nothing here grants access to an administrator route."""
-        limit(request, "native.auth", 300)
+        # A site's active tabs can share the same reverse-proxy address. The
+        # announcement poll must not consume the row actions' authentication budget.
+        category = 'native.campaigns' if request.url.path.rstrip('/') == '/_helper/api/native/campaigns' else 'native.auth'
+        limit(request, category, 300)
         if not authorization.startswith("Bearer "):
             raise HTTPException(401, "请先登录 sub2api 账号")
         token = authorization[7:]
@@ -2089,6 +2093,8 @@ def create_app(config=None, upstream=None, store=None, mailer=None, background=T
     engine.costs = costs
     group_costs = GroupCosts(store, costs, lambda: config.sub2api_url)
     group_costs.install(admin_api, admin, upstream, public_pricing_groups, mutations, limit, lambda: binding_generation[0])
+    install_group_ops(app, admin_api, engine, store, upstream, lambda: config, admin, native_user, limit,
+                      lambda: binding_generation[0])
     app.include_router(admin_api, prefix="/_helper/api/admin")
     app.include_router(portal_api, prefix="/_helper/api/portal")
     app.mount("/_helper/static", assets.AssetFiles(directory=STATIC), name="static")

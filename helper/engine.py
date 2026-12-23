@@ -105,6 +105,7 @@ class Engine:
         self.interval = interval
         self._site = site
         self.costs = None  # injected by the app; the local cost phase needs no Upstream
+        self.campaigns = None
         self._rule_mail_cache = None
         self._stop = asyncio.Event()
         self._tick_lock = asyncio.Lock()
@@ -158,12 +159,20 @@ class Engine:
             self.status["running"] = False
 
     async def tick(self, now=None):
-        now = now or datetime.now(timezone.utc)
-        if now.tzinfo is None:
+        if now is not None and now.tzinfo is None:
             raise ValueError("A timezone-aware current time is required")
-        now = now.astimezone(timezone.utc)
         async with self._tick_lock:
+            now = now.astimezone(timezone.utc) if now is not None else datetime.now(timezone.utc)
             self.status["last_error"] = None
+            # Recover expiring discounts before slower account and mail work. The
+            # campaign ledger is independent of the retired per-user multiplier rule.
+            if self.campaigns is not None:
+                try:
+                    await self.campaigns.tick(now)
+                    await self.campaigns.verify_notices()
+                except Exception as exc:
+                    self.status['last_error'] = type(exc).__name__
+                    self.store.audit('group_campaign', 'tick', 'error', type(exc).__name__)
             if self.costs is not None:
                 try:
                     self.costs.tick(now)

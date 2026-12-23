@@ -560,7 +560,7 @@ async function checkPublicGuide(browser, backendOrigin, siteOrigin, guideAuth, h
       price: model.price_source === 'custom' && withCustom ? model.price : null, price_source: model.price_source === 'custom' && withCustom ? 'custom' : null })) },
   ] });
   let catalogBody = catalogContract();
-  let pricingMode = '';
+  let pricingMode = '', memberPublication = 'off';
   const rankingRows = scope => scope.locator('tbody tr').evaluateAll(rows => rows.map(row => {
     const cells = [...row.querySelectorAll('td')].map(cell => cell.textContent.trim());
     return { rank: cells[0], user: cells[1], numbers: cells.slice(2, 8), reward: cells[8] };
@@ -607,10 +607,21 @@ async function checkPublicGuide(browser, backendOrigin, siteOrigin, guideAuth, h
         const group = url.searchParams.get('group_id') ?? '1'; // The backend selects the first eligible group on initial load.
         const base = { start_date: url.searchParams.get('start_date') || '2026-11-01', end_date: url.searchParams.get('end_date') || '2026-11-30', group_id: Number(group), catalog: true,
           groups: [{ id: 1, name: 'OpenAI 主力', platform: 'openai', subscription_type: 'standard' }, { id: 2, name: 'Claude 专线', platform: 'anthropic', subscription_type: 'standard' }] };
+        const rolling = !url.searchParams.has('start_date') && !url.searchParams.has('end_date');
         if (req.headers['x-portal-session'] === 'fixture-admin-session') value = { ...base, ...adminPricingContract(group),
-          group_estimate: { monthly_cny: '300.00', standard_credits: '6000', break_even_multiplier: '0.5', effective_multiplier: '0.6', reason: '' } };
-        else if (pricingEmpty) value = { ...base, models: [], group_meter: { break_even_multiplier: '0.8',
-          lower_multiplier: '0.4', upper_multiplier: '0.6', status: 'loss' } };
+          group_estimate: rolling && group === '1' ? { source: 'paid', cost_breakdown: [], credits_per_cny: '10', monthly_cny: '300.00',
+            standard_credits: '6000', actual_credits: '3100', actual_cny: '310.00', break_even_multiplier: '0.5', suggested_multiplier: '0.5',
+            effective_multiplier: '0.516667', lower_multiplier: null, upper_multiplier: null, fee_comparison: '>',
+            difference_cny: '10.00', coverage_percent: '103.33', status: 'balanced', reason: '' } : null };
+        else if (pricingEmpty) {
+          // No personal usage here: every displayed group figure comes from the selected publication level.
+          value = { ...base, models: [] };
+          if (rolling && group === '1' && memberPublication !== 'off') value.group_meter = {
+            break_even_multiplier: '1.074787', suggested_multiplier: '1.075', status: 'loss',
+            ...(memberPublication === 'details' ? { effective_multiplier: '1.038961', monthly_cny: '300.00',
+              difference_cny: '-10.00', coverage_percent: '96.67' } : {}),
+          };
+        }
         else { const contract = pricingContract(group === '2' ? 3 : 25, pricingMode || 'standard'); value = { ...base, ...(Array.isArray(contract) ? { models: contract } : contract) }; }
       }
       else if (url.pathname === '/_helper/api/portal/ranking') {
@@ -1417,23 +1428,55 @@ async function checkPublicGuide(browser, backendOrigin, siteOrigin, guideAuth, h
     assert.deepEqual(await moneyCells(pricingRows.first()), ['¥321.88', '参考价暂不可用', '参考价暂不可用']);
     assert.deepEqual(await deductions(), ['3,218.8 额度'], 'the deducted credits need no price either');
     await page.unroute(pricePath, offline);
+    const groupSummary = page.locator('.helper-gc-summary');
+    const groupHint = page.getByText('切换到「近 30 天」查看这个分组设置什么倍率才能回本。', { exact: true });
+    const emptyUsage = page.getByText('当前条件下暂无使用记录', { exact: true });
+    const checkEstimate = async (suggestion, status) => {
+      await groupSummary.getByText('这个分组设置什么倍率才能回本？', { exact: true }).waitFor();
+      await groupSummary.getByText(`建议设置 ${suggestion}×`, { exact: true }).waitFor();
+      await groupSummary.locator('.gc-status-label').filter({ hasText: status }).waitFor();
+      assert.equal(await groupSummary.locator('.gc-meter,.gc-scale').count(), 0);
+    };
+    const figures = groupSummary.locator('.gc-sum-grid');
     pricingMode = ''; pricingEmpty = true;
     await page.goto(origin + '/_helper/features/pricing?token=x');
-    await page.getByText('当前条件下暂无使用记录', { exact: true }).waitFor();
+    await emptyUsage.waitFor();
     assert.equal(new URLSearchParams(modelQueries.at(-1)).has('start_date'), false, 'members also use the site rolling window');
-    const memberMeter = page.locator('.helper-gc-summary');
-    await memberMeter.getByText('这个分组收多少倍能回本？').waitFor();
-    await memberMeter.locator('.gc-status-label').filter({ hasText: /可能要贴钱/ }).waitFor();
-    assert.match(await memberMeter.innerText(), /0\.8×/);
-    assert.match(await memberMeter.innerText(), /近 30 天全组的用量.*不是你的扣费倍率/);
-    await memberMeter.locator('summary').click();
-    assert.equal(await memberMeter.locator('math mfrac').count(), 1);
-    assert.doesNotMatch(await memberMeter.textContent(), /¥|平均收费倍率|全组实际扣费|分摊|代入/);
-    assert.equal(await memberMeter.locator('.gc-deduction,.gc-sum-grid,.gc-cost-breakdown').count(), 0);
+    assert.equal(await groupSummary.count(), 0, 'no publication by default');
     await dateFilter.selectOption('7');
-    await page.getByText('当前条件下暂无使用记录', { exact: true }).waitFor();
-    assert.equal(await memberMeter.count(), 0);
-    await page.getByText('切换到「近 30 天」查看这个分组收多少倍能回本。').waitFor();
+    await emptyUsage.waitFor();
+    assert.equal(await groupHint.count(), 0, 'no hint about an unpublished group');
+
+    // Even without personal usage, the group can opt into exactly four additional figures.
+    memberPublication = 'details';
+    await dateFilter.selectOption('30');
+    await checkEstimate('1.075', '在亏钱啦');
+    assert.deepEqual(await figures.locator('dt').allTextContents(), ['近 30 天平均收费倍率', '本组月费', '折算差额', '月费覆盖率']);
+    assert.deepEqual(await figures.locator('dd').allTextContents(), ['1.038961×', '¥300.00', '−¥10.00', '96.67%']);
+    assert.equal(await groupSummary.locator('.gc-deduction,.gc-cost-breakdown,.gc-sum-reason').count(), 0);
+    assert.doesNotMatch(await groupSummary.textContent(), /全组实际扣费|分摊|代入|额度\/元/);
+    await groupSelect().selectOption('2');
+    await emptyUsage.waitFor();
+    assert.equal(await groupSummary.count(), 0, 'no previous group figures in an unpublished group');
+
+    memberPublication = 'basic';
+    await groupSelect().selectOption('1');
+    await checkEstimate('1.075', '在亏钱啦');
+    assert.match(await groupSummary.innerText(), /近 30 天全组的用量.*不是你的扣费倍率/);
+    await groupSummary.locator('.gc-sum-detail summary').click();
+    assert.equal(await groupSummary.locator('math mfrac').count(), 1);
+    assert.match(await groupSummary.locator('.gc-sum-detail').innerText(), /1\.074787×/);
+    assert.doesNotMatch(await groupSummary.textContent(), /¥|平均收费倍率|全组实际扣费|分摊|代入|折算差额|月费覆盖率|1\.038961|96\.67%/);
+    assert.equal(await groupSummary.locator('.gc-deduction,.gc-sum-grid,.gc-cost-breakdown').count(), 0);
+    await dateFilter.selectOption('7');
+    await emptyUsage.waitFor();
+    assert.equal(await groupSummary.count(), 0);
+    await groupHint.waitFor();
+    memberPublication = 'off';
+    await dateFilter.selectOption('30');
+    await emptyUsage.waitFor();
+    assert.equal(await groupSummary.count(), 0, 'revoked publication does not reuse a previous result');
+    assert.equal(await groupHint.count(), 0);
     pricingEmpty = false;
     await page.goto(origin + '/_helper/features/pricing?token=x&theme=dark');
     await pricingRows.first().waitFor();
@@ -1448,13 +1491,21 @@ async function checkPublicGuide(browser, backendOrigin, siteOrigin, guideAuth, h
     assert(!calls.some(path => path.endsWith('/modules')), 'portal data checks access without an extra preflight');
     assert.equal(new URLSearchParams(modelQueries.at(-1)).has('start_date'), false, 'admin 30 days follow site timezone');
     assert.equal(await page.locator('.fv-pricing-stats,.grid > .card').count(), 0);
-    assert.match(await page.locator('.helper-gc-summary').innerText(), /这个分组收多少倍能回本？\s*0\.5×/);
+    await checkEstimate('0.5', '刚刚保本');
+    for (const value of ['0.516667×', '本组折合月费', '¥300.00', '+¥10.00', '103.33%', '6,000 额度']) {
+      await figures.getByText(value, { exact: true }).waitFor();
+    }
     await dateFilter.selectOption('7');
-    await page.getByText('切换到「近 30 天」查看这个分组收多少倍能回本。', { exact: true }).waitFor();
-    assert.equal(await page.locator('.helper-gc-summary').count(), 0);
+    await groupHint.waitFor();
+    assert.equal(await groupSummary.count(), 0);
     await dateFilter.selectOption('30');
-    await page.locator('.helper-gc-summary').waitFor();
-    for (const word of ['净盈亏', '实际结余', '盈利', '亏损']) assert.equal(await page.locator('#feature-main').getByText(word, { exact: false }).count(), 0, `the old margin vocabulary (${word}) is gone`);
+    await checkEstimate('0.5', '刚刚保本');
+    // Only the separate group estimate can describe a profit, never the price comparison or model rows.
+    for (const word of ['净盈亏', '实际结余', '盈利', '亏损']) {
+      const matches = page.locator('#feature-main').getByText(word, { exact: false });
+      assert.equal(await matches.evaluateAll((nodes, word) => nodes.filter(node => word !== '盈利' || !node.closest('.helper-gc-summary')).length, word), 0,
+        `the old margin vocabulary (${word}) is gone outside the group estimate`);
+    }
     assert.equal(await groupSelect().inputValue(), '1');
     assert.match(await text(compare().locator('.fv-cmp-scope')), /^比较范围：OpenAI 主力 · \d{4}-\d{2}-\d{2} 至 \d{4}-\d{2}-\d{2} · 全组用户的余额扣费 · [^·]*取价 2026-11-28 02:00$/);
     await compare().locator('.fv-cmp-grid').waitFor();
@@ -1483,6 +1534,7 @@ async function checkPublicGuide(browser, backendOrigin, siteOrigin, guideAuth, h
     }
     await page.getByRole('combobox', { name: 'API Key 所属分组', exact: true }).selectOption('2');
     await compare().getByText('未计入比价：1 个模型', { exact: true }).waitFor();
+    assert.equal(await groupSummary.count(), 0, 'a group without an estimate clears the previous administrator figures');
     assert.equal(await text(compare().locator('.fv-cmp-notice')), '所选范围内没有可完整比较的模型（无法完整比较），未按 0 计。');
     assert.match(await text(compare().locator('.fv-cmp-scope')), /^比较范围：Claude 专线 · /);
     assert.equal(leaks, 0); assert.equal(await page.evaluate(() => localStorage.length + sessionStorage.length), 0); assert.deepEqual(errors, []);

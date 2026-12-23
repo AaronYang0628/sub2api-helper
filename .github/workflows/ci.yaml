@@ -90,7 +90,9 @@ jobs:
             fi
           done
           node tests/native_ui/polls.cjs
+          node tests/native_ui/campaigns.cjs
           node tests/console_ui/group_costs.cjs
+          node tests/console_ui/group_ops.cjs
       - name: Verify the GitHub Pages demo under a repository prefix
         env:
           HELPER_CHROMIUM_PATH: /usr/bin/google-chrome

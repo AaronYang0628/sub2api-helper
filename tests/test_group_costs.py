@@ -181,19 +181,25 @@ class GroupCostsTests(unittest.TestCase):
         rows = [{'model': 'a', 'cost': 4000, 'actual_cost': 2400}, {'model': 'b', 'cost': 2000, 'actual_cost': 600}]
         result = self.summary(3, rows)
         # 300 yuan x 10 credits per yuan / 6000 standard credits = 0.5; actual is 3000 / 6000.
-        self.assertEqual(result, {'break_even_multiplier': '0.5', 'lower_multiplier': None, 'upper_multiplier': None,
-                                  'status': None, 'source': 'template', 'monthly_cny': '300.00', 'credits_per_cny': '10',
+        self.assertEqual(result, {'break_even_multiplier': '0.5', 'suggested_multiplier': '0.5',
+                                  'lower_multiplier': None, 'upper_multiplier': None, 'status': 'balanced',
+                                  'source': 'template', 'monthly_cny': '300.00', 'credits_per_cny': '10',
                                   'standard_credits': '6000.00', 'actual_credits': '3000.00', 'effective_multiplier': '0.5',
-                                  'actual_cny': '300.00', 'fee_comparison': '=', 'reason': ''})
+                                  'actual_cny': '300.00', 'fee_comparison': '=', 'difference_cny': '0.00',
+                                  'coverage_percent': '100.00', 'reason': ''})
 
     def test_compare_actual_deduction_with_monthly_fee_before_rounding(self):
         # 1000 / 12 = 83.33333333…; even amounts identical at eight places can differ.
         self.pay('1000')
         self.put({'group_id': 3, 'platforms': [{'platform': 'openai', 'percent': '100', 'annual': True}],
                   'lower_multiplier': '0.8', 'upper_multiplier': '0.9'})
-        for paid, sign in [(0, '<'), (833.3333333, '<'), (833.3333334, '>'), (1000, '>')]:
-            result = self.summary(3, [{'cost': 1000, 'actual_cost': paid}])
-            self.assertEqual((result['fee_comparison'], result['status']), (sign, 'balanced'))
+        for paid, sign, status in [(0, '<', 'loss'), (833.3333333, '<', 'loss'),
+                                   (833.3333334, '>', 'balanced'), (1000, '>', 'profit')]:
+            with self.subTest(paid=paid):
+                result = self.summary(3, [{'cost': 1000, 'actual_cost': paid}])
+                self.assertEqual((result['fee_comparison'], result['status']), (sign, status))
+                self.assertEqual(Decimal(result['coverage_percent']).compare(100), -1 if sign == '<' else 1)
+                self.assertEqual(Decimal(result['difference_cny']).compare(0), -1 if sign == '<' else 1)
         self.assertIsNone(self.summary(4, [{'cost': 1000, 'actual_cost': 800}])['fee_comparison'])
         self.assertIsNone(self.summary(3, [{'cost': 1000, 'actual_cost': 800}], basis={})['fee_comparison'])
         self.assertIsNone(self.summary(3, [{'cost': 1000}])['fee_comparison'])
@@ -208,14 +214,17 @@ class GroupCostsTests(unittest.TestCase):
         self.assertEqual(result['break_even_multiplier'], '0.5')
         self.assertEqual(result['effective_multiplier'], '1')
 
+    def assert_no_estimate(self, result):
+        for field in ('status', 'break_even_multiplier', 'suggested_multiplier', 'difference_cny', 'coverage_percent'):
+            self.assertIsNone(result[field], field)
+
     def test_summary_without_any_configuration_still_explains_itself(self):
         rows = [{'model': 'a', 'cost': 100, 'actual_cost': 50}]
         for group_id in (3, 4):
             result = self.summary(group_id, rows)
             self.assertIsNone(result['source'])
             self.assertIsNone(result['monthly_cny'])
-            self.assertIsNone(result['break_even_multiplier'])
-            self.assertIsNone(result['status'])
+            self.assert_no_estimate(result)
             self.assertEqual(result['effective_multiplier'], '0.5')
             self.assertEqual((result['standard_credits'], result['actual_credits']), ('100.00', '50.00'))
             self.assertEqual(result['credits_per_cny'], '10')
@@ -230,8 +239,7 @@ class GroupCostsTests(unittest.TestCase):
         self.assertEqual(result['effective_multiplier'], '0.5')
         self.assertIsNone(result['credits_per_cny'])
         self.assertIsNone(result['actual_cny'])
-        self.assertIsNone(result['break_even_multiplier'])
-        self.assertIsNone(result['status'])
+        self.assert_no_estimate(result)
         self.assertEqual(result['reason'], '未设置每元额度换算基准')
 
     def test_no_usage_and_zero_cost_never_divide_by_zero(self):
@@ -242,8 +250,7 @@ class GroupCostsTests(unittest.TestCase):
                 result = self.summary(3, rows)
                 self.assertEqual(result['standard_credits'], '0.00')
                 self.assertIsNone(result['effective_multiplier'])
-                self.assertIsNone(result['break_even_multiplier'])
-                self.assertIsNone(result['status'])
+                self.assert_no_estimate(result)
                 self.assertEqual(result['reason'], '统计期间没有计费用量，无法计算倍率')
 
     def test_abnormal_or_incomplete_stats_null_everything_derived_from_them(self):
@@ -265,7 +272,7 @@ class GroupCostsTests(unittest.TestCase):
                 self.assertIsNone(result['standard_credits'])
                 self.assertIsNone(result['actual_credits'])
                 self.assertIsNone(result['effective_multiplier'])
-                self.assertIsNone(result['break_even_multiplier'])
+                self.assert_no_estimate(result)
                 self.assertIn('用量统计数据异常或不完整', result['reason'])
                 self.assertEqual(result['monthly_cny'], '300.00')  # the fee itself is still known
 
@@ -503,7 +510,9 @@ class GroupCostsTests(unittest.TestCase):
             {'group_id': 3, **meter},  # unlink carries no band
             {'group_id': 3, 'platforms': [platform], 'lower_multiplier': '0.4', 'upper_multiplier': '0.6', 'public_meter': 1},
             {'group_id': 3, 'platforms': [platform], 'lower_multiplier': '0.4', 'upper_multiplier': '0.6', 'public_meter': 'true'},
-            {'group_id': 3, 'fixed_cny': '100', 'public_meter': True},  # a public meter needs the band
+            {'group_id': 3, 'public_meter': True},  # needs a source, but no legacy band
+            {'group_id': 3, 'fixed_cny': '100', 'public_meter': False, 'public_details': True},
+            {'group_id': 3, 'fixed_cny': '100', 'public_details': True},
             # The annual cycle flag is a strict boolean: coercion from numbers, text or null never passes.
             {'group_id': 3, 'platforms': [{**platform, 'annual': 1}]},
             {'group_id': 3, 'platforms': [{**platform, 'annual': 0}]},
@@ -512,6 +521,11 @@ class GroupCostsTests(unittest.TestCase):
         ):
             with self.subTest(body=body):
                 self.put(body, code=422)
+        for field in ('public_meter', 'public_details'):
+            for invalid in (0, 1, None, 'true', 'false'):
+                with self.subTest(field=field, invalid=invalid):
+                    body = {'group_id': 3, 'fixed_cny': '100', 'public_meter': True}
+                    self.put({**body, field: invalid}, code=422)
         self.assertEqual(self.get().json()['allocations'], [])
         # Boundary values that must be accepted: zero lower bound, six places, 100 percent, trailing zeros.
         accepted = {'group_id': 3, 'platforms': [{'platform': 'openai', 'percent': '100.00'}],
@@ -702,7 +716,7 @@ class GroupCostsTests(unittest.TestCase):
         result = self.summary(3, usage)  # 600 x 60% + 100 x 100% = 460 yuan; 4600 / 6000 = 0.766667
         self.assertEqual((result['source'], result['monthly_cny']), ('paid', '460.00'))
         self.assertEqual(result['break_even_multiplier'], '0.766667')
-        self.assertEqual(result['status'], 'loss')  # above the 0.6 upper bound
+        self.assertEqual(result['status'], 'loss')  # actual deductions are 300 yuan, below the 460 yuan fee
 
     def test_platform_budget_across_groups_is_capped_at_100_percent(self):
         self.link(3, platforms=[{'platform': 'openai', 'percent': '60'}])
@@ -758,34 +772,124 @@ class GroupCostsTests(unittest.TestCase):
         self.put({'group_id': 3, 'fixed_cny': None, 'shares': [], 'platforms': []})
         self.assertIsNone(self.allocation(3))
 
-    def test_meter_status_compares_break_even_with_inclusive_bounds(self):
-        # 6000 standard credits at 10 credits per yuan: fixed 240/300/360 land exactly on the band edges.
-        usage = [{'model': 'a', 'cost': 6000, 'actual_cost': 3000}]
-        cases = (('239', '0.398333', 'profit'), ('240', '0.4', 'balanced'), ('300', '0.5', 'balanced'),
-                 ('360', '0.6', 'balanced'), ('361', '0.601667', 'loss'))
-        for fixed, break_even, expected in cases:
-            with self.subTest(fixed=fixed):
-                self.put({'group_id': 3, 'fixed_cny': fixed, 'shares': [], 'lower_multiplier': '0.4', 'upper_multiplier': '0.6'})
-                result = self.summary(3, usage)
-                self.assertEqual(result['break_even_multiplier'], break_even)
-                self.assertEqual(result['status'], expected)
-                self.assertEqual(result['source'], 'fixed')
-        # Clearing the band is a deliberate write that names the new fields; without them it would be
-        # refused as a blind old-console overwrite. Without thresholds there is never a verdict.
-        self.put({'group_id': 3, 'fixed_cny': '300', 'shares': [], 'public_meter': False})
-        row = self.allocation(3)
-        self.assertEqual((row['lower_multiplier'], row['upper_multiplier'], row['public_meter']), (None, None, False))
-        self.assertIsNone(self.summary(3, usage)['status'])
+    def read_member_meter(self):
+        return asyncio.run(self.h.group_costs.member_summary(3, (START, END), self.h.upstream,
+                                                             lambda: self.h.generation[0]))
 
-    def test_a_verdict_never_shows_a_rounded_value_equal_to_the_threshold_it_breaks(self):
-        # 240 x 10 / 6000.0001 = 0.39999999333…: strictly below the 0.4 lower bound, so profit,
-        # but its six-place rendering would be exactly '0.4'. The exact ratio is shown instead.
-        self.put({'group_id': 3, 'fixed_cny': '240', 'shares': [], 'lower_multiplier': '0.4', 'upper_multiplier': '0.6'})
-        result = self.summary(3, [{'model': 'a', 'cost': 6000.0001, 'actual_cost': 1}])
-        self.assertEqual(result['status'], 'profit')
-        self.assertNotEqual(result['break_even_multiplier'], '0.4')
-        self.assertLess(Decimal(result['break_even_multiplier']), Decimal('0.4'))
-        self.assertGreater(Decimal(result['break_even_multiplier']), Decimal('0.39999999'))
+    def warm_group_usage(self):
+        payload = {'models': [{'cost': 4000, 'actual_cost': 2000}, {'cost': 2000, 'actual_cost': 1100}]}
+        self.h.group_costs.admin_summary(3, payload, (START, END), self.h.generation[0],
+                                         public_pricing_groups(self.h.upstream.groups))
+
+    def test_member_projection_tracks_both_opt_ins_even_with_cached_whole_group_usage(self):
+        self.pay('3600', date='2026-06-15', discounted_amount='1800')
+        body = {'group_id': 3, 'platforms': [{'platform': 'openai', 'percent': '100', 'annual': True}]}
+        self.put(body)
+        self.assertIs(self.allocation(3)['public_meter'], False)
+        self.assertIs(self.allocation(3)['public_details'], False)
+        self.warm_group_usage()
+        self.assertIsNone(self.read_member_meter())
+        # Exact dict equality keeps group totals, per-platform/bookkeeping fields and old bounds private.
+        basic = {'break_even_multiplier': '0.5', 'suggested_multiplier': '0.5', 'status': 'balanced'}
+        details = {**basic, 'effective_multiplier': '0.516667', 'monthly_cny': '300.00',
+                   'difference_cny': '10.00', 'coverage_percent': '103.33'}
+        self.put({**body, 'public_meter': True, 'public_details': False})
+        self.assertEqual(self.read_member_meter(), basic)
+        self.put({**body, 'public_meter': True, 'public_details': True})
+        self.assertEqual(self.read_member_meter(), details)
+        self.put({**body, 'public_meter': True, 'public_details': False})
+        self.assertEqual(self.read_member_meter(), basic)
+        self.put({**body, 'public_meter': True, 'public_details': True})
+        self.put({**body, 'public_meter': False})  # even a legacy revocation clears detail consent
+        self.assertIs(self.allocation(3)['public_details'], False)
+        self.assertIsNone(self.read_member_meter())
+        self.put({**body, 'public_meter': True})  # re-opening does not republish the old details
+        self.assertEqual(self.read_member_meter(), basic)
+        self.put({**body, 'public_meter': True, 'public_details': True})
+        self.put({'group_id': 3, 'platforms': [], 'public_meter': False, 'public_details': False})
+        self.assertIsNone(self.allocation(3))
+        self.assertIsNone(self.read_member_meter())
+
+    def test_pre_details_configuration_roundtrips_and_blind_writes_cannot_downgrade_publication(self):
+        # The persisted shape before public_details existed. Reading it must not opt users into more data.
+        old = {'fixed_cny': '300.00', 'shares': [], 'lower_multiplier': '0.6', 'upper_multiplier': '0.8',
+               'public_meter': True}
+        key = self.h.group_costs._key(SITE)
+        self.h.store.set_setting(key, {'allocations': {'3': old}})
+        legacy = {'group_id': 3, **old}
+        old_tag = self.get().headers['etag']
+        self.assertEqual(self.allocation(3), {**legacy, 'platforms': [], 'public_details': False})
+        self.assertEqual(self.get().headers['etag'], old_tag)
+        self.warm_group_usage()
+        # The legacy band [.6, .8] would have said profit, but 310 yuan covers precisely 31/30 of the fee.
+        self.assertEqual(self.read_member_meter(),
+                         {'break_even_multiplier': '0.5', 'suggested_multiplier': '0.5', 'status': 'balanced'})
+        self.put(legacy, tag=old_tag)
+        before_details = self.get().headers['etag']
+        published = self.put({**legacy, 'public_details': True}, tag=before_details).headers['etag']
+        self.assertNotEqual(published, before_details)
+        self.put({**legacy, 'public_details': False}, tag=before_details, code=412)
+        self.put({**legacy, 'fixed_cny': '200'}, tag=published, code=409)  # current ETag, old client's field set
+        self.assertEqual(self.get().headers['etag'], published)
+        self.assertEqual(self.allocation(3), {**legacy, 'platforms': [], 'public_details': True})
+        self.assertEqual(self.read_member_meter()['monthly_cny'], '300.00')
+        # The new form omits the band. A blind pre-meter write is still unsafe without it.
+        self.put({'group_id': 3, 'fixed_cny': '300', 'public_meter': True, 'public_details': False})
+        self.put({'group_id': 3, 'fixed_cny': '200', 'shares': []}, code=409)
+        current = self.allocation(3)
+        self.assertEqual((current['lower_multiplier'], current['upper_multiplier']), (None, None))
+        self.assertEqual((current['fixed_cny'], current['public_meter'], current['public_details']),
+                         ('300.00', True, False))
+
+    def test_incomplete_group_data_withdraws_even_a_previously_visible_detailed_meter(self):
+        self.put({'group_id': 3, 'fixed_cny': '300', 'public_meter': True, 'public_details': True})
+        groups = public_pricing_groups(self.h.upstream.groups)
+        rows = [{'cost': 6000, 'actual_cost': 3000}]
+        for payload in ({'models': rows, 'truncated': True}, {'models': rows, 'start_date': END},
+                        {'models': [{'cost': 6000}]}, {'models': []}):
+            with self.subTest(payload=payload):
+                self.warm_group_usage()
+                self.assertEqual(self.read_member_meter()['monthly_cny'], '300.00')
+                estimate = self.h.group_costs.admin_summary(3, payload, (START, END), self.h.generation[0], groups)
+                self.assertTrue(estimate['reason'])
+                self.assertIsNone(self.read_member_meter())
+
+    def test_status_uses_actual_deductions_and_includes_one_extra_day_at_cost(self):
+        # The same 300-yuan fee and 6000 standard credits throughout. Only actual deductions vary.
+        self.link(3, fixed='300')
+        for actual, status, difference, sign in [(2999.9, 'loss', '-0.01', '<'), (3000, 'balanced', '0.00', '='),
+                                                  (3100, 'balanced', '10.00', '>'), (3100.1, 'profit', '10.01', '>')]:
+            with self.subTest(actual=actual):
+                result = self.summary(3, [{'cost': 6000, 'actual_cost': actual}])
+                self.assertEqual((result['source'], result['break_even_multiplier'], result['suggested_multiplier']),
+                                 ('fixed', '0.5', '0.5'))
+                self.assertEqual((result['status'], result['difference_cny'], result['fee_comparison']),
+                                 (status, difference, sign))
+                if status == 'loss':  # 99.99666…% must not be displayed as full coverage
+                    self.assertEqual(result['coverage_percent'], '99.9967')
+                else:
+                    self.assertEqual(result['coverage_percent'], {3000: '100.00', 3100: '103.33', 3100.1: '103.34'}[actual])
+        # On either side of 31/30 the same two-place coverage is displayed, but the verdict changes.
+        for actual, status in [(3099.999999, 'balanced'), (3100.000001, 'profit')]:
+            result = self.summary(3, [{'cost': 6000, 'actual_cost': actual}])
+            self.assertEqual((result['coverage_percent'], result['status']), ('103.33', status))
+
+    def test_suggestion_ceil_uses_exact_target_then_trims_and_checks_the_supported_range(self):
+        for fixed, standard, theoretical, suggested in [
+                ('10742.33', 100000, '1.074233', '1.075'),
+                ('300', 6000, '0.5', '0.5'),
+                ('300', 5999.9999, '0.5', '0.501'),  # just above a step, but displays the step at six places
+                ('0.01', 1_000_000, None, '0.001'),  # a positive target below the smallest step
+                ('99999999.90', 1000, '999999.999', '999999.999'),
+                ('99999999.90', 999.9999999999, '999999.999', None),  # even though displayed at the maximum
+                ('1000000000', 0.001, '10000000000000', None)]:
+            with self.subTest(fixed=fixed, standard=standard):
+                self.link(3, fixed=fixed)
+                result = self.summary(3, [{'cost': standard, 'actual_cost': 0}])
+                if theoretical is not None:
+                    self.assertEqual(result['break_even_multiplier'], theoretical)
+                self.assertEqual(result['suggested_multiplier'], suggested)
+                self.assertEqual(result['status'], 'loss')  # an out-of-range suggestion does not alter the verdict
 
     # ---- annual subscriptions: one shared cycle per site and platform ----
 
@@ -886,27 +990,29 @@ class GroupCostsTests(unittest.TestCase):
         self.assertEqual((result['source'], result['monthly_cny']), ('paid', None))
         self.assertTrue(result['reason'])
 
-    def test_annual_amount_precision_and_meter_thresholds(self):
-        # 1000 yuan per year never divides evenly: the amortized text keeps full precision
-        # instead of rounding to cents, so no verdict is computed on a rounded fee.
+    def test_annual_amount_precision_in_suggestions_and_operating_details(self):
+        # 1000 yuan per year never divides evenly: retain the amortized display precision,
+        # while the suggestion and the two operating figures use the actual monthly fraction.
         self.pay('1000', date='2026-06-15')
         self.put({'group_id': 3, 'platforms': [{'platform': 'openai', 'percent': '100', 'annual': True}],
                   'lower_multiplier': '0.8', 'upper_multiplier': '0.9'})
         result = self.summary(3, [{'model': 'a', 'cost': 1000, 'actual_cost': 500}])
         self.assertEqual(self.annual_row(result, 'openai')['monthly_cny'], '83.33333333')
         self.assertEqual(result['monthly_cny'], '83.33333333')
-        ratio = Decimal(result['monthly_cny']) * 10 / 1000
-        self.assertEqual((result['break_even_multiplier'], result['status']), ('0.833333', 'balanced'))
-        self.assertLess(ratio, Decimal('0.9'))
-        self.assertGreater(ratio, Decimal('0.8'))
-        # An exact terminating share still lands on the band edge: 720 x 100% / 12 = 60 yuan.
+        self.assertEqual((result['break_even_multiplier'], result['suggested_multiplier'], result['status']),
+                         ('0.833333', '0.834', 'loss'))
+        self.assertEqual((result['difference_cny'], result['coverage_percent']), ('-33.33333333', '60.00'))
+        self.assertIsNone(result['lower_multiplier'])
+        self.assertIsNone(result['upper_multiplier'])
+        # An exact terminating share at break-even needs no rounding: 720 x 100% / 12 = 60 yuan.
         self.pay('720', date='2026-12-10', platform='gemini')
         self.put({'group_id': 3, 'platforms': [{'platform': 'gemini', 'percent': '100', 'annual': True}],
                   'lower_multiplier': '0.6', 'upper_multiplier': '0.7'})
-        result = self.summary(3, [{'model': 'a', 'cost': 1000, 'actual_cost': 500}])
-        self.assertEqual((result['monthly_cny'], result['break_even_multiplier'], result['status']),
-                         ('60.00', '0.6', 'balanced'))
-        result = self.summary(3, [{'model': 'a', 'cost': 857, 'actual_cost': 1}])  # 600 / 857 > 0.7 exactly
+        result = self.summary(3, [{'model': 'a', 'cost': 1000, 'actual_cost': 600}])
+        self.assertEqual((result['monthly_cny'], result['break_even_multiplier'], result['suggested_multiplier'],
+                          result['status'], result['difference_cny'], result['coverage_percent']),
+                         ('60.00', '0.6', '0.6', 'balanced', '0.00', '100.00'))
+        result = self.summary(3, [{'model': 'a', 'cost': 857, 'actual_cost': 1}])
         self.assertEqual((result['status'], result['break_even_multiplier']), ('loss', '0.700117'))
 
     def test_shared_cycle_switching_inheritance_and_site_isolation(self):

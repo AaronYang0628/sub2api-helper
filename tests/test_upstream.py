@@ -198,6 +198,27 @@ class UpstreamTests(unittest.IsolatedAsyncioTestCase):
             ("PUT", "/api/v1/admin/settings", {"custom_menu_items": [{"id": "helper-ranking"}]}),
         ])
 
+    async def test_group_operations_only_write_the_requested_fields(self):
+        requests = []
+
+        def handler(request):
+            self.assertEqual(request.headers['x-api-key'], 'admin-secret')
+            self.assertNotIn('authorization', request.headers)
+            self.assertEqual((request.method, request.url.path), ('PUT', '/api/v1/admin/groups/42'))
+            requests.append(json.loads(request.content))
+            return success({'id': 42})
+
+        adapter = await self.use_adapter(handler)
+        cards = [{'models': ['sample'], 'input_price': 1.5e-7, 'cache_read_price': 0, 'output_price': None}]
+        await adapter.set_group_rate(42, '1.0123')
+        await adapter.set_group_pricing(42, cards)
+        await adapter.set_group_pricing(42, cards, '')
+        await adapter.set_group_pricing(42, None, '同步说明')
+        with self.assertRaises(ValueError):
+            await adapter.set_group_pricing(42, [])
+        self.assertEqual(requests, [{'rate_multiplier': 1.0123}, {'model_pricing': cards},
+                                    {'model_pricing': cards, 'description': ''}, {'description': '同步说明'}])
+
     async def test_user_breakdown_requests_cost_order_at_the_cap_and_projects_whitelisted_fields(self):
         seen = []
 

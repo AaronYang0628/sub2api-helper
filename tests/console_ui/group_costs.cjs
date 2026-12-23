@@ -34,9 +34,10 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
       { cost_id: 'c2', name: `${xssText}恶意成本项`, cny_amount: '200.00' },
     ],
     allocations: [
-      { group_id: 1, fixed_cny: '300.00', shares: [] },
-      { group_id: 2, fixed_cny: null, shares: [{ cost_id: 'c1', percent: '30' }, { cost_id: 'c2', percent: '60' }] },
-      { group_id: 99, fixed_cny: '88.00', shares: [{ cost_id: 'gone1', percent: '40' }] },
+      // Older rows can still carry a legal range, but the editor neither displays nor writes it.
+      { group_id: 1, fixed_cny: '300.00', shares: [], lower_multiplier: '0.4', upper_multiplier: '0.6' },
+      { group_id: 2, fixed_cny: null, shares: [{ cost_id: 'c1', percent: '30' }, { cost_id: 'c2', percent: '60' }], public_meter: true, public_details: true },
+      { group_id: 99, fixed_cny: '88.00', shares: [{ cost_id: 'gone1', percent: '40' }], public_meter: true, public_details: true },
     ],
   });
   let config = initial();
@@ -151,6 +152,12 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
     assert.equal(await editor.locator('.gc-share-name').count(), 0, 'only the active source is shown');
     assert((await picker.locator('option').allTextContents()).some(name => name.includes(xssText)), 'the group name survives as literal text');
 
+    const publish = editor.getByRole('checkbox', { name: '向本组用户展示回本倍率与状态', exact: true });
+    const publishDetails = editor.getByRole('checkbox', { name: '同时展示本组经营明细', exact: true });
+    assert.equal(await publish.isChecked(), false);
+    assert.equal(await publishDetails.isChecked(), false);
+    assert(await publishDetails.isDisabled(), 'details require an explicit opt-in to the base display');
+    assert.equal(await editor.getByLabel(/倍率[上下]限/).count(), 0, 'a saved legacy range is not editable');
     const fixedInput = editor.getByRole('textbox', { name: '固定人民币月费' });
     assert.equal(await fixedInput.inputValue(), '300.00');
     await editor.getByText('已保存：固定 ¥300.00/月', { exact: true }).waitFor();
@@ -170,7 +177,7 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
     await page.waitForFunction(() => window.savedCount === 1);
     assert.equal(writes.length, 1);
     assert.equal(writes[0].ifMatch, '"v1"', 'the first write carries the read version');
-    assert.deepEqual(writes[0].body, { group_id: 1, fixed_cny: '450.5', shares: [], platforms: [], lower_multiplier: null, upper_multiplier: null, public_meter: false });
+    assert.deepEqual(writes[0].body, { group_id: 1, fixed_cny: '450.5', shares: [], platforms: [], public_meter: false, public_details: false });
     await editor.getByText('已保存：固定 ¥450.5/月', { exact: true }).waitFor();
     // A second save without any further read must carry the new version the write answered.
     await fixedInput.fill('460');
@@ -251,11 +258,11 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
     await picker.selectOption('2');
     assert.equal(await source.inputValue(), 'template', 'group 2 has no fixed fee saved');
     await editor.getByText('已保存：Claude 团队订阅 33.33% +', { exact: false }).waitFor();
+    assert(await publish.isChecked() && await publishDetails.isChecked(), 'group 2 previously published both levels');
     await source.selectOption('clear');
-    await editor.getByText('保存后将解除分摊、清除区间并关闭用户展示。', { exact: true }).waitFor();
     await editor.getByRole('button', { name: '保存', exact: true }).click();
     await page.waitForFunction(() => window.savedCount === 6);
-    assert.deepEqual(writes.at(-1).body, { group_id: 2, fixed_cny: null, shares: [], platforms: [], public_meter: false }, 'explicit unlink');
+    assert.deepEqual(writes.at(-1).body, { group_id: 2, fixed_cny: null, shares: [], platforms: [], public_meter: false, public_details: false }, 'unlink revokes both publication permissions');
     assert(!config.allocations.some(row => row.group_id === 2), 'the empty write removes the allocation');
     await editor.getByText('该分组尚未分摊成本', { exact: true }).waitFor();
 
@@ -274,7 +281,7 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
     mode.noEtag = false;
     assert.equal(requests.at(-1).method, 'GET');
     assert.equal(writes.length, staleWriteCount + 1);
-    assert.deepEqual(writes.at(-1).body, { group_id: 99, fixed_cny: null, shares: [], platforms: [], public_meter: false }, 'unlinking a stale group is an immediate empty write');
+    assert.deepEqual(writes.at(-1).body, { group_id: 99, fixed_cny: null, shares: [], platforms: [], public_meter: false, public_details: false }, 'unlinking a stale group also revokes both levels');
     assert(!config.allocations.some(row => row.group_id === 99));
     await reference.locator('.gc-ref-stale').waitFor({ state: 'detached' });
     assert.equal(await group2C1Box.isChecked(), true, 'the write for another group never discards unsaved edits of the group on screen');
@@ -304,8 +311,8 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
 
     // Monitor paid receipts instead of templates, explicitly opt in to a member meter.
     const save = editor.getByRole('button', { name: '保存', exact: true });
-    const publish = editor.getByRole('checkbox', { name: '向本组用户展示倍率与状态' });
     assert.equal(await publish.isChecked(), false);
+    assert(await publishDetails.isDisabled() && !await publishDetails.isChecked());
     await source.selectOption('paid');
     assert.equal(await source.locator('option:checked').textContent(), '官方订阅原价（按流水）');
     await editor.getByText(/美元按记账时的汇率换算，不用折扣后金额/).waitFor();
@@ -353,20 +360,36 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
     await editor.getByText(/Gemini 暂无付款记录/).waitFor();
     await gemini.uncheck();
     await publish.check();
-    assert.equal(await save.isDisabled(), true);
-    await editor.getByLabel('倍率下限').fill('0.4');
-    await editor.getByLabel('倍率上限').fill('0.4');
-    assert.equal(await save.isDisabled(), true);
-    await editor.getByLabel('倍率上限').fill('0.6');
+    assert(await publishDetails.isEnabled() && !await publishDetails.isChecked());
+    assert(await save.isEnabled(), 'base publication needs no multiplier bounds');
     await save.click();
     await editor.getByText('已保存：OpenAI 月付原价 60%').waitFor();
     assert.deepEqual(writes.at(-1).body, { group_id: 2, fixed_cny: null, shares: [], platforms: [{ platform: 'openai', percent: '60' }],
-      lower_multiplier: '0.4', upper_multiplier: '0.6', public_meter: true });
+      public_meter: true, public_details: false });
+    // Wait for onSaved rather than a cost label that stays unchanged on publication-only writes.
+    const saveDraft = async () => {
+      const previous = await page.evaluate(() => window.savedCount);
+      await save.click();
+      await page.waitForFunction(count => window.savedCount > count, previous);
+    };
+    await publishDetails.check();
+    await saveDraft();
+    assert.equal(writes.at(-1).body.public_details, true);
+    await publish.uncheck();
+    assert(await publishDetails.isDisabled() && !await publishDetails.isChecked(), 'revoking the base display also revokes details');
+    await saveDraft();
+    assert.equal(writes.at(-1).body.public_meter, false);
+    assert.equal(writes.at(-1).body.public_details, false);
+    await publish.check();
+    assert.equal(await publishDetails.isChecked(), false, 'reopening base display does not republish details');
+    await publishDetails.check();
+    await saveDraft();
     config.subscriptions[0].paid_cny = '333.33';
     await editor.getByRole('button', { name: '重新读取配置与流水' }).click();
     await editor.getByText('本组折合月费：¥199.998').waitFor();
-    assert.equal(await publish.isChecked(), true);
+    assert(await publish.isChecked() && await publishDetails.isChecked(), 'both permissions survive a fresh read');
     await picker.selectOption('1');
+    assert(!await publish.isChecked() && !await publishDetails.isChecked() && await publishDetails.isDisabled(), 'group 1 does not inherit group 2 permissions');
     await source.selectOption('paid');
     await editor.getByRole('checkbox', { name: /OpenAI/ }).check();
     assert.equal(await editor.getByRole('textbox', { name: /OpenAI 在本组/ }).inputValue(), '40');
@@ -430,17 +453,20 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
 
     // The shared break-even summary renders figures, reasons and derivations without any request.
     const beforeSummary = requests.length;
-    const renderSummary = data => page.evaluate(input => {
+    const renderSummary = (data, member = false) => page.evaluate(({ data, member }) => {
       const host = document.getElementById('summary-root');
-      host.replaceChildren(window.helperGroupCosts.summary(input));
-    }, data);
+      host.replaceChildren(window.helperGroupCosts.summary(data, { member }));
+    }, { data, member });
     const estimate = { monthly_cny: '300.00', standard_credits: '6000', actual_credits: '7200', actual_cny: '720.00', credits_per_cny: '10',
-      effective_multiplier: '1.20', break_even_multiplier: '0.50', reason: '' };
+      effective_multiplier: '1.20', break_even_multiplier: '0.5', suggested_multiplier: '0.5', status: 'profit', fee_comparison: '>',
+      difference_cny: '420.00', coverage_percent: '240.00', reason: '' };
     await renderSummary(estimate);
     const summaryPanel = page.locator('.helper-gc-summary');
-    await summaryPanel.locator('.gc-headline').getByText('0.50×', { exact: true }).waitFor();
+    const heading = summaryPanel.locator('.gc-headline');
+    const grid = summaryPanel.locator('.gc-sum-grid');
+    const statusLabel = summaryPanel.locator('.gc-status-label');
     const summaryText = await summaryPanel.textContent();
-    for (const expected of ['这个分组收多少倍能回本？', '近 30 天平均收费倍率', '1.20×', '¥300.00/月', '全组用量（乘倍率前）', '6,000 额度', '不代表实际收入或利润']) {
+    for (const expected of ['这个分组设置什么倍率才能回本？', '近 30 天平均收费倍率', '1.20×', '¥300.00/月', '全组用量（乘倍率前）', '6,000 额度', '折算差额', '+¥420.00', '月费覆盖率', '240.00%']) {
       assert(summaryText.includes(expected), `summary mentions ${expected}`);
     }
     assert.match(await summaryPanel.innerText(), /全组实际扣费（乘倍率后，含未比价模型）：7,200 额度 ÷ 10 额度\/元 ≈ ¥720\.00/);
@@ -448,7 +474,7 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
     await summaryPanel.locator('.gc-sum-detail summary').click();
     const derivation = await summaryPanel.locator('.gc-sum-detail').textContent();
     assert(derivation.includes('300.00 × 10') && derivation.includes('6000') && derivation.includes('7200'), 'both equations substitute the actual figures');
-    assert.equal(await summaryPanel.locator('math mfrac').count(), 4);
+    assert(await summaryPanel.locator('math mfrac').count() >= 4, 'both original equations still have symbolic and substituted fractions');
     await renderSummary({ ...estimate, standard_credits: '10000.12345678', actual_credits: '12000.14814814', actual_cny: '1200.01481481' });
     assert.match(await summaryPanel.innerText(), /10,000\.12 额度/);
     assert.match(await summaryPanel.innerText(), /12,000\.15 额度 ÷ 10 额度\/元 ≈ ¥1,200\.01/);
@@ -468,26 +494,53 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
       await renderSummary({ ...paidGroup, [field]: null });
       assert.doesNotMatch(await deduction.textContent(), /本组折合月费/);
     }
-    // Zero is a figure, null is missing; a bare reason renders without a single number.
-    await renderSummary({ monthly_cny: null, standard_credits: null, effective_multiplier: '0', break_even_multiplier: null, reason: `${xssText}未配置分组月费` });
-    await summaryPanel.getByText('0×', { exact: true }).waitFor();
-    assert.equal((await summaryPanel.locator('dd').allTextContents()).filter(value => value === '—').length, 3, 'null values render as missing');
+    // Zero is a figure, null is missing; neither a missing fee nor missing usage implies a loss.
+    await renderSummary({ monthly_cny: null, standard_credits: null, effective_multiplier: '0', break_even_multiplier: null,
+      suggested_multiplier: null, status: null, difference_cny: null, coverage_percent: null, reason: `${xssText}未配置分组月费` });
+    await grid.getByText('0×', { exact: true }).waitFor();
+    assert((await heading.textContent()).includes('—'));
+    assert.equal(await statusLabel.count(), 0);
     assert((await summaryPanel.textContent()).includes('未配置分组月费'), 'the server reason is shown');
     assert.equal(await summaryPanel.locator('img, script').count(), 0, 'the reason never becomes markup');
     assert.equal(await page.evaluate(() => window.__xss || 0), 0);
     await renderSummary(undefined);
-    assert.equal((await summaryPanel.locator('dd').allTextContents()).every(value => value === '—'), true, 'a missing payload renders an inert panel');
-    const bands = { ...estimate, source: 'paid', lower_multiplier: '0.4', upper_multiplier: '0.6', status: 'balanced' };
-    for (const [ratio, status, label, position] of [['0', 'profit', '预计有结余', 0], ['2', 'loss', '可能要贴钱', 100], ['0.50', 'balanced', '基本持平', 50]]) {
-      await renderSummary({ ...bands, status, break_even_multiplier: ratio });
-      const meter = summaryPanel.locator('.gc-meter');
-      assert((await meter.getAttribute('aria-label')).includes(label));
-      assert(Math.abs(parseFloat(await meter.locator('circle').getAttribute('cx')) - position) < 0.01);
-      await meter.focus();
-      await meter.locator('.gc-tooltip').waitFor();
+    assert.equal(await statusLabel.count(), 0);
+    assert((await grid.locator('dd').allTextContents()).every(value => value === '—'), 'missing figures are not displayed as zero');
+
+    // Same raw F/S ≈ 1.074114 in every case. The recommendation rounds up, but status comes
+    // from the server: even the two sides of the 31/30 boundary may both display 103.33%.
+    const base = { break_even_multiplier: '1.074114', suggested_multiplier: '1.075', status: 'balanced' };
+    const detailLabels = ['近 30 天平均收费倍率', '本组月费', '折算差额', '月费覆盖率'];
+    const memberDetails = { ...base, effective_multiplier: '1.109918', monthly_cny: '300.00', difference_cny: '10.00', coverage_percent: '103.33' };
+    const memberCases = [
+      [memberDetails, '刚刚保本', '+¥10.00'],
+      [{ ...memberDetails, status: 'loss', effective_multiplier: '1.03831', difference_cny: '-10.00', coverage_percent: '96.67' }, '在亏钱啦', '−¥10.00'],
+      [{ ...memberDetails, status: 'profit', difference_cny: '10.000001' }, '在盈利啦', '+¥10.000001'],
+    ];
+    for (const [projection, label, difference] of memberCases) {
+      await renderSummary(projection, true);
+      assert.match(await heading.innerText(), /建议设置\s*1\.075×/);
+      assert(!(await heading.innerText()).includes('1.074114×'), 'the theoretical factor is not the recommendation');
+      assert((await statusLabel.innerText()).includes(label));
+      const figures = await grid.innerText();
+      for (const label of detailLabels) assert(figures.includes(label), `member details show ${label}`);
+      assert.deepEqual(await grid.locator('dd').allTextContents(),
+        [`${projection.effective_multiplier}×`, '¥300.00', difference, `${projection.coverage_percent}%`]);
+      assert.equal(await summaryPanel.locator('.gc-meter, .gc-scale').count(), 0, 'the range meter was removed');
     }
+    await renderSummary({ ...memberDetails, status: 'loss', effective_multiplier: '1.074114', difference_cny: '-0.000001', coverage_percent: '99.99999967' }, true);
+    assert.deepEqual((await grid.locator('dd').allTextContents()).slice(-2), ['−¥0.000001', '99.99999967%'],
+      'a tiny shortfall is not rounded away by the browser');
+    await renderSummary(base, true);
+    assert.match(await heading.innerText(), /建议设置\s*1\.075×/);
+    assert((await statusLabel.innerText()).includes('刚刚保本'));
+    const baseLabels = await grid.locator('dt').allTextContents();
+    for (const label of detailLabels) assert(!baseLabels.includes(label), `base projection omits ${label}`);
+    assert.doesNotMatch(await summaryPanel.textContent(), /1\.109918|¥300\.00|103\.33%|倍率[上下]限/, 'no member figures linger after switching to base-only');
+
     await picker.selectOption('2');
-    const annualSummary = { ...bands, monthly_cny: '60.00', standard_credits: '1200', actual_credits: '600', actual_cny: '60.00', effective_multiplier: '0.5',
+    const annualSummary = { ...estimate, source: 'paid', monthly_cny: '60.00', standard_credits: '1200', actual_credits: '600', actual_cny: '60.00', effective_multiplier: '0.5',
+      status: 'balanced', difference_cny: '0.00', coverage_percent: '100.00', fee_comparison: '=',
       cost_breakdown: [{ name: 'OpenAI', platform: 'openai', annual: true, entries: 3, paid_cny: '1200.00', monthly_cny: '100.00',
         allocations: [{ group_id: 1, group_name: xssText, current: false, percent: '40', amount_cny: '40.00' },
           { group_id: 2, group_name: '主力组', current: true, percent: '60', amount_cny: '60.00' }] }] };
@@ -527,17 +580,26 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
       assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), `the editor never overflows ${width}px`);
       if (width === 320) await page.screenshot({ path: path.join(directory, 'group-costs-mobile.png'), fullPage: true });
     }
-    await renderSummary({ ...bands, lower_multiplier: '0.1', upper_multiplier: '0.5' });
-    const ticks = await summaryPanel.locator('svg').evaluate(svg => {
-      const lines = [...svg.querySelectorAll('line')];
-      return [...svg.querySelectorAll('text')].map((tick, i) => ({ aligned: tick.getAttribute('x') === lines[i].getAttribute('x1'),
-        left: tick.getBBox().x, right: tick.getBBox().x + tick.getBBox().width }));
-    });
-    assert.equal(ticks.length, 2);
-    assert(ticks.every(t => t.aligned) && ticks[0].right < ticks[1].left, 'labels align to the non-centred interval at phone width');
-    await renderSummary({ ...bands, lower_multiplier: '0.499999', upper_multiplier: '0.500001' });
-    assert.equal(await summaryPanel.locator('.gc-scale span').count(), 2);
-    await renderSummary(bands);
+    // Even a misplaced admin-only field in an extended member payload must not reach the DOM,
+    // including the collapsed derivation. Only the four public business figures belong here.
+    await renderSummary({ ...memberDetails, source: 'paid', actual_credits: '8675309', standard_credits: '9000123',
+      actual_cny: '123456.78', credits_per_cny: '1729', reason: '仅供管理员诊断', cost_breakdown: annualSummary.cost_breakdown }, true);
+    const memberText = await summaryPanel.textContent();
+    for (const secret of ['8675309', '8,675,309', '9000123', '9,000,123', '123456.78', '1729', '仅供管理员诊断', 'OpenAI', '主力组', xssText]) {
+      assert(!memberText.includes(secret), `no private figure or allocation is rendered: ${secret}`);
+    }
+    assert.equal(await summaryPanel.locator('.gc-deduction, .gc-cost-breakdown, .gc-meter, .gc-scale').count(), 0);
+    for (const width of [320, 390]) {
+      await page.setViewportSize({ width, height: 844 });
+      assert.match(await heading.innerText(), /建议设置\s*1\.075×/);
+      assert(await grid.isVisible() && (await grid.innerText()).includes('+¥10.00'));
+      const fits = await summaryPanel.evaluate(panel => [panel, ...panel.querySelectorAll('.gc-headline dd, .gc-sum-grid dd')].every(node => {
+        const { left, right } = node.getBoundingClientRect();
+        return left >= 0 && right <= innerWidth && node.scrollWidth <= node.clientWidth + 1;
+      }));
+      assert(fits, `member recommendation and business figures fit at ${width}px`);
+    }
+    await renderSummary(annualSummary);
     await page.setViewportSize({ width: 1280, height: 1000 });
     await page.waitForTimeout(400);
     await page.screenshot({ path: path.join(directory, 'group-costs-dark.png'), fullPage: true });

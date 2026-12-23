@@ -19,6 +19,7 @@ const views = [
   ['modules', '功能与菜单', 'grid'],
   ['analytics', '智商检测', 'chartBar'],
   ['rewards', '排名与奖励', 'trophy'],
+  ['groups', '分组运营', 'gift'],
   ['operations', '运营流水', 'creditCard'],
   ['system', '运行与系统', 'shield']
 ];
@@ -2420,7 +2421,7 @@ async function render() {
     sessionChecked = true;
     if (state.status.upstream_url && !$('#connection-url').value) $('#connection-url').value = state.status.upstream_url;
     setConnectionState(true);
-    const routes = { rules: rulesHubPage, modules: modulesPage, analytics: analyticsPage, rewards: rewardsPage, operations: operationsPage, system: systemPage, accounts: accountsPage, users: usersPage };
+    const routes = { rules: rulesHubPage, modules: modulesPage, analytics: analyticsPage, rewards: rewardsPage, groups: () => helperGroupOps.page(), operations: operationsPage, system: systemPage, accounts: accountsPage, users: usersPage };
     const content = await routes[target.page]();
     if (version === generation) {
       if (!authorized) { disconnected(); return; }

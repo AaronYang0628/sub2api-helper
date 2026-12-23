@@ -1,0 +1,290 @@
+"""End-to-end group operation contracts using a mutable in-memory sub2api."""
+
+from copy import deepcopy
+from datetime import datetime, timedelta, timezone
+import unittest
+from unittest.mock import AsyncMock, patch
+
+from fastapi.testclient import TestClient
+
+from helper.app import _session_hash, create_app
+from helper.config import Config
+from helper.upstream import UpstreamError
+
+
+ROOT = '/_helper/api/admin/group-ops'
+BANNER = '/_helper/api/native/campaigns'
+NOW = datetime(2026, 12, 23, 1, 0, tzinfo=timezone.utc)
+
+
+def group(ident, *cards, platform='openai', rate=1.2):
+    return {'id': ident, 'name': f'group-{ident}', 'platform': platform, 'rate_multiplier': rate,
+            'subscription_type': 'standard' if ident == 1 else 'subscription', 'status': 'active',
+            'is_exclusive': ident == 2, 'description': f'private-note-{ident}', 'i18n': {'en': {'name': 'private translation'}},
+            'model_pricing': list(cards), 'long_context_pricing_enabled': ident == 1,
+            'account_groups': [{'account_id': 456, 'secret': 'must-not-leak'}]}
+
+
+class Gateway:
+    def __init__(self):
+        self.groups = {
+            1: group(1, {'models': ['a', 'b'], 'input_price': 2e-6, 'cache_read_price': 0}),
+            2: group(2, {'models': ['a', 'custom'], 'input_price': 1e-6}, rate=0.8),
+            3: group(3, platform='deepseek'), 4: group(4), 5: group(5),
+        }
+        self.writes = []
+        self.failures = {}
+        self.settings = AsyncMock(return_value={'session_binding_enabled': False})
+        self.close = AsyncMock()
+
+    async def list_groups(self):
+        return deepcopy(list(self.groups.values()))
+
+    async def get_group(self, ident):
+        if ident not in self.groups:
+            raise UpstreamError('unavailable', 404)
+        return deepcopy(self.groups[ident])
+
+    async def set_group_rate(self, ident, value):
+        self.writes.append((ident, value))
+        if self.failures.get(ident) != 'ignore':
+            self.groups[ident]['rate_multiplier'] = float(value)
+        return await self.get_group(ident)
+
+    async def set_group_pricing(self, ident, cards, description=None):
+        self.writes.append((ident, cards, description))
+        if self.failures.get(ident) == 'refuse':
+            raise UpstreamError('must-not-leak', 403)
+        if self.failures.get(ident) == 'ignore':
+            return await self.get_group(ident)
+        if cards is not None:
+            self.groups[ident]['model_pricing'] = deepcopy(cards)
+        if description is not None:
+            self.groups[ident]['description'] = description
+        if self.failures.get(ident) == 'timeout':
+            raise TimeoutError('must-not-leak')
+        return await self.get_group(ident)
+
+
+class GroupOperationsTests(unittest.TestCase):
+    def setUp(self):
+        self.upstream = Gateway()
+        self.config = Config('https://upstream.example.test', 'test-key', 'test-admin', db_path=':memory:',
+                             price_catalog_url='', native_ui=True)
+        self.proxy = AsyncMock()
+        self.proxy.profile.return_value = {'id': 9, 'role': 'user', 'status': 'active'}
+        self.app = create_app(self.config, upstream=self.upstream, native_proxy=self.proxy, background=False)
+        self.client = self.enterContext(TestClient(self.app))
+        self.auth = {'Authorization': 'Bearer ' + self.config.admin_token}
+        self.member = {'Authorization': 'Bearer ' + 'user-session'}
+        self.clock = self.enterContext(patch('helper.group_ops._now', return_value=NOW))
+        self.sale = {'platform': 'openai', 'group_ids': [1, 2], 'name': '内部营销名称', 'reduction': '0.1',
+                     'duration_minutes': 60, 'banner_text': '🎉 指定分组限时优惠 <b>纯文本</b>'}
+        self.sync = {'platform': 'openai', 'group_ids': [2], 'source_id': 1}
+
+    def post(self, path, body, expected=200):
+        result = self.client.post(ROOT + path, json=body, headers=self.auth)
+        self.assertEqual(result.status_code, expected, result.text)
+        self.assertNotIn('must-not-leak', result.text)
+        return result.json()
+
+    def notices(self):
+        response = self.client.get(BANNER, headers=self.member)
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(response.headers['cache-control'], 'no-store')
+        self.assertEqual(set(response.json()), {'now', 'items'})
+        return response.json()['items']
+
+    def create_sale(self, **overrides):
+        draft = self.post('/campaigns/preview', self.sale | overrides)
+        return self.post('/campaigns/confirm', {'token': draft['token']})['campaign']
+
+    def test_admin_only_sanitized_directory_and_validation(self):
+        self.assertEqual(self.client.get(ROOT).status_code, 401)
+        self.assertEqual(self.client.get(ROOT + '/campaigns', headers=self.member).status_code, 401)
+        for route in ('sync/preview', 'campaigns/preview', 'sync/confirm', 'campaigns/confirm', 'campaigns/a/stop'):
+            self.assertEqual(self.client.post(ROOT + '/' + route, json={}, headers=self.member).status_code, 401)
+        data = self.client.get(ROOT, headers=self.auth)
+        self.assertEqual(data.status_code, 200, data.text)
+        for private in ('must-not-leak', 'private-note', 'translation', 'account_groups', 'model_pricing', 'input_price'):
+            self.assertNotIn(private, data.text)
+        self.assertEqual(data.json()['groups'][1]['subscription_type'], 'subscription')
+        for bad in ({'reduction': '0.8'}, {'duration_minutes': 0}, {'reduction': '0.00001'}, {'reduction': -0.1},
+                    {'group_ids': [1, 1]}, {'group_ids': [True]}, {'start_at': '2026-12-24T08:00:00'},
+                    {'banner_text': 'x' * 101}, {'banner_text': 'not\none line'}, {'rate_multiplier': 1}):
+            self.post('/campaigns/preview', self.sale | bad, 422)
+        for bad in ({'source_id': 2}, {'include_description': 1}, {'mode': 'replace'}, {'model_pricing': []}):
+            self.post('/sync/preview', self.sync | bad, 422)
+        for path, body in (('/campaigns/preview', self.sale), ('/sync/preview', self.sync)):
+            self.post(path, body | {'group_ids': [3]}, 409)
+            self.post(path, body | {'group_ids': [404]}, 409)
+            self.upstream.groups[5]['status'] = 'inactive'
+            self.post(path, body | {'group_ids': [5]}, 409)
+        self.upstream.groups[2].pop('model_pricing')
+        self.post('/campaigns/preview', self.sale, 409)
+        self.assertFalse(self.upstream.writes)
+
+    def test_unusable_group_does_not_hide_the_remaining_directory(self):
+        self.upstream.groups[5].update(rate_multiplier=0, status='inactive')
+        data = self.client.get(ROOT, headers=self.auth).json()
+        self.assertEqual([row['id'] for row in data['groups']], [1, 2, 3, 4])
+        self.assertEqual(data['unavailable_count'], 1)
+        self.post('/campaigns/preview', self.sale | {'group_ids': [5]}, 409)
+        self.post('/sync/preview', self.sync | {'group_ids': [5]}, 409)
+        self.assertFalse(self.upstream.writes)
+
+    def test_campaign_banner_uses_only_confirmed_active_groups_and_real_login(self):
+        self.assertEqual(self.client.get(BANNER).status_code, 401)
+        draft = self.post('/campaigns/preview', self.sale)
+        self.assertNotIn('_scope', draft['preview'])
+        self.assertFalse(self.upstream.writes)
+        self.assertEqual(self.notices(), [])
+        self.upstream.settings.assert_not_awaited()
+        confirm = {'token': draft['token']}
+        self.post('/sync/confirm', confirm, 409)
+        campaign = self.post('/campaigns/confirm', confirm)['campaign']
+        self.post('/campaigns/confirm', confirm, 409)
+        self.assertCountEqual(self.upstream.writes, [(1, '1.1'), (2, '0.7')])
+        self.assertEqual(campaign['status'], 'running')
+        self.assertEqual(self.notices(), [{'text': self.sale['banner_text'], 'end_at': campaign['end_at']}])
+        self.proxy.profile.return_value['role'] = 'admin'
+        self.assertEqual(len(self.notices()), 1)
+        self.proxy.profile.return_value['status'] = 'disabled'
+        self.assertEqual(self.client.get(BANNER, headers=self.member).status_code, 403)
+        self.upstream.settings.return_value = {'session_binding_enabled': True}
+        self.assertEqual(self.client.get(BANNER, headers=self.member).status_code, 409)
+        self.assertEqual(self.proxy.profile.await_count, 3)
+        self.upstream.settings.return_value = {'session_binding_enabled': False}
+        self.proxy.profile.return_value['status'] = 'active'
+        self.clock.return_value = NOW + timedelta(hours=1)
+        self.assertEqual(self.notices(), [])  # expiration doesn't wait for the next engine tick
+        self.client.portal.call(self.app.state.engine.tick, self.clock.return_value)
+        self.assertCountEqual(self.upstream.writes[2:], [(1, '1.2'), (2, '0.8')])
+        self.assertEqual(self.client.get(ROOT + '/campaigns', headers=self.auth).json()['campaigns'][0]['status'], 'ended')
+
+    def test_banner_fails_closed_on_verification_failure_and_manual_price_change(self):
+        sale = self.create_sale()
+        engine = self.app.state.engine
+        with patch.object(self.upstream, 'list_groups', side_effect=UpstreamError('offline')):
+            self.client.portal.call(engine.tick, NOW)
+            self.assertEqual(self.notices(), [])
+        with patch.object(self.upstream, 'list_groups', wraps=self.upstream.list_groups) as listing:
+            self.client.portal.call(engine.tick, NOW)
+            self.assertEqual(len(self.notices()), 1)
+            self.assertEqual(len(self.notices()), 1)
+            listing.assert_awaited_once()
+        self.upstream.groups[2]['rate_multiplier'] = 1.6
+        self.client.portal.call(engine.tick, NOW)
+        self.assertEqual(self.notices(), [])
+        ended = self.post(f"/campaigns/{sale['id']}/stop", {})['campaign']
+        self.assertEqual([g['status'] for g in ended['groups']], ['restored', 'conflict'])
+        self.assertEqual(self.upstream.groups[2]['rate_multiplier'], 1.6)
+
+    def test_appointment_checks_billing_type_before_writing(self):
+        self.create_sale(start_at=(NOW + timedelta(minutes=10)).isoformat())
+        self.upstream.groups[2]['subscription_type'] = 'standard'
+        self.client.portal.call(self.app.state.engine.tick, NOW + timedelta(minutes=11))
+        self.assertEqual(self.upstream.writes, [(1, '1.1')])
+        self.clock.return_value = NOW + timedelta(minutes=11)
+        self.assertEqual(self.notices(), [])
+
+    def test_cancel_stop_partial_failure_and_no_announcement(self):
+        scheduled = self.create_sale(start_at=(NOW + timedelta(hours=1)).isoformat())
+        self.assertFalse(self.upstream.writes)
+        self.assertEqual(self.notices(), [])
+        self.post(f"/campaigns/{scheduled['id']}/stop", {})
+        silent = self.create_sale(banner_text='')
+        self.assertEqual(self.notices(), [])
+        self.post(f"/campaigns/{silent['id']}/stop", {})
+        self.upstream.failures[2] = 'ignore'
+        partial = self.create_sale()
+        self.assertEqual(self.notices(), [])
+        self.post(f"/campaigns/{partial['id']}/stop", {})
+        self.assertEqual(self.upstream.groups[1]['rate_multiplier'], 1.2)
+        self.upstream.failures.clear()
+        live = self.create_sale(group_ids=[1])
+        self.assertEqual(len(self.notices()), 1)
+        self.post(f"/campaigns/{live['id']}/stop", {})
+        self.assertEqual(self.notices(), [])
+        self.assertNotIn(self.sale['banner_text'], str(self.app.state.store.audits()))
+
+    def test_sync_from_standard_to_subscription_preserves_fields_and_rejects_replay(self):
+        plan = self.post('/sync/preview', self.sync)
+        self.assertNotIn('private-note', str(plan))
+        target, = plan['targets']
+        self.assertEqual((target['added'], target['updated'], target['removed']), (['b'], ['a'], []))
+        self.assertFalse(self.upstream.writes)
+        before = deepcopy(self.upstream.groups[2])
+        token = {'token': plan['token']}
+        result = self.post('/sync/confirm', token)['results'][0]
+        self.assertEqual(result['status'], 'updated')
+        self.post('/sync/confirm', token, 409)
+        after = deepcopy(self.upstream.groups[2])
+        cards = after.pop('model_pricing')
+        before.pop('model_pricing')
+        self.assertEqual(after, before)
+        self.assertEqual([card['models'] for card in cards], [['a', 'b'], ['custom']])
+        self.assertEqual(cards[0]['cache_read_price'], 0)
+        self.assertEqual(cards[1]['input_price'], 1e-6)
+        self.assertEqual(self.upstream.writes[0][2], None)
+        plan = self.post('/sync/preview', self.sync)
+        self.assertEqual(plan['targets'][0]['status'], 'unchanged')
+        self.post('/sync/confirm', {'token': plan['token']})
+        self.assertEqual(len(self.upstream.writes), 1)
+
+    def test_unchanged_prices_do_not_travel_with_a_description_only_update(self):
+        self.upstream.groups[2]['model_pricing'] = deepcopy(self.upstream.groups[1]['model_pricing'])
+        self.upstream.groups[1]['description'] = ''
+        draft = self.post('/sync/preview', self.sync | {'include_description': True})
+        self.assertEqual(draft['targets'][0]['changes'], [])
+        result = self.post('/sync/confirm', {'token': draft['token']})
+        self.assertEqual(result['results'][0]['status'], 'updated')
+        self.assertEqual(self.upstream.writes, [(2, None, '')])
+
+    def test_mirror_requires_explicit_deletions_and_description_opt_in(self):
+        body = self.sync | {'mode': 'mirror', 'include_description': True}
+        plan = self.post('/sync/preview', body)
+        self.assertEqual(plan['targets'][0]['removed'], ['custom'])
+        self.assertEqual(plan['targets'][0]['description_change'], {'before': 'private-note-2', 'after': 'private-note-1'})
+        self.post('/sync/confirm', {'token': plan['token']}, 409)
+        self.assertFalse(self.upstream.writes)
+        plan = self.post('/sync/preview', body)
+        result = self.post('/sync/confirm', {'token': plan['token'], 'confirm_removals': True})
+        self.assertEqual(result['results'][0]['status'], 'updated')
+        self.assertEqual(self.upstream.groups[2]['description'], 'private-note-1')
+        self.assertEqual(len(self.upstream.groups[2]['model_pricing']), 1)
+        self.assertNotIn('private-note', str(self.app.state.store.audits()))
+
+    def test_stale_snapshots_one_time_token_and_mixed_results(self):
+        for ident in (1, 2):
+            preview = self.post('/sync/preview', self.sync)
+            self.upstream.groups[ident]['rate_multiplier'] += 0.1
+            result = self.post('/sync/confirm', {'token': preview['token']})
+            self.assertEqual(result['results'][0]['status'], 'conflict')
+        self.assertFalse(self.upstream.writes)
+        self.upstream.groups[4]['model_pricing'] = None
+        plan = self.post('/sync/preview', self.sync | {'group_ids': [2, 4, 5]})
+        self.upstream.failures.update({2: 'refuse', 5: 'timeout'})
+        results = self.post('/sync/confirm', {'token': plan['token']})['results']
+        self.assertEqual([r['status'] for r in results], ['failed', 'blocked', 'updated'])
+        self.assertEqual([w[0] for w in self.upstream.writes], [2, 5])
+        self.upstream.failures[2] = 'ignore'
+        plan = self.post('/sync/preview', self.sync)
+        self.assertEqual(self.post('/sync/confirm', {'token': plan['token']})['results'][0]['status'], 'uncertain')
+        self.upstream.groups[1]['model_pricing'] = []
+        self.post('/sync/preview', self.sync, 409)
+
+    def test_preview_tokens_are_bound_to_the_admin_and_expire(self):
+        with patch('helper.group_ops.time') as clock:
+            clock.monotonic.return_value = 1000
+            preview = self.post('/sync/preview', self.sync)
+            token = {'token': preview['token']}
+            with patch('helper.app._wall_time', return_value=1):
+                self.upstream.request = AsyncMock(return_value={'required': False})
+                self.app.state.store.create_admin_session(_session_hash('different-session'), 100, 1)
+                other = {'Authorization': 'Bearer ' + 'different-session'}
+                self.assertEqual(self.client.get(ROOT, headers=other).status_code, 200)
+                self.assertEqual(self.client.post(ROOT + '/sync/confirm', headers=other, json=token).status_code, 409)
+            clock.monotonic.return_value = 1300
+            self.post('/sync/confirm', token, 409)
+        self.assertFalse(self.upstream.writes)

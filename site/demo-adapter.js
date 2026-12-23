@@ -336,7 +336,7 @@
   function bad(detail, status = 422) { return response({ detail }, status); }
 
   // ---- 模型价格统计 --------------------------------------------------------------------------------
-  // What the signed-in member's keys used in a public group billed by usage, next to the reference price.
+  // The demo administrator sees the whole public group's balance deductions, next to the reference price.
   // The arithmetic is that of helper/pricing_catalog.py, on example rows: the site side is the credits
   // upstream deducted divided by the credits one yuan buys; the reference side is each token count times
   // its unit price. A row without a complete price gets a note and stays out of the totals.
@@ -345,7 +345,7 @@
   const CREDITS = Number(BASIS.credits_per_cny), RATE = Number(BASIS.cny_per_usd);
   const unit = (input, output, cache_read = null, cache_write = null) => ({ input, output, cache_read, cache_write });
   // model, requests, input, output, cache read, cache write, reference unit prices (US$ per million; none
-  // when the price library has no entry), credits upstream deducted, cost at the list price
+  // when the price library has no entry), credits upstream deducted, cost before the group/user multiplier
   const USAGE = {
     3: [
       ['gpt-5.2', 12840, 18345000, 4210000, 123456, 0, unit(1.25, 10, 0.125), 3278.5, 6542.1],
@@ -395,7 +395,8 @@
   }
   function pricing(query) {
     const eligible = groups.filter(group => group.status === 'active' && group.subscription_type === 'standard' && !group.is_exclusive);
-    const group_id = Number(query.get('group_id')) || eligible[0].id;
+    const group_id = query.has('group_id') ? Number(query.get('group_id')) : eligible[0].id;
+    if (!eligible.some(group => group.id === group_id)) return bad('该分组不可用于价格统计', 403);
     const rows = (USAGE[group_id] || []).map(usageRow).sort((a, b) => (a.actual_cost === null) - (b.actual_cost === null) || b.actual_cost - a.actual_cost || a.model.localeCompare(b.model));
     const judged = source => rows.filter(row => row.comparison.source === source), official = judged('catalog'), custom = judged('custom');
     const excluded = judged(null);
@@ -412,15 +413,24 @@
       percent: operand(percent), amount_cny: fixed(Number(item.monthly_cny) * percent / 100),
     })) }));
     const monthly = cost_breakdown.reduce((sum, item) => sum + Number(item.allocations.find(a => a.current).amount_cny), 0);
-    const ratio = monthly * CREDITS / standard, lower = 0.35, upper = 0.45;
-    // The production administrator page now leaves the rolling 30-day range to the site.
-    const day = offset => new Date(Date.now() + 8 * 3600000 - offset * 86400000).toISOString().slice(0, 10);
-    return { start_date: query.get('start_date') || day(29), end_date: query.get('end_date') || day(0), group_id,
-      group_estimate: query.has('start_date') || !standard ? null : { monthly_cny: fixed(monthly), standard_credits: operand(standard),
+    const feeCredits = monthly * CREDITS;
+    const ratio = feeCredits / standard, suggested = Math.max(1, Math.ceil(feeCredits * 1000 / standard)) / 1000;
+    const coverage = paid / feeCredits * 100;
+    // If rounding to cents of a percent would hide a difference, preserve its direction.
+    const coverageText = coverage.toFixed(2) === '100.00' && paid !== feeCredits ? String(coverage) : coverage.toFixed(2);
+    // Only the site's rolling 30-day range qualifies for a group estimate.
+    const now = Date.now() + 8 * 3600000;
+    const day = offset => new Date(now - offset * 86400000).toISOString().slice(0, 10);
+    const start_date = query.get('start_date') || day(29), end_date = query.get('end_date') || day(0);
+    const rolling = start_date === day(29) && end_date === day(0);
+    return { start_date, end_date, group_id,
+      group_estimate: !rolling || !standard ? null : { monthly_cny: fixed(monthly), standard_credits: operand(standard),
         source: 'paid', cost_breakdown, credits_per_cny: String(CREDITS), actual_credits: operand(paid), actual_cny: fixed(paid / CREDITS),
-        fee_comparison: paid > monthly * CREDITS ? '>' : paid < monthly * CREDITS ? '<' : '=',
-        lower_multiplier: String(lower), upper_multiplier: String(upper), status: ratio < lower ? 'profit' : ratio > upper ? 'loss' : 'balanced',
-        effective_multiplier: operand(paid / standard), break_even_multiplier: operand(ratio), reason: '' },
+        fee_comparison: paid > feeCredits ? '>' : paid < feeCredits ? '<' : '=',
+        lower_multiplier: null, upper_multiplier: null, status: paid < feeCredits ? 'loss' : 30 * paid <= 31 * feeCredits ? 'balanced' : 'profit',
+        effective_multiplier: String(round(paid / standard, 6)), break_even_multiplier: String(round(ratio, 6)),
+        suggested_multiplier: suggested <= 999999.999 ? String(suggested) : null,
+        difference_cny: fixed(paid / CREDITS - monthly), coverage_percent: coverageText, reason: '' },
       groups: eligible.map(({ id, name, platform, subscription_type }) => ({ id, name, platform, subscription_type })), catalog: true,
       models: rows, summary: { rows: rows.length, unpriced: rows.length - official.length - custom.length, estimated: 0,
         actual_cost: fixed([...official, ...custom].reduce((sum, row) => sum + row.actual_cost, 0)), net: null, coverage: 'ok' },

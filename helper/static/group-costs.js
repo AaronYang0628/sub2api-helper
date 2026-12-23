@@ -111,18 +111,19 @@
       const platforms = new Map((entry?.platforms || []).map(p => [p.platform, {
         percent: text(p.percent), annual: platformById(p.platform)?.annual === true,
       }]));
+      const publish = entry?.public_meter === true;
       return { fixed, shares, platforms, source: fixed ? 'fixed' : shares.size ? 'template' : 'paid',
-        low: text(entry?.lower_multiplier), high: text(entry?.upper_multiplier), publish: entry?.public_meter === true };
+        publish, details: publish && entry?.public_details === true };
     }
     function serialized(draft) {
-      if (draft.source === 'clear') return { fixed_cny: null, shares: [], platforms: [], public_meter: false };
+      if (draft.source === 'clear') return { fixed_cny: null, shares: [], platforms: [], public_meter: false, public_details: false };
       return {
         fixed_cny: draft.source === 'fixed' ? draft.fixed.trim() || null : null,
         shares: draft.source === 'template' ? [...draft.shares].map(([cost_id, s]) => ({ cost_id, percent: s.percent.trim() })) : [],
         platforms: draft.source === 'paid' ? [...draft.platforms].map(([platform, s]) => ({
           platform, percent: s.percent.trim(), ...(s.annual !== (platformById(platform)?.annual === true) ? { annual: s.annual } : {}),
         })) : [],
-        lower_multiplier: draft.low.trim() || null, upper_multiplier: draft.high.trim() || null, public_meter: draft.publish,
+        public_meter: draft.publish, public_details: draft.publish && draft.details,
       };
     }
 
@@ -143,12 +144,6 @@
           if (!parsed || parsed > 100n * SCALE) return { ok: false, message: '占比需大于 0 且不超过 100%，最多两位小数' };
           const elsewhere = scaled(sharesElsewhere(id, paid)), budget = 100n * SCALE - elsewhere;
           if (parsed > budget) return { ok: false, message: `该${paid ? '平台' : '成本项'}其他分组已分配 ${trimDecimal(elsewhere)}%，本组最多 ${trimDecimal(budget)}%` };
-        }
-      }
-      if (draft.low.trim() || draft.high.trim() || draft.publish) {
-        const low = scaled(draft.low), high = scaled(draft.high);
-        if (low === null || high === null || low >= high || high > 1000000000n * SCALE) {
-          return { ok: false, message: '请填写倍率区间：0 ≤ 下限 < 上限 ≤ 10 亿，最多 6 位小数。' };
         }
       }
       return { ok: true, message: '' };
@@ -364,7 +359,7 @@
       if (!state.etag) { feedback.textContent = '缺少配置版本号，无法保存；请重新读取。'; feedback.className = 'gc-feedback gc-error'; }
       else if (!verdict.ok) { feedback.textContent = verdict.message; feedback.className = state.dirty ? 'gc-feedback gc-error' : 'gc-feedback'; }
       else {
-        feedback.textContent = state.draft.source === 'clear' ? '保存后将解除分摊、清除区间并关闭用户展示。' : preview(state.draft);
+        feedback.textContent = state.draft.source === 'clear' ? '保存后将解除分摊并关闭本组的用户展示。' : preview(state.draft);
         feedback.className = 'gc-feedback';
       }
       status.textContent = allocationFor(state.groupId) ? `已保存：${describeAllocation(allocationFor(state.groupId))}` : '该分组尚未分摊成本';
@@ -421,12 +416,20 @@
           !state.items.length && !invalid.length ? el('small', {}, '暂无可关联的官方订阅月费模板。') : null);
       }
       function meterFields() {
-        const notice = el('small', { hidden: !draft.publish }, '用户可见回本倍率、上下限和状态，看不到分组成本、全组用量或扣费。');
-        return el('div', { class: 'gc-limits' },
-          el('div', { class: 'gc-row' }, numeric('low', '倍率下限', '例如 0.4'), numeric('high', '倍率上限', '例如 0.6'),
-            el('label', { class: 'gc-publish' }, el('input', { type: 'checkbox', checked: draft.publish, disabled: state.saving,
-              onchange: event => { draft.publish = event.target.checked; notice.hidden = !draft.publish; changed(); } }), '向本组用户展示倍率与状态')),
-          el('small', {}, '回本倍率低于下限显示「预计有结余」，高于上限显示「可能要贴钱」，其余显示「基本持平」。向用户展示时须填写两项，否则可同时留空。'), notice);
+        const details = el('input', { type: 'checkbox', checked: draft.details, disabled: state.saving || !draft.publish,
+          onchange: () => { draft.details = details.checked; changed(); } });
+        const publish = el('input', { type: 'checkbox', checked: draft.publish, disabled: state.saving,
+          onchange: () => {
+            draft.publish = publish.checked;
+            details.disabled = !draft.publish;
+            if (!draft.publish) draft.details = details.checked = false;
+            changed();
+          } });
+        return el('div', { class: 'gc-visibility' },
+          el('div', { class: 'gc-row' },
+            el('label', { class: 'gc-publish' }, publish, '向本组用户展示回本倍率与状态'),
+            el('label', { class: 'gc-publish' }, details, '同时展示本组经营明细')),
+          el('small', {}, '经营明细包括平均收费倍率、本组月费、折算差额和月费覆盖率。用户可据此推算全组扣费和大致用量。'));
       }
 
       const referenceEntries = state.allocations.filter(entry => Number(entry?.group_id) !== Number(state.groupId));
@@ -495,46 +498,16 @@
     return { reload: () => { if (state.phase === 'ready' || state.phase === 'error') { state.phase = 'collapsed'; paint(); } }, root };
   }
 
-  const bands = {
-    profit: ['🌱', '预计有结余', '低于下限'], balanced: ['⚖️', '基本持平', '在区间内'], loss: ['📉', '可能要贴钱', '高于上限'],
+  const statuses = {
+    profit: ['🎉', '在盈利啦'], balanced: ['😮‍💨', '刚刚保本'], loss: ['😭', '在亏钱啦'],
   };
 
-  // A linear scale centred on the configured interval. Clamp outliers to the edge,
-  // not the threshold; the headline and accessible description always give the true value.
-  function meter(value, band) {
-    const amounts = [value.lower_multiplier, value.upper_multiplier, value.break_even_multiplier];
-    if (!band || !amounts.every(present)) return null;
-    const [low, high, current] = amounts.map(Number);
-    if (!(high > low && low >= 0 && current >= 0)) return null;
-    const width = high - low, start = Math.max(0, low - width), end = high + width;
-    const pos = v => 100 * (Math.max(start, Math.min(end, v)) - start) / (end - start);
-    const svg = (tag, attrs) => {
-      const element = document.createElementNS('http://www.w3.org/2000/svg', tag);
-      for (const [name, val] of Object.entries(attrs)) element.setAttribute(name, val);
-      return element;
-    };
-    const lower = times(value.lower_multiplier), upper = times(value.upper_multiplier), now = times(value.break_even_multiplier);
-    // Keep long decimal labels in a wrapping key instead of overlapping on phones.
-    const longLabels = Math.max(lower.length, upper.length) > 5;
-    const track = svg('svg', { width: '100%', height: longLabels ? 28 : 44, 'aria-hidden': 'true' });
-    for (const [name, from, to] of [['profit', start, low], ['balanced', low, high], ['loss', high, end]]) {
-      if (to > from) track.append(svg('rect', { class: `gc-band-${name}`, x: `${pos(from)}%`, width: `${pos(to) - pos(from)}%`, y: 10, height: 8, rx: 3 }));
-    }
-    for (const [boundary, label] of [[low, `下限 ${lower}`], [high, `上限 ${upper}`]]) {
-      const x = `${pos(boundary)}%`;
-      track.append(svg('line', { class: 'gc-bound', x1: x, x2: x, y1: 5, y2: 23 }));
-      if (!longLabels) {
-        const tick = svg('text', { class: 'gc-tick', x, y: 39, 'text-anchor': pos(low) < 20 ? 'start' : 'middle' });
-        tick.textContent = label;
-        track.append(tick);
-      }
-    }
-    track.append(svg('circle', { class: 'gc-pin', cx: `${pos(current)}%`, cy: 14, r: 7 }));
-    const hint = `${now} · ${band[2]}${current < start || current > end ? '（超出图示范围）' : ''}`;
-    return el('div', { class: 'gc-meter', role: 'img', tabindex: 0,
-      'aria-label': `回本倍率 ${hint}，下限 ${lower}，上限 ${upper}，${band[1]}` }, track,
-      longLabels ? el('div', { class: 'gc-scale' }, el('span', {}, `下限 ${lower}`), el('span', {}, `上限 ${upper}`)) : null,
-      el('span', { class: 'gc-tooltip', 'aria-hidden': 'true' }, hint));
+  function differenceMoney(value) {
+    if (typeof value !== 'string' || !/^-?\d+(\.\d+)?$/.test(value)) return '—';
+    const amount = value.replace(/^-/, '');
+    if (!/[1-9]/.test(amount)) return '¥0.00';
+    const sign = value.startsWith('-') ? '−' : '+';
+    return sign + money(amount);
   }
 
   // Typeset fixed, trusted formula structures using native MathML. No scripts, fonts,
@@ -596,15 +569,21 @@
   }
 
   function summary(data, { member = false } = {}) {
-    const v = data || {}, band = Object.hasOwn(bands, v.status) ? bands[v.status] : null;
+    const v = data || {}, status = Object.hasOwn(statuses, v.status) ? statuses[v.status] : null;
     const paid = v.source === 'paid';
     const breakdown = !member && paid && Array.isArray(v.cost_breakdown) ? v.cost_breakdown : [];
-    const costLabel = paid ? '本组折合月费' : v.source === 'template' ? '月费预算' : '分组月费';
-    const figures = member ? [] : [
+    const costLabel = member ? '本组月费' : paid ? '本组折合月费' : v.source === 'template' ? '月费预算' : '分组月费';
+    const hasDetails = !member || ['effective_multiplier', 'monthly_cny', 'difference_cny', 'coverage_percent']
+      .every(key => typeof v[key] === 'string');
+    const figures = hasDetails ? [
       ['近 30 天平均收费倍率', times(v.effective_multiplier)],
-      ['全组用量（乘倍率前）', present(v.standard_credits) ? `${compactAmount(v.standard_credits)} 额度` : '—'],
-      [costLabel, present(v.monthly_cny) ? money(v.monthly_cny) + (paid ? '' : '/月') : '—'],
-    ];
+      [costLabel, present(v.monthly_cny) ? money(v.monthly_cny) + (member || paid ? '' : '/月') : '—'],
+      ['折算差额', differenceMoney(v.difference_cny)],
+      ['月费覆盖率', present(v.coverage_percent) ? `${v.coverage_percent}%` : '—'],
+    ] : [];
+    if (!member) figures.push(['全组用量（乘倍率前）', present(v.standard_credits) ? `${compactAmount(v.standard_credits)} 额度` : '—']);
+    const suggestion = present(v.suggested_multiplier) ? `建议设置 ${times(v.suggested_multiplier)}`
+      : present(v.break_even_multiplier) ? '超出可设置范围' : '—';
     const term = (label, figure) => el('div', { class: 'gc-sum-item' }, el('dt', {}, label), el('dd', {}, figure));
     const details = el('details', { class: 'gc-sum-detail' }, el('summary', {}, '计算过程'),
       breakdown.length ? costBreakdown(breakdown, v.monthly_cny) : null,
@@ -614,20 +593,20 @@
       !member ? formula('平均收费倍率', '全组实际扣费', '全组用量（乘倍率前）') : null,
       !member && present(v.effective_multiplier) && present(v.actual_credits)
         ? formula('代入', v.actual_credits, v.standard_credits, v.effective_multiplier) : null,
+      present(v.break_even_multiplier) ? el('p', {}, `理论回本倍率约为 ${times(v.break_even_multiplier)}。建议值按 0.001 向上取整，假设用量不变、全组统一收费。专属倍率或高峰定价会影响结果。`) : null,
       el('p', {}, '按全组近 30 天从余额扣费的用量估算。没有官方参考价的模型也算在内。'),
       !member && [v.actual_credits, v.credits_per_cny, v.actual_cny].every(present)
         ? el('p', {}, `全组折算：${v.actual_credits} 额度 ÷ ${v.credits_per_cny} 额度/元 ≈ ¥${v.actual_cny}。实际扣费已经乘过倍率，不用再乘一次。`) : null,
-      band ? el('p', {}, '回本倍率越低，越容易覆盖月费。低于下限时预计有结余，高于上限时可能要贴钱，两者之间（含两端）算基本持平。') : null);
+      hasDetails ? el('p', {}, '折算差额 = 全组扣费折算金额 − 本组月费。月费覆盖率 = 全组扣费折算金额 ÷ 本组月费 × 100%。') : null,
+      status ? el('p', {}, '全组扣费折算后不够付月费算亏钱，刚好够付或结余不超过一天月费（月费的 1/30）算刚刚保本，再多算盈利。') : null);
     return el('section', { class: 'helper-gc-summary', 'aria-label': '分组回本估算' },
       el('div', { class: 'gc-heading' },
-        el('dl', { class: 'gc-headline' }, term('这个分组收多少倍能回本？', times(v.break_even_multiplier))),
-        band ? el('span', { class: `gc-status-label gc-${v.status}` }, el('span', { 'aria-hidden': 'true' }, band[0]), band[1]) : null,
-        !member ? el('dl', { class: 'gc-sum-grid' }, figures.map(pair => term(...pair))) : null),
-      member ? el('p', { class: 'gc-caption' }, '按近 30 天全组的用量算，平均按这个倍数收费，就够付本组月费。这不是你的扣费倍率。') : groupDeduction(v, costLabel),
-      meter(v, band),
+        el('dl', { class: 'gc-headline' }, term('这个分组设置什么倍率才能回本？', suggestion)),
+        status ? el('span', { class: `gc-status-label gc-${v.status}` }, el('span', { 'aria-hidden': 'true' }, status[0]), status[1]) : null,
+        hasDetails ? el('dl', { class: 'gc-sum-grid' }, figures.map(pair => term(...pair))) : null),
+      member ? el('p', { class: 'gc-caption' }, '建议倍率按近 30 天全组的用量估算，不是你的扣费倍率。') : groupDeduction(v, costLabel),
       !member && v.reason ? el('p', { class: 'gc-caption gc-sum-reason' }, v.reason) : null,
-      !member && !v.reason && !band ? el('p', { class: 'gc-caption' }, '在「分组月费」中设置倍率上下限后显示区间条。') : null,
-      el('div', { class: 'gc-foot' }, el('p', { class: 'gc-caption' }, band ? '状态按管理员设置的区间估算，不代表实际利润。' : '近 30 天估算，不代表实际收入或利润。'), details));
+      el('div', { class: 'gc-foot' }, el('p', { class: 'gc-caption' }, '状态反映近 30 天的月费覆盖情况，不代表实际利润。'), details));
   }
 
   window.helperGroupCosts = { editor, summary };

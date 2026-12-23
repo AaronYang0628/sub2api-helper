@@ -32,6 +32,93 @@
     document.head.append(style, script);
   }
 
+  // AppHeader.vue already sticks to the top. Keep its navigation intact and let
+  // our own first child take up space, including when a short screen wraps it.
+  const CAMPAIGN_HEADER = 'header.glass.sticky.top-0';
+  let campaigns = null, pageHidden = false;
+  function removeCampaignBar(view) {
+    view.size?.disconnect();
+    view.bar.remove();
+    document.documentElement.style.removeProperty('--helper-campaign-height');
+  }
+  function stopCampaigns() {
+    if (!campaigns) return;
+    campaigns.controller.abort();
+    clearTimeout(campaigns.poll); clearTimeout(campaigns.tick);
+    removeCampaignBar(campaigns); campaigns = null;
+  }
+  function scanCampaigns() {
+    const header = window === window.top && !pageHidden && !document.hidden && document.querySelector(CAMPAIGN_HEADER);
+    if (!header) return stopCampaigns();
+    // A copied header may carry a stale snapshot, not the node we update.
+    if (!campaigns || header !== campaigns.header || (campaigns.items.length && !campaigns.bar.isConnected)) {
+      for (const copy of header.querySelectorAll(':scope > .helper-campaign-banner')) {
+        if (copy !== campaigns?.bar) copy.remove();
+      }
+    }
+    if (!state.observedToken) return stopCampaigns();
+    if (campaigns) {
+      // Vue can replace the header without changing the session or our poll cadence.
+      campaigns.header = header;
+      if (campaigns.items.length && header.firstChild !== campaigns.bar) drawCampaign(campaigns);
+      return;
+    }
+    const text = document.createTextNode(''), clock = document.createTextNode('');
+    const time = element('time', { role: 'timer' }, clock);
+    const bar = element('div', { class: 'helper-campaign-banner' }, element('span', { dir: 'auto' }, text), time);
+    campaigns = { header, bar, text, time, clock, controller: new AbortController(), items: [], start: performance.now() };
+    refreshCampaigns(campaigns);
+  }
+  function currentCampaigns(view) {
+    if (campaigns !== view) return false;
+    if (!document.hidden && token() === state.observedToken && view.header.isConnected && view.header.matches(CAMPAIGN_HEADER)) return true;
+    stopCampaigns(); scheduleScan(); return false;
+  }
+  async function refreshCampaigns(view) {
+    if (!currentCampaigns(view)) return;
+    let data;
+    try { data = await request('/native/campaigns', 'GET', undefined, view.controller.signal); }
+    catch (_) { /* Never leave a previous announcement up on an unverified session. */ }
+    if (!currentCampaigns(view)) return;
+    // Convert server deadlines to the monotonic browser clock, not the user's wall clock.
+    const server = typeof data?.now === 'string' ? Date.parse(data.now) : NaN;
+    const received = performance.now();
+    view.items = Number.isFinite(server) && Array.isArray(data.items) ? data.items
+      .filter(item => typeof item?.text === 'string' && item.text.trim() && typeof item.end_at === 'string')
+      .map(item => ({ text: item.text, end: received + (Date.parse(item.end_at) - server) })) : [];
+    drawCampaign(view);
+    view.poll = setTimeout(() => refreshCampaigns(view), 30000);
+  }
+  function drawCampaign(view) {
+    if (!currentCampaigns(view)) return;
+    clearTimeout(view.tick);
+    const now = performance.now();
+    view.items = view.items.filter(item => item.end > now);
+    if (!view.items.length) { removeCampaignBar(view); return; }
+    const item = view.items[Math.floor((now - view.start) / 6000) % view.items.length];
+    const remaining = item.end - now, seconds = Math.ceil(remaining / 1000);
+    const days = Math.floor(seconds / 86400);
+    const hms = [Math.floor(seconds / 3600) % 24, Math.floor(seconds / 60) % 60, seconds % 60];
+    // Text node edits, unlike replacing children, don't trigger the page-wide row observer.
+    if (view.text.data !== item.text) view.text.data = item.text;
+    view.time.dateTime = `PT${seconds}S`;
+    view.clock.data = `剩余 ${days ? `${days} 天 ` : ''}${hms.map(n => String(n).padStart(2, '0')).join(':')}`;
+    if (view.header.firstChild !== view.bar) {
+      view.header.prepend(view.bar);
+      // TablePageLayout and CustomPageView subtract only the original 64px header.
+      // Measure after wrapping, including when the next rotating offer is taller.
+      if (window.ResizeObserver) {
+        view.size ??= new ResizeObserver(() => {
+          if (campaigns === view && view.bar.isConnected) {
+            document.documentElement.style.setProperty('--helper-campaign-height', `${view.bar.offsetHeight}px`);
+          }
+        });
+        view.size.observe(view.bar);
+      }
+    }
+    view.tick = setTimeout(() => drawCampaign(view), Math.ceil(remaining - (seconds - 1) * 1000));
+  }
+
   // Only an explicit Server-Timing signal from the optional ingress rule means
   // a check was skipped. A slow, failed or ordinary request is not evidence.
   let updateSkipped = false, lastCheckStart = -1;
@@ -177,6 +264,7 @@
   function checkIdentity() {
     const credential = token();
     if (state.observedToken !== credential) {
+      stopCampaigns();
       if (state.observedToken) revokeNativeSession(state.observedToken);
       if (state.useKey && state.useKey.credential !== credential) clearUseKey();
       closeDialog(); state.observedToken = credential; state.key = ''; state.phase = 'idle';
@@ -1314,6 +1402,7 @@
       if (!kind || !groups.has(node.parentElement) || node.dataset.helperNativeAction !== kind || state.phase !== 'ready') node.remove();
     }
     scanUseKey(availableRows);
+    scanCampaigns();
     scanPolls();
     if (lastCheckStart >= 0) updateCheckHint();
     if (!kind) {
@@ -1378,13 +1467,14 @@
   window.addEventListener('popstate', onNavigation);
   window.addEventListener('resize', scheduleScan);
   window.addEventListener('storage', event => { if (event.key === 'auth_token' || event.key === null) { closeDialog(); checkIdentity(); scheduleScan(); } });
-  window.addEventListener('pagehide', () => { life.away = true; lifecycle(false); clearUseKey(); checkIdentity(); });
+  window.addEventListener('pagehide', () => { pageHidden = true; stopCampaigns(); life.away = true; lifecycle(false); clearUseKey(); checkIdentity(); });
+  window.addEventListener('pageshow', () => { pageHidden = false; scheduleScan(); });
   document.addEventListener('submit', observeBalanceForm, true);
   // Coming back to the page reads the list again; being hidden or gone stops the minute timer.
   window.addEventListener('blur', () => { life.away = true; });
   window.addEventListener('focus', () => { if (life.away && !document.hidden) { life.away = false; refreshUsers(); } scheduleScan(); });
   document.addEventListener('visibilitychange', () => {
-    if (document.hidden) { life.away = true; lifecycle(false); return; }
+    if (document.hidden) { stopCampaigns(); life.away = true; lifecycle(false); return; }
     if (life.away) { life.away = false; refreshUsers(); }
     scheduleScan();
   });

@@ -191,7 +191,9 @@ sudo systemctl reload nginx
 
 ## 4. 可选 Beta：网页注入
 
-原生邮件与定时按钮需要两个开关：Helper 的 `HELPER_NATIVE_UI=true`，以及 Nginx 的 `set $helper_injection_enabled 1;`。更改环境变量后重建 Helper 并保留数据卷。默认两者均关闭，原站不依赖 Helper。
+原生邮件、定时按钮和顶部活动条需要两个开关：Helper 的 `HELPER_NATIVE_UI=true`，以及 Nginx 的 `set $helper_injection_enabled 1;`。更改环境变量后重建 Helper 并保留数据卷。默认两者均关闭，原站不依赖 Helper。
+
+在「分组运营 → 营销活动」填写横幅后，所选分组全部确认生效时，已注入的原站顶层页面在吸顶导航中显示文案和倒计时。面向所有登录用户，不限活动分组；需要 `session_binding_enabled` 明确关闭。后台限时调价和分组同步本身不依赖页面增强，详情见[分组运营](features.md#分组运营)。
 
 sub2api 使用 History SPA。从 `/`、`/login` 或其他页面首次加载后，切到 `/admin/accounts` 通常不会再请求 HTML。若希望从任意页面首次进入后站内跳转都能增强，就要覆盖所有 SPA 首次文档入口。对于要求保持 API/模型流量原入口不变的 Kubernetes Ingress，可只放行第 6 节列出的页面地址；从其他页面进入时需在目标页刷新。Helper 仅对含 `id="app"` 容器及 `/assets/` 模块脚本标记的原站 shell 注入，任意 HTML、错误页或文件不作为 SPA 增强。
 
@@ -215,7 +217,7 @@ python3 tests/ingress_smoke.py "$HELPER_IMAGE"
 
 将 Nginx 的 `set $helper_injection_enabled 0;` 后检查并重载，新文档立即走原站，无需先重启或停 Helper。已打开的 SPA 标签页需完整刷新才能移除脚本。彻底撤掉接入时可移除 `/_helper/` location，保留其他原站路由。
 
-入口回切不等于业务回滚。规则仍可运行；停止容器只停止未来执行，不恢复已修改的可调度状态、邮件或余额，也不撤销已发出的模型请求。停规则应按业务语义操作，不能因页面回切重复奖励。保留 `/data`，不要删除数据卷来重置结算记录。
+入口回切不等于业务回滚。**停用、降级或更换数据卷前，先在「分组运营」结束活动并确认各组已恢复。** 已写入上游的活动倍率不会随 Helper 停机而撤销，恢复依赖原数据库和同一站点的管理写权限。规则仍可运行；停止容器只停止未来执行，不恢复已修改的可调度状态、邮件或余额，也不撤销已发出的模型请求。停规则应按业务语义操作，不能因页面回切重复奖励。保留 `/data`，不要删除数据卷来重置结算记录。
 
 新菜单使用 `/_helper/features/...`。升级后重新同步功能菜单，更新历史 `/features/benchmark`、`/features/pricing`、`/features/ranking` 链接。迁移时可显式开启 `HELPER_LEGACY_ROUTES=true`，并在 Nginx server 中临时增加三个**精确**别名：
 

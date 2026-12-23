@@ -234,9 +234,23 @@ class Upstream:
 
     async def get_group(self, group_id: int) -> dict[str, Any]:
         payload = await self.request("GET", f"/api/v1/admin/groups/{self._id(group_id)}")
-        if not isinstance(payload, dict) or payload.get("id") != group_id:
+        if not isinstance(payload, dict) or type(payload.get("id")) is not int or payload.get("id") != group_id:
             raise UpstreamError("sub2api 分组响应不兼容")
         return payload
+
+    async def set_group_rate(self, group_id: int, rate: str) -> dict[str, Any]:
+        # PUT accepts a partial update. Never send a group DTO back as a patch.
+        return await self.request("PUT", f"/api/v1/admin/groups/{self._id(group_id)}",
+                                  json={"rate_multiplier": float(rate)})
+
+    async def set_group_pricing(self, group_id: int, model_pricing: list[dict[str, Any]] | None,
+                                description: str | None = None) -> dict[str, Any]:
+        if model_pricing == [] or (model_pricing is None and description is None):
+            raise ValueError("不能用空价卡覆盖目标分组")
+        fields = {} if model_pricing is None else {"model_pricing": model_pricing}
+        if description is not None:
+            fields["description"] = description
+        return await self.request("PUT", f"/api/v1/admin/groups/{self._id(group_id)}", json=fields)
 
     async def day_spend(self, user_id: int, day: str, timezone: str, *, billing_type: int | None = None) -> float:
         """One user's ``actual_cost`` for one calendar day in ``timezone``.
