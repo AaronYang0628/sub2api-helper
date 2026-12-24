@@ -90,6 +90,7 @@ async function api(path, method = 'GET', body, options = {}) {
   const fileUpload = body instanceof Blob;
   if (body !== undefined) headers['Content-Type'] = fileUpload ? 'application/octet-stream' : 'application/json';
   Object.assign(headers, options.headers);
+  const session = token;
   const response = await fetch(`${ADMIN_API}${path}`, {
     method,
     credentials: isNativeConsole ? 'omit' : 'same-origin',
@@ -100,7 +101,8 @@ async function api(path, method = 'GET', body, options = {}) {
   });
   let data; try { data = await response.json(); } catch (_) { data = null; }
   if (!response.ok) {
-    if (response.status === 401) {
+    // A slow request from a session that has since been replaced must not sign out the new one.
+    if (response.status === 401 && session === token) {
       token = '';
       saveSession('');
       authorized = false;
@@ -2341,6 +2343,12 @@ async function systemPage() {
   });
   const [schedules, rules, automations, audit, compatibility, smtp] = await Promise.allSettled(
     ['/schedules', '/rules', '/automations', '/audit?page=1&page_size=20', '/compatibility', '/smtp-settings'].map(path => api(path)));
+  // Reading a day of usage records can be slow; the panel fills itself in.
+  const latencyPanel = helperModelLatency.panel(api, () => {
+    // A late 401 has already dropped the session, whichever page is showing now.
+    if (!authorized) disconnected();
+    return version === generation && authorized;
+  });
   const count = result => result.status === 'fulfilled' ? result.value.filter(r => r.enabled).length : null;
   const auditData = audit.value, auditErr = audit.status === 'rejected' ? errorText(audit.reason) : '';
   const compatData = compatibility.value, compatErr = compatibility.status === 'rejected' ? errorText(compatibility.reason) : '';
@@ -2382,6 +2390,7 @@ async function systemPage() {
       el('div', { class: 'stat-icon' }, helperIcon(icon)),
       el('div', {}, el('div', { class: 'stat-label' }, label), el('div', { class: 'stat-value' }, value))))),
     card('运行状态', '', el('div', { class: 'card-body' }, el('dl', { class: 'detail-grid' }, details.map(([k, v]) => el('div', { class: 'detail-item' }, el('dt', {}, k), el('dd', {}, v)))))),
+    latencyPanel,
     el('div', { class: 'overview-grid system-panels' }, mailSection, compatSection),
     el('section', { id: 'system-fallback', class: 'rules-section' },
       card('关闭页内增强时的备用入口', '正常情况下请直接在 sub2api 原站「账号管理 / 用户管理」行内操作；未开启页内增强时可由此进入备用管理页。', el('div', { class: 'card-body fallback-links' },
@@ -2426,7 +2435,8 @@ async function render() {
     if (version === generation) {
       if (!authorized) { disconnected(); return; }
       main.replaceChildren(...content.filter(Boolean));
-      if (target.anchor) document.getElementById(target.anchor)?.scrollIntoView({ block: 'start' });
+      // Instant: panels above an anchor keep filling in, and a smooth scroll would aim at the old position.
+      if (target.anchor) document.getElementById(target.anchor)?.scrollIntoView({ block: 'start', behavior: 'instant' });
     }
   } catch (error) {
     if (version !== generation) return;

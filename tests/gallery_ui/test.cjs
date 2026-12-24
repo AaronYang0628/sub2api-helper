@@ -614,7 +614,7 @@ async function checkPublicGuide(browser, backendOrigin, siteOrigin, guideAuth, h
             effective_multiplier: '0.516667', lower_multiplier: null, upper_multiplier: null, fee_comparison: '>',
             difference_cny: '10.00', coverage_percent: '103.33', status: 'balanced', reason: '' } : null };
         else if (pricingEmpty) {
-          // No personal usage here: every displayed group figure comes from the selected publication level.
+          // Isolate the meter here to test each publication level independently of the price table.
           value = { ...base, models: [] };
           if (rolling && group === '1' && memberPublication !== 'off') value.group_meter = {
             break_even_multiplier: '1.074787', suggested_multiplier: '1.075', status: 'loss',
@@ -1135,7 +1135,7 @@ async function checkPublicGuide(browser, backendOrigin, siteOrigin, guideAuth, h
       await checkRankStyle(3, rankPalette[theme][3]); // No bronze when the cut falls at rank 3.
     }
     rankingCutoff = 0;
-    // Pricing page: the viewer's own usage, the credits it deducted and what they convert to here, how that
+    // Pricing page: site-wide usage in the selected group, the credits it deducted and what they convert to here, how that
     // compares with the official prices, and those prices themselves. One merged wide table with a two-tier
     // header, a pinned model column and pagination; above it the conversion basis and a neutral summary that
     // only ever repeats the server's totals. The paid ("推算") unit prices have no column, trigger or word left.
@@ -1145,7 +1145,7 @@ async function checkPublicGuide(browser, backendOrigin, siteOrigin, guideAuth, h
     const pricingRows = page.locator('.fv-pricing-row');
     const compare = () => page.locator('.fv-compare');
     const basis = () => page.locator('.fv-basis');
-    const groupSelect = () => page.locator('select[aria-label="API Key 所属分组"]');
+    const groupSelect = () => page.locator('select[aria-label="按量分组"]');
     // The basis line as its parts read, without its hidden explanation; the summary blocks as they read; one row's cells.
     const basisText = () => basis().evaluate(node => [...node.childNodes].filter(child => !(child.nodeType === 1 && child.classList.contains('fv-help-anchor'))).map(child => child.textContent.trim()).join(' '));
     const readBlocks = () => compare().locator('.fv-cmp-grid > div').evaluateAll(nodes => nodes.map(node => [...node.children].map(p => p.textContent.replace(/\s+/g, ' ').trim())));
@@ -1284,7 +1284,7 @@ async function checkPublicGuide(browser, backendOrigin, siteOrigin, guideAuth, h
     assert.deepEqual([broken[COL.verdict], broken[COL.deduction], broken[COL.site]], ['数据不全', '—', '扣费数据无效'], 'a missing payment is not a zero payment');
     assert.equal(await noteTitle(pricingRows.nth(7)), '上游返回的用量或费用字段缺失或无效，未计入汇总');
     assert.deepEqual(await moneyCells(pricingRows.nth(8)), ['¥0.00022', '比官方便宜 ¥0.00032（59.26%）', '¥0.00054'], 'a sub-cent amount keeps the digits that make it visible');
-    assert.match(await text(compare().locator('.fv-cmp-scope')), /^比较范围：OpenAI 主力 · \d{4}-\d{2}-\d{2} 至 \d{4}-\d{2}-\d{2} · 仅本人用量 · [^·]*取价 2026-11-28 02:00$/);
+    assert.match(await text(compare().locator('.fv-cmp-scope')), /^比较范围：OpenAI 主力 · \d{4}-\d{2}-\d{2} 至 \d{4}-\d{2}-\d{2} · 全站用户的余额扣费 · [^·]*取价 2026-11-28 02:00$/);
     // Public and entered totals stay apart, next to the rows the server left out.
     const checkJudgedBlocks = async () => {
       const blocks = await readBlocks();
@@ -1413,7 +1413,7 @@ async function checkPublicGuide(browser, backendOrigin, siteOrigin, guideAuth, h
     release(); await (await slowReply).finished(); await page.evaluate(() => new Promise(requestAnimationFrame));
     assert.equal(await groupSelect().inputValue(), '2'); assert.equal(await compare().getByRole('heading').count(), 0);
     standardAvailable = false;
-    await page.goto(origin + '/_helper/features/pricing?token=x'); await page.getByText('你的 API Key 未绑定可用于价格统计的公开按量分组', { exact: true }).waitFor();
+    await page.goto(origin + '/_helper/features/pricing?token=x'); await page.getByText('暂无可用于价格统计的公开按量分组', { exact: true }).waitFor();
     assert.equal(await groupSelect().isDisabled(), true);
     assert.equal(await groupSelect().locator('option').count(), 0);
     await page.unroute(pricePath, mockModels);
@@ -1447,7 +1447,7 @@ async function checkPublicGuide(browser, backendOrigin, siteOrigin, guideAuth, h
     await emptyUsage.waitFor();
     assert.equal(await groupHint.count(), 0, 'no hint about an unpublished group');
 
-    // Even without personal usage, the group can opt into exactly four additional figures.
+    // The group can opt into exactly four additional figures.
     memberPublication = 'details';
     await dateFilter.selectOption('30');
     await checkEstimate('1.075', '在亏钱啦');
@@ -1507,7 +1507,7 @@ async function checkPublicGuide(browser, backendOrigin, siteOrigin, guideAuth, h
         `the old margin vocabulary (${word}) is gone outside the group estimate`);
     }
     assert.equal(await groupSelect().inputValue(), '1');
-    assert.match(await text(compare().locator('.fv-cmp-scope')), /^比较范围：OpenAI 主力 · \d{4}-\d{2}-\d{2} 至 \d{4}-\d{2}-\d{2} · 全组用户的余额扣费 · [^·]*取价 2026-11-28 02:00$/);
+    assert.match(await text(compare().locator('.fv-cmp-scope')), /^比较范围：OpenAI 主力 · \d{4}-\d{2}-\d{2} 至 \d{4}-\d{2}-\d{2} · 全站用户的余额扣费 · [^·]*取价 2026-11-28 02:00$/);
     await compare().locator('.fv-cmp-grid').waitFor();
     const adminBlocks = await readBlocks();
     officialBlock(adminBlocks[0], { count: 2, headline: '预计节省 ¥10.55（97.69%）', site: '本站折算价 ¥0.25', standard: '¥10.80' });
@@ -1532,7 +1532,7 @@ async function checkPublicGuide(browser, backendOrigin, siteOrigin, guideAuth, h
       assert((await styles(verdicts, 'color')).every(value => value === plain), 'a verdict is plain text whichever way it goes');
       assert.equal(await pricingRows.evaluateAll(rows => rows.some(row => /fv-profit|fv-loss/.test(row.className))), false, 'legacy profit/loss colors are not used');
     }
-    await page.getByRole('combobox', { name: 'API Key 所属分组', exact: true }).selectOption('2');
+    await page.getByRole('combobox', { name: '按量分组', exact: true }).selectOption('2');
     await compare().getByText('未计入比价：1 个模型', { exact: true }).waitFor();
     assert.equal(await groupSummary.count(), 0, 'a group without an estimate clears the previous administrator figures');
     assert.equal(await text(compare().locator('.fv-cmp-notice')), '所选范围内没有可完整比较的模型（无法完整比较），未按 0 计。');
@@ -1907,7 +1907,11 @@ async function checkPublicGuide(browser, backendOrigin, siteOrigin, guideAuth, h
       livePage.goto(parentOrigin + '/real-menu?mode=cross&auth=user&feature=pricing'),
     ]);
     assert(priceResponse.ok(), `real pricing API returned ${priceResponse.status()}: ${await priceResponse.text()}`);
+    const prices = await priceResponse.json();
+    assert.equal(prices.models[0].requests, 500, 'a member sees all 500 requests, not their own 5');
+    assert(!('account_cost' in prices.models[0]) && !('group_estimate' in prices));
     await menu().locator('.fv-pricing-row').first().waitFor();
+    assert.match(await menu().locator('.fv-cmp-scope').innerText(), /全站用户的余额扣费/);
     assert.equal(await menu().locator('#feature-main h1,.page-head').count(), 0, 'pricing iframe must not duplicate the host title or intro');
     assert.equal(await menu().getByText('模型价格统计', { exact: true }).count(), 0);
     assert((await menu().locator('#feature-main').textContent()).includes('gpt-sample'));
@@ -1923,7 +1927,7 @@ async function checkPublicGuide(browser, backendOrigin, siteOrigin, guideAuth, h
       await livePage.locator('#feature-menu').evaluate((el, width) => { el.style.width = `${width}px`; el.style.height = '360px'; }, width);
       await trigger.evaluate((button, dark) => document.documentElement.classList.toggle('dark', dark), dark);
       // Key events belong to the active document; focus the iframe without focusing the tooltip.
-      const groupControl = menu().getByRole('combobox', { name: 'API Key 所属分组', exact: true });
+      const groupControl = menu().getByRole('combobox', { name: '按量分组', exact: true });
       await groupControl.focus(); await groupControl.hover();
       // The upstream card transitions its responsive padding after the iframe resize.
       await trigger.evaluate(async () => { await new Promise(requestAnimationFrame); await Promise.all(document.getAnimations().filter(a => a.effect.getTiming().iterations !== Infinity).map(a => a.finished.catch(() => {}))); });

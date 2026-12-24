@@ -22,11 +22,9 @@ Cost item ids are single-use upstream of this module, so a deleted item can neve
 replaced by another one inheriting the association.
 """
 
-import asyncio
 from datetime import timedelta
 from decimal import Decimal, ROUND_HALF_UP, InvalidOperation
 from fractions import Fraction
-from time import monotonic
 import hashlib
 import json
 import math
@@ -39,7 +37,7 @@ from .pricing_catalog import basis_decimals, comparable_amount, money_text
 from .schemas import Input, SubscriptionPlatform
 from .store import utcnow
 from .subscription_platforms import SUBSCRIPTION_PLATFORMS
-from .upstream import UpstreamError, localized_group_name, safe_locale
+from .upstream import localized_group_name, safe_locale
 
 MAX_CNY = Decimal('1000000000')
 CENT = Decimal('0.01')
@@ -174,9 +172,6 @@ class GroupCosts:
     def __init__(self, store, costs, site):
         self.store, self.costs = store, costs
         self.site = site
-        # Only aggregate usage, never JWTs, permissions, rates or cost data, is shared.
-        self._usage = {}
-        self._flights = {}
 
     def _site(self):
         return (self.site() or '').strip().rstrip('/')
@@ -533,64 +528,21 @@ class GroupCosts:
                 and not payload.get('truncated') and not payload.get('incomplete')
                 and (payload.get('start_date', span[0]), payload.get('end_date', span[1])) == span)
 
-    def _remember(self, key, totals):
-        if key not in self._usage and len(self._usage) >= 256:
-            self._usage.pop(next(iter(self._usage)))
-        self._usage[key] = (monotonic() + (60 if totals else 10), totals)
-
-    def admin_summary(self, group_id, payload, span, generation, groups):
-        # A fresh administrator view can also warm the member meter's denominator.
+    def admin_summary(self, group_id, payload, span, groups):
         totals = self._totals(payload['models']) if self.complete(payload, span) else None
-        self._remember((generation, self._site(), span, group_id), totals)
         if totals is None:
             return {'reason': '上游统计不完整或日期不符，无法估算回本倍率'}
         return self._estimate(group_id, totals, self.costs.basis(), span, groups=groups)
 
-    async def member_summary(self, group_id, span, upstream, generation):
-        """Use whole-group usage, not the caller's personal price table. Require current
-        visibility both before and after any wait. Failure must not break personal pricing."""
-        site = self._site()
-        key = (generation(), site, span, group_id)
-        def published():
-            return (key[0] == generation() and self._site() == site
-                    and self._document(site)['allocations'].get(str(group_id), {}).get('public_meter') is True)
+    def meter_published(self, group_id):
+        return self._document(self._site())['allocations'].get(str(group_id), {}).get('public_meter') is True
 
-        if not published():
+    def member_summary(self, group_id, payload, span):
+        # Use exactly the group rows shown in the table. _estimate rechecks both
+        # publication flags after the caller's asynchronous key ownership lookup.
+        if span != self._span() or not self.complete(payload, span):
             return None
-        previous = self._usage.get(key)
-        expires, totals = previous or (0, None)
-        if expires <= monotonic():
-            # Bound both latency and concurrent optional admin requests; no per-user loop.
-            async def load():
-                try:
-                    if not published():
-                        return None
-                    async with asyncio.timeout(2):
-                        data = await upstream.models(*span, group_id=group_id, balance_only=True)
-                    result = self._totals(data['models']) if self.complete(data, span) else None
-                except (UpstreamError, TimeoutError):
-                    result = None
-                finally:
-                    self._flights.pop(key, None)
-                # A newer admin read may have warmed the entry while this request
-                # was blocked. An older answer (even a timeout) must not replace it.
-                newer = self._usage.get(key)
-                if newer is not None and newer is not previous:
-                    return newer[1]
-                if generation() == key[0]:
-                    self._remember(key, result)
-                return result
-
-            flight = self._flights.get(key)
-            if flight is None:
-                if len(self._flights) >= 4:
-                    return None
-                flight = self._flights[key] = asyncio.create_task(load())
-                flight.add_done_callback(lambda done: done.cancelled() or done.exception())
-            totals = await asyncio.shield(flight)
-        if not totals or key[0] != generation() or span != self._span():
-            return None
-        return self._estimate(group_id, totals, self.costs.basis(), span, member=True)
+        return self._estimate(group_id, self._totals(payload['models']), self.costs.basis(), span, member=True)
 
     def install(self, admin_api, admin, upstream, public_pricing_groups, mutations, limit, generation):
         """Register GET/PUT /group-costs on the admin router.

@@ -429,7 +429,7 @@
           el('div', { class: 'gc-row' },
             el('label', { class: 'gc-publish' }, publish, '向本组用户展示回本倍率与状态'),
             el('label', { class: 'gc-publish' }, details, '同时展示本组经营明细')),
-          el('small', {}, '经营明细包括平均收费倍率、本组月费、折算差额和月费覆盖率。用户可据此推算全组扣费和大致用量。'));
+          el('small', {}, '价格页向成员显示本组全部用户的用量，所以即使不开经营明细，绑定本组密钥的成员仍可据回本倍率估算本组月费和覆盖率。经营明细会直接列出平均收费倍率、本组月费、折算差额和月费覆盖率。'));
       }
 
       const referenceEntries = state.allocations.filter(entry => Number(entry?.group_id) !== Number(state.groupId));

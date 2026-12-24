@@ -247,7 +247,7 @@ function basisStrip(comparison, admin, help) {
 // The totals over the same comparable rows, exactly as the server summed them: public and supplied prices stay
 // apart, the excluded rows are counted, and nothing is added up from the page on screen. Without a basis the
 // totals still add up the raw deduction and the USD estimate, and no verdict is drawn from them.
-function comparisonSummary(data, models, admin, state) {
+function comparisonSummary(data, models, state) {
   const comparison = data?.comparison ?? data?.summary?.comparison;
   if (!comparison) return null;
   const ready = basisReady(comparison.basis), scope = String(comparison.scope || '');
@@ -280,7 +280,7 @@ function comparisonSummary(data, models, admin, state) {
   const skippedLine = excluded && scope === 'standard' && finiteNumber(skipped?.actual_cost) !== null
     ? node('p', { class: 'fv-cmp-line' }, `共扣 ${creditAmount(skipped.actual_cost)}${skippedCny === null ? '' : `，折合 ${cny(skippedCny)}`}`) : null;
   const name = (data.groups || []).find(group => String(group.id) === String(state.group_id))?.name || `分组 #${data.group_id}`;
-  const scopeLine = `比较范围：${name} · ${data.start_date || state.start_date} 至 ${data.end_date || state.end_date} · ${admin ? '全组用户的余额扣费' : '仅本人用量'}`
+  const scopeLine = `比较范围：${name} · ${data.start_date || state.start_date} 至 ${data.end_date || state.end_date} · 全站用户的余额扣费`
     + (comparison.reference_bundled ? ` · 内置参考价 · 快照 ${stamp(comparison.reference_at)} UTC（非实时）`
       : comparison.reference_at ? ` · 参考价取价 ${stamp(comparison.reference_at)}${comparison.reference_stale ? ' UTC（使用上次核验的缓存）' : ''}` : '');
   if (!official && !custom) {
@@ -374,7 +374,7 @@ async function pricing(admin) {
     const pages = Math.max(1, Math.ceil(models.length / state.pageSize));
     state.page = Math.min(Math.max(1, state.page), pages);
     const context = current();
-    const summary = comparisonSummary(response, models, admin, state);
+    const summary = comparisonSummary(response, models, state);
     output.replaceChildren();
     if (summary) output.append(summary);
     if (groups.length && state.range === '30') {
@@ -384,7 +384,7 @@ async function pricing(admin) {
     } else if (groups.length && (admin || meterGroup === state.group_id)) {
       output.append(node('p', { class: 'fv-muted' }, '切换到「近 30 天」查看这个分组设置什么倍率才能回本。'));
     }
-    if (!models.length) { output.append(node('p', { class: 'fv-muted' }, groups.length ? '当前条件下暂无使用记录' : admin ? '暂无可用于价格统计的公开按量分组' : '你的 API Key 未绑定可用于价格统计的公开按量分组')); return; }
+    if (!models.length) { output.append(node('p', { class: 'fv-muted' }, groups.length ? '当前条件下暂无使用记录' : '暂无可用于价格统计的公开按量分组')); return; }
     output.append(node('section', { class: 'card fv-pricing-card' },
       table(node('tbody', {}, models.slice((state.page - 1) * state.pageSize, state.page * state.pageSize).map(row => pricingRow(row, admin, context))), context),
       pagination({ total: models.length, page: state.page, pageSize: state.pageSize,
@@ -397,7 +397,7 @@ async function pricing(admin) {
     table(node('tbody', {}, node('tr', {}, node('td', { colspan: String(loadingColumns), class: 'fv-table-state' },
       node('span', { class: 'spinner', role: 'status', 'aria-label': '加载中' })))), { account: false }));
   function drawControls() {
-    const groupSelect = node('select', { class: 'fv-input', 'aria-label': 'API Key 所属分组', onchange: event => { state.group_id = event.target.value; drawControls(); load(); } },
+    const groupSelect = node('select', { class: 'fv-input', 'aria-label': '按量分组', onchange: event => { state.group_id = event.target.value; drawControls(); load(); } },
       groups.map(group => node('option', { value: String(group.id) }, group.name || `分组 #${group.id}`)));
     groupSelect.disabled = !groups.length;
     groupSelect.value = state.group_id;
@@ -408,7 +408,7 @@ async function pricing(admin) {
     } }, [['7', '近 7 天'], ['30', '近 30 天'], ['month', '本月'], ['custom', '自定义']].map(([value, label]) => node('option', { value }, label)));
     rangeSelect.value = state.range;
     const date = key => node('input', { type: 'date', class: 'fv-input', 'aria-label': key === 'start_date' ? '开始日期' : '结束日期', value: state[key], onchange: event => { if (event.target.value) { state[key] = event.target.value; load(); } } });
-    const groupField = node('label', { class: 'fv-key-group' }, 'API Key 所属分组', groupSelect);
+    const groupField = node('label', { class: 'fv-key-group' }, '按量分组', groupSelect);
     controls.replaceChildren(...[groupField, rangeSelect, ...(state.range === 'custom' ? [date('start_date'), node('span', { class: 'fv-muted' }, '至'), date('end_date')] : [])].filter(Boolean));
   }
   async function load() {
@@ -418,7 +418,7 @@ async function pricing(admin) {
     strip.hidden = true;
     output.replaceChildren(loading());
     state.page = 1;
-    // The group meter and personal usage must share the site's rolling window.
+    // The group meter and pricing table must share the site's rolling window.
     const range = state.range === '30' ? {} : { start_date: state.start_date, end_date: state.end_date };
     const query = new URLSearchParams({ ...range, ...(state.group_id ? { group_id: state.group_id } : {}) });
     try {

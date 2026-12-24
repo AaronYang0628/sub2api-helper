@@ -772,22 +772,18 @@ class GroupCostsTests(unittest.TestCase):
         self.put({'group_id': 3, 'fixed_cny': None, 'shares': [], 'platforms': []})
         self.assertIsNone(self.allocation(3))
 
-    def read_member_meter(self):
-        return asyncio.run(self.h.group_costs.member_summary(3, (START, END), self.h.upstream,
-                                                             lambda: self.h.generation[0]))
+    def read_member_meter(self, payload=None):
+        # The meter is computed from the same group rows the price table just read.
+        if payload is None:
+            payload = {'models': [{'cost': 4000, 'actual_cost': 2000}, {'cost': 2000, 'actual_cost': 1100}]}
+        return self.h.group_costs.member_summary(3, payload, (START, END))
 
-    def warm_group_usage(self):
-        payload = {'models': [{'cost': 4000, 'actual_cost': 2000}, {'cost': 2000, 'actual_cost': 1100}]}
-        self.h.group_costs.admin_summary(3, payload, (START, END), self.h.generation[0],
-                                         public_pricing_groups(self.h.upstream.groups))
-
-    def test_member_projection_tracks_both_opt_ins_even_with_cached_whole_group_usage(self):
+    def test_member_projection_tracks_both_opt_ins_on_the_same_group_usage(self):
         self.pay('3600', date='2026-06-15', discounted_amount='1800')
         body = {'group_id': 3, 'platforms': [{'platform': 'openai', 'percent': '100', 'annual': True}]}
         self.put(body)
         self.assertIs(self.allocation(3)['public_meter'], False)
         self.assertIs(self.allocation(3)['public_details'], False)
-        self.warm_group_usage()
         self.assertIsNone(self.read_member_meter())
         # Exact dict equality keeps group totals, per-platform/bookkeeping fields and old bounds private.
         basic = {'break_even_multiplier': '0.5', 'suggested_multiplier': '0.5', 'status': 'balanced'}
@@ -820,7 +816,6 @@ class GroupCostsTests(unittest.TestCase):
         old_tag = self.get().headers['etag']
         self.assertEqual(self.allocation(3), {**legacy, 'platforms': [], 'public_details': False})
         self.assertEqual(self.get().headers['etag'], old_tag)
-        self.warm_group_usage()
         # The legacy band [.6, .8] would have said profit, but 310 yuan covers precisely 31/30 of the fee.
         self.assertEqual(self.read_member_meter(),
                          {'break_even_multiplier': '0.5', 'suggested_multiplier': '0.5', 'status': 'balanced'})
@@ -846,13 +841,12 @@ class GroupCostsTests(unittest.TestCase):
         groups = public_pricing_groups(self.h.upstream.groups)
         rows = [{'cost': 6000, 'actual_cost': 3000}]
         for payload in ({'models': rows, 'truncated': True}, {'models': rows, 'start_date': END},
-                        {'models': [{'cost': 6000}]}, {'models': []}):
+                        {'models': [{'cost': 6000}]}, {'models': []}, {'models': None}):
             with self.subTest(payload=payload):
-                self.warm_group_usage()
                 self.assertEqual(self.read_member_meter()['monthly_cny'], '300.00')
-                estimate = self.h.group_costs.admin_summary(3, payload, (START, END), self.h.generation[0], groups)
+                estimate = self.h.group_costs.admin_summary(3, payload, (START, END), groups)
                 self.assertTrue(estimate['reason'])
-                self.assertIsNone(self.read_member_meter())
+                self.assertIsNone(self.read_member_meter(payload))
 
     def test_status_uses_actual_deductions_and_includes_one_extra_day_at_cost(self):
         # The same 300-yuan fee and 6000 standard credits throughout. Only actual deductions vary.

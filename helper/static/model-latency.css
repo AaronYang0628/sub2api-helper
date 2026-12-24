@@ -1,0 +1,16 @@
+.model-latency { --ml-surface: #ffffff; }
+.dark .model-latency { --ml-surface: #172033; }
+.model-latency .ml-models .table-wrap { max-height: 20rem; overflow: auto; }
+.model-latency .ml-models thead th { position: sticky; top: 0; z-index: 1; background: var(--ml-surface); }
+.model-latency .ml-models td { white-space: nowrap; font-variant-numeric: tabular-nums; }
+.model-latency .ml-models tbody tr { cursor: pointer; }
+.model-latency .ml-models tr.ml-selected td { background: rgb(20 184 166 / .1); }
+.model-latency .ml-model { font-weight: 500; text-align: left; }
+.model-latency .ml-detail { margin-top: 1.25rem; }
+.model-latency .ml-head { display: flex; flex-wrap: wrap; justify-content: space-between; column-gap: .75rem; }
+.model-latency h3 { overflow-wrap: anywhere; }
+.model-latency .ml-toggle { display: inline-flex; align-self: flex-start; gap: .25rem; padding: .25rem; border-radius: .75rem; background: rgb(148 163 184 / .15); }
+.model-latency .ml-toggle button { padding: .25rem .75rem; border-radius: .5rem; font-size: .8125rem; }
+.model-latency .ml-toggle button[aria-pressed='true'] { background: var(--ml-surface); font-weight: 600; box-shadow: 0 1px 2px rgb(0 0 0 / .1); }
+.model-latency details { margin-bottom: .75rem; font-size: .8125rem; }
+.model-latency summary { cursor: pointer; }

@@ -369,6 +369,10 @@ class Upstream:
         if group_id is not None:
             params["group_id"] = self._id(group_id)
         if balance_only:
+            # Dashboard ignores an absent or overflowing group_id. Never widen a
+            # balance-only price comparison to all groups, including private ones.
+            if group_id is None or group_id >= 2**63:
+                raise ValueError("按余额统计模型用量必须指定有效分组")
             # A group may have been a subscription group earlier in the selected period.
             params["billing_type"] = 0  # sub2api BillingTypeBalance, on the usage record itself
         return await self.request("GET", path, params=params, token=token)
@@ -485,12 +489,12 @@ class Upstream:
         groups = set()
         for row in rows:
             if type(row['user_id']) is not int or row['user_id'] != owner_id:
-                raise UpstreamError('上游 API Key 归属响应不一致，未读取用量')
+                raise UpstreamError('上游 API Key 归属响应不一致')
             gid = row['group_id']
             if gid is None:  # upstream allows unbound keys
                 continue
             if type(gid) is not int or gid <= 0:
-                raise UpstreamError('上游 API Key 分组响应不兼容，未读取用量')
+                raise UpstreamError('上游 API Key 分组响应不兼容')
             groups.add(gid)
         return groups
 

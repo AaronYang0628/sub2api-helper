@@ -346,7 +346,8 @@
   const unit = (input, output, cache_read = null, cache_write = null) => ({ input, output, cache_read, cache_write });
   // model, requests, input, output, cache read, cache write, reference unit prices (US$ per million; none
   // when the price library has no entry), credits upstream deducted, cost before the group/user multiplier
-  const USAGE = {
+  // 全站用户按请求模型汇总的余额用量，不受演示用户的 Key 绑定影响。
+  const GROUP_USAGE = {
     3: [
       ['gpt-5.2', 12840, 18345000, 4210000, 123456, 0, unit(1.25, 10, 0.125), 3278.5, 6542.1],
       ['gpt-5-mini', 5340, 9450000, 1860000, 45000, 0, unit(0.25, 2, 0.025), 480, 240.15],
@@ -397,7 +398,7 @@
     const eligible = groups.filter(group => group.status === 'active' && group.subscription_type === 'standard' && !group.is_exclusive);
     const group_id = query.has('group_id') ? Number(query.get('group_id')) : eligible[0].id;
     if (!eligible.some(group => group.id === group_id)) return bad('该分组不可用于价格统计', 403);
-    const rows = (USAGE[group_id] || []).map(usageRow).sort((a, b) => (a.actual_cost === null) - (b.actual_cost === null) || b.actual_cost - a.actual_cost || a.model.localeCompare(b.model));
+    const rows = (GROUP_USAGE[group_id] || []).map(usageRow).sort((a, b) => (a.actual_cost === null) - (b.actual_cost === null) || b.actual_cost - a.actual_cost || a.model.localeCompare(b.model));
     const judged = source => rows.filter(row => row.comparison.source === source), official = judged('catalog'), custom = judged('custom');
     const excluded = judged(null);
     const excludedPaid = excluded.reduce((sum, row) => sum + row.actual_cost, 0);

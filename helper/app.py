@@ -50,6 +50,7 @@ from .onboarding import guide_options, handbook_scope, install_onboarding_api, r
 from .mailer import MailConfigurationError, Mailer, PROBLEM_TEXT, SEND_FAILED
 from .model_catalog import (MAX_GROUPS, ModelCatalog, catalog_entry, effort_options, model_profile,
                             official_missing_fields, prune_custom_with_official)
+from .model_latency import ModelLatency, install_model_latency
 from .native_proxy import NativeProxy, is_document_request
 from .native_api import install_native_api
 from .operations_api import install_operations_api
@@ -1560,7 +1561,7 @@ def create_app(config=None, upstream=None, store=None, mailer=None, background=T
         # /groups/available can include authorized exclusive and subscribed groups. Missing
         # DTO fields are not evidence that a group is public, even for an administrator.
         return [{key: row.get(key) for key in ("id", "name", "platform", "subscription_type")}
-                for row in rows if isinstance(row, dict) and type(row.get("id")) is int and row["id"] > 0
+                for row in rows if isinstance(row, dict) and type(row.get("id")) is int and 0 < row["id"] < 2**63
                 and row.get("status") == "active" and row.get("subscription_type") == "standard"
                 and row.get("is_exclusive") is False]
 
@@ -1576,7 +1577,7 @@ def create_app(config=None, upstream=None, store=None, mailer=None, background=T
         if group_id is None or span != dates():
             return None
         # Reuse the authorized, localized directory already loaded for this view.
-        return group_costs.admin_summary(group_id, payload, span, binding_generation[0], groups)
+        return group_costs.admin_summary(group_id, payload, span, groups)
 
     @admin_api.get("/analytics/models", dependencies=[Depends(admin)])
     async def models(start_date: str | None = None, end_date: str | None = None,
@@ -1758,33 +1759,50 @@ def create_app(config=None, upstream=None, store=None, mailer=None, background=T
         is_admin = identity["profile"].get("role") == "admin"
         start, end = dates(start_date, end_date)
         groups = public_pricing_groups(await named_groups(identity, x_locale, require_directory=True))
-        # Admin usage is site-wide. For members intersect current bindings with current authorization;
-        # usage itself stays grouped by the binding recorded when each request was billed.
+
         def check_access():
             check_portal_binding(identity['generation'])
             module_access('pricing', identity)
 
-        if groups and not is_admin:
-            bound = await upstream.user_key_group_ids(identity['token'], identity['profile']['id'])
-            groups = [group for group in groups if group['id'] in bound]
         check_access()
         groups, group_id = pricing_selection(groups, group_id)
         scope = "standard" if group_id is not None else "unknown"
-        result = (await upstream.models(start, end, token=None if is_admin else identity["token"], group_id=group_id,
-                                        balance_only=True) if group_id is not None else {"models": []})
-        # A missing or non-list `models` is an unreadable answer, not "no usage": for an
-        # administrator it would otherwise be priced as a real loss. An explicit null is an empty list.
-        stats = result.get("models") if isinstance(result, dict) else None
-        if is_admin and (not isinstance(result, dict) or "models" not in result
-                         or (stats is not None and not isinstance(stats, list))):
+        # The viewer authorizes the group, not the usage. Never query across groups:
+        # the admin endpoint would also include subscriptions and exclusive groups.
+        try:
+            result = (await upstream.models(start, end, token=None, group_id=group_id, balance_only=True)
+                      if group_id is not None else {"models": []})
+        except (UpstreamError, TimeoutError):
+            raise HTTPException(502, "暂时无法读取分组用量统计，请稍后重试") from None
+        # An explicit null is an empty list on older servers. Never let a missing
+        # field turn into zero usage in the display projection.
+        fields = {'model', 'requests', 'input_tokens', 'output_tokens', 'cache_creation_tokens',
+                  'cache_read_tokens', 'total_tokens', 'cost', 'actual_cost'}
+        if not isinstance(result, dict) or 'models' not in result:
             raise HTTPException(502, "上游用量统计响应不兼容，请稍后重试")
+        stats = [] if result['models'] is None else result['models']
+        if not isinstance(stats, list) or any(
+            not isinstance(row, dict) or not fields.issubset(row)
+            or not isinstance(row['model'], str) or not row['model'].strip() for row in stats
+        ):
+            raise HTTPException(502, "上游用量统计响应不兼容，请稍后重试")
+        # A cut-off or shifted answer must not be presented as the requested period.
+        if group_id is not None and not group_costs.complete({**result, 'models': stats}, (start, end)):
+            raise HTTPException(502, "上游返回的分组用量统计不完整或日期不符，请稍后重试")
         has_catalog = await price_catalog.ensure()
         check_access()
         meter = None
-        if not is_admin and group_id is not None and (start, end) == dates():
-            meter = await group_costs.member_summary(group_id, (start, end), upstream, lambda: binding_generation[0])
+        if (not is_admin and group_id is not None and (start, end) == dates()
+                and group_costs.meter_published(group_id)):
+            # Only the optional meter requires an API Key currently bound to this group.
+            try:
+                async with asyncio.timeout(2):
+                    bound = await upstream.user_key_group_ids(identity['token'], identity['profile']['id'])
+            except (UpstreamError, TimeoutError):
+                bound = set()
             check_access()
-        stats = [stat for stat in stats or [] if isinstance(stat, dict)]
+            if group_id in bound:
+                meter = group_costs.member_summary(group_id, result, (start, end))
         # The same usage rows are converted with the basis current now, under the basis shown in the response.
         comparison = comparison_for(scope, has_catalog)
         response = {"start_date": start, "end_date": end, "group_id": group_id, "groups": groups, "catalog": has_catalog}
@@ -2095,6 +2113,8 @@ def create_app(config=None, upstream=None, store=None, mailer=None, background=T
     group_costs.install(admin_api, admin, upstream, public_pricing_groups, mutations, limit, lambda: binding_generation[0])
     install_group_ops(app, admin_api, engine, store, upstream, lambda: config, admin, native_user, limit,
                       lambda: binding_generation[0])
+    install_model_latency(admin_api, ModelLatency(
+        upstream, lambda: ((config.sub2api_url or '').strip().rstrip('/'), binding_generation[0]), lambda: config.timezone), admin)
     app.include_router(admin_api, prefix="/_helper/api/admin")
     app.include_router(portal_api, prefix="/_helper/api/portal")
     app.mount("/_helper/static", assets.AssetFiles(directory=STATIC), name="static")

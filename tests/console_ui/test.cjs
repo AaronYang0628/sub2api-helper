@@ -172,7 +172,8 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
         if (holdMetrics) { pendingMetrics.push(res); return; }
         if (metricFailure[route]) { code = metricFailure[route]; result = { detail: '此统计暂不可用' }; } else result = metricReply(route, url.searchParams.get('group_id') ?? '1');
       }
-      if (route === '/compatibility') { if (holdCompatibility) { pendingCompatibility.push(res); return; } result = { checks: [], skip_automatic: skipAutomatic, update_skipped: skipAutomatic }; }
+      if (route === '/model-latency') { result = { complete: true, date: '2026-12-23', timezone: 'Asia/Shanghai', updated_at: '2026-12-23T00:00:00+08:00', records: 0, models: [] }; }
+      else if (route === '/compatibility') { if (holdCompatibility) { pendingCompatibility.push(res); return; } result = { checks: [], skip_automatic: skipAutomatic, update_skipped: skipAutomatic }; }
       if (route === '/compatibility/update-policy' && req.method === 'PUT') {
         assert.equal(typeof body.skip_automatic, 'boolean');
         skipAutomatic = body.skip_automatic; result = { skip_automatic: skipAutomatic };
@@ -861,8 +862,8 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
     });
     await page.setViewportSize({ width: 1280, height: 1000 });
     let layout = await layoutOrder();
-    assert.deepEqual(layout.ids.slice(0, 4), ['stats-grid', 'card', 'overview-grid system-panels', 'system-fallback'], 'panels then fallback then audit');
-    assert.equal(layout.ids[4], 'system-audit', 'the audit log closes the page');
+    assert.deepEqual(layout.ids.slice(0, 5), ['stats-grid', 'card', 'system-latency', 'overview-grid system-panels', 'system-fallback'], 'panels then fallback then audit');
+    assert.equal(layout.ids[5], 'system-audit', 'the audit log closes the page');
     assert(Math.abs(layout.mail.top - layout.compat.top) < 2 && layout.compat.left - layout.mail.right > 8, `1280px: mail and compatibility share one row, got ${JSON.stringify({ mail: layout.mail, compat: layout.compat })}`);
     assert(layout.scroll <= layout.width, '1280px: the system panels never widen the page');
     await page.setViewportSize({ width: 390, height: 844 });

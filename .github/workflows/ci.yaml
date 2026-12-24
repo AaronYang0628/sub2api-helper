@@ -72,7 +72,9 @@ jobs:
           for script in helper/static/*.js; do node --check "$script" || exit 1; done
       - run: npm --prefix ui ci && npm --prefix ui run build
       - name: Require the tested generated UI to be committed
-        run: git diff --exit-code -- helper/static/style.css
+        run: |
+          git ls-files --error-unmatch helper/static/style.css helper/static/chart.umd.js
+          git diff --exit-code -- helper/static/style.css helper/static/chart.umd.js
       - name: Test native rows, benchmark results and gallery in Chromium
         shell: bash
         env:
@@ -93,6 +95,7 @@ jobs:
           node tests/native_ui/campaigns.cjs
           node tests/console_ui/group_costs.cjs
           node tests/console_ui/group_ops.cjs
+          node tests/console_ui/model_latency.cjs
       - name: Verify the GitHub Pages demo under a repository prefix
         env:
           HELPER_CHROMIUM_PATH: /usr/bin/google-chrome

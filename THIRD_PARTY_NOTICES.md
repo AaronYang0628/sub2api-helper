@@ -18,6 +18,10 @@ upstream style source, adapters, build configuration, and license notices so it
 can be regenerated or replaced. Other third-party packages retain their own
 licenses in their installed distributions.
 
+## Model latency chart
+
+`helper/static/model-latency.js` adapts the chart layout and options from [TokenUsageTrend.vue, sub2api v0.2.30](https://github.com/Wei-Shaw/sub2api/blob/bbdd6de93857a7c3c1a678488f9a963ba4406896/frontend/src/components/charts/TokenUsageTrend.vue) ([LGPL-3.0-or-later](LICENSES/sub2api-LGPL-3.0.txt)). The UI build copies `helper/static/chart.umd.js` unmodified from [Chart.js 4.5.1](https://github.com/chartjs/Chart.js/tree/v4.5.1) ([MIT](LICENSES/chart.js-MIT.txt)). The UMD bundle identifies its embedded [@kurkle/color as 0.3.2](https://github.com/kurkle/color) ([MIT](LICENSES/kurkle-color-MIT.txt)).
+
 ## Illustrated guides
 
 The annotated key, payment, redemption, channel status, usage and error-detail screenshots in `helper/static/guides/` show the user interface of [Wei-Shaw/sub2api v0.2.28](https://github.com/Wei-Shaw/sub2api/tree/aa5d53fe81509314f371d53e3b3aa6495ac88b00/frontend/src/views/user) ([LGPL-3.0-or-later](LICENSES/sub2api-LGPL-3.0.txt)), rendered with simulated data. The model-list illustration shows the Helper's own catalog. Client names identify the configuration examples only.

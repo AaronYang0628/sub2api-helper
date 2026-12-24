@@ -934,8 +934,8 @@ class CatalogApiTests(unittest.TestCase):
         other = {**self.portal("other-user-jwt"), "X-Locale": "zh-CN"}
         self.assertEqual([(group["id"], group["status"]) for group in self.client.get("/_helper/api/portal/catalog", headers=other).json()["groups"]],
                          [(5, "ok")], "the catalog leaves an inactive group out")
-        self.assertEqual(self.client.get("/_helper/api/portal/models", headers=other).json()["groups"], [],
-                         "available alone does not mean the user has a key bound to this group")
+        self.assertEqual([group["id"] for group in self.client.get("/_helper/api/portal/models", headers=other).json()["groups"]], [5],
+                         "site-wide price statistics need no key binding, only an active public group")
         self.upstream.user_key_group_ids = AsyncMock(return_value={5, 7})
         self.assertEqual([group["id"] for group in self.client.get("/_helper/api/portal/models", headers=other).json()["groups"]], [5],
                          "the price page still excludes inactive groups even when the user's key is bound")
@@ -978,7 +978,7 @@ class CatalogApiTests(unittest.TestCase):
         self.store.set_setting('modules', self.modules)
         self.store.set_setting('price_basis', {'credits_per_cny': '10', 'cny_per_usd': '7'})
         stat = {'model': 'gpt-5.2', 'requests': 1, 'input_tokens': 1_000_000, 'output_tokens': 0,
-                'cache_creation_tokens': 0, 'cache_read_tokens': 0, 'cost': 10, 'actual_cost': 10}
+                'cache_creation_tokens': 0, 'cache_read_tokens': 0, 'total_tokens': 1_000_000, 'cost': 10, 'actual_cost': 10}
         self.upstream.models = AsyncMock(return_value={'models': [stat]})
 
         async def run():

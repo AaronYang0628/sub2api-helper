@@ -104,6 +104,14 @@ class UpstreamTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([r.url.params.get("billing_type") for r in requests], ["0", "0", None])
         self.assertEqual([r.url.params.get("group_id") for r in requests], ["3", "3", None])
         self.assertNotIn("x-api-key", requests[1].headers)
+        self.assertEqual(requests[0].url.path, "/api/v1/admin/dashboard/models")
+        self.assertNotIn("authorization", requests[0].headers)
+        self.assertIn("x-api-key", requests[0].headers)
+        self.assertEqual(requests[0].url.params.get("model_source", "requested"), "requested")
+        for invalid in (None, 0, 2**63):
+            with self.assertRaises(ValueError):
+                await adapter.models("2026-11-01", "2026-11-17", group_id=invalid, balance_only=True)
+        self.assertEqual(len(requests), 3)
 
     async def test_key_groups_are_bindings_not_key_ids_names_or_status(self):
         rows = [{'id': 90 + i, 'user_id': 7, 'name': 'private Key label', 'key': 'fixture-only',
