@@ -121,6 +121,12 @@ def _plain(value: Decimal) -> str:
     return text or '0'
 
 
+def _credit_text(value: Decimal) -> str:
+    # Rounding even the ninth decimal can move a recommendation across a 0.001 step.
+    text = money_text(value)
+    return text if Decimal(text) == value else _plain(value)
+
+
 def _digest(value) -> str:
     return hashlib.sha256(json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
 
@@ -355,7 +361,11 @@ class GroupCosts:
             if unlink:
                 allocations.pop(key, None)
             else:
-                entry = {'shares': shares, 'public_meter': value.public_meter, 'public_details': value.public_details}
+                # The current form always sends platforms, but omits both retired
+                # flags. Keep their stored values for legacy console round-trips.
+                legacy = existing if existing and not {'public_meter', 'public_details'} & value.model_fields_set else {}
+                entry = {'shares': shares, 'public_meter': legacy.get('public_meter', value.public_meter),
+                         'public_details': legacy.get('public_details', value.public_details)}
                 if platforms:
                     entry['platforms'] = platforms
                 if value.lower_multiplier is not None:
@@ -378,7 +388,7 @@ class GroupCosts:
                 self.store._db.execute('INSERT INTO settings(key,value) VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value',
                                        (self._key(site), json.dumps(document, ensure_ascii=False)))
                 detail = 'cleared' if unlink else (f'platforms={len(platforms)}, shares={len(shares)}, '
-                                                  f'public={value.public_meter}, details={value.public_details}')
+                                                  f"public={entry['public_meter']}, details={entry['public_details']}")
                 if annual != previous:
                     detail += f', cycles_changed={len(annual ^ previous)}'
                 self.store._db.execute("INSERT INTO audit(at,action,target,status,detail) VALUES (?,'group_costs.update',?,'ok',?)",
@@ -406,27 +416,27 @@ class GroupCosts:
                 missing.append(SUBSCRIPTION_PLATFORMS[key] + ('（年付有效期内）' if yearly else '（近 30 天）'))
             else:
                 total += monthly * Fraction(part['percent']) / 100
-            if breakdown is not None:
-                details[key] = monthly
-                breakdown.append({'platform': key, 'name': SUBSCRIPTION_PLATFORMS[key], 'annual': yearly,
-                                  'entries': row.get('annual_entries' if yearly else 'entries', 0),
-                                  'paid_cny': _money(paid) if paid is not None else None,
-                                  'monthly_cny': _cost_text(monthly), 'allocations': []})
-        if breakdown is not None:
-            names = {g['id']: g.get('name') for g in groups}
-            by_platform = {item['platform']: item['allocations'] for item in breakdown}
-            for ident, allocation in document['allocations'].items():
-                if not ident.isdigit() or not isinstance(allocation, dict):
+            details[key] = monthly
+            breakdown.append({'platform': key, 'name': SUBSCRIPTION_PLATFORMS[key], 'annual': yearly,
+                              'entries': row.get('annual_entries' if yearly else 'entries', 0),
+                              'paid_cny': _money(paid) if paid is not None else None,
+                              'monthly_cny': _cost_text(monthly), 'allocations': []})
+        # All participants explain the split, but only the viewer's authorized
+        # directory may supply names, including when a group has since gone private.
+        names = {g['id']: g.get('name') for g in groups}
+        by_platform = {item['platform']: item['allocations'] for item in breakdown}
+        for ident, allocation in document['allocations'].items():
+            if not ident.isdigit() or not isinstance(allocation, dict):
+                continue
+            for part in allocation.get('platforms', []):
+                key = part['platform']
+                if key not in details:
                     continue
-                for part in allocation.get('platforms', []):
-                    key = part['platform']
-                    if key not in details:
-                        continue
-                    monthly = details[key]
-                    share = None if monthly is None else monthly * Fraction(part['percent']) / 100
-                    by_platform[key].append({'group_id': int(ident), 'group_name': names.get(int(ident)),
-                                             'current': ident == str(group_id), 'percent': part['percent'],
-                                             'amount_cny': _cost_text(share)})
+                monthly = details[key]
+                share = None if monthly is None else monthly * Fraction(part['percent']) / 100
+                by_platform[key].append({'group_id': int(ident), 'group_name': names.get(int(ident)),
+                                         'current': ident == str(group_id), 'percent': part['percent'],
+                                         'amount_cny': _cost_text(share)})
         if missing:
             return None, 'paid', f'{"、".join(missing)}暂无有效的官方订阅付款记录，无法估算'
         return total, 'paid', ''
@@ -463,14 +473,12 @@ class GroupCosts:
     def summary(self, group_id, stats, basis, groups=()):
         return self._estimate(group_id, self._totals(stats), basis, self._span(), groups=groups)
 
-    def _estimate(self, group_id, totals, basis, span, *, member=False, groups=()):
-        breakdown = None if member else []
+    def _estimate(self, group_id, totals, basis, span, *, groups):
+        breakdown = []
         with self.store._lock:
             site = self._site()
             document = self._document(site)
             entry = document['allocations'].get(str(group_id), {})
-            if member and entry.get('public_meter') is not True:
-                return None
             if entry.get('platforms'):
                 monthly, source, reason = self._paid_amount(
                     site, document, group_id, entry['platforms'], span, groups, breakdown)
@@ -502,23 +510,15 @@ class GroupCosts:
             difference = comparable_amount(_as_decimal(delta / Fraction(credits)))
             coverage = _coverage_text(Fraction(actual) / fee)
 
-        meter = {'break_even_multiplier': break_even, 'suggested_multiplier': suggestion, 'status': status}
-        if member and not status:
-            return None
-        if member and entry.get('public_details') is not True:
-            return meter
-        # Keep both member projections explicit. Never pass through an administrator
-        # summary: even diagnostics may contain platform names or reveal missing receipts.
-        details = {'effective_multiplier': _ratio_text(actual / standard) if standard else None,
-                   'monthly_cny': _cost_text(monthly), 'difference_cny': difference, 'coverage_percent': coverage}
-        if member:
-            return {**meter, **details}
-        return {**meter, **details, 'source': source, 'fee_comparison': fee_comparison,
+        return {'break_even_multiplier': break_even, 'suggested_multiplier': suggestion, 'status': status,
+                'effective_multiplier': _ratio_text(actual / standard) if standard else None,
+                'monthly_cny': _cost_text(monthly), 'difference_cny': difference, 'coverage_percent': coverage,
+                'source': source, 'fee_comparison': fee_comparison,
                 'lower_multiplier': None, 'upper_multiplier': None,
                 **({'cost_breakdown': breakdown} if breakdown else {}),
                 'credits_per_cny': _plain(credits) if credits is not None else None,
-                'standard_credits': comparable_amount(standard) if totals else None,
-                'actual_credits': comparable_amount(actual) if totals else None,
+                'standard_credits': _credit_text(standard) if totals else None,
+                'actual_credits': _credit_text(actual) if totals else None,
                 'actual_cny': comparable_amount(actual / credits) if totals and credits else None,
                 'reason': '；'.join(reasons)}
 
@@ -528,21 +528,11 @@ class GroupCosts:
                 and not payload.get('truncated') and not payload.get('incomplete')
                 and (payload.get('start_date', span[0]), payload.get('end_date', span[1])) == span)
 
-    def admin_summary(self, group_id, payload, span, groups):
-        totals = self._totals(payload['models']) if self.complete(payload, span) else None
-        if totals is None:
+    def usage_summary(self, group_id, payload, span, groups):
+        if not self.complete(payload, span):
             return {'reason': '上游统计不完整或日期不符，无法估算回本倍率'}
-        return self._estimate(group_id, totals, self.costs.basis(), span, groups=groups)
-
-    def meter_published(self, group_id):
-        return self._document(self._site())['allocations'].get(str(group_id), {}).get('public_meter') is True
-
-    def member_summary(self, group_id, payload, span):
-        # Use exactly the group rows shown in the table. _estimate rechecks both
-        # publication flags after the caller's asynchronous key ownership lookup.
-        if span != self._span() or not self.complete(payload, span):
-            return None
-        return self._estimate(group_id, self._totals(payload['models']), self.costs.basis(), span, member=True)
+        # Invalid deductions block the usage verdict, not independently known fees.
+        return self._estimate(group_id, self._totals(payload['models']), self.costs.basis(), span, groups=groups)
 
     def install(self, admin_api, admin, upstream, public_pricing_groups, mutations, limit, generation):
         """Register GET/PUT /group-costs on the admin router.

@@ -754,7 +754,7 @@ class GroupCostsTests(unittest.TestCase):
         # Naming the new fields is a deliberate migration: fixed replaces the platform allocation.
         self.put({'group_id': 3, 'fixed_cny': '80', 'shares': [], 'platforms': []})
         row = self.allocation(3)
-        self.assertEqual((row['fixed_cny'], row['platforms'], row['lower_multiplier'], row['public_meter']), ('80.00', [], None, False))
+        self.assertEqual((row['fixed_cny'], row['platforms'], row['lower_multiplier'], row['public_meter']), ('80.00', [], None, True))
         # Sources replace each other in every direction.
         self.put({'group_id': 3, 'fixed_cny': None, 'shares': [], 'platforms': [{'platform': 'openai', 'percent': '50'}]})
         row = self.allocation(3)
@@ -772,42 +772,46 @@ class GroupCostsTests(unittest.TestCase):
         self.put({'group_id': 3, 'fixed_cny': None, 'shares': [], 'platforms': []})
         self.assertIsNone(self.allocation(3))
 
-    def read_member_meter(self, payload=None):
-        # The meter is computed from the same group rows the price table just read.
+    def read_estimate(self, payload=None):
         if payload is None:
             payload = {'models': [{'cost': 4000, 'actual_cost': 2000}, {'cost': 2000, 'actual_cost': 1100}]}
-        return self.h.group_costs.member_summary(3, payload, (START, END))
+        groups = public_pricing_groups(self.h.upstream.groups)
+        return self.h.group_costs.usage_summary(3, payload, (START, END), groups)
 
-    def test_member_projection_tracks_both_opt_ins_on_the_same_group_usage(self):
+    def test_legacy_flags_round_trip_but_never_limit_the_estimate(self):
         self.pay('3600', date='2026-06-15', discounted_amount='1800')
         body = {'group_id': 3, 'platforms': [{'platform': 'openai', 'percent': '100', 'annual': True}]}
         self.put(body)
-        self.assertIs(self.allocation(3)['public_meter'], False)
+        expected = self.read_estimate()
+        self.assertEqual(expected, {
+            'break_even_multiplier': '0.5', 'suggested_multiplier': '0.5', 'status': 'balanced',
+            'effective_multiplier': '0.516667', 'monthly_cny': '300.00', 'difference_cny': '10.00',
+            'coverage_percent': '103.33', 'source': 'paid', 'fee_comparison': '>', 'reason': '',
+            'credits_per_cny': '10', 'actual_cny': '310.00', 'lower_multiplier': None, 'upper_multiplier': None,
+            'standard_credits': '6000.00', 'actual_credits': '3100.00',
+            'cost_breakdown': [{'platform': 'openai', 'name': 'OpenAI', 'annual': True, 'entries': 1,
+                                'paid_cny': '3600.00', 'monthly_cny': '300.00', 'allocations': [
+                                    {'group_id': 3, 'group_name': '按量分组', 'percent': '100',
+                                     'current': True, 'amount_cny': '300.00'}]}]})
+        for meter, details in ((False, False), (True, False), (True, True)):
+            tag = self.put({**body, 'public_meter': meter, 'public_details': details}).headers['etag']
+            self.assertEqual(self.put(body, tag=tag).headers['etag'], tag, 'omission is not a reset')
+            row = self.allocation(3)
+            self.assertEqual((row['public_meter'], row['public_details']), (meter, details))
+            self.assertEqual(self.read_estimate(), expected)
+        # The current form changes the percentage without sending either retired field.
+        self.put({'group_id': 3, 'platforms': [{'platform': 'openai', 'percent': '50'}]})
+        self.assertEqual(self.read_estimate()['monthly_cny'], '150.00')
+        self.assertTrue(self.allocation(3)['public_details'])
+        self.put({**body, 'public_meter': False})
         self.assertIs(self.allocation(3)['public_details'], False)
-        self.assertIsNone(self.read_member_meter())
-        # Exact dict equality keeps group totals, per-platform/bookkeeping fields and old bounds private.
-        basic = {'break_even_multiplier': '0.5', 'suggested_multiplier': '0.5', 'status': 'balanced'}
-        details = {**basic, 'effective_multiplier': '0.516667', 'monthly_cny': '300.00',
-                   'difference_cny': '10.00', 'coverage_percent': '103.33'}
-        self.put({**body, 'public_meter': True, 'public_details': False})
-        self.assertEqual(self.read_member_meter(), basic)
-        self.put({**body, 'public_meter': True, 'public_details': True})
-        self.assertEqual(self.read_member_meter(), details)
-        self.put({**body, 'public_meter': True, 'public_details': False})
-        self.assertEqual(self.read_member_meter(), basic)
-        self.put({**body, 'public_meter': True, 'public_details': True})
-        self.put({**body, 'public_meter': False})  # even a legacy revocation clears detail consent
-        self.assertIs(self.allocation(3)['public_details'], False)
-        self.assertIsNone(self.read_member_meter())
-        self.put({**body, 'public_meter': True})  # re-opening does not republish the old details
-        self.assertEqual(self.read_member_meter(), basic)
-        self.put({**body, 'public_meter': True, 'public_details': True})
-        self.put({'group_id': 3, 'platforms': [], 'public_meter': False, 'public_details': False})
+        self.assertEqual(self.read_estimate(), expected)
+        self.put({'group_id': 3, 'platforms': [], 'shares': [], 'fixed_cny': None})
         self.assertIsNone(self.allocation(3))
-        self.assertIsNone(self.read_member_meter())
+        self.assertIsNone(self.read_estimate()['monthly_cny'])
 
-    def test_pre_details_configuration_roundtrips_and_blind_writes_cannot_downgrade_publication(self):
-        # The persisted shape before public_details existed. Reading it must not opt users into more data.
+    def test_pre_details_configuration_roundtrips_and_blind_writes_cannot_drop_legacy_fields(self):
+        # The persisted shape before public_details existed.
         old = {'fixed_cny': '300.00', 'shares': [], 'lower_multiplier': '0.6', 'upper_multiplier': '0.8',
                'public_meter': True}
         key = self.h.group_costs._key(SITE)
@@ -817,8 +821,9 @@ class GroupCostsTests(unittest.TestCase):
         self.assertEqual(self.allocation(3), {**legacy, 'platforms': [], 'public_details': False})
         self.assertEqual(self.get().headers['etag'], old_tag)
         # The legacy band [.6, .8] would have said profit, but 310 yuan covers precisely 31/30 of the fee.
-        self.assertEqual(self.read_member_meter(),
-                         {'break_even_multiplier': '0.5', 'suggested_multiplier': '0.5', 'status': 'balanced'})
+        estimate = self.read_estimate()
+        self.assertEqual((estimate['break_even_multiplier'], estimate['suggested_multiplier'], estimate['status']),
+                         ('0.5', '0.5', 'balanced'))
         self.put(legacy, tag=old_tag)
         before_details = self.get().headers['etag']
         published = self.put({**legacy, 'public_details': True}, tag=before_details).headers['etag']
@@ -827,8 +832,12 @@ class GroupCostsTests(unittest.TestCase):
         self.put({**legacy, 'fixed_cny': '200'}, tag=published, code=409)  # current ETag, old client's field set
         self.assertEqual(self.get().headers['etag'], published)
         self.assertEqual(self.allocation(3), {**legacy, 'platforms': [], 'public_details': True})
-        self.assertEqual(self.read_member_meter()['monthly_cny'], '300.00')
-        # The new form omits the band. A blind pre-meter write is still unsafe without it.
+        self.assertEqual(self.read_estimate(), estimate)
+        # A modern form can replace the legacy band while retaining both old flags.
+        self.put({'group_id': 3, 'fixed_cny': '200', 'shares': [], 'platforms': []}, tag=published)
+        self.assertEqual(self.read_estimate()['monthly_cny'], '200.00')
+        self.assertTrue(self.allocation(3)['public_details'])
+        # A blind pre-meter write is still unsafe.
         self.put({'group_id': 3, 'fixed_cny': '300', 'public_meter': True, 'public_details': False})
         self.put({'group_id': 3, 'fixed_cny': '200', 'shares': []}, code=409)
         current = self.allocation(3)
@@ -836,17 +845,17 @@ class GroupCostsTests(unittest.TestCase):
         self.assertEqual((current['fixed_cny'], current['public_meter'], current['public_details']),
                          ('300.00', True, False))
 
-    def test_incomplete_group_data_withdraws_even_a_previously_visible_detailed_meter(self):
+    def test_incomplete_group_data_never_reuses_a_previous_estimate(self):
         self.put({'group_id': 3, 'fixed_cny': '300', 'public_meter': True, 'public_details': True})
-        groups = public_pricing_groups(self.h.upstream.groups)
         rows = [{'cost': 6000, 'actual_cost': 3000}]
         for payload in ({'models': rows, 'truncated': True}, {'models': rows, 'start_date': END},
                         {'models': [{'cost': 6000}]}, {'models': []}, {'models': None}):
             with self.subTest(payload=payload):
-                self.assertEqual(self.read_member_meter()['monthly_cny'], '300.00')
-                estimate = self.h.group_costs.admin_summary(3, payload, (START, END), groups)
+                self.assertEqual(self.read_estimate()['monthly_cny'], '300.00')
+                estimate = self.read_estimate(payload)
                 self.assertTrue(estimate['reason'])
-                self.assertIsNone(self.read_member_meter(payload))
+                for field in ('break_even_multiplier', 'status', 'suggested_multiplier', 'coverage_percent'):
+                    self.assertIsNone(estimate.get(field))
 
     def test_status_uses_actual_deductions_and_includes_one_extra_day_at_cost(self):
         # The same 300-yuan fee and 6000 standard credits throughout. Only actual deductions vary.
@@ -983,6 +992,20 @@ class GroupCostsTests(unittest.TestCase):
         result = self.summary(3, usage)  # gemini aged out of its own monthly window: no partial sum
         self.assertEqual((result['source'], result['monthly_cny']), ('paid', None))
         self.assertTrue(result['reason'])
+
+    def test_annual_suggestion_exposes_operands_on_both_sides_of_a_step(self):
+        # 200 / 12 × 3 is exactly 50. Using 16.66666667 or rounding the denominator
+        # to eight decimal places would give the wrong step in one of these cases.
+        self.pay('200')
+        self.link(3, platforms=[{'platform': 'openai', 'percent': '100', 'annual': True}])
+        for usage, operand, suggestion in [(100, '100.00', '0.5'), (99.999999999, '99.999999999', '0.501')]:
+            with self.subTest(usage=usage):
+                result = self.summary(3, [{'cost': usage, 'actual_cost': 50.000000001}], {'credits_per_cny': '3'})
+                self.assertEqual(result['monthly_cny'], '16.66666667')
+                self.assertEqual(result['cost_breakdown'][0]['paid_cny'], '200.00')
+                self.assertEqual(result['standard_credits'], operand)
+                self.assertEqual(result['actual_credits'], '50.000000001')
+                self.assertEqual(result['suggested_multiplier'], suggestion)
 
     def test_annual_amount_precision_in_suggestions_and_operating_details(self):
         # 1000 yuan per year never divides evenly: retain the amortized display precision,

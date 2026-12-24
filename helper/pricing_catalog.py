@@ -660,8 +660,8 @@ def _finite_json(value):
 
 
 def admin_models(stats, catalog, available, comparison: PriceComparison):
-    """Price the full upstream result for an administrator's view of the price page. The
-    comparison summary is attached by the caller after the last row."""
+    """Allowlisted price-page rows and totals for every authorized portal viewer.
+    Unlike console_analytics, never pass through raw upstream diagnostics."""
     models = [model_row(stat, catalog, comparison) for stat in stats]
     judged = comparison.totals["catalog"].paid + comparison.totals["custom"].paid
     # net was the retired "profit after budgeted fixed costs". It stays null for an older page

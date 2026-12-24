@@ -55,7 +55,7 @@ from .native_proxy import NativeProxy, is_document_request
 from .native_api import install_native_api
 from .operations_api import install_operations_api
 from .polls import install_polls
-from .pricing_catalog import CustomPrices, PriceCatalog, PriceComparison, admin_models, console_analytics, model_row
+from .pricing_catalog import CustomPrices, PriceCatalog, PriceComparison, admin_models, console_analytics
 from .email_templates import resolve_template, template_color
 from .schemas import AUTOMATION_FIELDS, Automation, Benchmark, BenchmarkSelection, Connection, Email, EmailTemplate, ModelSyncRequest, Modules, PriceBasis, PricingSettings, ReminderTest, Rule, Schedule, Session, SmtpPassword, Toggle, UpdatePolicy, UserStatus
 from .store import Store
@@ -1577,7 +1577,7 @@ def create_app(config=None, upstream=None, store=None, mailer=None, background=T
         if group_id is None or span != dates():
             return None
         # Reuse the authorized, localized directory already loaded for this view.
-        return group_costs.admin_summary(group_id, payload, span, groups)
+        return group_costs.usage_summary(group_id, payload, span, groups)
 
     @admin_api.get("/analytics/models", dependencies=[Depends(admin)])
     async def models(start_date: str | None = None, end_date: str | None = None,
@@ -1756,7 +1756,6 @@ def create_app(config=None, upstream=None, store=None, mailer=None, background=T
                             group_id: int | None = Query(default=None, gt=0), identity=Depends(portal),
                             x_locale: str | None = Header(default=None, alias="X-Locale")):
         module_access("pricing", identity)
-        is_admin = identity["profile"].get("role") == "admin"
         start, end = dates(start_date, end_date)
         groups = public_pricing_groups(await named_groups(identity, x_locale, require_directory=True))
 
@@ -1787,35 +1786,19 @@ def create_app(config=None, upstream=None, store=None, mailer=None, background=T
         ):
             raise HTTPException(502, "上游用量统计响应不兼容，请稍后重试")
         # A cut-off or shifted answer must not be presented as the requested period.
-        if group_id is not None and not group_costs.complete({**result, 'models': stats}, (start, end)):
+        payload = {**result, 'models': stats}
+        if group_id is not None and not group_costs.complete(payload, (start, end)):
             raise HTTPException(502, "上游返回的分组用量统计不完整或日期不符，请稍后重试")
         has_catalog = await price_catalog.ensure()
         check_access()
-        meter = None
-        if (not is_admin and group_id is not None and (start, end) == dates()
-                and group_costs.meter_published(group_id)):
-            # Only the optional meter requires an API Key currently bound to this group.
-            try:
-                async with asyncio.timeout(2):
-                    bound = await upstream.user_key_group_ids(identity['token'], identity['profile']['id'])
-            except (UpstreamError, TimeoutError):
-                bound = set()
-            check_access()
-            if group_id in bound:
-                meter = group_costs.member_summary(group_id, result, (start, end))
-        # The same usage rows are converted with the basis current now, under the basis shown in the response.
+        # The table and the estimate use the same verified balance rows. Only
+        # directory visibility differs by viewer; never return console diagnostics.
         comparison = comparison_for(scope, has_catalog)
-        response = {"start_date": start, "end_date": end, "group_id": group_id, "groups": groups, "catalog": has_catalog}
-        if is_admin:
-            models, response["summary"] = admin_models(stats, price_catalog, has_catalog, comparison)
-            response['group_estimate'] = group_estimate(group_id, result, (start, end), groups)
-        else:
-            if meter is not None:
-                response['group_meter'] = meter
-            models = [model_row(stat, price_catalog, comparison) for stat in stats]
+        models, summary = admin_models(stats, price_catalog, has_catalog, comparison)
         models.sort(key=lambda row: (row["actual_cost"] is None, -(row["actual_cost"] or 0), row["model"]))
-        response["comparison"] = comparison.summary()
-        return {**response, "models": models}
+        return {"start_date": start, "end_date": end, "group_id": group_id, "groups": groups, "catalog": has_catalog,
+                "models": models, "summary": summary, "comparison": comparison.summary(),
+                "group_estimate": group_estimate(group_id, payload, (start, end), groups)}
 
     @portal_api.get("/ranking")
     async def portal_ranking(identity=Depends(portal)):

@@ -232,7 +232,7 @@ function pricingHelp(id, lines) {
 }
 // The two conversion rates the administrator set, and when they took effect. Without them the page shows the
 // raw deduction and the USD estimate and says why there is nothing to compare.
-function basisStrip(comparison, admin, help) {
+function basisStrip(comparison, help) {
   const basis = comparison?.basis;
   const credits = finiteNumber(basis?.credits_per_cny), rate = finiteNumber(basis?.cny_per_usd);
   const ready = basisReady(basis);
@@ -242,7 +242,7 @@ function basisStrip(comparison, admin, help) {
         node('span', { class: 'fv-basis-note' }, '折算估算，非个人实付')]
       : [node('span', { class: 'fv-basis-label' }, '未设置完整折算基准，暂无法比较'),
         [credits > 0 ? `每 ¥1 = ${plainNumber(credits)} 额度` : '未设额度兑换率', rate > 0 ? `每 US$1 = ${cny(rate)}` : '未设美元汇率'].join(' · '),
-        admin ? node('span', { class: 'fv-basis-note' }, '在 Helper 管理台「排名与奖励 → 定价设置」设置') : null]);
+        node('span', { class: 'fv-basis-note' }, '由管理员在 Helper 管理台「排名与奖励 → 定价设置」设置')]);
 }
 // The totals over the same comparable rows, exactly as the server summed them: public and supplied prices stay
 // apart, the excluded rows are counted, and nothing is added up from the page on screen. Without a basis the
@@ -312,7 +312,7 @@ function comparisonSummary(data, models, state) {
         explained ? listed.map(([label, count]) => node('p', { class: 'fv-cmp-line fv-cmp-reason' }, `${num(count)} 个${label}`)) : null) : null));
 }
 // Public and supplied prices are whole-model alternatives, never mixed category by category.
-function pricingRow(row, admin, context) {
+function pricingRow(row, context) {
   const { comparison, custom, site, reference, difference, percent, comparable } = rowComparison(row);
   const referencePrices = row.official ?? (custom ? row.custom : null);
   // The raw deduction is shown as upstream records it; an unknown one is a dash, never a zero payment.
@@ -342,19 +342,16 @@ function pricingRow(row, admin, context) {
       const price = part ? (part.unit_usd_million == null ? '—' : `$${part.unit_usd_million}`) : unitPrice(referencePrices?.[key]);
       return explain(node('td', { class: 'fv-num' }, price, custom && price !== '—' ? node('span', { class: 'fv-cmp-source' }, '补录') : null), 'unit', key);
     }),
-    referenceCell,
-    admin && context.account ? node('td', { class: 'fv-num', title: '管理员排查字段：上游账号记账成本，不是充值金额或采购发票' }, usd(row.account_cost, 4)) : null);
+    referenceCell);
 }
-async function pricing(admin) {
+async function pricing() {
   const state = { group_id: '', range: '30', page: 1, pageSize: 20, ...presetRange('30') };
   const controls = node('div', { class: 'fv-toolbar' }), strip = node('div', { hidden: true }), output = node('div', { class: 'fv' });
   featureMain.replaceChildren(node('section', { class: 'fv' }, controls, strip, output));
-  let models = [], groups = [], response = null, comparison = null, sequence = 0, meterGroup = null;
-  const current = () => ({ summary: comparison, scope: String(comparison?.scope || ''), catalog: response?.catalog,
-    account: models.some(row => row.account_cost !== undefined && row.account_cost !== null) });
+  let models = [], groups = [], response = null, comparison = null, sequence = 0;
   const usageLabels = ['请求数', '总 Token', '站内扣费'];
   const loadingColumns = 1 + usageLabels.length + 2 + PRICE_LABELS.length + 1;
-  function table(body, context) {
+  function table(body) {
     const single = (label, title, numeric = true) => node('th', { rowspan: '2', class: numeric ? 'fv-num' : undefined, scope: 'col', title }, label);
     const group = (label, size) => node('th', { colspan: size, class: 'fv-group-head', scope: 'colgroup' }, label);
     const head = node('thead', {},
@@ -364,8 +361,7 @@ async function pricing(admin) {
         single('本站折算价', '这段用量已扣的站内额度折合多少元，不是个人充值实付金额'),
         single('与官方比较', '同一批用量比官方标准价便宜或贵多少；补录行只与补录价比较', false),
         group('官方定价（$ / 1M）', PRICE_LABELS.length),
-        single('官方标准价', '这段用量按各类 Token 的官方定价计算的总额；标有补录的金额不是官方价'),
-        admin && context.account ? node('th', { rowspan: '2', class: 'fv-num', scope: 'col', title: '上游账号的记账成本；不是充值金额或采购发票' }, '上游账号记账成本') : null),
+        single('官方标准价', '这段用量按各类 Token 的官方定价计算的总额；标有补录的金额不是官方价')),
       node('tr', {}, [...usageLabels, ...PRICE_LABELS].map(label => node('th', { class: 'fv-num', scope: 'col' }, label))));
     return node('div', { class: 'fv-table-scroll' }, node('table', { class: 'table fv-table fv-pricing-table' }, head, body));
   }
@@ -373,20 +369,18 @@ async function pricing(admin) {
   function draw() {
     const pages = Math.max(1, Math.ceil(models.length / state.pageSize));
     state.page = Math.min(Math.max(1, state.page), pages);
-    const context = current();
+    const context = { summary: comparison, scope: String(comparison?.scope || ''), catalog: response.catalog };
     const summary = comparisonSummary(response, models, state);
     output.replaceChildren();
     if (summary) output.append(summary);
     if (groups.length && state.range === '30') {
-      const estimate = admin ? response.group_estimate : response.group_meter;
-      meterGroup = estimate ? state.group_id : null;
-      if (estimate) output.append(helperGroupCosts.summary(estimate, { member: !admin }));
-    } else if (groups.length && (admin || meterGroup === state.group_id)) {
+      if (response.group_estimate) output.append(helperGroupCosts.summary(response.group_estimate));
+    } else if (groups.length) {
       output.append(node('p', { class: 'fv-muted' }, '切换到「近 30 天」查看这个分组设置什么倍率才能回本。'));
     }
     if (!models.length) { output.append(node('p', { class: 'fv-muted' }, groups.length ? '当前条件下暂无使用记录' : '暂无可用于价格统计的公开按量分组')); return; }
     output.append(node('section', { class: 'card fv-pricing-card' },
-      table(node('tbody', {}, models.slice((state.page - 1) * state.pageSize, state.page * state.pageSize).map(row => pricingRow(row, admin, context))), context),
+      table(node('tbody', {}, models.slice((state.page - 1) * state.pageSize, state.page * state.pageSize).map(row => pricingRow(row, context)))),
       pagination({ total: models.length, page: state.page, pageSize: state.pageSize,
         onPage: page => { state.page = page; draw(); },
         onPageSize: pageSize => { state.pageSize = pageSize; state.page = 1; draw(); } })),
@@ -395,7 +389,7 @@ async function pricing(admin) {
   const help = pricingHelp('fv-basis-help', BASIS_HELP);
   const loading = () => node('section', { class: 'card fv-pricing-card' },
     table(node('tbody', {}, node('tr', {}, node('td', { colspan: String(loadingColumns), class: 'fv-table-state' },
-      node('span', { class: 'spinner', role: 'status', 'aria-label': '加载中' })))), { account: false }));
+      node('span', { class: 'spinner', role: 'status', 'aria-label': '加载中' }))))));
   function drawControls() {
     const groupSelect = node('select', { class: 'fv-input', 'aria-label': '按量分组', onchange: event => { state.group_id = event.target.value; drawControls(); load(); } },
       groups.map(group => node('option', { value: String(group.id) }, group.name || `分组 #${group.id}`)));
@@ -418,20 +412,19 @@ async function pricing(admin) {
     strip.hidden = true;
     output.replaceChildren(loading());
     state.page = 1;
-    // The group meter and pricing table must share the site's rolling window.
+    // The group estimate and pricing table must share the site's rolling window.
     const range = state.range === '30' ? {} : { start_date: state.start_date, end_date: state.end_date };
     const query = new URLSearchParams({ ...range, ...(state.group_id ? { group_id: state.group_id } : {}) });
     try {
       const data = await request(`/models${query.size ? `?${query}` : ''}`);
       if (pending !== sequence) return;
-      // An administrator's projection may carry the comparison inside its summary instead of at the top.
       const source = data && typeof data === 'object' ? data : {};
       response = source;
       comparison = source.comparison || source.summary?.comparison || null;
       groups = Array.isArray(source.groups) ? source.groups : [];
       state.group_id = String(source.group_id ?? ''); // The server already scoped this response to its selected group.
       models = Array.isArray(source.models) ? source.models : [];
-      if (comparison) strip.replaceChildren(basisStrip(comparison, admin, help.anchor)); else strip.replaceChildren();
+      if (comparison) strip.replaceChildren(basisStrip(comparison, help.anchor)); else strip.replaceChildren();
       strip.hidden = !comparison;
       drawControls();
       draw();
@@ -911,7 +904,7 @@ async function initialize() {
       const admin = portalRole === 'admin';
       await helperOperationsView(container, { request: query => request(`/operations?${query}`), publicPage: true, admin,
         actions: admin ? { console: '/_helper/setup#operations' } : {} }).ready;
-    } else if (feature === 'pricing') await pricing(portalRole === 'admin'); else await ranking();
+    } else if (feature === 'pricing') await pricing(); else await ranking();
   } catch (err) {
     if (signal.aborted) return;
     const retry = quickerFeature && !accessStopped(err) && portalSession ? initialize : null;

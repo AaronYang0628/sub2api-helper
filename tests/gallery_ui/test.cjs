@@ -336,7 +336,7 @@ async function checkPublicGuide(browser, backendOrigin, siteOrigin, guideAuth, h
   await fs.writeFile(cssInput, await fs.readFile(path.join(root, 'ui/upstream.css'), 'utf8') + '\n' + await fs.readFile(path.join(root, 'ui/adapters.css'), 'utf8'));
   const compiled = spawnSync(process.execPath, [path.join(root, 'ui/node_modules/tailwindcss/lib/cli.js'), '-i', cssInput, '-c', path.join(root, 'ui/tailwind.config.js'), '-o', cssFile, '--minify'], { encoding: 'utf8' });
   assert.equal(compiled.status, 0, compiled.stderr);
-  let empty = false, noWorks = false, fail = false, onlyFirst = false, rankingCutoff = 0, leaks = 0, pricingEmpty = false;
+  let empty = false, noWorks = false, fail = false, onlyFirst = false, rankingCutoff = 0, leaks = 0;
   const calls = [], callQueries = [], portalLocales = [], modelQueries = [], catalogViews = [], feedQueries = [], previewBatches = [], feedAnswers = [];
   let feedProblem = '', nextAt = null, taskStatus = 'queued', manyRows = false, newFirst = false;
   let quickCatalog = null;
@@ -497,27 +497,54 @@ async function checkPublicGuide(browser, backendOrigin, siteOrigin, guideAuth, h
       }
       for (const totals of [comparison.official, comparison.custom].filter(Boolean)) Object.assign(totals, { site_cny: null, reference_cny: null, difference_cny: null, percent: null });
     }
-    return { models, comparison };
+    return { models, comparison, summary: pricingSummary(models, comparison) };
   }
-  // Deliberately fixed server results for an administrator: the same comparison over everyone's usage, read from
-  // inside the summary, plus the secondary troubleshooting fields (cost, account_cost) that enter no formula.
-  // No balance and no net: the old margin is gone.
-  function adminPricingContract(group) {
+  function pricingSummary(models, comparison) {
+    return { rows: models.length, unpriced: models.filter(row => !row.price_source).length,
+      estimated: models.filter(row => row.comparison.status === 'incomplete').length,
+      actual_cost: moneyText(Number(comparison.official?.actual_cost || 0) + Number(comparison.custom?.actual_cost || 0)),
+      net: null, coverage: 'ok' };
+  }
+  // Both sessions receive the same balance usage, original-price platform totals and group allocations.
+  function allocationContract(group, rolling) {
+    const full = group === '1';
+    const models = full ? [{ model: 'group-sample', requests: 1200, input_tokens: 600000000, output_tokens: 0,
+      cache_read_tokens: 0, cache_write_tokens: 0, total_tokens: 600000000, cost: 6000, actual_cost: 3100,
+      multiplier: 0.516667, price_source: 'catalog', official: { input: 10 }, comparison: judged(3100, 6000) }] : [];
+    const comparison = { basis: { credits_per_cny: '10', cny_per_usd: '7.20' }, scope: 'standard', excluded: 0,
+      official: full ? { ...models[0].comparison, actual_cost: '3100.00', rows: 1 } : null, custom: null };
+    const allocations = (first, second) => [
+      { group_id: 1, group_name: 'OpenAI 主力', current: true, percent: first[0], amount_cny: first[1] },
+      { group_id: 2, group_name: 'Claude 专线', current: false, percent: second[0], amount_cny: second[1] },
+    ];
+    const group_estimate = !rolling || !full ? null : { source: 'paid', credits_per_cny: '10', monthly_cny: '300.00',
+      standard_credits: '6000.00', actual_credits: '3100.00', actual_cny: '310.00', break_even_multiplier: '0.5', suggested_multiplier: '0.5',
+      effective_multiplier: '0.516667', lower_multiplier: null, upper_multiplier: null, fee_comparison: '>',
+      difference_cny: '10.00', coverage_percent: '103.33', status: 'balanced', reason: '', cost_breakdown: [
+        { platform: 'openai', name: 'OpenAI', annual: true, entries: 1, paid_cny: '4800.00', monthly_cny: '400.00',
+          allocations: allocations(['60', '240.00'], ['40', '160.00']) },
+        { platform: 'gemini', name: 'Gemini', annual: false, entries: 2, paid_cny: '80.00', monthly_cny: '80.00',
+          allocations: allocations(['75', '60.00'], ['25', '20.00']) },
+      ] };
+    return { models, comparison, summary: pricingSummary(models, comparison), group_estimate };
+  }
+  // A smaller set of comparison edge cases, including a missing payment. No raw console diagnostics.
+  function comparisonCases(group) {
     const price = input => ({ input, output: null, cache_read: null, cache_write: null });
     const base = { requests: 1200, input_tokens: 1000000, output_tokens: 0, cache_read_tokens: 0, cache_write_tokens: 0, total_tokens: 1000000 };
     const rows = [
-      { model: 'catalog-model', ...base, cache_write_tokens: 500000, total_tokens: 1500000, cost: 2, actual_cost: 6, multiplier: 3, official: price(2), actual: price(6), account_cost: 0.3,
+      { model: 'catalog-model', ...base, cache_write_tokens: 500000, total_tokens: 1500000, cost: 2, actual_cost: 6, multiplier: 3, official: price(2), actual: price(6),
         price_source: 'catalog', comparison: unjudged('incomplete', 'catalog') },
-      { model: 'custom-model', ...base, cost: 8, actual_cost: 6, multiplier: 0.75, official: null, custom: price(8), actual: price(6), account_cost: 0.9,
+      { model: 'custom-model', ...base, cost: 8, actual_cost: 6, multiplier: 0.75, official: null, custom: price(8), actual: price(6),
         price_source: 'custom', comparison: { source: 'custom', status: 'ok', site_cny: '0.60', reference_usd: '8.00', reference_cny: '57.60', difference_cny: '-57.00', percent: '-98.96' } },
-      { model: 'break-even', ...base, cost: 1.5, actual_cost: 1.5, multiplier: 1, official: price(1.5), actual: price(1.5), account_cost: 0.1,
+      { model: 'break-even', ...base, cost: 1.5, actual_cost: 1.5, multiplier: 1, official: price(1.5), actual: price(1.5),
         price_source: 'catalog', comparison: { source: 'catalog', status: 'ok', site_cny: '0.15', reference_usd: '1.50', reference_cny: '10.80', difference_cny: '-10.65', percent: '-98.61' } },
       // A free reference still compares: dear by the whole site price, with no share against zero.
-      { model: 'free-tier', ...base, cost: 1, actual_cost: 1, multiplier: 1, official: price(0), actual: price(0), account_cost: 0.05,
+      { model: 'free-tier', ...base, cost: 1, actual_cost: 1, multiplier: 1, official: price(0), actual: price(0),
         price_source: 'catalog', comparison: { source: 'catalog', status: 'ok', site_cny: '0.10', reference_usd: '0.00', reference_cny: '0.00', difference_cny: '0.10', percent: null } },
-      { model: 'unpriced', ...base, cost: 5, actual_cost: 0, multiplier: 0, official: null, actual: null, account_cost: 0, price_source: null, comparison: unjudged('unpriced') },
+      { model: 'unpriced', ...base, cost: 5, actual_cost: 0, multiplier: 0, official: null, actual: null, price_source: null, comparison: unjudged('unpriced') },
       // Upstream usage fields were missing: no verdict, and never a zero payment.
-      { model: 'broken', ...base, cost: 3, actual_cost: null, multiplier: null, official: price(2), actual: null, account_cost: null, price_source: 'catalog', comparison: unjudged('invalid', 'catalog') },
+      { model: 'broken', ...base, cost: 3, actual_cost: null, multiplier: null, official: price(2), actual: null, price_source: 'catalog', comparison: unjudged('invalid', 'catalog') },
     ];
     const custom = { rows: 1, actual_cost: '6.00', reference_usd: '8.00', site_cny: '0.60', reference_cny: '57.60', difference_cny: '-57.00', percent: '-98.96' };
     rows[0].comparison = { ...rows[0].comparison, site_cny: '0.60', missing: { reference_cny: '缺少已用 Token 类别的单价' } };
@@ -532,7 +559,8 @@ async function checkPublicGuide(browser, backendOrigin, siteOrigin, guideAuth, h
     const comparison = { basis: { credits_per_cny: '10', cny_per_usd: '7.20', effective_at: '2026-12-01T08:00:00+08:00' }, reference_at: '2026-11-28T02:00:00+00:00',
       official: full ? { rows: 2, actual_cost: '2.50', reference_usd: '1.50', site_cny: '0.25', reference_cny: '10.80', difference_cny: '-10.55', percent: '-97.69' } : null,
       custom: full ? custom : null, excluded: full ? 3 : subset ? 1 : rows.length, scope: group ? 'standard' : 'mixed' };
-    return { models: subset ? rows.slice(0, 1) : rows, summary: { rows: subset ? 1 : rows.length, net: null, coverage: 'ok', comparison } };
+    const models = subset ? rows.slice(0, 1) : rows;
+    return { models, comparison, summary: pricingSummary(models, comparison) };
   }
   // The 可用模型 contract: per-group gateway listings plus what the public catalog states, with the
   // administrator's entered price where the catalog has none. Never a site price. The first model's levels still
@@ -560,7 +588,7 @@ async function checkPublicGuide(browser, backendOrigin, siteOrigin, guideAuth, h
       price: model.price_source === 'custom' && withCustom ? model.price : null, price_source: model.price_source === 'custom' && withCustom ? 'custom' : null })) },
   ] });
   let catalogBody = catalogContract();
-  let pricingMode = '', memberPublication = 'off';
+  let pricingMode = 'standard';
   const rankingRows = scope => scope.locator('tbody tr').evaluateAll(rows => rows.map(row => {
     const cells = [...row.querySelectorAll('td')].map(cell => cell.textContent.trim());
     return { rank: cells[0], user: cells[1], numbers: cells.slice(2, 8), reward: cells[8] };
@@ -608,21 +636,9 @@ async function checkPublicGuide(browser, backendOrigin, siteOrigin, guideAuth, h
         const base = { start_date: url.searchParams.get('start_date') || '2026-11-01', end_date: url.searchParams.get('end_date') || '2026-11-30', group_id: Number(group), catalog: true,
           groups: [{ id: 1, name: 'OpenAI 主力', platform: 'openai', subscription_type: 'standard' }, { id: 2, name: 'Claude 专线', platform: 'anthropic', subscription_type: 'standard' }] };
         const rolling = !url.searchParams.has('start_date') && !url.searchParams.has('end_date');
-        if (req.headers['x-portal-session'] === 'fixture-admin-session') value = { ...base, ...adminPricingContract(group),
-          group_estimate: rolling && group === '1' ? { source: 'paid', cost_breakdown: [], credits_per_cny: '10', monthly_cny: '300.00',
-            standard_credits: '6000', actual_credits: '3100', actual_cny: '310.00', break_even_multiplier: '0.5', suggested_multiplier: '0.5',
-            effective_multiplier: '0.516667', lower_multiplier: null, upper_multiplier: null, fee_comparison: '>',
-            difference_cny: '10.00', coverage_percent: '103.33', status: 'balanced', reason: '' } : null };
-        else if (pricingEmpty) {
-          // Isolate the meter here to test each publication level independently of the price table.
-          value = { ...base, models: [] };
-          if (rolling && group === '1' && memberPublication !== 'off') value.group_meter = {
-            break_even_multiplier: '1.074787', suggested_multiplier: '1.075', status: 'loss',
-            ...(memberPublication === 'details' ? { effective_multiplier: '1.038961', monthly_cny: '300.00',
-              difference_cny: '-10.00', coverage_percent: '96.67' } : {}),
-          };
-        }
-        else { const contract = pricingContract(group === '2' ? 3 : 25, pricingMode || 'standard'); value = { ...base, ...(Array.isArray(contract) ? { models: contract } : contract) }; }
+        const contract = pricingMode === 'allocation' ? allocationContract(group, rolling)
+          : pricingMode === 'cases' ? comparisonCases(group) : pricingContract(group === '2' ? 3 : 25, pricingMode);
+        value = { ...base, group_estimate: null, ...(Array.isArray(contract) ? { models: contract } : contract) };
       }
       else if (url.pathname === '/_helper/api/portal/ranking') {
         if (fail) { res.writeHead(503, { 'Content-Type': 'application/json' }); res.end(JSON.stringify({ detail: '示例服务暂时不可用' })); return; }
@@ -1153,20 +1169,19 @@ async function checkPublicGuide(browser, backendOrigin, siteOrigin, guideAuth, h
     const headRow = () => page.locator('.fv-pricing-table thead tr:first-child th').evaluateAll(nodes => nodes.map(node => [node.textContent.trim(), node.getAttribute('rowspan'), node.getAttribute('colspan')]));
     const headLabels = () => page.locator('.fv-pricing-table thead tr:nth-child(2) th').evaluateAll(nodes => nodes.map(node => node.textContent.trim()));
     const noteTitle = row => row.locator('.fv-cmp-result .fv-muted').getAttribute('title');
-    // The settled column order. 本站折算价, 与官方比较 and 官方标准价 are no longer neighbours; the administrator's
-    // optional account-cost column is the last one.
-    const COL = { model: 0, requests: 1, tokens: 2, deduction: 3, site: 4, verdict: 5, units: [6, 7, 8, 9], standard: 10, account: 11 };
+    // The portal never gets the console's upstream account-cost column, regardless of session role.
+    const COL = { model: 0, requests: 1, tokens: 2, deduction: 3, site: 4, verdict: 5, units: [6, 7, 8, 9], standard: 10 };
     const PORTAL_COLUMNS = 11;
     const PORTAL_HEAD = [['模型名', '2', null], ['用量统计', null, '3'], ['本站折算价', '2', null], ['与官方比较', '2', null], ['官方定价（$ / 1M）', null, '4'], ['官方标准价', '2', null]];
     const SUB_HEAD = ['请求数', '总 Token', '站内扣费', '输入', '输出', '缓存读', '缓存写'];
     // The same header with or without a basis and for the administrator; every row exactly as wide as it, and
     // none of the retired names left in it.
-    const checkHead = async (admin = false) => {
-      assert.deepEqual(await headRow(), admin ? [...PORTAL_HEAD, ['上游账号记账成本', '2', null]] : PORTAL_HEAD, 'the first header row in the settled order');
+    const checkHead = async () => {
+      assert.deepEqual(await headRow(), PORTAL_HEAD, 'the first header row in the settled order');
       assert.deepEqual(await headLabels(), SUB_HEAD, 'the second header row: usage, then the four official unit prices');
       assert.equal(await page.locator('.fv-pricing-table thead tr').count(), 2);
       assert.equal(await page.locator('.fv-pricing-table thead th.fv-sticky-col').count(), 1, 'the model column is the pinned one');
-      assert.deepEqual(await pricingRows.evaluateAll(rows => [...new Set(rows.map(row => row.cells.length))]), [PORTAL_COLUMNS + Number(admin)], 'every row is as wide as the header');
+      assert.deepEqual(await pricingRows.evaluateAll(rows => [...new Set(rows.map(row => row.cells.length))]), [PORTAL_COLUMNS], 'every row is as wide as the header');
       const labels = [...(await headRow()).map(([label]) => label), ...(await headLabels())];
       for (const retired of ['参考单价', '推算单价', '官方参考估算', '价格比较']) assert.equal(labels.some(label => label.includes(retired)), false, `the header no longer says ${retired}`);
     };
@@ -1354,7 +1369,7 @@ async function checkPublicGuide(browser, backendOrigin, siteOrigin, guideAuth, h
     pricingMode = 'no-basis';
     await groupSelect().selectOption('1');
     await page.waitForFunction(() => document.querySelector('.fv-basis')?.textContent.includes('未设置完整折算基准') && document.querySelectorAll('.fv-pricing-row').length === 20);
-    assert.equal(await basisText(), '未设置完整折算基准，暂无法比较 未设额度兑换率 · 未设美元汇率');
+    assert.match(await basisText(), /^未设置完整折算基准，暂无法比较 未设额度兑换率 · 未设美元汇率/);
     await checkHead();
     await nothingPaid();
     assert.deepEqual(await moneyCells(pricingRows.nth(0)), ['未设额度兑换率', '未设置折算基准，暂无法比较', 'US$1.2500（未设美元汇率）']);
@@ -1385,9 +1400,11 @@ async function checkPublicGuide(browser, backendOrigin, siteOrigin, guideAuth, h
       const query = new URL(route.request().url()).searchParams;
       const groups = standardAvailable ? [{ id: 1, name: '按量' }, { id: 2, name: '备用' }] : [];
       const selected = groups.length ? Number(query.get('group_id') ?? 1) : null;
-      return route.fulfill({ json: { ...Object.fromEntries(query), groups, group_id: selected, models: selected === 1 ? contract.models : [],
-        comparison: { ...contract.comparison, scope: selected ? 'standard' : 'unknown',
-          official: selected === 1 ? officialTotals : null, custom: selected === 1 ? contract.comparison.custom : null } } });
+      const models = selected === 1 ? contract.models : [];
+      const comparison = { ...contract.comparison, scope: selected ? 'standard' : 'unknown',
+        official: selected === 1 ? officialTotals : null, custom: selected === 1 ? contract.comparison.custom : null };
+      return route.fulfill({ json: { ...Object.fromEntries(query), groups, group_id: selected, models, comparison,
+        summary: pricingSummary(models, comparison), group_estimate: null } });
     };
     await page.route(pricePath, mockModels);
     await groupSelect().selectOption('1');
@@ -1420,6 +1437,7 @@ async function checkPublicGuide(browser, backendOrigin, siteOrigin, guideAuth, h
     // No verified catalog at all is different from a verified catalog lacking this model.
     // Preserve the site's independently computable amount but do not invent a reference price.
     const offline = async route => route.fulfill({ json: { groups: [{ id: 1, name: '公开按量', subscription_type: 'standard' }], group_id: 1, catalog: false,
+      group_estimate: null, summary: { rows: 1, unpriced: null, estimated: 0, actual_cost: '0.00', net: null, coverage: 'unavailable' },
       models: [{ model: 'fixture-without-a-catalog', actual_cost: 3218.8, official: null, comparison: { source: null, status: 'unavailable', site_cny: '321.88', missing: { reference_cny: '参考价暂不可用' } } }],
       comparison: { ...contract.comparison, official: null, custom: null, scope: 'standard' } } });
     await page.route(pricePath, offline);
@@ -1429,77 +1447,76 @@ async function checkPublicGuide(browser, backendOrigin, siteOrigin, guideAuth, h
     assert.deepEqual(await deductions(), ['3,218.8 额度'], 'the deducted credits need no price either');
     await page.unroute(pricePath, offline);
     const groupSummary = page.locator('.helper-gc-summary');
-    const groupHint = page.getByText('切换到「近 30 天」查看这个分组设置什么倍率才能回本。', { exact: true });
-    const emptyUsage = page.getByText('当前条件下暂无使用记录', { exact: true });
-    const checkEstimate = async (suggestion, status) => {
-      await groupSummary.getByText('这个分组设置什么倍率才能回本？', { exact: true }).waitFor();
-      await groupSummary.getByText(`建议设置 ${suggestion}×`, { exact: true }).waitFor();
-      await groupSummary.locator('.gc-status-label').filter({ hasText: status }).waitFor();
+    const detail = groupSummary.locator('.gc-sum-detail');
+    const breakdown = groupSummary.locator('.gc-cost-breakdown');
+    const compact = async locator => (await locator.innerText()).replace(/[\s,]/g, '');
+    pricingMode = 'allocation';
+    let memberView;
+    for (const token of ['x', 'fixture-admin-jwt']) {
+      await page.goto(origin + `/_helper/features/pricing?token=${token}&theme=light`);
+      await pricingRows.first().waitFor();
+      await checkHead();
+      assert.equal(new URLSearchParams(modelQueries.at(-1)).has('start_date'), false, 'both roles use the site rolling window');
+      await groupSummary.locator('.gc-status-label.gc-balanced').waitFor();
+      assert.match(await groupSummary.locator('.gc-headline').innerText(), /0\.5×/);
       assert.equal(await groupSummary.locator('.gc-meter,.gc-scale').count(), 0);
-    };
-    const figures = groupSummary.locator('.gc-sum-grid');
-    pricingMode = ''; pricingEmpty = true;
-    await page.goto(origin + '/_helper/features/pricing?token=x');
-    await emptyUsage.waitFor();
-    assert.equal(new URLSearchParams(modelQueries.at(-1)).has('start_date'), false, 'members also use the site rolling window');
-    assert.equal(await groupSummary.count(), 0, 'no publication by default');
-    await dateFilter.selectOption('7');
-    await emptyUsage.waitFor();
-    assert.equal(await groupHint.count(), 0, 'no hint about an unpublished group');
-
-    // The group can opt into exactly four additional figures.
-    memberPublication = 'details';
-    await dateFilter.selectOption('30');
-    await checkEstimate('1.075', '在亏钱啦');
-    assert.deepEqual(await figures.locator('dt').allTextContents(), ['近 30 天平均收费倍率', '本组月费', '折算差额', '月费覆盖率']);
-    assert.deepEqual(await figures.locator('dd').allTextContents(), ['1.038961×', '¥300.00', '−¥10.00', '96.67%']);
-    assert.equal(await groupSummary.locator('.gc-deduction,.gc-cost-breakdown,.gc-sum-reason').count(), 0);
-    assert.doesNotMatch(await groupSummary.textContent(), /全组实际扣费|分摊|代入|额度\/元/);
-    await groupSelect().selectOption('2');
-    await emptyUsage.waitFor();
-    assert.equal(await groupSummary.count(), 0, 'no previous group figures in an unpublished group');
-
-    memberPublication = 'basic';
-    await groupSelect().selectOption('1');
-    await checkEstimate('1.075', '在亏钱啦');
-    assert.match(await groupSummary.innerText(), /近 30 天全组的用量.*不是你的扣费倍率/);
-    await groupSummary.locator('.gc-sum-detail summary').click();
-    assert.equal(await groupSummary.locator('math mfrac').count(), 1);
-    assert.match(await groupSummary.locator('.gc-sum-detail').innerText(), /1\.074787×/);
-    assert.doesNotMatch(await groupSummary.textContent(), /¥|平均收费倍率|全组实际扣费|分摊|代入|折算差额|月费覆盖率|1\.038961|96\.67%/);
-    assert.equal(await groupSummary.locator('.gc-deduction,.gc-sum-grid,.gc-cost-breakdown').count(), 0);
-    await dateFilter.selectOption('7');
-    await emptyUsage.waitFor();
-    assert.equal(await groupSummary.count(), 0);
-    await groupHint.waitFor();
-    memberPublication = 'off';
-    await dateFilter.selectOption('30');
-    await emptyUsage.waitFor();
-    assert.equal(await groupSummary.count(), 0, 'revoked publication does not reuse a previous result');
-    assert.equal(await groupHint.count(), 0);
-    pricingEmpty = false;
+      for (const value of ['0.516667×', '¥300.00', '+¥10.00', '103.33%', '6,000 额度']) {
+        await groupSummary.locator('.gc-sum-grid').getByText(value, { exact: true }).waitFor();
+      }
+      await detail.locator('summary').click();
+      await breakdown.waitFor();
+      const platforms = breakdown.locator('.gc-cost-platform');
+      assert.equal(await platforms.count(), 2);
+      const annual = platforms.filter({ hasText: /^OpenAI/ }), monthly = platforms.filter({ hasText: /^Gemini/ });
+      assert.match(await compact(annual), /¥4800\.00÷12≈¥400\.00/);
+      assert.match(await compact(monthly), /2笔.*¥80\.00/);
+      assert.match(await compact(annual.locator('.gc-cost-current')), /OpenAI主力.*¥400\.00×60%≈¥240\.00/);
+      assert.match(await compact(annual), /Claude专线.*¥400\.00×40%≈¥160\.00/);
+      assert.match(await compact(monthly.locator('.gc-cost-current')), /OpenAI主力.*¥80\.00×75%≈¥60\.00/);
+      assert.match(await compact(monthly), /Claude专线.*¥80\.00×25%≈¥20\.00/);
+      assert.match(await compact(breakdown.locator('.gc-cost-total')), /¥240\.00\+¥60\.00≈¥300\.00/);
+      // Inspect each numeric fraction with its own result, not just the figures above the disclosure.
+      const equations = await detail.locator('math:visible').evaluateAll(nodes => nodes.map(math =>
+        [...math.querySelectorAll('mtext')].map(part => part.textContent.replace(/[\s,]/g, '')).slice(-3)));
+      for (const expected of [['300.00×10', '6000.00', '0.5×'], ['3100.00', '6000.00', '0.516667×']]) {
+        assert(equations.some(parts => expected.every((value, i) => parts[i] === value)), `missing numeric formula: ${expected}`);
+      }
+      const calculation = await compact(detail);
+      assert.match(calculation, /\(4800\.00÷12×60%\+80\.00×75%\)×10÷6000\.00.*0\.5×/);
+      assert.match(calculation, /3100\.00额度÷10额度\/元≈¥310\.00/);
+      assert.match(calculation, /¥310\.00−¥300\.00≈\+¥10\.00/);
+      assert.match(calculation, /¥310\.00÷¥300\.00×100%≈103\.33%/);
+      const view = [await compact(groupSummary), await compact(compare()), await rowCells(pricingRows.first())];
+      if (memberView) assert.deepEqual(view, memberView, 'the full pricing view is identical for both roles');
+      else memberView = view;
+      assert(await groupSummary.evaluate(el => document.documentElement.scrollWidth <= innerWidth &&
+        [el, ...el.querySelectorAll('.gc-cost-platform,.gc-cost-total,.gc-sum-detail')].every(node => {
+          const rect = node.getBoundingClientRect();
+          return rect.left >= 0 && rect.right <= innerWidth && node.scrollWidth <= node.clientWidth + 1;
+        })), 'expanded allocation and formulas fit the phone width');
+      await dateFilter.selectOption('7');
+      await pricingRows.first().waitFor();
+      assert.equal(await groupSummary.count(), 0, 'a different range keeps only the comparison');
+      assert(await compare().isVisible());
+      await dateFilter.selectOption('30');
+      await groupSummary.locator('.gc-status-label.gc-balanced').waitFor();
+      await groupSelect().selectOption('2');
+      await page.getByText('当前条件下暂无使用记录', { exact: true }).waitFor();
+      assert.equal(await groupSummary.count(), 0);
+      assert.doesNotMatch(await page.locator('#feature-main').textContent(), /4800\.00|103\.33%|0\.516667×/);
+    }
+    pricingMode = 'standard';
     await page.goto(origin + '/_helper/features/pricing?token=x&theme=dark');
     await pricingRows.first().waitFor();
     assert.deepEqual(await stickyColumns(pricingCard, '.fv-sticky-col', '.fv-table-scroll', ['.fv-sticky-col']), ['rgb(30, 41, 59)', 'rgb(16, 51, 41)']);
     assert.deepEqual(await groupSelect().locator('option').allTextContents(), ['OpenAI 主力', 'Claude 专线']);
-    // The administrator sees everyone's usage through the same comparison plus the secondary troubleshooting
-    // fields; the old balance, net and profit colours are gone for them too.
+    pricingMode = 'cases';
     await page.goto(origin + '/_helper/features/pricing?token=fixture-admin-jwt&theme=light');
     await pricingRows.first().waitFor();
-    await checkHead(true);
+    await checkHead();
     await nothingPaid();
     assert(!calls.some(path => path.endsWith('/modules')), 'portal data checks access without an extra preflight');
-    assert.equal(new URLSearchParams(modelQueries.at(-1)).has('start_date'), false, 'admin 30 days follow site timezone');
     assert.equal(await page.locator('.fv-pricing-stats,.grid > .card').count(), 0);
-    await checkEstimate('0.5', '刚刚保本');
-    for (const value of ['0.516667×', '本组折合月费', '¥300.00', '+¥10.00', '103.33%', '6,000 额度']) {
-      await figures.getByText(value, { exact: true }).waitFor();
-    }
-    await dateFilter.selectOption('7');
-    await groupHint.waitFor();
-    assert.equal(await groupSummary.count(), 0);
-    await dateFilter.selectOption('30');
-    await checkEstimate('0.5', '刚刚保本');
     // Only the separate group estimate can describe a profit, never the price comparison or model rows.
     for (const word of ['净盈亏', '实际结余', '盈利', '亏损']) {
       const matches = page.locator('#feature-main').getByText(word, { exact: false });
@@ -1512,18 +1529,19 @@ async function checkPublicGuide(browser, backendOrigin, siteOrigin, guideAuth, h
     const adminBlocks = await readBlocks();
     officialBlock(adminBlocks[0], { count: 2, headline: '预计节省 ¥10.55（97.69%）', site: '本站折算价 ¥0.25', standard: '¥10.80' });
     enteredBlock(adminBlocks[1], { count: 1, site: '本站折算价 ¥0.60', standard: '¥57.60', verdict: /相对补录\S*便宜 ¥57\.00（98\.96%）/ });
-    assert.deepEqual(adminBlocks[2], ['未计入比价：3 个模型', '1 个无法完整比较', '1 个未收录参考价', '1 个数据不全'], 'a comparison inside an administrator summary is read the same way');
+    assert.deepEqual(adminBlocks[2], ['未计入比价：3 个模型', '1 个无法完整比较', '1 个未收录参考价', '1 个数据不全'], 'both roles use the same comparison buckets');
     const verdicts = pricingRows.locator('.fv-cmp-result');
     assert.deepEqual(await verdicts.allTextContents(), ['无法完整比较', '相对补录参考价便宜 ¥57.00（98.96%）', '比官方便宜 ¥10.65（98.61%）', '比官方贵 ¥0.10', '未收录参考价', '数据不全']);
     assert.deepEqual(await moneyCells(pricingRows.nth(3)), ['¥0.10', '比官方贵 ¥0.10', '¥0.00'], 'a free reference is still compared, with no share against zero');
     assert.deepEqual(await enteredMarks(pricingRows.nth(1)), [['补录', true, null], null, null, null, ['管理员补录 · 未核验为官方价', true, null]], 'the administrator sees the same entered marks');
-    // The optional account-cost column remains admin-only and last. The deduction is in credits here too: zero,
-    // fractional and unknown. There are no duplicate internal billing columns.
-    assert.deepEqual(await pricingRows.evaluateAll((rows, COL) => rows.map(row => { const cells = [...row.cells].map(cell => cell.textContent.replace(/\s+/g, ' ').trim()); return [cells.length, cells[COL.deduction], ...COL.units.map(index => cells[index]), cells[COL.standard], cells[COL.account]]; }), COL),
-      [[12, '6 额度', '$2', '—', '—', '—', '缺少已用 Token 类别的单价', '$0.3000'], [12, '6 额度', '$8补录', '—', '—', '—', '¥57.60管理员补录 · 未核验为官方价', '$0.9000'],
-       [12, '1.5 额度', '$1.5', '—', '—', '—', '¥10.80', '$0.1000'], [12, '1 额度', '$0', '—', '—', '—', '¥0.00', '$0.0500'], [12, '0 额度', '—', '—', '—', '—', '未收录参考价', '$0.0000'], [12, '—', '$2', '—', '—', '—', '¥14.40', '—']],
-      'every administrator row: width, deducted credits, official unit prices, official standard total, account cost');
-    assert.equal(await pricingCard.getByRole('columnheader', { name: '上游账号记账成本', exact: true }).getAttribute('title'), '上游账号的记账成本；不是充值金额或采购发票');
+    // Zero, fractional and unknown deductions are still in credits. No account cost for either role.
+    assert.deepEqual(await pricingRows.evaluateAll((rows, COL) => rows.map(row => {
+      const cells = [...row.cells].map(cell => cell.textContent.replace(/\s+/g, ' ').trim());
+      return [cells[COL.deduction], ...COL.units.map(index => cells[index]), cells[COL.standard]];
+    }), COL), [['6 额度', '$2', '—', '—', '—', '缺少已用 Token 类别的单价'], ['6 额度', '$8补录', '—', '—', '—', '¥57.60管理员补录 · 未核验为官方价'],
+      ['1.5 额度', '$1.5', '—', '—', '—', '¥10.80'], ['1 额度', '$0', '—', '—', '—', '¥0.00'],
+      ['0 额度', '—', '—', '—', '—', '未收录参考价'], ['—', '$2', '—', '—', '—', '¥14.40']]);
+    assert.equal(await pricingCard.getByRole('columnheader', { name: '上游账号记账成本' }).count(), 0);
     // The direction is carried by the words alone: a verdict has the colour of any other cell, in both themes.
     const styles = (locator, key) => locator.evaluateAll((nodes, key) => nodes.map(node => getComputedStyle(node)[key]), key);
     for (const dark of [false, true]) {
@@ -1534,7 +1552,6 @@ async function checkPublicGuide(browser, backendOrigin, siteOrigin, guideAuth, h
     }
     await page.getByRole('combobox', { name: '按量分组', exact: true }).selectOption('2');
     await compare().getByText('未计入比价：1 个模型', { exact: true }).waitFor();
-    assert.equal(await groupSummary.count(), 0, 'a group without an estimate clears the previous administrator figures');
     assert.equal(await text(compare().locator('.fv-cmp-notice')), '所选范围内没有可完整比较的模型（无法完整比较），未按 0 计。');
     assert.match(await text(compare().locator('.fv-cmp-scope')), /^比较范围：Claude 专线 · /);
     assert.equal(leaks, 0); assert.equal(await page.evaluate(() => localStorage.length + sessionStorage.length), 0); assert.deepEqual(errors, []);
@@ -1902,14 +1919,23 @@ async function checkPublicGuide(browser, backendOrigin, siteOrigin, guideAuth, h
     assert.equal(await menu().locator('.helper-gallery-work,.helper-gallery-stat,select').count(), 0);
     assert.equal(await menu().getByRole('link', { name: '配置参测来源', exact: true }).count(), 0);
     const frameTitle = async () => (await livePage.locator('#feature-menu').elementHandle().then(handle => handle.contentFrame())).title();
-    const [priceResponse] = await Promise.all([
-      livePage.waitForResponse(response => new URL(response.url()).pathname === '/_helper/api/portal/models'),
-      livePage.goto(parentOrigin + '/real-menu?mode=cross&auth=user&feature=pricing'),
-    ]);
-    assert(priceResponse.ok(), `real pricing API returned ${priceResponse.status()}: ${await priceResponse.text()}`);
-    const prices = await priceResponse.json();
+    const openPricing = async auth => {
+      const [response] = await Promise.all([
+        livePage.waitForResponse(response => new URL(response.url()).pathname === '/_helper/api/portal/models'),
+        livePage.goto(parentOrigin + `/real-menu?mode=cross&auth=${auth}&feature=pricing`),
+      ]);
+      assert(response.ok(), `real pricing API returned ${response.status()}: ${await response.text()}`);
+      const prices = await response.json();
+      assert.equal(prices.group_id, 3);
+      assert.equal(prices.summary.rows, prices.models.length);
+      assert('group_estimate' in prices && !('group_meter' in prices));
+      assert.doesNotMatch(JSON.stringify(prices), /"(?:account_cost|account_id|user_id|username|email|api_key|secret|private_future_field)"|fixture-model-key|real-feature-.*-jwt/);
+      return prices;
+    };
+    const adminPrices = await openPricing('admin');
+    const prices = await openPricing('user');
     assert.equal(prices.models[0].requests, 500, 'a member sees all 500 requests, not their own 5');
-    assert(!('account_cost' in prices.models[0]) && !('group_estimate' in prices));
+    for (const field of ['models', 'summary', 'comparison', 'group_estimate']) assert.deepEqual(prices[field], adminPrices[field], field);
     await menu().locator('.fv-pricing-row').first().waitFor();
     assert.match(await menu().locator('.fv-cmp-scope').innerText(), /全站用户的余额扣费/);
     assert.equal(await menu().locator('#feature-main h1,.page-head').count(), 0, 'pricing iframe must not duplicate the host title or intro');

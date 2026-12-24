@@ -754,8 +754,10 @@ class AppTests(unittest.TestCase):
             "source": "catalog", "status": "no_basis", "site_cny": None, "reference_usd": "0.0038", "reference_cny": None,
             "difference_cny": None, "percent": None, "missing": {"site_cny": "未设额度兑换率", "reference_cny": "未设美元汇率"}}), "without a basis the raw deduction and the USD estimate remain")
         self.assertEqual(body["comparison"], {"basis": None, "reference_at": None, "official": raw, "custom": None, "excluded": 0, "scope": "standard"})
-        self.assertNotIn("summary", body, "an ordinary user gets no administrator summary")
-        for hidden in ('"account_cost"', '"balance"', '"net"', '"invalid"', '"fixed_cost"'):
+        self.assertEqual(body['summary'], {'rows': 1, 'actual_cost': '1.00', 'net': None, 'coverage': 'ok',
+                                           'unpriced': 0, 'estimated': 0})
+        self.assertIsNone(body['group_estimate'])
+        for hidden in ('"account_cost"', '"balance"', '"invalid"', '"fixed_cost"'):
             self.assertNotIn(hidden, response.text, "no profit, no account cost, no partial-zero flags")
         self.assertEqual(self.client.get("/_helper/api/admin/analytics/models", headers=self.auth).status_code, 200)
         self.assertEqual(self.upstream.model_tokens, [None, None])
@@ -792,10 +794,15 @@ class AppTests(unittest.TestCase):
                     self.assertEqual(data['group_id'], 3)
                     self.assertEqual(row['comparison']['difference_cny'], '-11.00')
                     self.assertEqual(data['comparison']['official']['difference_cny'], '-16.00')
-                    if token != 'admin-jwt':
-                        for private in ('summary', 'account_cost', 'account_id', 'user_id', 'email', 'username',
-                                        'upstream_model', 'private-', 'diagnostic', 'group_estimate', 'allocations'):
-                            self.assertNotIn(private, response.text)
+                    self.assertEqual(data['summary']['actual_cost'], '240.00')
+                    estimate = data['group_estimate']
+                    self.assertEqual((estimate['actual_credits'], estimate['actual_cny']), ('240.00', '24.00'))
+                    self.assertIsNone(estimate['monthly_cny'])
+                    self.assertIsNone(estimate['status'])
+                    self.assertIn('未配置', estimate['reason'])
+                    for private in ('group_meter', 'account_cost', 'account_id', 'user_id', 'email', 'username',
+                                    'upstream_model', 'private-', 'diagnostic', 'allocations'):
+                        self.assertNotIn(private, response.text)
 
     def test_price_picker_needs_no_key_and_bills_the_recorded_group_for_all_users(self):
         self.enable_modules(pricing=True)
@@ -819,7 +826,7 @@ class AppTests(unittest.TestCase):
             self.assertNotIn('group_meter', body)
             self.upstream.available_group_rows.assert_awaited_with('user-jwt', accept_language=None)
             self.assertIsNone(self.upstream.models.await_args.kwargs['token'])
-        self.upstream.user_key_group_ids.assert_not_awaited()  # No published meter.
+        self.upstream.user_key_group_ids.assert_not_awaited()
         self.upstream.models.reset_mock()
         for gid in (97, 999):
             self.assertEqual(self.client.get(f'{endpoint}?group_id={gid}', headers=member).status_code, 403)
@@ -929,11 +936,8 @@ class AppTests(unittest.TestCase):
                                                            "difference_cny": "-1.80", "percent": "-20.00"},
                                               "custom": {"rows": 1, "actual_cost": "30.00", "reference_usd": "3.50", "site_cny": "3.00", "reference_cny": "25.20",
                                                          "difference_cny": "-22.20", "percent": "-88.10"}})
-        # The ordinary viewer's rows are compared the same way, without the administrator's summary.
         user = self.client.get("/_helper/api/portal/models?group_id=3", headers=self.portal())
-        self.assertNotIn('"summary"', user.text)
-        self.assertEqual(user.json()["comparison"], body["comparison"])
-        self.assertEqual([row["comparison"] for row in user.json()["models"]], [row["comparison"] for row in body["models"]])
+        self.assertEqual(user.json(), body, 'identical directory and usage give identical portal responses')
 
     def test_a_used_category_without_a_reference_price_excludes_the_whole_row(self):
         self.enable_modules(pricing=True)
@@ -1002,7 +1006,7 @@ class AppTests(unittest.TestCase):
         for retired in ("official_standard", "margin"):
             self.assertNotIn(retired, body["models"][0])
 
-    def test_group_monthly_estimate_uses_all_30_day_rows_only_for_administrators(self):
+    def test_group_monthly_estimate_uses_all_rows_only_for_the_current_30_days(self):
         self.enable_modules(pricing=True)
         self.set_basis()
         path = '/_helper/api/admin/group-costs'
@@ -1017,7 +1021,7 @@ class AppTests(unittest.TestCase):
         portal = '/_helper/api/portal/models'
         admin = self.portal('admin-jwt')
         member = self.portal()
-        for url, headers in (('/_helper/api/admin/analytics/models', self.auth), (portal, admin)):
+        for url, headers in (('/_helper/api/admin/analytics/models', self.auth), (portal, admin), (portal, member)):
             result = self.client.get(url, headers=headers).json()
             self.assertEqual((date.fromisoformat(result['end_date']) - date.fromisoformat(result['start_date'])).days, 29)
             estimate = result['group_estimate']
@@ -1033,16 +1037,16 @@ class AppTests(unittest.TestCase):
             self.assertNotIn('shares', estimate)
             self.assertNotIn('cost_id', estimate)
             other = self.client.get(url + '?start_date=2026-01-01&end_date=2026-01-31', headers=headers).json()
-            self.assertIsNone(other.get('group_estimate'))
-        self.assertEqual(self.upstream.models.await_count, 4)
+            self.assertIsNone(other['group_estimate'])
+            self.assertEqual(other['comparison'], result['comparison'])
+        self.assertEqual(self.upstream.models.await_count, 6)
         self.assertTrue(all(call.kwargs['balance_only'] for call in self.upstream.models.await_args_list))
-        result = self.client.get(portal, headers=member)
-        self.assertEqual(result.status_code, 200)
-        for field in ('group_estimate', 'monthly_cny', 'break_even_multiplier', 'cost_id'):
-            self.assertNotIn(field, result.text)
-        self.assertEqual(self.client.get(path, headers=member).status_code, 401)
+        for headers in (member, admin):
+            self.assertEqual(self.client.get(path, headers=headers).status_code, 401)
+            self.assertEqual(self.client.put(path, headers={**headers, 'If-Match': saved.headers['etag']},
+                                             json={'group_id': 3, 'platforms': []}).status_code, 401)
         for broken in ({'models': rows, 'truncated': True}, {'models': rows, 'incomplete': True},
-                       {'models': rows, 'start_date': result.json()['end_date']}):
+                       {'models': rows, 'start_date': result['end_date']}):
             self.upstream.models.return_value = broken
             for headers in (admin, member):
                 with self.subTest(broken=list(broken), headers=headers):
@@ -1081,14 +1085,14 @@ class AppTests(unittest.TestCase):
         self.assertNotIn('excluded_usage', invalid['comparison'])
         self.assertIsNone(invalid['group_estimate'].get('actual_cny'))
 
-    def test_member_meter_uses_group_denominator_and_live_receipts_but_no_private_operands(self):
+    def test_pricing_shares_live_receipt_totals_without_legacy_flags_or_a_bound_key(self):
         self.enable_modules(pricing=True)
         self.set_basis()
         path = '/_helper/api/admin/group-costs'
         portal = '/_helper/api/portal/models'
         payment = '/_helper/api/admin/operations/entries'
-        members = {token: self.portal(token) for token in ('user-jwt', 'other-user-jwt')}
-        member = members['user-jwt']
+        viewers = [self.portal(token) for token in ('admin-jwt', 'user-jwt', 'other-user-jwt')]
+        self.upstream.user_key_group_ids = AsyncMock(return_value=set())
 
         def configure(visible, *, expected=200, **fields):
             tag = self.client.get(path, headers=self.auth).headers['etag']
@@ -1110,127 +1114,150 @@ class AppTests(unittest.TestCase):
             self.assertIsNone(token)
             return {'models': [self.usage('group-model', 2500, cost=1675)]}
         self.upstream.models = rows
-        configure(False, public_details=False)
-        table = self.client.get(portal, headers=member).json()
-        self.assertNotIn('group_meter', table)
-        self.assertEqual(table['models'][0]['model'], 'group-model')
-
-        base = {'break_even_multiplier': '1.074627', 'suggested_multiplier': '1.075', 'status': 'profit'}
-        details = {'monthly_cny': '180.00', 'effective_multiplier': '1.492537',
-                   'difference_cny': '70.00', 'coverage_percent': '138.89'}
-
-        def check_meter(expected):
-            for headers in members.values():
+        def check_estimate(expected):
+            baseline = None
+            for headers in viewers:
                 before = len(self.upstream.model_tokens)
                 response = self.client.get(portal, headers=headers)
-                self.assertEqual(len(self.upstream.model_tokens), before + 1, 'reuse the price table for the meter')
+                self.assertEqual(len(self.upstream.model_tokens), before + 1, 'reuse the same group rows')
                 self.assertEqual(response.status_code, 200, response.text)
                 data = response.json()
-                if expected is not None:
-                    self.assertEqual(data.pop('group_meter'), expected, 'exact member allowlist')
-                self.assertEqual(data, table, 'publication must not change the group pricing table')
-                for private in ('private-receipt', 'account_cost', 'discounted_amount', 'fee_comparison',
-                                'cost_breakdown', 'standard_credits', 'actual_credits', '300.00'):
+                if baseline is None:
+                    baseline = data
+                self.assertEqual(data, baseline)
+                self.assertEqual(data['models'][0]['model'], 'group-model')
+                estimate = data['group_estimate']
+                self.assertEqual({k: estimate[k] for k in expected}, expected)
+                self.assertEqual((estimate['standard_credits'], estimate['actual_credits']), ('1675.00', '2500.00'))
+                self.assertEqual(estimate['cost_breakdown'][0]['allocations'][0]['amount_cny'], expected['monthly_cny'])
+                for private in ('private-receipt', 'account_cost', 'discounted_amount', 'group_meter', 'public_meter',
+                                'public_details', 'cost_id', 'note', 'entry_id', 'revision', 'Idempotency-Key'):
                     self.assertNotIn(private, response.text)
+            self.upstream.user_key_group_ids.assert_not_awaited()
+            return baseline
 
-        configure(True, public_details=False)
-        check_meter(base)
-        configure(True, public_details=True)
-        check_meter(base | details)
-        configure(True, expected=409)  # A previous console cannot silently rewrite an opted-in detail view.
-        check_meter(base | details)
-        configure(True, public_details=False)
-        check_meter(base)
-        configure(True, public_details=True)
-        configure(False)  # A legacy client can still revoke the whole view without knowing the detail flag.
-        check_meter(None)
+        expected = {'break_even_multiplier': '1.074627', 'suggested_multiplier': '1.075', 'status': 'profit',
+                    'monthly_cny': '180.00', 'effective_multiplier': '1.492537',
+                    'difference_cny': '70.00', 'coverage_percent': '138.89'}
+        configure(False, public_details=False)
+        table = check_estimate(expected)
+        self.assertEqual(table['group_estimate']['cost_breakdown'][0]['paid_cny'], '300.00')
+        for details in (False, True):
+            configure(True, public_details=details)
+            self.assertEqual(check_estimate(expected), table)
+        configure(True, expected=409)  # A legacy blind write still cannot drop a stored detail flag.
+        configure(False)
+        self.assertEqual(check_estimate(expected), table)
         row, = self.client.get(path, headers=self.auth).json()['allocations']
         self.assertIs(row['public_details'], False)
-        configure(True)
-        check_meter(base)
-        configure(True, public_details=True)
         tag = self.client.get(path, headers=self.auth).headers['etag']
         discount = self.client.put(url, headers=self.auth, json={**entry, 'discounted_amount': '0',
                                                                  'revision': 1, 'reason': '更正折扣'})
         self.assertEqual(discount.status_code, 200, discount.text)
         self.assertEqual(discount.json()['actual_amount'], '0.00')
         self.assertEqual(self.client.get(path, headers=self.auth).headers['etag'], tag)
-        check_meter(base | details)  # Discounted cash paid does not change the original fee.
+        self.assertEqual(check_estimate(expected), table)  # Discounted cash does not change the original fee.
         corrected = self.client.put(url, headers=self.auth, json={**entry, 'amount': '450', 'discounted_amount': '0',
                                                                   'revision': 2, 'reason': '更正原价'})
         self.assertNotEqual(self.client.get(path, headers=self.auth).headers['etag'], tag)
         self.assertEqual(corrected.status_code, 200, corrected.text)
-        check_meter({'break_even_multiplier': '1.61194', 'suggested_multiplier': '1.612', 'status': 'loss',
-                     'monthly_cny': '270.00', 'effective_multiplier': '1.492537',
-                     'difference_cny': '-20.00', 'coverage_percent': '92.59'})
+        check_estimate({'break_even_multiplier': '1.61194', 'suggested_multiplier': '1.612', 'status': 'loss',
+                        'monthly_cny': '270.00', 'effective_multiplier': '1.492537',
+                        'difference_cny': '-20.00', 'coverage_percent': '92.59'})
         self.set_basis('4')
-        self.assertEqual(self.client.get(portal, headers=member).json()['group_meter'], {
-            'break_even_multiplier': '0.644776', 'suggested_multiplier': '0.645', 'status': 'profit',
-            'monthly_cny': '270.00', 'effective_multiplier': '1.492537',
-            'difference_cny': '355.00', 'coverage_percent': '231.48'})
-        for bindings in (set(), {4}, UpstreamError('无法读取分组绑定'), TimeoutError()):
-            keys = AsyncMock(side_effect=bindings) if isinstance(bindings, Exception) else AsyncMock(return_value=bindings)
-            with self.subTest(bindings=bindings), patch.object(self.upstream, 'user_key_group_ids', keys):
-                response = self.client.get(portal + '?group_id=3', headers=member)
-                self.assertEqual(response.status_code, 200, response.text)
-                keys.assert_awaited_once_with('user-jwt', 7)
-                self.assertNotIn('group_meter', response.json())
-                self.assertEqual(response.json()['models'][0]['actual_cost'], 2500)
+        check_estimate({'break_even_multiplier': '0.644776', 'suggested_multiplier': '0.645', 'status': 'profit',
+                        'monthly_cny': '270.00', 'effective_multiplier': '1.492537',
+                        'difference_cny': '355.00', 'coverage_percent': '231.48'})
         voided = self.client.post(url + '/void', json={'revision': 3, 'reason': '撤销凭证'}, headers=self.auth)
         self.assertEqual(voided.status_code, 200, voided.text)
-        self.assertNotIn('group_meter', self.client.get(portal, headers=member).json())
-        admin = self.client.get(portal, headers=self.portal('admin-jwt')).json()['group_estimate']
-        self.assertIsNone(admin['break_even_multiplier'])
-        self.assertIn('OpenAI', admin['reason'])
+        missing = check_estimate({'monthly_cny': None, 'status': None, 'break_even_multiplier': None})['group_estimate']
+        self.assertIn('OpenAI', missing['reason'])
+        self.assertIsNone(missing['cost_breakdown'][0]['paid_cny'])
 
-    def test_annual_breakdown_uses_admin_directory_without_leaking_it_to_members(self):
+    def test_portal_combines_annual_and_monthly_platforms_using_only_authorized_local_names(self):
         self.enable_modules(pricing=True)
         self.set_basis()
         path = '/_helper/api/admin/group-costs'
         portal = '/_helper/api/portal/models?group_id=3'
         directory = [{'id': ident, 'status': 'active', 'name': f'原名 {ident}', 'is_exclusive': False,
                       'subscription_type': 'standard', 'platform': 'openai', 'i18n': {'en': {'name': name}}}
-                     for ident, name in ((3, 'Group A'), (4, 'Private peer B'))]
+                     for ident, name in ((3, 'Group A'), (4, 'Group B'))]
         self.upstream.list_groups = AsyncMock(return_value=directory)
-        config = self.client.get(path, headers=self.auth).json()
-        paid_at = date.fromisoformat(config['end_date']) - timedelta(days=90)
-        payment = self.client.post('/_helper/api/admin/operations/entries',
-            headers={**self.auth, 'Idempotency-Key': 'yearly-subscription'}, json={
-                'date': paid_at.isoformat(), 'direction': 'expense', 'category': 'subscription',
-                'subscription_platform': 'openai', 'amount': '1200', 'note': 'never-expose-receipt'})
-        self.assertEqual(payment.status_code, 200, payment.text)
-        for group_id, part in ((3, {'percent': '60'}), (4, {'percent': '40', 'annual': True})):
+        localized = [dict(g, name=g['i18n']['en']['name']) for g in directory]
+        self.upstream.available_group_rows = AsyncMock(return_value=localized)
+        self.upstream.user_key_group_ids = AsyncMock(return_value=set())
+        day = date.fromisoformat(self.client.get(path, headers=self.auth).json()['end_date'])
+        # Two in-force annual purchases, a monthly payment and an expired monthly one.
+        for i, (platform, days, amount) in enumerate((('openai', 90, '900'), ('openai', 60, '100'),
+                                                      ('gemini', 0, '300.03'), ('gemini', 40, '500'))):
+            payment = self.client.post('/_helper/api/admin/operations/entries',
+                headers={**self.auth, 'Idempotency-Key': f'platform-purchase-{i}'}, json={
+                    'date': (day - timedelta(days=days)).isoformat(), 'direction': 'expense', 'category': 'subscription',
+                    'subscription_platform': platform, 'amount': amount, 'note': 'never-expose-receipt'})
+            self.assertEqual(payment.status_code, 200, payment.text)
+        for group_id, annual, monthly in ((3, '40', '33.33'), (4, '60', '66.67')):
             tag = self.client.get(path, headers=self.auth).headers['etag']
             answer = self.client.put(path, headers={**self.auth, 'If-Match': tag}, json={
-                'group_id': group_id, 'platforms': [{'platform': 'openai', **part}],
-                'lower_multiplier': '0.7', 'upper_multiplier': '0.8', 'public_meter': True, 'public_details': True})
+                'group_id': group_id, 'platforms': [{'platform': 'openai', 'percent': annual, 'annual': True},
+                                                     {'platform': 'gemini', 'percent': monthly}],
+                'lower_multiplier': '0.7', 'upper_multiplier': '0.8', 'public_meter': False, 'public_details': False})
             self.assertEqual(answer.status_code, 200, answer.text)
-        self.upstream.models = AsyncMock(return_value={'models': [self.usage('sample', 600, cost=1200)]})
+        self.upstream.models = AsyncMock(return_value={
+            'models': [self.usage('sample', 600, cost=1200, account_id=42, api_key='private-key')],
+            'diagnostic': 'private-response'})
         self.upstream.list_groups.reset_mock()
-        for url, headers in (('/_helper/api/admin/analytics/models?group_id=3', self.auth), (portal, self.portal('admin-jwt'))):
-            result = self.client.get(url, headers={**headers, 'X-Locale': 'en'})
-            estimate = result.json()['group_estimate']
-            self.assertEqual((estimate['monthly_cny'], estimate['break_even_multiplier']), ('60.00', '0.5'))
-            self.assertEqual((estimate['status'], estimate['lower_multiplier'], estimate['upper_multiplier']),
-                             ('balanced', None, None), 'legacy thresholds no longer decide the status')
-            row, = estimate['cost_breakdown']
-            self.assertEqual((row['name'], row['annual'], row['paid_cny'], row['monthly_cny']), ('OpenAI', True, '1200.00', '100.00'))
-            self.assertEqual([(s['group_name'], s['amount_cny'], s['current']) for s in row['allocations']],
-                             [('Group A', '60.00', True), ('Private peer B', '40.00', False)])
-            self.assertNotIn('never-expose-receipt', result.text)
-        self.assertEqual(self.upstream.list_groups.await_count, 2, 'no extra group directory lookup for the breakdown')
-        self.assertEqual(self.upstream.models.await_count, 2, 'never query an unrelated group for its share')
-        self.upstream.models.reset_mock()
-        result = self.client.get(portal, headers=self.portal())
-        self.assertEqual(result.json()['group_meter'], {'status': 'balanced', 'break_even_multiplier': '0.5',
-                                                       'suggested_multiplier': '0.5', 'effective_multiplier': '0.5',
-                                                       'monthly_cny': '60.00', 'difference_cny': '0.00',
-                                                       'coverage_percent': '100.00'})
-        for private in ('annual', 'allocations', 'cost_breakdown', 'paid_cny', 'Private peer B',
-                        'never-expose-receipt', 'paid_amount'):
+        admin = {**self.portal('admin-jwt'), 'X-Locale': 'en'}
+        member = {**self.portal(), 'X-Locale': 'en'}
+        baseline = self.client.get(portal, headers=admin).json()
+        self.assertEqual(set(baseline), {'start_date', 'end_date', 'group_id', 'groups', 'models', 'catalog',
+                                         'summary', 'comparison', 'group_estimate'})
+        result = self.client.get(portal, headers=member)
+        self.assertEqual(result.json(), baseline)
+        self.upstream.available_group_rows.assert_awaited_once_with('user-jwt', accept_language='en')
+        for private in ('i18n', 'never-expose-receipt', 'account_cost', 'account_id', 'api_key', 'private-', 'diagnostic'):
             self.assertNotIn(private, result.text)
-        self.assertEqual(self.upstream.list_groups.await_count, 2)
-        self.assertEqual(self.upstream.models.await_count, 1)
+        estimate = baseline['group_estimate']
+        console = self.client.get('/_helper/api/admin/analytics/models?group_id=3', headers={**self.auth, 'X-Locale': 'en'})
+        self.assertEqual(console.json()['group_estimate'], estimate)
+        self.assertEqual((estimate['monthly_cny'], estimate['break_even_multiplier'], estimate['suggested_multiplier']),
+                         ('133.33333233', '1.111111', '1.112'))
+        self.assertEqual((estimate['status'], estimate['lower_multiplier'], estimate['upper_multiplier']),
+                         ('loss', None, None), 'legacy thresholds no longer decide the status')
+        yearly, monthly = estimate['cost_breakdown']
+        self.assertEqual((yearly['name'], yearly['annual'], yearly['entries'], yearly['paid_cny'], yearly['monthly_cny']),
+                         ('OpenAI', True, 2, '1000.00', '83.33333333'))
+        self.assertEqual((monthly['platform'], monthly['annual'], monthly['entries'], monthly['paid_cny'], monthly['monthly_cny']),
+                         ('gemini', False, 1, '300.03', '300.03'))
+        self.assertEqual([(s['group_name'], s['percent'], s['amount_cny'], s['current']) for s in yearly['allocations']],
+                         [('Group A', '40', '33.33333333', True), ('Group B', '60', '50.00', False)])
+        self.assertEqual([(s['group_name'], s['percent'], s['amount_cny'], s['current']) for s in monthly['allocations']],
+                         [('Group A', '33.33', '99.999999', True), ('Group B', '66.67', '200.030001', False)])
+        # A peer outside the viewer's directory still accounts for its share, not its name or usage.
+        self.upstream.available_group_rows.return_value = [localized[0]]
+        hidden = self.client.get(portal, headers=member)
+        self.assertNotIn('Group B', hidden.text)
+        self.assertNotIn('原名 4', hidden.text)
+        anonymous = deepcopy(estimate)
+        for platform in anonymous['cost_breakdown']:
+            platform['allocations'][1]['group_name'] = None
+        self.assertEqual(hidden.json()['group_estimate'], anonymous)
+        self.assertEqual(self.client.get('/_helper/api/portal/models?group_id=4', headers=member).status_code, 403)
+        self.assertEqual(self.upstream.list_groups.await_count, 2, 'no extra directory lookup for the breakdown')
+        self.assertEqual(self.upstream.models.await_count, 4, 'one usage query per permitted view')
+        for call in self.upstream.models.await_args_list:
+            self.assertEqual((call.kwargs['group_id'], call.kwargs['balance_only']), (3, True))
+        self.upstream.user_key_group_ids.assert_not_awaited()
+
+        # Invalid deductions are not zero. Keep independently verified subscription costs.
+        self.upstream.available_group_rows.return_value = localized
+        self.upstream.models.return_value = {'models': [self.usage('sample', 600, actual_cost=None)]}
+        for headers in (admin, member):
+            invalid = self.client.get(portal, headers=headers).json()['group_estimate']
+            self.assertEqual(invalid['cost_breakdown'], estimate['cost_breakdown'])
+            self.assertEqual(invalid['monthly_cny'], estimate['monthly_cny'])
+            self.assertTrue(invalid['reason'])
+            for field in ('actual_credits', 'break_even_multiplier', 'status', 'difference_cny'):
+                self.assertIsNone(invalid[field])
 
     def test_custom_period_skips_binding_and_failed_group_usage_never_falls_back(self):
         self.enable_modules(pricing=True)
@@ -1247,6 +1274,8 @@ class AppTests(unittest.TestCase):
         response = self.client.get(path + '?start_date=2026-01-01&end_date=2026-01-07', headers=member)
         self.assertEqual(response.json()['models'][0]['model'], 'group-model')
         self.assertNotIn('group_meter', response.json())
+        self.assertIsNone(response.json()['group_estimate'])
+        self.assertEqual(response.json()['summary']['rows'], 1)
         self.upstream.user_key_group_ids.assert_not_awaited()
         for error in (UpstreamError('private-error', 403), TimeoutError()):
             self.upstream.models = AsyncMock(side_effect=error)
@@ -2234,41 +2263,38 @@ class PortalReadConcurrencyTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(set(response.json()), {'detail'})
                     self.assertEqual(len(self.upstream.profile_tokens) - before, int(method == 'profile'))
 
-    async def test_member_meter_rechecks_publication_and_access_after_key_lookup(self):
+    async def test_pricing_rechecks_costs_and_access_after_the_last_catalog_read(self):
         self.store.set_setting('price_basis', {'credits_per_cny': '10'})
         key = '/_helper/api/admin/group-costs'
         headers = {'Authorization': 'Bearer ' + self.config.admin_token}
-        async def publish(visible, details=False):
+
+        async def configure(fee):
             tag = (await self.client.get(key, headers=headers)).headers['etag']
             response = await self.client.put(key, headers={**headers, 'If-Match': tag}, json={
-                'group_id': 3, 'fixed_cny': '300', 'public_meter': visible, 'public_details': details})
+                'group_id': 3, 'fixed_cny': fee, 'platforms': [], 'shares': []})
             self.assertEqual(response.status_code, 200, response.text)
 
-        basic = {'break_even_multiplier': '0.5', 'suggested_multiplier': '0.5', 'status': 'profit'}
-        detailed = {**basic, 'effective_multiplier': '0.666667', 'monthly_cny': '300.00',
-                    'difference_cny': '100.00', 'coverage_percent': '133.33'}
-        for change, status in [('success', 200), ('revoke_details', 200), ('private', 200), ('hide', 403),
-                               ('disable', 404), ('rebind', 409)]:
+        for change, status in [('success', 200), ('cost', 200), ('hide', 403), ('disable', 404), ('rebind', 409)]:
             with self.subTest(change=change):
                 self.store.set_setting('modules', {'pricing': True})
                 await self.rebind()
-                await publish(True, details=True)
+                await configure('300')
                 member = {'X-Portal-Session': (await self.login()).json()['session']}
                 started, resume = asyncio.Event(), asyncio.Event()
-                async def bindings(token, owner_id):
-                    self.assertEqual((token, owner_id), ('other-user-jwt', 8))
+
+                async def ensure():
                     started.set()
                     await resume.wait()
-                    return {3}
-                self.upstream.user_key_group_ids = bindings
+                    return False
+
+                self.prices.ensure = ensure
+                self.upstream.user_key_group_ids = AsyncMock()
                 self.upstream.models = AsyncMock(return_value={'models': [AppTests.usage('public', 4000, cost=6000)]})
                 request = asyncio.create_task(self.client.get('/_helper/api/portal/models', headers=member))
                 try:
                     await asyncio.wait_for(started.wait(), 1)
-                    if change == 'revoke_details':
-                        await publish(True, details=False)
-                    elif change == 'private':
-                        await publish(False)
+                    if change == 'cost':
+                        await configure('600')
                     elif change == 'rebind':
                         await self.rebind()
                     elif change in ('disable', 'hide'):
@@ -2277,13 +2303,14 @@ class PortalReadConcurrencyTests(unittest.IsolatedAsyncioTestCase):
                     resume.set()
                 result = await request
                 self.assertEqual(result.status_code, status, result.text)
-                if change == 'revoke_details':
-                    self.assertEqual(result.json()['group_meter'], basic)
-                elif change == 'success':
-                    self.assertEqual(result.json()['group_meter'], detailed)
+                if status == 200:
+                    estimate = result.json()['group_estimate']
+                    self.assertEqual((estimate['monthly_cny'], estimate['break_even_multiplier'], estimate['status']),
+                                     ('600.00', '1', 'loss') if change == 'cost' else ('300.00', '0.5', 'profit'))
                 else:
-                    self.assertNotIn('group_meter', result.json())
+                    self.assertEqual(set(result.json()), {'detail'})
                 self.upstream.models.assert_awaited_once()
+                self.upstream.user_key_group_ids.assert_not_awaited()
 
     async def test_catalog_overlaps_independent_reads_and_projects_current_access(self):
         headers = {'X-Portal-Session': (await self.login()).json()['session']}

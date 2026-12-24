@@ -336,7 +336,7 @@
   function bad(detail, status = 422) { return response({ detail }, status); }
 
   // ---- 模型价格统计 --------------------------------------------------------------------------------
-  // The demo administrator sees the whole public group's balance deductions, next to the reference price.
+  // The pricing demo opens as a member. Both portal roles see the same group-wide usage and allocation.
   // The arithmetic is that of helper/pricing_catalog.py, on example rows: the site side is the credits
   // upstream deducted divided by the credits one yuan buys; the reference side is each token count times
   // its unit price. A row without a complete price gets a note and stays out of the totals.
@@ -404,15 +404,18 @@
     const excludedPaid = excluded.reduce((sum, row) => sum + row.actual_cost, 0);
     const standard = rows.reduce((sum, row) => sum + row.cost, 0);
     const paid = rows.reduce((sum, row) => sum + row.actual_cost, 0);
-    // Example: the two groups share one annual and one monthly platform.
+    // Aggregated original-price payments, never individual orders. Only this group's shares enter its fee.
     const costs = [
-      { platform: 'openai', name: 'OpenAI', annual: true, entries: 1, paid_cny: '4800.00', monthly_cny: '400.00', shares: [[3, 60], [5, 40]] },
-      { platform: 'gemini', name: 'Gemini', annual: false, entries: 2, paid_cny: '80.00', monthly_cny: '80.00', shares: [[3, 75], [5, 25]] },
+      { platform: 'openai', name: 'OpenAI', annual: true, entries: 1, paid_cny: '4800.00', shares: [[3, 60], [5, 40]] },
+      { platform: 'gemini', name: 'Gemini', annual: false, entries: 2, paid_cny: '80.00', shares: [[3, 75], [5, 25]] },
     ];
-    const cost_breakdown = costs.map(({ shares, ...item }) => ({ ...item, allocations: shares.map(([id, percent]) => ({
-      group_id: id, group_name: eligible.find(g => g.id === id)?.name, current: id === group_id,
-      percent: operand(percent), amount_cny: fixed(Number(item.monthly_cny) * percent / 100),
-    })) }));
+    const cost_breakdown = costs.map(({ shares, ...item }) => {
+      const monthly = Number(item.paid_cny) / (item.annual ? 12 : 1);
+      return { ...item, monthly_cny: fixed(monthly), allocations: shares.map(([id, percent]) => ({
+        group_id: id, group_name: eligible.find(g => g.id === id)?.name, current: id === group_id,
+        percent: operand(percent), amount_cny: fixed(monthly * percent / 100),
+      })) };
+    });
     const monthly = cost_breakdown.reduce((sum, item) => sum + Number(item.allocations.find(a => a.current).amount_cny), 0);
     const feeCredits = monthly * CREDITS;
     const ratio = feeCredits / standard, suggested = Math.max(1, Math.ceil(feeCredits * 1000 / standard)) / 1000;
@@ -425,8 +428,8 @@
     const start_date = query.get('start_date') || day(29), end_date = query.get('end_date') || day(0);
     const rolling = start_date === day(29) && end_date === day(0);
     return { start_date, end_date, group_id,
-      group_estimate: !rolling || !standard ? null : { monthly_cny: fixed(monthly), standard_credits: operand(standard),
-        source: 'paid', cost_breakdown, credits_per_cny: String(CREDITS), actual_credits: operand(paid), actual_cny: fixed(paid / CREDITS),
+      group_estimate: !rolling || !standard ? null : { monthly_cny: fixed(monthly), standard_credits: fixed(standard),
+        source: 'paid', cost_breakdown, credits_per_cny: String(CREDITS), actual_credits: fixed(paid), actual_cny: fixed(paid / CREDITS),
         fee_comparison: paid > feeCredits ? '>' : paid < feeCredits ? '<' : '=',
         lower_multiplier: null, upper_multiplier: null, status: paid < feeCredits ? 'loss' : 30 * paid <= 31 * feeCredits ? 'balanced' : 'profit',
         effective_multiplier: String(round(paid / standard, 6)), break_even_multiplier: String(round(ratio, 6)),
@@ -643,7 +646,7 @@
     }
     if (endpoint.startsWith('portal/')) {
       const rest = endpoint.slice('portal/'.length);
-      if (rest === 'session' && method === 'POST') return { session: 'demo-portal-session', role: 'admin' };
+      if (rest === 'session' && method === 'POST') return { session: 'demo-portal-session', role: bodyClass.contains('demo-pricing') ? 'user' : 'admin' };
       // The portal learns only the switches: a page placed on the admin side reads as offline.
       if (rest === 'modules' && method === 'GET') return Object.fromEntries(['benchmark', 'pricing', 'guide', 'catalog'].map(key => [key, state.modules[key] && state.modules.visibility[key] !== 'admin']));
       if (rest === 'models' && method === 'GET') return pricing(query);
