@@ -341,7 +341,8 @@ class NativeProxyHTTPTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(is_document_request(request("/login", headers=[("Accept", "text/html")]), "login"))
 
     async def test_document_predicate_excludes_all_audited_gateway_and_static_namespaces(self):
-        paths = ("/api", "/api/v1/user/profile", "/v1", "/v1/models", "/v1beta/models", "/backend-api/codex/responses",
+        paths = ("/api", "/api/v1/user/profile", "/v1", "/v1/models", "/v1beta/models", "/v1beta/interactions",
+                 "/backend-api/codex/responses",
                  "/antigravity/models", "/responses", "/responses/compact", "/models", "/models/gpt", "/images", "/images/tasks/task",
                  "/files", "/files/file-fixture", "/v1/files", "/v1/files/file-fixture",
                  "/videos/request/content", "/tts", "/stt", "/custom-voices/voice/audio", "/realtime", "/chat/completions",

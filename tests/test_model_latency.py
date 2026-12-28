@@ -87,6 +87,36 @@ class ModelLatencyTest(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(glm["tokens_per_second"])
         self.assertNotIn("private", repr(data))
 
+    async def test_rejections_without_a_forward_result_cannot_lower_latency(self):
+        missing = {'request_type': 'cyber', 'first_token_ms': None, 'duration_ms': 0, 'output_tokens': 0}
+        latency, _ = self.service([
+            record(1), record(2) | missing, record(3, model='untimed') | missing,
+            record(4, model='fast', first=None, duration=0),
+            record(5, model='timed', first=None, duration=300) | {'request_type': 'cyber'},
+            record(6, model='immediate', first=0, duration=0) | {'request_type': 'cyber'},
+        ])
+        report = await self.today(latency)
+        self.assertEqual(report['records'], 6)
+        models = {row['model']: row for row in report['models']}
+        for row in (models['deepseek'], models['deepseek']['hours'][9]):
+            self.assertEqual(row['requests'], 2)
+            self.assertEqual(row['duration'], {'count': 1, 'p50': 4000, 'p95': 4000})
+        self.assertEqual(models['untimed']['duration']['count'], 0)
+        self.assertEqual(models['fast']['duration']['p50'], 0)
+        self.assertEqual(models['timed']['duration']['p50'], 300)
+        self.assertEqual(models['immediate']['duration']['p50'], 0)
+        self.assertIsNone(latency.catalog_snapshot({'untimed'}))
+
+    async def test_explicit_lower_bound_is_not_a_complete_usage_scan(self):
+        latency, upstream = self.service([record(1)])
+        upstream.broken = lambda payload: {**payload, 'total_is_lower_bound': True}
+        with self.assertRaises(UpstreamError):
+            await self.today(latency)
+        self.assertTrue(upstream.calls[0]['exact_total'])
+        self.assertIsNone(latency.catalog_snapshot({'deepseek'}))
+        upstream.broken = lambda payload: {**payload, 'total_is_lower_bound': False}
+        self.assertTrue((await self.today(latency))['complete'])
+
     def test_percentiles_are_observed_values_over_the_whole_day(self):
         rows = [(0, "m", value * 100, value * 1000, 10) for value in range(1, 21)]
         model = summarize(rows, [{"label": "00:00", "until": "01:00"}])[0][0]

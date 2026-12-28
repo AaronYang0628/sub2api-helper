@@ -120,7 +120,8 @@ class TestGroupPricingSync(unittest.TestCase):
                  {'tier_label': '4K', 'per_request_price': 0.03125, 'created_at': 'private',
                   'min_tokens': 0, 'max_tokens': None, 'cache_write_12h_price': 1e-9,
                   'cache_read_multiplier': 1.5, 'cache_write_multiplier': 2,
-                  'input_multiplier': 3, 'output_multiplier': 4}]
+                  'input_multiplier': 3, 'output_multiplier': 4},
+                 {'tier_label': '8K', 'per_request_price': 0.0625}]
         for mode in ('image', 'video', 'per_request'):
             with self.subTest(mode=mode):
                 raw = card('a', billing_mode=mode, intervals=tiers)
@@ -131,6 +132,7 @@ class TestGroupPricingSync(unittest.TestCase):
                 self.assertEqual(result[0]['per_request_price'], 0)
                 self.assertNotIn('private', str(cards))
                 self.assertEqual(result[1]['cache_write_12h_price'], 1e-9)
+                self.assertEqual((result[2]['tier_label'], result[2]['per_request_price']), ('8K', 0.0625))
                 self.assertTrue(pricing_equal(cards, [raw]))
                 self.assertFalse(pricing_equal(cards, [{**raw, 'intervals': tiers[::-1]}]))
                 self.assertIn('4K', diff['changes'][0]['after'])
