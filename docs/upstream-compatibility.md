@@ -2,6 +2,14 @@
 
 首次审阅记录为 [Wei-Shaw/sub2api](https://github.com/Wei-Shaw/sub2api) 的 `0.2.22`，正式标签 `v0.2.22` 的提交 `b0fa9f3e6eeab1968a53e1289b69daa4bb40ca2b`，检查日期为 2026-11-17。当前版本的精确基线以 [upstream-baseline.json](upstream-baseline.json) 及本次 Release 证据为准。源代码审阅和本地契约测试不等于已在生产实例验证；更新后的接口必须重新检查。
 
+## v0.2.33 跟版核对
+
+- [上游 v0.2.33](https://github.com/Wei-Shaw/sub2api/releases/tag/v0.2.33) 固定到 `efc24fdc0bc22376cb0c5652960c4637269155b9`。从上次已审阅的 v0.2.30 直接比较完整源码树，包含 v0.2.31 和 v0.2.32：662 项变化，除 6 项文档和版本文本外，650 项运行时/接口与 5 项合作方图片纳入审阅。上游样式和 Tailwind 配置与本仓库副本逐字节一致。
+- **性能统计**：管理端用量日志新增可选 `total_is_lower_bound`。Helper 仍要求精确总数，明确只有下界时不发布残缺统计。上游无转发结果的拒绝日志可能只有零耗时占位值；`request_type=cyber` 且首字时间缺失、总耗时为 0 时只计请求，不把该值混入延迟分位数。其他记录的真实零值保留。
+- **分组及费用**：组级 `image_price_8k` 与逐模型价卡分开，调价和同步不回写组级图片价。独立图像倍率、Gemini 联网搜索等费用以原站 `actual_cost` 为准，不能用 Token 参考价还原。`/v1/models` 可能因渠道限制返回空清单，不补回先前的模型。
+- **收支核对**：逐项复核 [11 项支付契约](upstream-payment-contract.json)，5 个文件变化。权限目录扩展、分页标志增加，履约及退款金额容差改用十进制比较。管理订单列表仍以 `paid_at` 和 `pay_amount` 为准；`paid_unfulfilled` 不是新的入账状态，退款字段仍不能作为人民币凭证。
+- **原站与入口**：原生侧栏、公告、行操作与使用密钥弹窗仍符合现有定位契约。菜单仍只提交 `custom_menu_items`；不覆盖密码重置域名白名单或 SMTP 配置。上游额度刷新可能设账号为 `error`；Helper 仅管理调度开关，不修改账号状态。`POST /v1beta/interactions`、`HEAD /health` 均由原站直接处理。
+
 ## v0.2.30 跟版核对
 
 - [上游正式版 v0.2.30](https://github.com/Wei-Shaw/sub2api/releases/tag/v0.2.30) 固定到 `bbdd6de93857a7c3c1a678488f9a963ba4406896`。与 v0.2.29 的完整差异为 163 个文件，除 `VERSION` 外 162 个列入兼容性审阅。上游样式与 Tailwind 配置均与本仓库副本逐字节相同。
@@ -52,7 +60,7 @@
 | 管理员模型密钥 | `GET /api/v1/admin/users/:id/api-keys` | 分页，包含原始 `key`、`user_id`、`group_id`、状态与额度，只在服务端使用 |
 | 分组列表/详情 | `GET /api/v1/admin/groups`、`GET /api/v1/admin/groups/:id` | 完整分页；`rate_multiplier` 和日/周/月额度上限；可用模型页取 active 分组的 `id,name,platform` |
 | 分组运营 | `PUT /api/v1/admin/groups/:id` | 仅标准模式完整管理权限。营销只写 `rate_multiplier`；同步仅写 `model_pricing`，显式勾选时可附 `description`。不使用用户专属倍率接口。原站按 ID 读改写整行且会规范化部分字段，没有 If-Match；写前复查、写后回读，不能防止原站并发改写。仅有 `groups.models.write` 的受限 Key 只能改白名单。 |
-| 今日模型性能 | `GET /api/v1/admin/usage` | 今日起止日期、时区，`sort_by=created_at&sort_order=asc&exact_total=true`，每页 1000 条；取 `items[].id,created_at,model,first_token_ms,duration_ms,output_tokens` 与 `total,page_size`。以首次返回的 `total` 为本轮范围；分页短缺、整页重复、日期越界或字段不兼容时整体报错，不展示部分结果。零记录时 `items` 为 `[]`。已核实 v0.2.27 与 v0.2.30 源码 |
+| 今日模型性能 | `GET /api/v1/admin/usage` | 今日起止日期、时区，`sort_by=created_at&sort_order=asc&exact_total=true`，每页 1000 条；取 `items[].id,created_at,model,request_type,first_token_ms,duration_ms,output_tokens` 与 `total,page_size,total_is_lower_bound`。以首次返回的精确 `total` 为本轮范围；总数仅为下界、分页短缺、整页重复、日期越界或字段不兼容时整体报错，不展示部分结果。零记录时 `items` 为 `[]`。已核实至 v0.2.33 |
 | 完整用户月消费 | `GET /api/v1/admin/usage/stats?user_id=...` | 显式月起止日期、时区、`nocache=true`；`total_actual_cost,total_requests,total_tokens` |
 | 今日余额扣费（标色规则） | `GET /api/v1/admin/usage/stats?user_id=...&billing_type=0` | 「余额低于今日消耗标色」规则先用 `user-breakdown` 当日总额作上界筛选候选，再以 `billing_type=0`（余额扣费）确认。已核实上游 v0.2.30 的 `UsageHandler.Stats` 将 `billing_type` 传给 `GetStatsWithFilters`，由查询按 `billing_type` 过滤（`0` 为钱包余额，`1` 为订阅）。Helper 保留三路比较，以防其他版本忽略过滤参数；若三者相等且大于零，规则报错且不写入新标记 |
 | 余额奖励 | `POST /api/v1/admin/users/:id/balance` | `balance` 为增加额、`operation:add`、月结快照中的备注 `notes`（年月、名次、奖励金额）和 `Idempotency-Key` |

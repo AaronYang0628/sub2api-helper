@@ -266,6 +266,9 @@ class GroupOperationsTests(unittest.TestCase):
         self.assertNotIn(self.sale['banner_text'], str(self.app.state.store.audits()))
 
     def test_sync_from_standard_to_subscription_preserves_fields_and_rejects_replay(self):
+        # Group-wide image pricing is not part of the per-model card being copied.
+        self.upstream.groups[1]['image_price_8k'] = 0.5
+        self.upstream.groups[2]['image_price_8k'] = 0.75
         plan = self.post('/sync/preview', self.sync)
         self.assertNotIn('private-note', str(plan))
         target, = plan['targets']

@@ -69,7 +69,12 @@ def _sample(item, start, end):
     if not start <= created < end:
         raise UpstreamError("sub2api 返回了今天以外的使用记录，日期筛选与预期不符")
     hour = int((created - start).total_seconds() // 3600)
-    return hour, model or "未知模型", number("first_token_ms"), number("duration_ms"), number("output_tokens") or 0
+    first, duration = number("first_token_ms"), number("duration_ms")
+    # v0.2.33 also logs policy rejections with no forward result. Their zero
+    # duration is a placeholder, not an observation. Keep the request itself.
+    if item.get("request_type") == "cyber" and first is None and duration == 0:
+        duration = None
+    return hour, model or "未知模型", first, duration, number("output_tokens") or 0
 
 
 def _percentile(ordered, share):
@@ -179,6 +184,7 @@ class ModelLatency:
         items = payload.get("items") if isinstance(payload, dict) else None
         total = payload.get("total") if isinstance(payload, dict) else None
         if (not isinstance(items, list) or type(total) is not int or total < 0 or len(items) > PAGE_SIZE
+                or payload.get("total_is_lower_bound", False) is not False
                 or payload.get("page_size", PAGE_SIZE) != PAGE_SIZE or payload.get("page", job.page) != job.page):
             raise UpstreamError("sub2api 使用记录分页响应不兼容")
         if total > MAX_RECORDS:
