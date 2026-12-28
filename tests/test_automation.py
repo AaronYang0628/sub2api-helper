@@ -1,13 +1,15 @@
 import asyncio
 from copy import deepcopy
 from datetime import datetime, timedelta, timezone
+from decimal import Decimal
 from pathlib import Path
 import tempfile
 import unittest
 from unittest.mock import patch
 
 from helper.automation import AutomationEngine, settlement_period
-from helper.store import Store
+from helper.store import BALANCE_USAGE_BASIS, Store
+from helper.upstream import UpstreamError
 
 
 NOW = datetime(2026, 11, 1, 0, 0, tzinfo=timezone.utc)
@@ -26,16 +28,14 @@ class FakeAutomationUpstream:
         self.reads = {}
         self.before_user_read = None
         self.credit_error = None
-        # Balance rule: wallet balances, today's total usage per user, and usage split by billing type.
+        # The native users-usage endpoint already totals wallet and subscription charges.
         for uid, balance in ((1, 1.0), (2, 0.0), (3, 10.0), (4, 5.0), (99, 0.0)):
             self.users[uid]["balance"] = balance
             self.users[uid]["email"] = f"user{uid}@example.test"
         self.users[5] = {"id": 5, "status": "disabled", "role": "user", "balance": 0.0, "email": "off@example.test"}
-        self.today = [{"user_id": 1, "actual_cost": 3.0}, {"user_id": 2, "actual_cost": 5.0}, {"user_id": 3, "actual_cost": 2.0},
-                      {"user_id": 5, "actual_cost": 9.0}, {"user_id": 99, "actual_cost": 50.0}]
-        self.spent = {(1, None): 3.0, (1, 0): 3.0, (1, 1): 0.0, (2, None): 5.0, (2, 0): 0.0, (2, 1): 5.0}
-        self.breakdown_calls, self.spend_calls = [], []
-        self.ignore_billing_filter = False
+        self.today = {1: 3, 2: 0, 3: 2, 4: 0, 5: 9, 99: 50}
+        self.usage_calls = []
+        self.zone = "Asia/Shanghai"
 
     async def get_group(self, group_id):
         return {"id": group_id, "status": "active", "subscription_type": "subscription"}
@@ -49,15 +49,12 @@ class FakeAutomationUpstream:
     async def list_users(self):
         return [deepcopy(user) for user in self.users.values()]
 
-    async def user_breakdown(self, start, end, timezone_name=None):
-        self.breakdown_calls.append((start, end, timezone_name))
-        return deepcopy(self.today)
+    async def server_timezone(self):
+        return self.zone
 
-    async def day_spend(self, user_id, day, timezone_name, *, billing_type=None):
-        self.spend_calls.append((user_id, day, timezone_name, billing_type))
-        if self.ignore_billing_filter:
-            billing_type = None
-        return self.spent[(user_id, billing_type)]
+    async def users_today_usage(self, user_ids):
+        self.usage_calls.append(user_ids)
+        return {uid: Decimal(str(self.today[uid])) for uid in user_ids}
 
     async def monthly_spending(self, start, end, timezone_name, include_admins=False):
         self.spending_calls.append((start, end, timezone_name, include_admins))
@@ -124,23 +121,38 @@ class AutomationTests(unittest.IsolatedAsyncioTestCase):
     def balance_rule(self, **changes):
         return {"id": 3, "name": "余额标色", "type": "balance_below_usage", "enabled": True, "color": "green", "timezone": "Asia/Shanghai"} | changes
 
-    async def test_balance_rule_flags_only_wallet_shortfalls_of_ordinary_active_users(self):
-        report = await self.engine.preview(self.balance_rule(), NOW)
-        # User 1 spent 3 from a 1.0 wallet. User 2 is a subscriber: 5 of usage, none of it from the wallet.
-        self.assertEqual([(a["user_id"], a["balance"], a["spent"]) for a in report["actions"]], [(1, "1", "3")])
+    async def test_balance_rule_counts_wallet_mixed_and_subscription_only_usage_once(self):
+        rule = self.store.create("automations", self.balance_rule())
+        for uid, (wallet, subscription) in enumerate([('253.4660', '0'), ('153.4660', '100'), ('0', '253.4660'),
+                                                      ('78.28', '100')], 1):
+            self.upstream.users[uid]["balance"] = 178.28
+            self.upstream.today[uid] = Decimal(wallet) + Decimal(subscription)
+        report = await self.engine.preview(rule, NOW)
+        self.assertEqual([(a["user_id"], a["balance"], a["spent"]) for a in report["actions"]],
+                         [(uid, "178.28", "253.466") for uid in (1, 2, 3)])
         self.assertEqual(report["actions"][0]["email"], "user1@example.test")
-        # User 3 is within balance, user 5 is disabled, 99 is an admin: none cost a per-user request.
-        asked = {call[0] for call in self.upstream.spend_calls}
-        self.assertEqual(asked, {1, 2})
-        self.assertEqual(self.upstream.breakdown_calls, [("2026-11-01", "2026-11-01", "Asia/Shanghai")])
+        self.assertEqual(self.upstream.usage_calls, [[1, 2, 3, 4]], "not admins or disabled users")
         self.assertIsNone(self.store.get_setting("user_flags"), "a preview never persists")
         self.assertFalse(report["truncated"])
+        result = await self.engine.run(rule, NOW, manual=True)
+        self.assertEqual(result["actions"], report["actions"])
+        flags = self.store.balance_flags(scope=self.upstream.base_url, now=NOW)
+        self.assertEqual({uid: row['tone'] for uid, row in flags.items()}, {1: 'green', 2: 'green', 3: 'green'})
+        self.assertEqual(self.upstream.credit_writes, [])
 
-    async def test_balance_rule_uses_the_rule_timezone_for_today(self):
-        late = datetime(2026, 12, 10, 20, 0, tzinfo=timezone.utc)  # already the 11th in Shanghai
-        await self.engine.preview(self.balance_rule(), late)
-        await self.engine.preview(self.balance_rule(timezone="America/Los_Angeles"), late)
-        self.assertEqual([call[0] for call in self.upstream.breakdown_calls], ["2026-12-11", "2026-12-10"])
+    async def test_balance_rule_uses_server_timezone_even_for_existing_rules(self):
+        late = datetime(2026, 12, 10, 20, 0, tzinfo=timezone.utc)
+        rule = self.store.create('automations', self.balance_rule(timezone='America/Los_Angeles'))
+        await self.engine.run(rule, late)
+        first = self.store.get_setting('user_flags')
+        self.assertEqual((first['day'], first['timezone']), ('2026-12-11', 'Asia/Shanghai'))
+        self.assertIn(1, self.store.balance_flags(scope=self.upstream.base_url, now=late))
+        self.upstream.zone = 'Europe/Paris'
+        await self.engine.run(rule, late)
+        second = self.store.get_setting('user_flags')
+        self.assertEqual((second['day'], second['timezone']), ('2026-12-10', 'Europe/Paris'))
+        self.assertNotEqual(first['episodes'], second['episodes'])
+        self.assertEqual(self.store.get('automations', rule['id'])['timezone'], 'America/Los_Angeles')
 
     async def test_balance_rule_run_persists_flags_and_tick_refreshes_only_every_five_minutes(self):
         saved = self.store.create("automations", self.balance_rule(id=None) | {"name": "余额标色"})
@@ -150,9 +162,9 @@ class AutomationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((flags["rule_id"], flags["site"], flags["day"], flags["timezone"]), (saved["id"], "https://sub2api.example.test", "2026-11-01", "Asia/Shanghai"))
         self.assertEqual({k: v for k, v in flags["users"]["1"].items() if k != "episode"}, {"balance": "1", "spent": "3"})
         first_episode = flags["users"]["1"]["episode"]
-        reads = len(self.upstream.breakdown_calls)
+        reads = len(self.upstream.usage_calls)
         self.assertEqual(await self.engine.tick(NOW + timedelta(seconds=290)), [], "not due yet")
-        self.assertEqual(len(self.upstream.breakdown_calls), reads)
+        self.assertEqual(len(self.upstream.usage_calls), reads)
         self.upstream.users[1]["balance"] = 50.0
         again = await self.engine.tick(NOW + timedelta(seconds=301))
         self.assertEqual([r["executed"] for r in again], [0])
@@ -162,43 +174,81 @@ class AutomationTests(unittest.IsolatedAsyncioTestCase):
         await self.engine.tick(NOW + timedelta(seconds=700))
         self.assertNotEqual(self.store.get_setting("user_flags")["users"]["1"]["episode"], first_episode)
         self.store.update("automations", saved["id"], {"enabled": False})
-        reads = len(self.upstream.breakdown_calls)
+        reads = len(self.upstream.usage_calls)
         self.assertEqual(await self.engine.tick(NOW + timedelta(hours=1)), [])
-        self.assertEqual(len(self.upstream.breakdown_calls), reads, "a disabled rule costs no upstream reads")
+        self.assertEqual(len(self.upstream.usage_calls), reads, "a disabled rule costs no upstream reads")
 
-    async def test_balance_scan_keeps_exact_amounts_and_judges_only_users_it_saw_when_truncated(self):
-        self.upstream.users[1]["balance"] = 1.005
-        self.upstream.spent[(1, 0)] = 3.125
-        self.upstream.spent[(1, None)] = 3.125
-        self.upstream.today = [{"user_id": 1, "actual_cost": 3.125}]
-        rule = self.store.create("automations", self.balance_rule(id=None))
-        with patch("helper.automation.USER_BREAKDOWN_LIMIT", 1):
-            await self.engine.run(rule, NOW)
-        flags = self.store.get_setting("user_flags")
-        self.assertEqual((flags["users"]["1"]["balance"], flags["users"]["1"]["spent"]), ("1.005", "3.125"))
-        self.assertTrue(flags["truncated"])
-        episode = flags["episodes"]["1"]
-        # User 3 is absent from the truncated list: unjudged, so a carried episode is kept.
-        self.store.set_setting("user_flags", flags | {"episodes": flags["episodes"] | {"3": "keep3"}})
-        with patch("helper.automation.USER_BREAKDOWN_LIMIT", 1):
-            await self.engine.run(rule, NOW)
-        again = self.store.get_setting("user_flags")
-        self.assertEqual(again["episodes"], {"1": episode, "3": "keep3"})
+    async def test_balance_scan_keeps_exact_amounts_beyond_top_200(self):
+        self.upstream.users = {uid: dict(self.upstream.users[1], id=uid, balance=300) for uid in range(1, 202)}
+        self.upstream.today = dict.fromkeys(self.upstream.users, 299)
+        self.upstream.users[201]['balance'] = 178.28
+        self.upstream.today[201] = Decimal('178.280000001')
+        rule = self.store.create('automations', self.balance_rule())
+        report = await self.engine.run(rule, NOW)
+        self.assertFalse(report['truncated'])
+        self.assertEqual(report['executed'], 1)
+        flags = self.store.balance_flags(scope=self.upstream.base_url, now=NOW)
+        self.assertEqual((flags[201]['balance'], flags[201]['spent']), ('178.28', '178.280000001'))
+        self.assertEqual(flags[201]['label'], '余额 $178.28 低于今日总消耗（含订阅） $178.280000001')
+        self.upstream.today[201] = 0
+        self.upstream.users[201]['balance'] = -1
+        self.assertEqual((await self.engine.run(rule, NOW))['executed'], 0, 'usage must be positive')
+
+    async def test_balance_upgrade_refreshes_immediately_and_preserves_existing_dismissal(self):
+        rule = self.store.create('automations', self.balance_rule(last_run_at=NOW.isoformat()))
+        scope = dict(site=self.upstream.base_url, rule_id=rule['id'], day='2026-11-01', timezone='Asia/Shanghai')
+        old = dict(scope, computed_at=NOW.isoformat(), episodes={'1': 'existing'},
+                   users={'1': {'balance': '1', 'spent': '2', 'episode': 'existing'}})
+        self.store.set_setting('user_flags', old)
+        self.assertEqual(self.store.balance_flags(scope=scope['site'], now=NOW), {}, 'never show wallet-only figures')
+        self.store.set_setting('balance_dismissals', dict(scope, users={'1': 'existing'}))
+        self.upstream.today[2] = 5  # subscription only; zero wallet
+        with patch.object(self.upstream, 'users_today_usage', side_effect=UpstreamError('failed batch')):
+            failed = await self.engine.tick(NOW)
+        self.assertEqual(failed[0]['errors'], ['UpstreamError'])
+        self.assertEqual(self.store.get_setting('user_flags'), old)
+        self.assertEqual(await AutomationEngine(self.store, self.upstream).tick(NOW + timedelta(seconds=30)), [])
+        later = NOW + timedelta(minutes=5)
+        self.assertEqual((await self.engine.tick(later))[0]['executed'], 2)
+        snapshot = self.store.get_setting('user_flags')
+        self.assertEqual(snapshot['basis'], BALANCE_USAGE_BASIS)
+        self.assertEqual(snapshot['users']['1']['spent'], '3')
+        self.assertEqual(snapshot['episodes']['1'], 'existing')
+        self.assertEqual(set(self.store.balance_flags(scope=scope['site'], now=later)), {2})
+
+    async def test_balance_upgrade_checks_legacy_instant_in_the_server_day(self):
+        rule = self.store.create('automations', self.balance_rule(timezone='UTC'))
+        self.upstream.zone = 'Etc/UTC'
+        # An old scan before server midnight may already have tomorrow's local date.
+        for zone, stamp, local_day, dismissed in [
+            ('UTC', NOW, '2026-11-01', True),
+            ('America/New_York', NOW, '2026-10-31', True),
+            ('Asia/Shanghai', NOW - timedelta(minutes=1), '2026-11-01', False),
+            ('UTC', NOW, '2026-10-31', False),
+        ]:
+            with self.subTest(zone=zone, stamp=stamp):
+                scope = dict(site=self.upstream.base_url, rule_id=rule['id'], day=local_day, timezone=zone)
+                self.store.set_setting('user_flags', dict(scope, computed_at=stamp.isoformat(), episodes={'1': 'old'}))
+                self.store.set_setting('balance_dismissals', dict(scope, users={'1': 'old'}))
+                await self.engine.run(rule, NOW)
+                self.assertEqual(1 not in self.store.balance_flags(scope=scope['site'], now=NOW), dismissed)
+                self.assertEqual(self.store.get_setting('balance_dismissals')['timezone'], self.upstream.zone)
+                self.assertEqual(self.store.get_setting('user_flags')['users']['1']['spent'], '3')
+
+    async def test_balance_incomplete_read_or_midnight_preserves_last_complete_snapshot(self):
+        rule = self.store.create('automations', self.balance_rule())
         await self.engine.run(rule, NOW)
-        self.assertNotIn("3", self.store.get_setting("user_flags")["episodes"], "a complete list confirms user 3 is fine")
-
-    async def test_balance_rule_refuses_to_act_when_the_billing_filter_is_ignored(self):
-        saved = self.store.create("automations", self.balance_rule(id=None))
-        self.upstream.ignore_billing_filter = True
-        results = await self.engine.tick(NOW)
-        self.assertEqual(results[0]["errors"], ["ValueError"])
-        self.assertIsNone(self.store.get_setting("user_flags"), "no flags are written from unreliable numbers")
-        self.assertEqual(self.store.get(  "automations", saved["id"])["last_error"], "ValueError")
-
-    async def test_balance_rule_marks_a_possibly_incomplete_daily_list(self):
-        with patch("helper.automation.USER_BREAKDOWN_LIMIT", 5):
-            report = await self.engine.preview(self.balance_rule(), NOW)
-        self.assertTrue(report["truncated"])
+        before = self.store.get_setting('user_flags')
+        midnight = datetime(2026, 11, 1, 16, tzinfo=timezone.utc)
+        with patch('helper.automation._now', side_effect=[midnight - timedelta(seconds=1), midnight]):
+            with self.assertRaises(UpstreamError):
+                await self.engine.run(rule)
+        for field in ('balance', 'role', 'status'):
+            with self.subTest(field=field), patch.dict(self.upstream.users[3], {field: None}):
+                with self.assertRaises(UpstreamError):
+                    await self.engine.run(rule, NOW)
+        self.assertEqual(self.store.get_setting('user_flags'), before)
+        self.assertEqual(self.upstream.credit_writes, [])
 
     async def test_balance_rule_manual_run_requires_an_enabled_rule_and_persists(self):
         disabled = await self.engine.run(self.balance_rule(enabled=False), NOW, manual=True)

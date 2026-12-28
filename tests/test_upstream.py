@@ -1,3 +1,4 @@
+import asyncio
 import json
 import unittest
 from decimal import Decimal
@@ -226,6 +227,105 @@ class UpstreamTests(unittest.IsolatedAsyncioTestCase):
             await adapter.set_group_pricing(42, [])
         self.assertEqual(requests, [{'rate_multiplier': 1.0123}, {'model_pricing': cards},
                                     {'model_pricing': cards, 'description': ''}, {'description': '同步说明'}])
+
+    async def test_users_usage_server_timezone_is_public_and_never_guessed(self):
+        def handler(request):
+            self.assertEqual((request.method, request.url.path), ("GET", "/api/v1/settings/public"))
+            self.assertTrue({"x-api-key", "authorization", "cookie"}.isdisjoint(request.headers))
+            return success(data)
+
+        adapter = await self.use_adapter(handler, headers={"x-api-key": "fake", "authorization": "Bearer fake"},
+                                         cookies={"session": "test"})
+        data = {"server_timezone": "America/New_York", "timezone": "Asia/Shanghai"}
+        self.assertEqual(await adapter.server_timezone(), "America/New_York")
+        for data in [None, {}, {"timezone": "Asia/Shanghai"}, {"server_timezone": True}, {"server_timezone": ""},
+                     {"server_timezone": "untrusted/zone"}, {"server_timezone": "../untrusted"}]:
+            with self.assertRaises(UpstreamError) as caught:
+                await adapter.server_timezone()
+            self.assertNotIn("untrusted", str(caught.exception))
+
+    async def test_users_today_usage_reads_all_batches_with_only_admin_auth(self):
+        seen, active, peak = [], 0, 0
+
+        async def handler(request):
+            nonlocal active, peak
+            self.assertEqual((request.method, request.url.path), ("POST", "/api/v1/admin/dashboard/users-usage"))
+            self.assertEqual(request.headers["x-api-key"], "admin-secret")
+            self.assertTrue({"authorization", "cookie"}.isdisjoint(request.headers))
+            self.assertFalse(request.url.query)
+            body = json.loads(request.content)
+            self.assertEqual(set(body), {"user_ids"})
+            ids = body["user_ids"]
+            self.assertTrue(0 < len(ids) <= 100)
+            seen.extend(ids)
+            active += 1
+            peak = max(peak, active)
+            await asyncio.sleep(0)
+            active -= 1
+            # Neither a platform subtotal nor the 30-day column is today's total.
+            return success({"stats": {str(uid): {"user_id": uid, "today_actual_cost": 253.466 if uid == 201 else 0,
+                                                  "total_actual_cost": 2899.31, "by_platform": [{"today_actual_cost": 100}]}
+                                      for uid in reversed(ids)}})
+
+        adapter = await self.use_adapter(handler, headers={"authorization": "Bearer fake"}, cookies={"session": "test"})
+        self.assertEqual(await adapter.users_today_usage([]), {})
+        for ids in ([0], [-1], [True], [1, 1], [2**63], ["1"]):
+            with self.assertRaises(ValueError):
+                await adapter.users_today_usage(ids)
+        self.assertEqual(seen, [])
+        ids = list(range(1, 502))
+        totals = await adapter.users_today_usage(ids)
+        self.assertCountEqual(seen, ids)
+        self.assertEqual(peak, 4)
+        self.assertEqual(totals, dict.fromkeys(ids, Decimal(0)) | {201: Decimal('253.466')})
+        precise = await self.use_adapter(lambda req: httpx.Response(200, text=
+            '{"code":0,"data":{"stats":{"1":{"user_id":1,"today_actual_cost":178.2800000000000001}}}}'))
+        self.assertEqual((await precise.users_today_usage([1]))[1], Decimal('178.2800000000000001'))
+
+    async def test_users_today_usage_large_directory_leaves_room_in_default_post_budget(self):
+        batches = []
+
+        def handler(request):
+            ids = json.loads(request.content)['user_ids']
+            batches.append(ids)
+            return success({'stats': {str(uid): {'user_id': uid, 'today_actual_cost': 1} for uid in ids}})
+
+        adapter = await self.use_adapter(handler)
+        ids = list(range(1, 6002))
+        self.assertEqual(await adapter.users_today_usage(ids), dict.fromkeys(ids, Decimal(1)))
+        self.assertEqual([uid for batch in batches for uid in batch], ids)
+        self.assertLessEqual(len(batches) * 3, 60, 'preview, execution and one automatic scan')
+
+    async def test_users_today_usage_rejects_missing_aliased_or_invalid_stats(self):
+        row = {"user_id": 1, "today_actual_cost": 1.5}
+        adapter = await self.use_adapter(lambda req: success({"stats": stats}))
+        for stats in (None, {}, [], {"2": row}, {"1": row, "2": row}, {"1": None}, {"1": {"user_id": 1}},
+                      {"1": row | {"user_id": 2}}, {"1": row | {"user_id": True}},
+                      *({"1": row | {"today_actual_cost": v}} for v in (-1, False, "1.5", None, "private"))):
+            with self.subTest(stats=stats), self.assertRaises(UpstreamError) as caught:
+                await adapter.users_today_usage([1])
+            self.assertNotIn("private", str(caught.exception))
+        for value in ('NaN', 'Infinity', '1e999', '1e-9999999'):
+            invalid = await self.use_adapter(lambda req: httpx.Response(200, text=
+                '{"code":0,"data":{"stats":{"1":{"user_id":1,"today_actual_cost":' + value + '}}}}'))
+            with self.assertRaises(UpstreamError):
+                await invalid.users_today_usage([1])
+
+    async def test_users_today_usage_failed_batch_drains_pending_reads_and_stops(self):
+        completed = []
+
+        async def handler(request):
+            ids = json.loads(request.content)["user_ids"]
+            if ids[0] == 101:
+                return httpx.Response(403)
+            await asyncio.sleep(0.01)
+            completed.append(ids[0])
+            return success({"stats": {str(uid): {"user_id": uid, "today_actual_cost": 0} for uid in ids}})
+
+        adapter = await self.use_adapter(handler)
+        with self.assertRaises(UpstreamError):
+            await adapter.users_today_usage(list(range(1, 502)))
+        self.assertCountEqual(completed, [1, 201, 301])
 
     async def test_user_breakdown_requests_cost_order_at_the_cap_and_projects_whitelisted_fields(self):
         seen = []

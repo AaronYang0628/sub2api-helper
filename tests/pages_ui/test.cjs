@@ -58,11 +58,22 @@ const base = 'https://example.invalid/sub2api-helper/';
       }
       check();
     }));
-    assert.equal(await spark.evaluate(canvas => Chart.getChart(canvas).data.datasets[0].data[9]), 1.24);
+    assert.deepEqual(await spark.evaluate(canvas => {
+      const chart = Chart.getChart(canvas);
+      return [chart.config.type, chart.height, parseFloat(getComputedStyle(canvas.closest('summary')).fontSize), chart.data.datasets[0].data[9]];
+    }), ['bar', 13, 13, 1.24]);
     assert.equal(await team.locator('tr').filter({ hasText: 'gpt-5-mini' }).locator('canvas').count(), 0);
     assert(requested.has('/sub2api-helper/assets/chart.umd.js'));
     await team.getByRole('button', { name: '复制 gpt-5.2', exact: true }).click();
     assert.equal(await search.evaluate(() => window.copied), 'gpt-5.2');
+    for (const width of [390, 320]) {
+      await catalogPage.setViewportSize({ width, height: 844 });
+      assert(await catalogPage.locator('iframe').evaluate(frame => frame.clientHeight >= 0.65 * innerHeight),
+        'mobile demo must fill the embed card, not clip the catalog to a 150px viewport');
+      await spark.waitFor();
+      assert(await spark.evaluate(canvas => canvas.getBoundingClientRect().bottom <= innerHeight));
+    }
+    await catalogPage.setViewportSize({ width: 1360, height: 960 });
     await catalogPage.locator('a[data-route="keys"]').click();
     await catalogPage.locator('tr[data-row-id="3"]').getByText('使用密钥', { exact: true }).click();
     await catalogPage.locator('[data-helper-guide-tab]').click();
@@ -165,6 +176,10 @@ const base = 'https://example.invalid/sub2api-helper/';
     const user = id => page.locator(`tr[data-row-id="${id}"]`);
     const green = id => page.locator(`tr[data-row-id="${id}"][data-helper-tone="green"]`);
     await green(102).waitFor();
+    for (const [id, amount] of [[102, '$2.35'], [103, '$0.40']]) {
+      const title = await green(id).locator('[data-helper-native-action="users"]').getAttribute('title');
+      assert(title.includes(`今日总消耗（含订阅） ${amount}`));
+    }
     await user(102).getByText('更多', { exact: true }).click();
     const clear = page.getByRole('button', { name: '清除余额标记', exact: true });
     await clear.waitFor();

@@ -607,12 +607,11 @@ async function editAutomation(item = {}) {
   const details = el('div');
   function paintBalance() {
     const nameInput = input('name', item.name || '', 'text', { maxlength: 100, placeholder: '默认：余额低于今日消耗标色' });
-    const zoneInput = input('timezone', item.timezone || defaultZone, 'text', { required: true });
     details.replaceChildren(
-      notice('当用户的钱包余额小于今天已经从余额扣掉的额度时，在用户列表里把该用户的行标成下面的颜色。只标色：不发邮件、不改余额、不改用户状态；订阅额度的消耗不计入。约每 5 分钟扫描一次今日消耗，用户列表的标色约每 60 秒复核一次，余额充值后通常一分钟内恢复、无需重开页面。仅统计启用中的普通用户。'),
+      notice('原站用户列表的今日总消耗（含订阅）大于钱包余额时，整行标色。只用订阅的用户也计入，金额相等时不标色。时区跟随原站。仅统计启用中的普通用户，不发邮件、不改余额、不改用户状态。约每 5 分钟更新消耗，列表约每 60 秒复核余额。充值后余额达到今日总消耗，通常一分钟内恢复，无需重开页面。'),
       field('标注颜色', toneSelect('color', item.color || 'green'), '默认绿色。同一用户同时有此标色和邮件标色时，显示此标色。'),
       el('details', { class: 'more-settings' }, el('summary', {}, '更多设置'),
-        el('div', { class: 'more-settings-body' }, field('规则名称', nameInput), field('「今天」的时区', zoneInput, '按此时区的自然日统计今日消耗。'))));
+        el('div', { class: 'more-settings-body' }, field('规则名称', nameInput))));
   }
   function paint() { (type.value === 'balance_below_usage' ? paintBalance : paintMonthly)(); }
   function paintMonthly() {
@@ -685,7 +684,7 @@ async function editAutomation(item = {}) {
     const rawName = String(data.get('name') || '').trim();
     if (type.value === 'balance_below_usage') {
       const value = { name: rawName || item.name || '余额低于今日消耗标色', type: 'balance_below_usage', timezone, enabled: data.has('enabled'), color: String(data.get('color') || 'green') };
-      if (value.enabled && !confirm(`确认启用「${value.name}」？将定期读取用户余额与今日消耗，仅在用户列表里标成${tones[value.color]}，不发邮件、不改余额。`)) throw new Error('已取消保存。');
+      if (value.enabled && !confirm(`确认启用「${value.name}」？将定期比较钱包余额与原站今日总消耗（含订阅），仅在用户列表里标成${tones[value.color]}，不发邮件、不改余额。`)) throw new Error('已取消保存。');
       await api(`/automations${item.id ? `/${item.id}` : ''}`, item.id ? 'PUT' : 'POST', value); toast('自动化规则已保存');
       return;
     }
@@ -703,7 +702,7 @@ function automationScope(item) {
   if (item.type === 'balance_below_usage') return '用户列表标色（不发信、不改余额）';
   return item.mode === 'automatic' ? '月初自动余额奖励' : '管理员确认后余额奖励';
 }
-const automationFieldLabels = { id: '对象 ID', user_id: '用户 ID', email: '邮箱', username: '用户', rank: '名次', amount: '奖励（USD）', reward: '奖励（USD）', action: '操作', reason: '原因', error: '错误', detail: '详情', period: '结算月份', month: '结算月份', status: '状态', actual_cost: '实际费用（USD）', balance: '当前余额（USD）', spent: '今日已消耗（USD）' };
+const automationFieldLabels = { id: '对象 ID', user_id: '用户 ID', email: '邮箱', username: '用户', rank: '名次', amount: '奖励（USD）', reward: '奖励（USD）', action: '操作', reason: '原因', error: '错误', detail: '详情', period: '结算月份', month: '结算月份', status: '状态', actual_cost: '实际费用（USD）', balance: '当前余额（USD）', spent: '今日总消耗（含订阅，USD）' };
 function automationEntries(item) { return Object.entries(item).filter(([key]) => !['ledger_key', 'ownership', 'idempotency_key', 'snapshot', 'rule'].includes(key)); }
 function automationValue(key, value) {
   const words = { credit_balance: '发放余额奖励', ready: '待执行', pending: '待核对', needs_review: '待人工核对', done: '已完成', skipped: '已跳过', error: '失败' };
@@ -2093,10 +2092,10 @@ async function rulesHubPage() {
     // A rule named exactly after its type (the default name of the balance rule) shows that text once.
     nameCell(item.name, item.name !== (automationTypes[item.type] || item.type) ? automationTypes[item.type] || item.type : ''),
     item.type === 'balance_below_usage'
-      ? el('span', { class: 'inline-flex items-center gap-1.5' }, '余额 < 今日已消耗 → ', swatch(item.color || 'green'), tones[item.color] || tones.green)
+      ? el('span', { class: 'inline-flex items-center gap-1.5' }, '余额 < 今日总消耗（含订阅） → ', swatch(item.color || 'green'), tones[item.color] || tones.green)
       : (item.rewards || []).map(t => `第 ${t.rank} 名 $${t.amount}`).join(' / '),
     pill(automationScope(item), 'blue'),
-    item.timezone,
+    item.type === 'balance_below_usage' ? '跟随原站' : item.timezone,
     switcher(item.enabled, async enabled => {
       if (enabled && !confirm(`确认启用「${item.name}」？作用范围：${automationScope(item)}。`)) throw new Error('已取消操作');
       await api(`/automations/${item.id}`, 'PUT', automationPayload(item, enabled));

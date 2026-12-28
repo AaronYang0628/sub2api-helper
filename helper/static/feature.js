@@ -689,15 +689,16 @@ function catalogTrends(groups, signal) {
     const chart = source;
     if (!chart?.canvas) return;
     hide();
+    chart.setActiveElements([]);
     chart.tooltip.setActiveElements([], { x: 0, y: 0 });
     chart.draw();
   }
   function tooltip({ chart, tooltip }) {
-    if (!tooltip.opacity) { if (source === chart) hide(); return; }
+    if (!tooltip.opacity || !tooltip.body.length) { if (source === chart) hide(); return; }
     // An on-canvas tooltip would be clipped to the sparkline or the table's scrolling container.
     source = chart;
     tip.replaceChildren(node('strong', {}, tooltip.title[0]),
-      ...tooltip.body.map((item, i) => node('span', { class: i ? 'fv-cat-p95' : 'fv-cat-median' }, item.lines[0])));
+      ...tooltip.body[0].lines.map(line => node('span', {}, line)));
     tip.hidden = false;
     position();
   }
@@ -712,6 +713,7 @@ function catalogTrends(groups, signal) {
   function unmount(plot, row) {
     if (!row.chart) return;
     if (source === row.chart) hide();
+    row.summary.onkeydown = row.summary.onblur = null;
     row.chart.destroy(); row.chart = null;
     plot.replaceChildren();
   }
@@ -721,9 +723,10 @@ function catalogTrends(groups, signal) {
         unmount(plot, row);
         if (!plot.isConnected) { viewport.unobserve(plot); plots.delete(plot); }
       } else if (ready && !row.chart) {
-        const canvas = node('canvas', { tabindex: '0', role: 'img', 'aria-label': `${row.title}，左右方向键查看各小时数值` });
+        // The whole inline summary is one focusable control, including the bars.
+        const canvas = node('canvas', { 'aria-hidden': 'true' });
         plot.append(canvas);
-        row.chart = helperLatencyTrend.trend(canvas, row.date, row.hours, row.metric, tooltip);
+        row.chart = helperLatencyTrend.trend(canvas, row.date, row.hours, row.metric, tooltip, row.summary);
       }
     }
   }
@@ -767,14 +770,17 @@ function catalogTrends(groups, signal) {
     const latest = hours.filter(hour => hour[metric].p50 != null).at(-1);
     // The text and table remain usable even while either plot script is unavailable.
     const seconds = ms => ms < 100 ? `${ms}ms` : `${(ms / 1000).toFixed(ms < 10000 ? 2 : 1)}s`;
-    const plot = viewport ? node('div', { class: 'fv-cat-plot' }) : null;
+    const plot = viewport ? node('span', { class: 'fv-cat-plot' }) : null;
+    const reading = seconds(latest[metric].p50);
+    const summary = node('summary', {
+      'aria-label': `${title}，${latest.label} 中位数 ${reading}，展开逐小时数据，左右方向键查看各小时数值` },
+      node('span', { title: `${latest.label} · ${label}中位数，展开查看中位数与 P95` },
+        `${metric === 'first_token' ? '首字' : label} ${reading}`), plot);
     if (plot) {
-      plots.set(plot, { ...sample, title });
+      plots.set(plot, { ...sample, summary });
       viewport.observe(plot);
     }
-    const details = node('details', { class: 'fv-cat-hours' }, node('summary', {
-      title: `${latest.label} · ${label}中位数 / P95，展开逐小时数据`, 'aria-label': `${title}，逐小时数据` },
-      `${label} ${seconds(latest[metric].p50)} / ${seconds(latest[metric].p95)}`));
+    const details = node('details', { class: 'fv-cat-hours' }, summary);
     details.addEventListener('toggle', () => {
       if (!details.open || details.childElementCount > 1) return;
       const line = (tag, values) => node('tr', {}, values.map(value => node(tag, {}, value)));
@@ -783,7 +789,7 @@ function catalogTrends(groups, signal) {
         node('thead', {}, line('th', ['时间', '中位数', 'P95'])),
         node('tbody', {}, hours.map(hour => line('td', [hour.label, exact(hour[metric].p50), exact(hour[metric].p95)])))));
     });
-    return [plot, details];
+    return details;
   }
   return { cell, sync, destroy };
 }
@@ -842,7 +848,7 @@ function priceCell(model, data) {
 const CATALOG_COLUMNS = [['model', '模型'], ['modalities', '输入 → 输出', '输入与输出模态：优先为公开模型库数据；标「管理员补录」的为管理员补录，未核验'],
   ['reasoning', '思考强度', 'reasoning_effort 的取值：网关另有说明时以网关为准，否则为公开模型库公布的档位；标「补录」的为管理员补录。点击档位可复制'],
   ['tokens', '上下文 / 最大输出', 'Token 上限：优先为公开模型库数据；标「管理员补录」的为管理员补录，未核验'],
-  ['latency', '今日性能', '全站同名模型的每小时首字延迟；未记录首字时间时展示总耗时。展开查看逐小时数据'],
+  ['latency', '今日性能', '最近有数据时段的首字延迟中位数；未记录首字时改用总耗时。每根柱代表一小时，展开查看中位数和 P95'],
   ['price', '参考价', '优先为公开模型库的厂商公开价；标「管理员补录」的为管理员补录的参考价，未核验为官方价。USD / 百万 Token，不是本站售价', 'right']];
 // The price column needs the administrator's switch and at least one price to show, public or supplied.
 const catalogHasPrice = data => data.prices && (data.catalog || data.groups?.some(item => item.models?.some(model => model.price)));
@@ -874,9 +880,8 @@ function catalogGroup(item, data, samples) {
   // Why a listing is stale or missing is sent to administrators only.
   const card = node('article', { class: 'card fv-cat-group' },
     node('header', { class: 'fv-cat-head' }, groupBadge(item), count,
-      performance ? node('div', { class: 'fv-muted fv-cat-legend' },
-        node('span', { title: `${data.latency.date} · ${data.latency.timezone}` }, `今日性能 · 全站 · 更新于 ${data.latency.updated_at.slice(11, 16)}`),
-        node('span', { class: 'fv-cat-median' }, '中位数'), node('span', { class: 'fv-cat-p95' }, 'P95')) : null,
+      performance ? node('span', { class: 'fv-muted fv-cat-legend', title: `${data.latency.date} · ${data.latency.timezone}` },
+        `今日性能 · 全站 · 更新于 ${data.latency.updated_at.slice(11, 16)}`) : null,
       listed && rows.length ? copyAll : null),
     item.stale ? node('p', { class: 'fv-muted fv-cat-stale' }, '暂时无法更新，以下为上次读取的清单', item.note ? `：${item.note}` : null) : null,
     pending ? node('p', { class: 'fv-muted fv-cat-state', role: 'status' }, node('span', { class: 'spinner', 'aria-hidden': 'true' }), '正在读取该分组…')
@@ -987,7 +992,7 @@ async function catalog() {
     else if (catalogHasPrice(data)) notes.push('标「管理员补录」的参考价为管理员补录，未核验为官方价，不是本站售价。');
     foot.textContent = notes.join(' ');
     if (samples.size) foot.append(node('span', { class: 'fv-cat-timing-note' },
-      ' 图下是最近有数据时段的中位数和 P95，点击可查看逐小时数据。'));
+      ' 今日性能显示最近有数据时段的首字延迟中位数，缺少首字样本时显示总耗时。短柱按小时显示该模型的中位数，空白表示无样本。悬停或展开可查看中位数和 P95。'));
     foot.hidden = false;
     filter();
     expire();

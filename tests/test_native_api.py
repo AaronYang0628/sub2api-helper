@@ -889,20 +889,20 @@ class NativeApiTests(unittest.TestCase):
         self.assertEqual((item["tone"], item["source"], item["has_mail"]), ("green", "balance", False))
         self.assertTrue(item["balance_flag_id"])
         self.assertTrue(item["balance_expires_at"].endswith("+00:00"))
-        self.assertEqual(item["tone_label"], "余额 $1 低于今日已消耗 $3")
+        self.assertEqual(item["tone_label"], "余额 $1 低于今日总消耗（含订阅） $3")
         # Top-ups below the usage keep the tint and update the amount; a snapshot is shared, not repeated.
         self.upstream.users[7]["balance"] = 2
-        self.assertEqual(self.client.get(path, params=[("user_id", 7)]).json()["items"][0]["tone_label"], "余额 $1 低于今日已消耗 $3",
+        self.assertEqual(self.client.get(path, params=[("user_id", 7)]).json()["items"][0]["tone_label"], "余额 $1 低于今日总消耗（含订阅） $3",
                          "a seconds-old shared snapshot")
         self.assertEqual(self.upstream.user_list_reads, 1)
         # Refresh asks the upstream for that one user only and invalidates the snapshot.
         refreshed = self.client.get(path, params=[("user_id", 7), ("refresh", "true")]).json()["items"][0]
-        self.assertEqual(refreshed["tone_label"], "余额 $2 低于今日已消耗 $3")
+        self.assertEqual(refreshed["tone_label"], "余额 $2 低于今日总消耗（含订阅） $3")
         self.assertEqual((self.upstream.user_list_reads, self.upstream.user_reads), (1, 1))
         self.upstream.users[7]["balance"] = 3
         self.assertEqual(self.client.get(path, params=[("user_id", 7), ("refresh", "true")]).json()["items"], [])
         self.upstream.users[7]["balance"] = 2.5
-        self.assertEqual(self.client.get(path, params=[("user_id", 7)]).json()["items"][0]["tone_label"], "余额 $2.5 低于今日已消耗 $3")
+        self.assertEqual(self.client.get(path, params=[("user_id", 7)]).json()["items"][0]["tone_label"], "余额 $2.5 低于今日总消耗（含订阅） $3")
         self.assertEqual(self.client.get(path, params=[("user_id", 7), ("user_id", 8), ("refresh", "true")]).status_code, 422)
         self.assertEqual(self.client.get(path, params=[("user_id", 999), ("refresh", "true")]).json(), {"items": []})
         self.assertEqual(self.upstream.writes, [])

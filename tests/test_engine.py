@@ -12,7 +12,7 @@ from helper.config import Config
 from helper.email_templates import set_builtin
 from helper.engine import Engine, eligible_user, in_window, render
 from helper.mailer import MailDeliveryError, MailNotSent, PROBLEM_TEXT
-from helper.store import Store
+from helper.store import BALANCE_USAGE_BASIS, Store
 
 
 NOW = datetime(2026, 11, 17, 15, 0, tzinfo=timezone.utc)  # Tuesday 23:00 Shanghai
@@ -599,18 +599,34 @@ class EngineTests(unittest.IsolatedAsyncioTestCase):
         finally:
             store.close()
 
+    async def test_balance_scan_starts_after_slow_engine_work_without_moving_reward_boundary(self):
+        self.upstream.users[0]['balance'] = 178.28
+        self.upstream.server_timezone = AsyncMock(return_value='Asia/Shanghai')
+        self.upstream.users_today_usage = AsyncMock(return_value={7: Decimal('253.466')})
+        self.store.create('automations', {'type': 'balance_below_usage', 'enabled': True, 'timezone': 'UTC'})
+        self.store.create('automations', {'type': 'monthly_rewards', 'enabled': False})
+        after_mail = NOW + timedelta(hours=1, minutes=1)  # crossed local midnight
+        with patch('helper.engine.datetime', wraps=datetime) as parent, patch('helper.automation.datetime', wraps=datetime) as scan:
+            parent.now.return_value = NOW
+            scan.now.return_value = after_mail
+            await self.engine.tick()
+        flags = self.store.get_setting('user_flags')
+        self.assertEqual((flags['computed_at'], flags['day']), (after_mail.isoformat(), '2026-11-18'))
+        self.assertIn(7, self.store.balance_flags(now=after_mail))
+        self.assertEqual(self.store.list('automations')[1]['last_run_at'], NOW.isoformat())
+
     async def test_balance_flags_need_an_enabled_fresh_rule_for_this_site_and_outrank_mail_tint(self):
         site = "https://home.test"
         store = Store(":memory:")
         try:
             rule = store.create("automations", {"name": "余额", "type": "balance_below_usage", "enabled": True, "color": "red", "timezone": "Asia/Shanghai"})
             now = datetime(2026, 12, 11, 4, 0, tzinfo=timezone.utc)
-            store.set_setting("user_flags", {"rule_id": rule["id"], "site": site, "timezone": "Asia/Shanghai", "day": "2026-12-11",
+            store.set_setting("user_flags", {"basis": BALANCE_USAGE_BASIS, "rule_id": rule["id"], "site": site, "timezone": "Asia/Shanghai", "day": "2026-12-11",
                                              "computed_at": now.isoformat(), "truncated": False,
                                              "users": {"40": {"balance": "1.2", "spent": "3.4", "episode": "ep40"}}})
             flags = store.balance_flags(scope=site, now=now)
             self.assertEqual(flags[40]["tone"], "red", "the rule's colour as saved now")
-            self.assertEqual(flags[40]["label"], "余额 $1.2 低于今日已消耗 $3.4")
+            self.assertEqual(flags[40]["label"], "余额 $1.2 低于今日总消耗（含订阅） $3.4")
             # A flag-only user has nothing mail-related to clear.
             states = store.row_states(scope=site, now=now)
             self.assertEqual((states[40]["tone"], states[40]["source"], states[40]["has_mail"], states[40]["count"]), ("red", "balance", False, 0))
@@ -628,7 +644,7 @@ class EngineTests(unittest.IsolatedAsyncioTestCase):
             store.update("automations", rule["id"], {"enabled": False})
             self.assertEqual(store.balance_flags(scope=site, now=now), {})
             store.update("automations", rule["id"], {"enabled": True})
-            store.set_setting("user_flags", {"rule_id": rule["id"] + 1, "site": site, "timezone": "Asia/Shanghai", "day": "2026-12-11",
+            store.set_setting("user_flags", {"basis": BALANCE_USAGE_BASIS, "rule_id": rule["id"] + 1, "site": site, "timezone": "Asia/Shanghai", "day": "2026-12-11",
                                              "computed_at": now.isoformat(), "users": {"40": {"balance": "1", "spent": "2", "episode": "ep40"}}})
             self.assertEqual(store.balance_flags(scope=site, now=now), {})
         finally:
@@ -648,10 +664,10 @@ class EngineTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(store.balance_flags(scope=site, now=now)[40]["balance"], "1.005")
             self.assertEqual(store.balance_flags(scope=site, now=now + timedelta(minutes=11)), {}, "a new local day")
             store.update('automations', rule['id'], {'timezone': 'UTC'})
-            self.assertEqual(store.balance_flags(scope=site, now=now), {}, 'the rule changed timezone')
+            self.assertEqual(store.balance_flags(scope=site, now=now)[40], flag, 'legacy timezone cannot override the upstream day')
             store.update('automations', rule['id'], {'timezone': 'Asia/Shanghai'})
             live = lambda balance, **kw: {40: {"role": "user", "status": "active", "balance": balance} | kw}
-            self.assertEqual(store.balance_flags(scope=site, now=now, wallets=live(Decimal("2")))[40]["label"], "余额 $2 低于今日已消耗 $3")
+            self.assertEqual(store.balance_flags(scope=site, now=now, wallets=live(Decimal("2")))[40]["label"], "余额 $2 低于今日总消耗（含订阅） $3")
             for wallets in (live(Decimal("3")), live(Decimal("9")), live(None), live(Decimal("1"), status="disabled"),
                             live(Decimal("1"), role="admin"), {}):
                 self.assertEqual(store.balance_flags(scope=site, now=now, wallets=wallets), {})

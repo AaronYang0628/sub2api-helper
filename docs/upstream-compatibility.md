@@ -62,10 +62,10 @@
 | 分组运营 | `PUT /api/v1/admin/groups/:id` | 仅标准模式完整管理权限。营销只写 `rate_multiplier`；同步仅写 `model_pricing`，显式勾选时可附 `description`。不使用用户专属倍率接口。原站按 ID 读改写整行且会规范化部分字段，没有 If-Match；写前复查、写后回读，不能防止原站并发改写。仅有 `groups.models.write` 的受限 Key 只能改白名单。 |
 | 今日模型性能 | `GET /api/v1/admin/usage` | 今日起止日期、时区，`sort_by=created_at&sort_order=asc&exact_total=true`，每页 1000 条；取 `items[].id,created_at,model,request_type,first_token_ms,duration_ms,output_tokens` 与 `total,page_size,total_is_lower_bound`。以首次返回的精确 `total` 为本轮范围；总数仅为下界、分页短缺、整页重复、日期越界或字段不兼容时整体报错，不展示部分结果。零记录时 `items` 为 `[]`。已核实至 v0.2.33 |
 | 完整用户月消费 | `GET /api/v1/admin/usage/stats?user_id=...` | 显式月起止日期、时区、`nocache=true`；`total_actual_cost,total_requests,total_tokens` |
-| 今日余额扣费（标色规则） | `GET /api/v1/admin/usage/stats?user_id=...&billing_type=0` | 「余额低于今日消耗标色」规则先用 `user-breakdown` 当日总额作上界筛选候选，再以 `billing_type=0`（余额扣费）确认。已核实上游 v0.2.30 的 `UsageHandler.Stats` 将 `billing_type` 传给 `GetStatsWithFilters`，由查询按 `billing_type` 过滤（`0` 为钱包余额，`1` 为订阅）。Helper 保留三路比较，以防其他版本忽略过滤参数；若三者相等且大于零，规则报错且不写入新标记 |
+| 今日总消耗（标色规则） | `GET /api/v1/settings/public`、`POST /api/v1/admin/dashboard/users-usage` | v0.2.33 原站用户列表的只读查询。无凭据读取 `server_timezone`；完整分页读取普通启用用户，按 `user_ids` 默认每批 100 人，超过 2,000 人时扩大单批，使每轮查询最多 20 批、最多 4 批并发。该只读 POST 也计入上游管理 Key 的重查询限额（默认 60 次/分钟），额外请求或更低的站点限额仍可能触发 429。取 `data.stats[ID].today_actual_cost`（已含钱包与订阅，不再汇总 `by_platform` 或取近 30 天的 `total_actual_cost`）。不传日期或时区；跨原站午夜、缺少时区、用户或金额等异常时不发布新快照。受限管理 Key 需 `users.read`、`users.balance.read`、`dashboard.read` |
 | 余额奖励 | `POST /api/v1/admin/users/:id/balance` | `balance` 为增加额、`operation:add`、月结快照中的备注 `notes`（年月、名次、奖励金额）和 `Idempotency-Key` |
 
-统计日期为 `start_date`、`end_date`，格式 `YYYY-MM-DD`，结束日期含当天。显式传递 `timezone=Asia/Shanghai`（门户排名页传规则时区，未启用规则时为配置时区）。模型统计的 `cost` 为标准计费，`actual_cost` 为实际扣除，`account_cost` 为管理端成本；普通用户页面不应暴露管理端成本。默认模型定价为每 token，换算每百万 token 需乘以一百万，不能直接将累计消费称为单价。
+对支持自定义日期的统计接口，传 `start_date`、`end_date`，格式 `YYYY-MM-DD`，结束日期含当天。显式传递时区，例如 `timezone=Asia/Shanghai`（门户排名页传规则时区，未启用规则时为配置时区）。模型统计的 `cost` 为标准计费，`actual_cost` 为实际扣除，`account_cost` 为管理端成本；普通用户页面不应暴露管理端成本。默认模型定价为每 token，换算每百万 token 需乘以一百万，不能直接将累计消费称为单价。
 
 公告投票需要核对 `AnnouncementsView.vue` 的 `#announcement-form`、`AnnouncementPopup.vue` 与 `AnnouncementBell.vue` 的 Markdown 容器及链接保留行为，另核对 `embedded-url.ts` 的 `src_url`（只做定位）。原站 `silent` 和 `popup` 值保持不变。每次读投票、投票和查看本人结果都重新验证公告可见性，按站点与已认证用户去重。
 
@@ -127,7 +127,7 @@ Helper 仅从上游读取管理设置和订单列表，不请求支付凭证、�
 - 上游 iframe URL 会自动附带 `token`（用户 JWT）、`user_id`、主题和语言等参数。助手必须通过用户 profile 验证，不能信任 URL 中的用户 ID。立即移除 URL 敏感参数，不在日志、页面外链或 Referer 中传播它们；反向代理也应对查询参数脱敏。
 - 上游启用 `session_binding_enabled` 后，服务器代理校验用户 JWT 若改变 IP 或 User-Agent，可能撤销原会话。未配置可信代理转发前应阻止这种校验并给出提示，不能随意信任客户端传来的 X-Forwarded-For。
 - 管理员 Key 不应发送给浏览器、用户接口、模型接口或重定向目的地。适配器关闭重定向并去除注入 HTTP 客户端的默认认证头和 Cookie。
-- `adm_sc_` 受限 Key 可授予 `accounts.read`、`accounts.status`、`users.read`、`dashboard.read`、`system.read`。用户禁用、菜单设置、模型定价目前缺少对应细粒度权限，需要旧管理 Key 或 FullAccess 管理 Key。
+- `adm_sc_` 受限 Key 可授予 `accounts.read`、`accounts.status`、`users.read`、`users.balance.read`、`dashboard.read`、`system.read` 等权限。`users.read` 本身不含用户余额。用户禁用、菜单设置、模型定价目前缺少对应细粒度权限，需要旧管理 Key 或 FullAccess 管理 Key。
 - 上游可能返回 HTTP 423、`ADMIN_COMPLIANCE_ACK_REQUIRED`。需管理员在 sub2api 自己的界面完成部署与运营确认，助手不代确认。
 
 ## 月度奖励与不能重复入账的边界

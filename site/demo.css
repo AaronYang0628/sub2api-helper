@@ -333,11 +333,12 @@
   .ds-menu-button { display: inline-flex; }
   .ds-scrim.is-open { display: block; position: fixed; inset: 0; z-index: 30; background: rgba(0, 0, 0, .5); }
   /* The card no longer holds its own scroll: the page scrolls, as TablePageLayout's mobile mode does. */
-  .ds-page, .ds-custom { height: auto; }
+  .ds-page { height: auto; }
   .ds-scroll { flex: none; min-height: min-content; }
   .ds-card { height: auto; }
   .ds-table-wrapper { max-height: none; }
-  .ds-embed-card { min-height: 70vh; }
+  /* An auto-height parent leaves the 100%-height iframe at its 150px default. */
+  .ds-custom { height: 70vh; }
 }
 @media (max-width: 767px) {
   .ds-content { padding: 1.5rem; }

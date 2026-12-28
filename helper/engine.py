@@ -162,6 +162,7 @@ class Engine:
         if now is not None and now.tzinfo is None:
             raise ValueError("A timezone-aware current time is required")
         async with self._tick_lock:
+            fixed_time = now
             now = now.astimezone(timezone.utc) if now is not None else datetime.now(timezone.utc)
             self.status["last_error"] = None
             # Recover expiring discounts before slower account and mail work. The
@@ -179,17 +180,19 @@ class Engine:
                 except Exception as exc:
                     self.status['last_error'] = type(exc).__name__
                     self.store.audit('recurring_cost', 'local', 'error', type(exc).__name__)
-            for phase in (self._schedules, self._rules, self._automations):
+            # Rewards keep the tick's settlement time. The native user list's 'today'
+            # is live, so a slow mail phase must not backdate a balance scan.
+            for phase, args in ((self._schedules, (now,)), (self._rules, (now,)), (self._automations, (now, fixed_time))):
                 try:
-                    await phase(now)
+                    await phase(*args)
                 except Exception as exc:
                     self.status["last_error"] = type(exc).__name__
                     self.store.audit(phase.__name__.strip("_"), "upstream", "error", type(exc).__name__)
             self.status["last_tick_at"] = now.isoformat()
         return self.status.copy()
 
-    async def _automations(self, now):
-        reports = await self.automation.tick(now)
+    async def _automations(self, now, fixed_time):
+        reports = await self.automation.tick(fixed_time, settlement_time=now)
         if any(report.get("errors") for report in reports):
             self.status["last_error"] = "AutomationError: 请查看自动化规则执行记录"
 

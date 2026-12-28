@@ -72,8 +72,8 @@
   ];
   // The visitor of the demo: the administrator, whose own keys the keys page lists.
   const ME = 105;
-  // balance and usage_today stand in for the site's wallet rows. usage_today is the billing-type wallet
-  // consumption of the rule's local day that the balance rule compares against; nothing shows it.
+  // usage_today is the server-day total in the native users list, including subscriptions.
+  // B: $0.35 wallet + $2.00 subscription; C: $0.40 subscription only.
   const users = [
     { id: 101, username: '示例用户 A', email: 'demo.a@example.invalid', role: 'user', status: 'active', balance: 52.4, usage_today: 1.12, last_used_at: '2026-11-16T21:05:00+08:00', created_at: created },
     { id: 102, username: '示例用户 B', email: 'demo.b@example.invalid', role: 'user', status: 'active', balance: 0.8, usage_today: 2.35, last_used_at: '2026-11-15T16:20:00+08:00', created_at: created },
@@ -272,7 +272,7 @@
     if (flag) {
       const minute = 10 + (user.id % 4); // 10–13 minutes ahead: inside the server's fifteen
       return { ...base, has_mail: !!mail, tone: 'green', source: 'balance',
-        tone_label: `余额低于今日消耗：余额 ${money2(flag.balance)}，今日已消耗 ${money2(flag.usage)}`,
+        tone_label: `余额 ${money2(flag.balance)} 低于今日总消耗（含订阅） ${money2(flag.usage)}`,
         tone_at: null, balance_flag_id: flag.id, balance_expires_at: new Date(Date.now() + minute * 60000).toISOString() };
     }
     if (!mail) return null;

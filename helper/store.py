@@ -28,6 +28,7 @@ IDLE_TONE = "yellow"  # automatic idle reminders and test reminders
 # A balance flag is recomputed every few minutes; one that stopped refreshing must not keep a row coloured.
 BALANCE_FLAG_MAX_AGE_SECONDS = 15 * 60
 BALANCE_RULE_TYPE = "balance_below_usage"
+BALANCE_USAGE_BASIS = "users-usage.today_actual_cost"
 _LEGACY_RULE_KEY = re.compile(r"^rule:([1-9][0-9]*):user:([1-9][0-9]*):usage:")
 _LEGACY_TEST_KEY = re.compile(r"^reminder-test:user:([1-9][0-9]*)$")
 
@@ -819,12 +820,14 @@ class Store:
 
     @classmethod
     def _shown(cls, number, other):
-        # Rounded to cents for display; both amounts get more digits when cents would make them look equal.
-        def cents(value):
-            return cls._exact(value.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP))
-        if cents(number) == cents(other):
-            return cls._exact(number.quantize(Decimal("0.000001"), rounding=ROUND_HALF_UP))
-        return cents(number)
+        # Even six decimals can make a real shortfall look like equality.
+        try:
+            cents = number.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+            if cents != other.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP):
+                return cls._exact(cents)
+        except InvalidOperation:  # Too many integer digits to quantize.
+            pass
+        return cls._exact(number)
 
     @staticmethod
     def _flag_scope(data):
@@ -833,7 +836,7 @@ class Store:
     def balance_flags(self, *, scope="", now=None, wallets=None, include_dismissed=False):
         """Users the balance rule currently flags, ``{user_id: {tone, label, balance, spent, ...}}``.
 
-        Empty unless an enabled rule produced them for this site, this rule's local day and within
+        Empty unless an enabled rule produced them for this site, the upstream server's day and within
         the last 15 minutes: a disabled rule, a replaced rule, a changed upstream, a stalled evaluator
         or a new day all mean no tint rather than a stale one. ``wallets`` (uid -> role/status/balance
         read now) re-checks every user against the confirmed usage: only an ordinary active user whose
@@ -851,7 +854,9 @@ class Store:
             moment = now or datetime.now(timezone.utc)
             if computed is None or not 0 <= (moment - computed).total_seconds() < BALANCE_FLAG_MAX_AGE_SECONDS:
                 return {}
-            if data.get('timezone') != (rule.get('timezone') or 'Asia/Shanghai'):
+            # Old wallet-only amounts are not today's combined usage. The saved
+            # rule timezone is retained for old clients, not used by users-usage.
+            if data.get("basis") != BALANCE_USAGE_BASIS:
                 return {}
             try:
                 zone = ZoneInfo(data.get("timezone"))
@@ -887,9 +892,28 @@ class Store:
                     continue
                 result[uid] = {
                     "tone": tone, "balance": self._exact(balance), "spent": self._exact(spent),
-                    "label": f"余额 ${self._shown(balance, spent)} 低于今日已消耗 ${self._shown(spent, balance)}",
+                    "label": f"余额 ${self._shown(balance, spent)} 低于今日总消耗（含订阅） ${self._shown(spent, balance)}",
                     "balance_flag_id": episode, "expires_at": expires}
             return result
+
+    @classmethod
+    def _continues_balance_day(cls, previous, scope, now):
+        if not isinstance(previous, dict) or not isinstance(previous.get("episodes"), dict):
+            return False
+        if previous.get("basis") == BALANCE_USAGE_BASIS:
+            return cls._flag_scope(previous) == cls._flag_scope(scope)
+        # On the first scan after upgrading a wallet-only rule, its timezone
+        # may not be the server's. Carry only the episode, never the amount.
+        if "basis" in previous or any(previous.get(k) != scope[k] for k in ("rule_id", "site")):
+            return False
+        at = cls._when(previous.get("computed_at"))
+        if at is None or at > now:
+            return False
+        try:
+            return all(at.astimezone(ZoneInfo(s["timezone"])).date().isoformat() == s["day"]
+                       for s in (previous, scope))
+        except (ZoneInfoNotFoundError, ValueError, TypeError, KeyError, OverflowError):
+            return False
 
     def record_balance_scan(self, *, rule_id, site, zone, day, now, flagged, cleared, truncated):
         """Persist one successful scan: the flags, their per-episode ids and the dismissals still in force.
@@ -902,7 +926,7 @@ class Store:
         scope = {"rule_id": rule_id, "site": site, "timezone": zone, "day": day}
         with self._lock, self._db:
             previous = self.get_setting("user_flags", None)
-            old = previous.get("episodes") if isinstance(previous, dict) and self._flag_scope(previous) == self._flag_scope(scope) and isinstance(previous.get("episodes"), dict) else {}
+            old = previous["episodes"] if self._continues_balance_day(previous, scope, now) else {}
             confirmed = {str(uid) for uid in cleared}
             episodes = {uid: episode for uid, episode in old.items() if uid not in confirmed and isinstance(episode, str)}
             users = {}
@@ -912,11 +936,14 @@ class Store:
                 users[uid] = {"balance": item["balance"], "spent": item["spent"], "episode": episodes[uid]}
             dismissals = self.get_setting("balance_dismissals", None)
             kept = {}
-            if isinstance(dismissals, dict) and self._flag_scope(dismissals) == self._flag_scope(scope) and isinstance(dismissals.get("users"), dict):
+            if (old and isinstance(dismissals, dict) and self._flag_scope(dismissals) == self._flag_scope(previous)
+                    and isinstance(dismissals.get("users"), dict)):
                 kept = {uid: episode for uid, episode in dismissals["users"].items() if episodes.get(uid) == episode}
-            self.set_setting("user_flags", scope | {"computed_at": now.isoformat(), "truncated": truncated,
-                                                   "episodes": episodes, "users": users})
-            self.set_setting("balance_dismissals", scope | {"users": kept})
+            self.set_settings({
+                "user_flags": scope | {"basis": BALANCE_USAGE_BASIS, "computed_at": now.isoformat(),
+                                       "truncated": truncated, "episodes": episodes, "users": users},
+                "balance_dismissals": scope | {"users": kept},
+            })
 
     def dismiss_balance_flag(self, *, scope="", user_id, balance_flag_id, wallet=None, now=None):
         """Suppress this user's current balance mark episode. False when the target is stale:

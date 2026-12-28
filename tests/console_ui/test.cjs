@@ -70,7 +70,7 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
     for (const [id, mail] of Object.entries(mailState)) out[id] = { ...mail, source: mail.tone ? 'mail' : '', has_mail: true };
     for (const [id, flag] of Object.entries(balanceFlags)) {
       const base = out[id] || { reminded: false, idle_reminder: null, reminder_test: null, manual: null, last_at: '', last_kind: '', count: 0, has_mail: false };
-      out[id] = { ...base, tone: flag.tone, tone_label: `余额 $${flag.balance} 低于今日已消耗 $${flag.spent}`, tone_at: '', source: 'balance', balance_expires_at: balanceExpiry(), balance_flag_id: flag.flag };
+      out[id] = { ...base, tone: flag.tone, tone_label: `余额 $${flag.balance} 低于今日总消耗（含订阅） $${flag.spent}`, tone_at: '', source: 'balance', balance_expires_at: balanceExpiry(), balance_flag_id: flag.flag };
     }
     return out;
   }
@@ -342,7 +342,9 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
         else if (req.method === 'POST' && parts[3] === 'preview') {
           if (delayPreviewMs > 0) await new Promise(resolve => setTimeout(resolve, delayPreviewMs));
           const item = automations.find(a => String(a.id) === parts[2]);
-          result = { type: 'monthly_rewards', month: '2026-10', actions: [{ action: 'credit_balance', rank: 1, user_id: 101, amount: item?.rewards?.[0]?.amount ?? 0, status: 'ready' }], skipped: [], errors: [] };
+          result = item?.type === 'balance_below_usage'
+            ? { type: item.type, actions: [{ user_id: 101, balance: '178.28', spent: '253.466' }], skipped: [], errors: [] }
+            : { type: 'monthly_rewards', month: '2026-10', actions: [{ action: 'credit_balance', rank: 1, user_id: 101, amount: item?.rewards?.[0]?.amount ?? 0, status: 'ready' }], skipped: [], errors: [] };
         }
         else if (req.method === 'POST' && parts[3] === 'run') result = { executed: 1, actions: [{ action: 'credit_balance', user_id: 101, status: 'done' }], errors: [] };
         else if (req.method === 'POST') { const created = { id: String(automations.length + 1), ...body }; automations.push(created); result = created; }
@@ -1175,7 +1177,7 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
     // A row only the balance rule colours: its own tone, a pill saying why, and only its own clear to offer.
     assert.equal(await lowUser.getAttribute('data-tone'), 'green');
     assert.equal(await lowUser.locator('td').first().evaluate(td => getComputedStyle(td).backgroundColor), 'rgb(240, 253, 244)');
-    await lowUser.locator('.user-marks .pill.green').getByText('余额 $1 低于今日已消耗 $3', { exact: true }).waitFor();
+    await lowUser.locator('.user-marks .pill.green').getByText('余额 $1 低于今日总消耗（含订阅） $3', { exact: true }).waitFor();
     assert.equal(await lowUser.getByRole('button', { name: '清除标记', exact: true }).count(), 0, 'nothing mail-related to clear');
     assert.equal(await lowUser.getByRole('button', { name: '清除余额标记', exact: true }).count(), 1, 'a balance-only row still has its own clear action');
     // Both marks on one row: the balance colour wins, and each clear is a separate action.
@@ -1431,13 +1433,14 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
     assert.equal(await dialog.locator('select[name="color"]').inputValue(), 'green', 'the balance rule defaults to green');
     assert.deepEqual(await dialog.locator('select[name="color"] option').allTextContents(), ['灰色', '黄色', '绿色', '红色', '蓝色']);
     await dialog.getByText('不发邮件、不改余额、不改用户状态', { exact: false }).waitFor();
-    await dialog.getByText('余额充值后通常一分钟内恢复、无需重开页面', { exact: false }).waitFor();
+    await dialog.getByText(/今日总消耗（含订阅）.*时区跟随原站.*通常一分钟内恢复/).waitFor();
+    assert.equal(await dialog.locator('input[name="timezone"]').count(), 0, 'the native usage day cannot be overridden');
     await dialog.locator('select[name="color"]').selectOption('red');
     await dialog.getByRole('button', { name: '保存', exact: true }).click();
     await page.getByText('自动化规则已保存', { exact: true }).waitFor();
     const balanceSaved = writes.filter(w => w.method === 'POST' && w.path === '/_helper/api/admin/automations').at(-1).body;
     assert.deepEqual(balanceSaved, { name: '余额低于今日消耗标色', type: 'balance_below_usage', timezone: 'America/New_York', enabled: false, color: 'red' });
-    await automationsSection.getByText('余额 < 今日已消耗 →', { exact: false }).waitFor();
+    await automationsSection.getByText('余额 < 今日总消耗（含订阅） →', { exact: false }).waitFor();
     assert.equal(await automationsSection.locator('.tone-swatch[data-tone="red"]').count(), 1);
     // Switching it on sends the whole rule back with its colour (the list switch round-trips through PUT).
     await automationsSection.getByRole('row').filter({ hasText: '余额低于今日消耗标色' }).getByRole('checkbox', { name: '已暂停' }).check({ force: true });
@@ -1452,6 +1455,11 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
     const automationRow = name => automationsSection.getByRole('row').filter({ has: page.locator('td:first-child .name').filter({ hasText: new RegExp(`^${name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`) }) });
     const balanceAutomationRow = automationRow('余额低于今日消耗标色');
     assert.equal(await balanceAutomationRow.count(), 1, 'exactly one row carries the balance rule name');
+    await balanceAutomationRow.getByText('跟随原站', { exact: true }).waitFor();
+    await balanceAutomationRow.getByRole('button', { name: '预览 / 执行' }).click();
+    await dialog.getByText('今日总消耗（含订阅，USD）', { exact: true }).waitFor();
+    await dialog.getByText('253.466', { exact: true }).waitFor();
+    await dialog.getByRole('button', { name: '关闭', exact: true }).first().click();
     assert.equal(await balanceAutomationRow.locator('td:first-child').textContent(), '余额低于今日消耗标色', 'a rule named after its type reads once');
     assert.equal(await balanceAutomationRow.locator('td:first-child .secondary').count(), 0, 'no repeated type caption underneath');
     const monthlyRows = automationRow('月度用量排名奖励');

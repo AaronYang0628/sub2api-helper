@@ -14,7 +14,7 @@ import math
 import re
 from typing import Any
 from urllib.parse import urlsplit
-from zoneinfo import ZoneInfo
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import httpx
 
@@ -252,21 +252,55 @@ class Upstream:
             fields["description"] = description
         return await self.request("PUT", f"/api/v1/admin/groups/{self._id(group_id)}", json=fields)
 
-    async def day_spend(self, user_id: int, day: str, timezone: str, *, billing_type: int | None = None) -> float:
-        """One user's ``actual_cost`` for one calendar day in ``timezone``.
+    async def server_timezone(self) -> str:
+        """The users-usage endpoint fixes 'today' to this zone, not the caller's."""
+        settings = await self.request("GET", "/api/v1/settings/public")
+        zone = settings.get("server_timezone") if isinstance(settings, dict) else None
+        try:
+            if not isinstance(zone, str) or len(zone) > 128:
+                raise ValueError
+            ZoneInfo(zone)
+        except (ValueError, ZoneInfoNotFoundError, OSError):
+            raise UpstreamError("无法确认 sub2api 服务器时区，已停止用户标色统计") from None
+        return zone
 
-        ``billing_type=0`` keeps only usage that was deducted from the wallet balance (1 is subscription
-        usage, which never touches it). Read-only, one aggregate request.
-        """
-        ZoneInfo(timezone)
-        params = {**self._dates(day, day), "timezone": timezone, "nocache": "true", "user_id": self._id(user_id)}
-        if billing_type is not None:
-            params["billing_type"] = billing_type
-        stats = await self.request("GET", "/api/v1/admin/usage/stats", params=params)
-        cost = stats.get("total_actual_cost") if isinstance(stats, dict) else None
-        if not self._finite_number(cost) or cost < 0:
-            raise UpstreamError("sub2api 用户当日消费汇总响应不兼容")
-        return float(cost)
+    async def users_today_usage(self, user_ids: list[int]) -> dict[int, Decimal]:
+        """Read the same combined daily total as UsersView, including subscriptions."""
+        if any(type(uid) is not int or not 0 < uid < 2**63 for uid in user_ids) or len(set(user_ids)) != len(user_ids):
+            raise ValueError("用户 ID 无效或重复")
+
+        async def batch(ids):
+            payload = await self.request("POST", "/api/v1/admin/dashboard/users-usage", json={"user_ids": ids}, exact=True)
+            stats = payload.get("stats") if isinstance(payload, dict) else None
+            # The server supplies an explicit zero row even for users without usage.
+            if not isinstance(stats, dict) or stats.keys() != {str(uid) for uid in ids}:
+                raise UpstreamError("sub2api 用户今日用量列表不完整")
+            totals = {}
+            for uid in ids:
+                row = stats[str(uid)]
+                cost = row.get("today_actual_cost") if isinstance(row, dict) else None
+                # Upstream serializes a float64. Refuse values that would underflow
+                # to zero there, without rounding real amounts through a float.
+                if (not self._finite_number(cost) or cost < 0 or (cost and float(cost) == 0)
+                        or type(row.get("user_id")) is not int or row["user_id"] != uid):
+                    raise UpstreamError("sub2api 用户今日用量响应不兼容")
+                totals[uid] = Decimal(cost)
+            return totals
+
+        # Finish all in-flight reads before releasing the engine lock, even if a batch fails.
+        result = {}
+        # Even read-only POSTs use the admin key's heavy budget (default 60/min).
+        # Keep 100 per batch on small sites; leave room for preview + run + a tick
+        # without sleeping under the global lock. The endpoint accepts an ID list.
+        size, concurrency = max(100, math.ceil(len(user_ids) / 20)), 4
+        for start in range(0, len(user_ids), size * concurrency):
+            wave = user_ids[start:start + size * concurrency]
+            batches = (batch(wave[i:i + size]) for i in range(0, len(wave), size))
+            for outcome in await asyncio.gather(*batches, return_exceptions=True):
+                if isinstance(outcome, BaseException):
+                    raise outcome
+                result.update(outcome)
+        return result
 
     async def monthly_spending(self, start_date: str, end_date: str, timezone: str, include_admins: bool = False) -> list[dict[str, Any]]:
         """Complete current eligible-user ranking, not the truncated top-50 API.

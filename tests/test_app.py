@@ -20,7 +20,7 @@ from helper.engine import reminder_mail
 from helper.mailer import MailDeliveryError, MailNotSent, PROBLEM_TEXT, SEND_FAILED
 from helper.pricing_catalog import PriceCatalog
 from helper.store import Store
-from helper.upstream import UpstreamError
+from helper.upstream import Upstream, UpstreamError
 
 
 def json_text(value):
@@ -2230,6 +2230,58 @@ class AppTests(unittest.TestCase):
                 self.assertEqual(client_b.get("/_helper/api/admin/mail-summaries", headers=self.auth).json(), {"summaries": {}})
                 # The legacy ledger row must not leak into a rebound site's marks either.
                 self.assertEqual(client_b.get("/_helper/api/admin/reminder-marks", headers=self.auth).json(), {"marks": {}})
+
+    def test_combined_usage_from_upstream_to_preview_console_and_native_tint(self):
+        config = replace(self.config, db_path=':memory:', native_ui=True)
+        users = {7: dict(self.upstream.users[0], balance=178.28), 8: dict(self.upstream.users[1], balance=0)}
+        batches = []
+
+        def handle(request):
+            import json
+            path = request.url.path
+            if path == '/api/v1/settings/public':
+                self.assertNotIn('x-api-key', request.headers)
+                data = {'server_timezone': 'Asia/Shanghai'}
+            elif path == '/api/v1/admin/settings':
+                data = self.upstream.settings_data
+            elif path == '/api/v1/admin/users':
+                data = {'items': list(users.values()), 'total': 2}
+            elif path == '/api/v1/admin/users/7':
+                data = users[7]
+            elif path == '/api/v1/admin/dashboard/users-usage':
+                batches.append(json.loads(request.content)['user_ids'])
+                data = {'stats': {'7': {'user_id': 7, 'today_actual_cost': 253.466, 'total_actual_cost': 2899.31},
+                                  '8': {'user_id': 8, 'today_actual_cost': 0, 'total_actual_cost': 250}}}
+            else:
+                self.fail('unexpected upstream endpoint')
+            return httpx.Response(200, json={'code': 0, 'data': data})
+
+        raw = httpx.AsyncClient(transport=httpx.MockTransport(handle))
+        self.addCleanup(lambda: asyncio.run(raw.aclose()))
+        proxy = AsyncMock()
+        proxy.profile.return_value = self.upstream.users[2]
+        app = create_app(config, upstream=Upstream(config, raw), native_proxy=proxy, mailer=self.mailer, background=False)
+        with TestClient(app) as client:
+            rule = app.state.store.create('automations', {'name': '余额', 'type': 'balance_below_usage', 'enabled': True,
+                                                          'timezone': 'America/New_York', 'color': 'green'})
+            path = f"/_helper/api/admin/automations/{rule['id']}"
+            preview = client.post(path + '/preview', headers=self.auth).json()
+            self.assertEqual([(a['user_id'], a['spent']) for a in preview['actions']], [(7, '253.466')])
+            self.assertIsNone(app.state.store.get_setting('user_flags'))
+            result = client.post(path + '/run', headers=self.auth).json()
+            self.assertEqual(result['actions'], preview['actions'])
+            console = client.get('/_helper/api/admin/users?with_marks=true', headers=self.auth).json()['summaries']
+            self.assertEqual(list(console), ['7'])
+            native = '/_helper/api/users/mail-summaries?user_id=7'
+            auth = {'Authorization': 'Bearer offline-admin'}
+            row = client.get(native, headers=auth).json()['items'][0]
+            self.assertEqual((row['tone'], row['source'], row['tone_label']),
+                             ('green', 'balance', '余额 $178.28 低于今日总消耗（含订阅） $253.47'))
+            self.assertEqual(row['balance_flag_id'], console['7']['balance_flag_id'])
+            users[7]['balance'] = 253.466
+            self.assertEqual(client.get(native + '&refresh=true', headers=auth).json(), {'items': []})
+            self.assertEqual(batches, [[7, 8], [7, 8]], 'display and recharge never trigger a usage scan')
+            self.assertEqual(self.mailer.sent, [])
 
     def test_console_balance_marks_combined_read_live_check_and_dismiss(self):
         now = datetime.now(timezone.utc)

@@ -608,12 +608,38 @@ const { chromium } = requireDependency(process.env.HELPER_PLAYWRIGHT_PATH || 'pl
     assert.equal(await clearItem.count(), 0, 'no marks, no clear item');
     await page.mouse.click(5, 5);
     userMailsMap.set(7, { user_id: 7, reminded: true, kind: 'idle_reminder', idle_reminder: { rule_id: 3, rule_name: '30 天未活跃提醒', at: '2026-11-01T10:00:00Z' }, reminder_test: null, at: '2026-11-01T10:00:00Z', count: 1, tone: 'yellow', tone_label: '已发闲置提醒（30 天未活跃提醒）', tone_at: '2026-11-01T10:00:00Z', source: 'mail', has_mail: true });
+    // Compact UsersView with no ID column: a combined (wallet + subscription) summary still paints every cell.
+    const totalLabel = '余额 $178.28 低于今日总消耗（含订阅） $253.47';
+    userMailsMap.set(201, { user_id: 201, source: 'balance', tone: 'green', tone_label: totalLabel,
+      balance_expires_at: new Date(Date.now() + 600000).toISOString(), balance_flag_id: 'mixed' });
+    await page.evaluate(() => {
+      fixture.rows([201]);
+      const row = document.querySelector('tr[data-row-id="201"]'), header = row.closest('table').tHead.rows[0];
+      const actions = row.lastElementChild;
+      header.replaceChildren(); row.replaceChildren();
+      for (const [name, text] of [['', ''], ['用户', '示例'], ['用户来源', 'VIP'], ['余额', '$178.28'],
+        ['用量', '今日: $253.4660'], ['并发数', '0 / 10'], ['最后使用时间', '15:57:43'], ['操作', '']]) {
+        const th = document.createElement('th'); th.textContent = name; header.append(th);
+        if (name === '操作') row.append(actions);
+        else row.insertCell().textContent = text;
+      }
+      row.cells[0].append(Object.assign(document.createElement('input'), { type: 'checkbox' }));
+    });
+    const mixed = page.locator('tr[data-row-id="201"][data-helper-tone="green"]');
+    await mixed.waitFor();
+    assert.equal(await mixed.locator('[data-helper-native-action="users"]').getAttribute('title'), totalLabel);
+    for (const [dark, color] of [[false, 'rgb(240, 253, 244)'], [true, 'rgb(31, 42, 36)']]) {
+      await page.evaluate(value => document.documentElement.classList.toggle('dark', value), dark);
+      assert.deepEqual(await mixed.locator('td').evaluateAll(cells => cells.map(c => getComputedStyle(c).backgroundColor)), Array(8).fill(color));
+    }
+    await page.evaluate(() => document.documentElement.classList.remove('dark'));
+    userMailsMap.delete(201);
     // The balance rule tints a row with no mail behind it: its own colour, a title without a time, and nothing to clear.
-    userMailsMap.set(21, { user_id: 21, reminded: false, kind: '', idle_reminder: null, reminder_test: null, at: '', count: 0, tone: 'red', tone_label: '余额 $1 低于今日已消耗 $3', tone_at: '', source: 'balance', has_mail: false, balance_expires_at: new Date(Date.now() + 600000).toISOString(), balance_flag_id: 'flag-21-a' });
+    userMailsMap.set(21, { user_id: 21, reminded: false, kind: '', idle_reminder: null, reminder_test: null, at: '', count: 0, tone: 'red', tone_label: '余额 $1 低于今日总消耗（含订阅） $3', tone_at: '', source: 'balance', has_mail: false, balance_expires_at: new Date(Date.now() + 600000).toISOString(), balance_flag_id: 'flag-21-a' });
     await page.evaluate(() => fixture.rows([21, 7]));
     await page.locator('tr[data-row-id="21"].helper-native-tone-red').waitFor();
     assert.deepEqual(await page.locator('tr[data-row-id="21"] td').evaluateAll(cells => [...new Set(cells.map(c => getComputedStyle(c).backgroundColor))]), ['rgb(254, 242, 242)'], 'balance tone paints the row');
-    assert.equal(await page.locator('tr[data-row-id="21"] [data-helper-native-action="users"]').getAttribute('title'), '余额 $1 低于今日已消耗 $3');
+    assert.equal(await page.locator('tr[data-row-id="21"] [data-helper-native-action="users"]').getAttribute('title'), '余额 $1 低于今日总消耗（含订阅） $3');
     await page.locator('tr[data-row-id="21"]').getByRole('button', { name: '更多', exact: true }).click();
     await page.locator('.action-menu-content').waitFor(); await frames();
     assert.equal(await clearItem.count(), 0, 'a row tinted only by the balance rule has no mail marks to clear');
@@ -646,7 +672,7 @@ const { chromium } = requireDependency(process.env.HELPER_PLAYWRIGHT_PATH || 'pl
     await page.mouse.click(5, 5);
     userMailsMap.delete(21);
     // A row with both marks lists the two clears as two entries; clearing the balance one leaves the mail colour.
-    userMailsMap.set(22, { user_id: 22, reminded: false, kind: 'manual_native', idle_reminder: null, reminder_test: null, at: '2026-11-02T09:30:00Z', count: 1, tone: 'red', tone_label: '余额 $1 低于今日已消耗 $3', tone_at: '', source: 'balance', has_mail: true, balance_expires_at: new Date(Date.now() + 600000).toISOString(), balance_flag_id: 'flag-22',
+    userMailsMap.set(22, { user_id: 22, reminded: false, kind: 'manual_native', idle_reminder: null, reminder_test: null, at: '2026-11-02T09:30:00Z', count: 1, tone: 'red', tone_label: '余额 $1 低于今日总消耗（含订阅） $3', tone_at: '', source: 'balance', has_mail: true, balance_expires_at: new Date(Date.now() + 600000).toISOString(), balance_flag_id: 'flag-22',
       under: { user_id: 22, reminded: true, kind: 'idle_reminder', idle_reminder: null, reminder_test: null, at: '2026-11-02T09:30:00Z', count: 1, tone: 'yellow', tone_label: '已发闲置提醒（30 天未活跃提醒）', tone_at: '2026-11-02T09:30:00Z', source: 'mail', has_mail: true } });
     await page.evaluate(() => fixture.rows([22, 7]));
     await page.locator('tr[data-row-id="22"].helper-native-tone-red').waitFor();
@@ -660,7 +686,7 @@ const { chromium } = requireDependency(process.env.HELPER_PLAYWRIGHT_PATH || 'pl
     // viewport bottom the menu is slid back into view, so both clears and 删除 stay reachable.
     const low = await browser.newPage({ viewport: { width: 1280, height: 420 }, locale: 'zh-CN' });
     low.on('pageerror', error => errors.push(error.message));
-    userMailsMap.set(22, { user_id: 22, reminded: false, kind: 'manual_native', idle_reminder: null, reminder_test: null, at: '2026-11-02T09:30:00Z', count: 1, tone: 'red', tone_label: '余额 $1 低于今日已消耗 $3', tone_at: '', source: 'balance', has_mail: true, balance_expires_at: new Date(Date.now() + 600000).toISOString(), balance_flag_id: 'flag-22',
+    userMailsMap.set(22, { user_id: 22, reminded: false, kind: 'manual_native', idle_reminder: null, reminder_test: null, at: '2026-11-02T09:30:00Z', count: 1, tone: 'red', tone_label: '余额 $1 低于今日总消耗（含订阅） $3', tone_at: '', source: 'balance', has_mail: true, balance_expires_at: new Date(Date.now() + 600000).toISOString(), balance_flag_id: 'flag-22',
       under: { user_id: 22, reminded: true, kind: 'idle_reminder', idle_reminder: null, reminder_test: null, at: '2026-11-02T09:30:00Z', count: 1, tone: 'yellow', tone_label: '已发闲置提醒（30 天未活跃提醒）', tone_at: '2026-11-02T09:30:00Z', source: 'mail', has_mail: true } });
     await low.goto(origin + '/admin/users');
     await low.locator('tr[data-row-id="7"]').waitFor();
@@ -686,7 +712,7 @@ const { chromium } = requireDependency(process.env.HELPER_PLAYWRIGHT_PATH || 'pl
     await low.close();
     userMailsMap.delete(22);
     // The official balance form: after it is sent and closed, that one row is read again, freshly, and a lifted colour goes.
-    userMailsMap.set(21, { user_id: 21, reminded: false, kind: '', idle_reminder: null, reminder_test: null, at: '', count: 0, tone: 'red', tone_label: '余额 $1 低于今日已消耗 $3', tone_at: '', source: 'balance', has_mail: false, balance_expires_at: new Date(Date.now() + 600000).toISOString(), balance_flag_id: 'flag-21-c' });
+    userMailsMap.set(21, { user_id: 21, reminded: false, kind: '', idle_reminder: null, reminder_test: null, at: '', count: 0, tone: 'red', tone_label: '余额 $1 低于今日总消耗（含订阅） $3', tone_at: '', source: 'balance', has_mail: false, balance_expires_at: new Date(Date.now() + 600000).toISOString(), balance_flag_id: 'flag-21-c' });
     await page.evaluate(() => fixture.rows([21, 7]));
     await page.locator('tr[data-row-id="21"].helper-native-tone-red').waitFor();
     await page.locator('tr[data-row-id="21"]').getByRole('button', { name: '更多', exact: true }).click();
@@ -702,7 +728,7 @@ const { chromium } = requireDependency(process.env.HELPER_PLAYWRIGHT_PATH || 'pl
     assert.deepEqual(summaryReads.slice(reads).map(r => [r.ids.join(','), r.refresh]), [['21', true]], 'one fresh read for the top-up target, no per-row reads');
     assert.equal(calls.slice(balanceCalls).filter(c => c.path.includes('mail-summaries')).length, 1);
     // A top-up that lifts the balance mark over a past mail brings that mail's colour back, not a plain row.
-    userMailsMap.set(21, { user_id: 21, reminded: false, kind: '', idle_reminder: null, reminder_test: null, at: '', count: 0, tone: 'red', tone_label: '余额 $1 低于今日已消耗 $3', tone_at: '', source: 'balance', has_mail: true, balance_expires_at: new Date(Date.now() + 600000).toISOString(), balance_flag_id: 'flag-21-m',
+    userMailsMap.set(21, { user_id: 21, reminded: false, kind: '', idle_reminder: null, reminder_test: null, at: '', count: 0, tone: 'red', tone_label: '余额 $1 低于今日总消耗（含订阅） $3', tone_at: '', source: 'balance', has_mail: true, balance_expires_at: new Date(Date.now() + 600000).toISOString(), balance_flag_id: 'flag-21-m',
       under: { user_id: 21, reminded: true, kind: 'idle_reminder', idle_reminder: null, reminder_test: null, at: '2026-11-02T09:30:00Z', count: 1, tone: 'yellow', tone_label: '已发闲置提醒（30 天未活跃提醒）', tone_at: '2026-11-02T09:30:00Z', source: 'mail', has_mail: true } });
     await page.evaluate(() => fixture.rows([7, 8])); await frames(); await page.evaluate(() => fixture.rows([21, 7]));
     await page.locator('tr[data-row-id="21"].helper-native-tone-red').waitFor();
@@ -719,7 +745,7 @@ const { chromium } = requireDependency(process.env.HELPER_PLAYWRIGHT_PATH || 'pl
     userMailsMap.delete(21);
     await page.evaluate(() => fixture.rows([7, 8]));
     // A top-up that is refused leaves the form open: nothing is read, nothing changes.
-    userMailsMap.set(21, { user_id: 21, reminded: false, kind: '', idle_reminder: null, reminder_test: null, at: '', count: 0, tone: 'red', tone_label: '余额 $1 低于今日已消耗 $3', tone_at: '', source: 'balance', has_mail: false, balance_expires_at: new Date(Date.now() + 600000).toISOString(), balance_flag_id: 'flag-21-d' });
+    userMailsMap.set(21, { user_id: 21, reminded: false, kind: '', idle_reminder: null, reminder_test: null, at: '', count: 0, tone: 'red', tone_label: '余额 $1 低于今日总消耗（含订阅） $3', tone_at: '', source: 'balance', has_mail: false, balance_expires_at: new Date(Date.now() + 600000).toISOString(), balance_flag_id: 'flag-21-d' });
     await page.evaluate(() => fixture.rows([7, 8])); await frames(); await page.evaluate(() => fixture.rows([21, 7]));
     await page.locator('tr[data-row-id="21"].helper-native-tone-red').waitFor();
     await page.evaluate(() => { fixture.balanceStay = true; });
@@ -755,7 +781,7 @@ const { chromium } = requireDependency(process.env.HELPER_PLAYWRIGHT_PATH || 'pl
     const quiet = () => timed.waitForTimeout(250);
     const batchReads = from => summaryReads.slice(from).map(r => `${r.ids.join(',')}${r.refresh ? '!' : ''}`);
     const soon = async ms => new Date((await timed.evaluate(() => Date.now())) + ms).toISOString(); // the page's own, moving clock
-    userMailsMap.set(21, { user_id: 21, reminded: false, kind: '', idle_reminder: null, reminder_test: null, at: '', count: 0, tone: 'red', tone_label: '余额 $1 低于今日已消耗 $3', tone_at: '', source: 'balance', has_mail: false, balance_expires_at: new Date(Date.now() + 1800000).toISOString(), balance_flag_id: 'flag-t' });
+    userMailsMap.set(21, { user_id: 21, reminded: false, kind: '', idle_reminder: null, reminder_test: null, at: '', count: 0, tone: 'red', tone_label: '余额 $1 低于今日总消耗（含订阅） $3', tone_at: '', source: 'balance', has_mail: false, balance_expires_at: new Date(Date.now() + 1800000).toISOString(), balance_flag_id: 'flag-t' });
     let from = summaryReads.length;
     await timed.goto(origin + '/admin/users');
     await timed.locator('tr[data-row-id="7"].helper-native-tone').waitFor(); await quiet();
@@ -813,7 +839,7 @@ const { chromium } = requireDependency(process.env.HELPER_PLAYWRIGHT_PATH || 'pl
       race.on('pageerror', error => errors.push(error.message));
       const calm = () => race.waitForTimeout(250);
       const away = hidden => race.evaluate(value => { Object.defineProperty(document, 'hidden', { configurable: true, get: () => value }); document.dispatchEvent(new Event('visibilitychange')); }, hidden);
-      userMailsMap.set(21, { user_id: 21, reminded: false, kind: '', idle_reminder: null, reminder_test: null, at: '', count: 0, tone: 'red', tone_label: '余额 $1 低于今日已消耗 $3', tone_at: '', source: 'balance', has_mail: false, balance_expires_at: new Date(Date.now() + 1800000).toISOString(), balance_flag_id: 'flag-race' });
+      userMailsMap.set(21, { user_id: 21, reminded: false, kind: '', idle_reminder: null, reminder_test: null, at: '', count: 0, tone: 'red', tone_label: '余额 $1 低于今日总消耗（含订阅） $3', tone_at: '', source: 'balance', has_mail: false, balance_expires_at: new Date(Date.now() + 1800000).toISOString(), balance_flag_id: 'flag-race' });
       await race.goto(origin + '/admin/users');
       await race.locator('tr[data-row-id="7"]').waitFor();
       await race.evaluate(() => fixture.rows([21, 7, 8]));
@@ -841,7 +867,7 @@ const { chromium } = requireDependency(process.env.HELPER_PLAYWRIGHT_PATH || 'pl
       await slow.clock.install();
       const slowCalm = () => slow.waitForTimeout(250);
       const slowSoon = async ms => new Date((await slow.evaluate(() => Date.now())) + ms).toISOString();
-      userMailsMap.set(21, { user_id: 21, reminded: false, kind: '', idle_reminder: null, reminder_test: null, at: '', count: 0, tone: 'red', tone_label: '余额 $1 低于今日已消耗 $3', tone_at: '', source: 'balance', has_mail: false, balance_expires_at: await slowSoon(1800000), balance_flag_id: 'flag-slow' });
+      userMailsMap.set(21, { user_id: 21, reminded: false, kind: '', idle_reminder: null, reminder_test: null, at: '', count: 0, tone: 'red', tone_label: '余额 $1 低于今日总消耗（含订阅） $3', tone_at: '', source: 'balance', has_mail: false, balance_expires_at: await slowSoon(1800000), balance_flag_id: 'flag-slow' });
       await slow.goto(origin + '/admin/users');
       await slow.evaluate(() => fixture.rows([21, 7, 8]));
       await slow.locator('tr[data-row-id="21"].helper-native-tone-red').waitFor(); await slowCalm();

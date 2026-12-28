@@ -1760,27 +1760,45 @@ async function checkPublicGuide(browser, backendOrigin, siteOrigin, guideAuth, h
     assert.equal(await models.evaluate(() => window.__copied), 'gpt-5.2');
     releaseScript();
     await chartCount(1);
+    const inlineStrip = () => firstPlot.evaluate(canvas => {
+      const value = canvas.closest('summary').firstElementChild;
+      const chart = canvas.getBoundingClientRect(), text = value.getBoundingClientRect();
+      return chart.height === parseFloat(getComputedStyle(value).fontSize) && chart.width <= 8 * chart.height &&
+        chart.left > text.right && Math.abs(chart.top + chart.height / 2 - text.top - text.height / 2) < 1;
+    });
+    assert(await inlineStrip(), 'one font-high strip sits next to, not above, the reading');
     assert.deepEqual(await firstPlot.evaluate(canvas => {
-      const c = Chart.getChart(canvas);
-      return [c.options.animation, c.options.plugins.legend.display, c.options.plugins.tooltip.enabled,
-        c.data.datasets.map(ds => [ds.borderColor, ds.fill, ds.borderDash || [], ds.data[0], ds.data[10]]),
-        c.getDatasetMeta(0).dataset.segments.map(segment => [segment.start, segment.end])];
-    }), [false, false, false, [['#06b6d4', true, [], 0, null], ['#8b5cf6', false, [5, 5], 0.9, null]], [[0, 9], [11, 15]]]);
+      const c = Chart.getChart(canvas), bars = c.getDatasetMeta(0).data;
+      return [c.config.type, c.options.animation, c.options.plugins.legend.display, c.options.plugins.tooltip.enabled,
+        c.data.datasets.length, c.data.datasets[0].data, bars[0].height > 0, bars[10].height > 0,
+        bars[1].options.backgroundColor, bars.at(-1).options.backgroundColor];
+    }), ['bar', false, false, false, 1, hours.map(h => h.first_token.p50 == null ? null : h.first_token.p50 / 1000),
+      true, false, '#afb2bb', '#898d99']);
     await search.fill('');
     await chartCount(2);
-    assert.match(await rows.nth(1).locator('summary').textContent(), /总耗时 4.00s \/ 9.00s/);
-    assert(await rows.nth(1).locator('canvas').evaluate(canvas => Chart.getChart(canvas).getDatasetMeta(0).data[8].options.radius > 0));
+    const reading = row.locator('summary');
+    assert.equal(await reading.textContent(), '首字 0.72s');
+    assert.equal(await rows.nth(1).locator('summary').textContent(), '总耗时 4.00s');
+    assert(await rows.nth(1).locator('canvas').evaluate(canvas => Chart.getChart(canvas).getDatasetMeta(0).data[8].height > 0));
     assert.equal(await rows.nth(2).locator('.fv-cat-latency').textContent(), '—');
-    await firstPlot.focus();
+    await models.mouse.move(0, 0);
+    await models.screenshot({ path: path.join(directory, 'catalog-inline.png'), animations: 'disabled' });
+    await reading.focus();
     await models.keyboard.press('ArrowRight');
     await tooltip.waitFor();
     assert.match(await text(tooltip), /00:00.*中位数: 0.00s.*P95: 0.90s/);
-    await firstPlot.hover({ position: await firstPlot.evaluate(canvas => ({ x: Chart.getChart(canvas).scales.x.getPixelForValue(9), y: 10 })) });
+    const hoverHour = async index => firstPlot.hover({ position: await firstPlot.evaluate((canvas, i) =>
+      ({ x: Chart.getChart(canvas).scales.x.getPixelForValue(i), y: 6 }), index) });
+    await hoverHour(9);
     await tooltip.filter({ hasText: '09:00' }).waitFor();
+    await hoverHour(10);
+    await tooltip.waitFor({ state: 'hidden' }); // missing hour, not a zero
+    await hoverHour(11);
+    await tooltip.filter({ hasText: '11:00' }).waitFor();
     await models.evaluate(() => window.dispatchEvent(new Event('scroll')));
     await tooltip.waitFor({ state: 'hidden' });
     assert.equal(await firstPlot.evaluate(canvas => Chart.getChart(canvas).tooltip.getActiveElements().length), 0);
-    await firstPlot.hover({ position: await firstPlot.evaluate(canvas => ({ x: Chart.getChart(canvas).scales.x.getPixelForValue(9), y: 12 })) });
+    await hoverHour(9);
     await tooltip.filter({ hasText: '09:00' }).waitFor();
     await models.keyboard.press('ArrowRight');
     await tooltip.filter({ hasText: '11:00' }).waitFor();
@@ -1792,15 +1810,16 @@ async function checkPublicGuide(browser, backendOrigin, siteOrigin, guideAuth, h
     assert.match(await row.locator('.fv-cat-hours tbody tr').nth(10).textContent(), /10:00——/);
     await row.locator('summary').click();
     await models.evaluate(() => document.documentElement.classList.add('dark'));
-    await models.waitForFunction(() => Chart.getChart(document.querySelector('.fv-cat-plot canvas'))?.options.plugins.legend.labels.color === '#e5e7eb');
+    await models.waitForFunction(() => Chart.getChart(document.querySelector('.fv-cat-plot canvas'))?.getDatasetMeta(0).data.at(-1).options.backgroundColor === '#aeb4c0');
     for (const width of [390, 320]) {
       await models.mouse.move(0, 0);
       await models.setViewportSize({ width, height: 844 });
       await models.waitForFunction(() => {
         const canvas = document.querySelector('.fv-cat-plot canvas');
-        return canvas && Chart.getChart(canvas).width === canvas.parentElement.clientWidth;
+        return canvas && Math.abs(Chart.getChart(canvas).width - canvas.parentElement.getBoundingClientRect().width) < 1;
       });
-      await firstPlot.focus();
+      assert(await inlineStrip(), `inline strip fits ${width}px at one em`);
+      await reading.focus();
       await models.keyboard.press('ArrowLeft');
       await tooltip.waitFor();
       assert(await tooltip.evaluate(node => {

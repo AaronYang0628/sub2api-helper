@@ -202,15 +202,17 @@
 .fv-cat-source { margin-top: .125rem; font-weight: 400; }
 .fv-cat-none { padding: 2rem .25rem; text-align: center; }
 .fv-cat-foot { padding-top: .25rem; font-size: .75rem; }
-.fv-cat-legend { display: flex; flex-wrap: wrap; align-items: center; gap: .125rem .625rem; font-size: .75rem; }
-.fv-cat-median::before, .fv-cat-p95::before { content: ''; display: inline-block; width: 1.125rem; margin-right: .25rem; vertical-align: middle; border-top: 2px solid #06b6d4; }
-.dark .fv-cat-median::before { border-color: #06aecb; }
-.fv-cat-p95::before { border-top: 2px dashed #8b5cf6; }
-.fv-cat-latency, .fv-cat-tooltip { font-size: .75rem; line-height: 1.125rem; font-variant-numeric: tabular-nums; }
-.fv-cat-plot { position: relative; width: 11.5rem; height: 2.875rem; }
-.fv-cat-plot canvas:focus-visible { outline: 2px solid #14b8a6; outline-offset: 1px; }
+.fv-cat-legend { font-size: .75rem; }
+.fv-cat-tooltip, .fv-cat-hours { font-variant-numeric: tabular-nums; }
+.fv-cat-tooltip { font-size: .75rem; line-height: 1.125rem; }
+.fv-cat-hours { font-size: .8125rem; }
+.fv-cat-hours summary { display: inline-flex; align-items: center; gap: .5em; min-height: 1.5rem; white-space: nowrap; cursor: pointer; list-style: none; }
+.fv-cat-hours summary::-webkit-details-marker { display: none; }
+.fv-cat-hours summary::after { content: ''; width: .4em; height: .4em; border: solid currentColor; border-width: 0 1px 1px 0; transform: translateY(-.1em) rotate(45deg); opacity: .65; }
+.fv-cat-hours[open] summary::after { transform: translateY(.1em) rotate(225deg); }
+.fv-cat-hours summary:focus-visible { outline: 2px solid #14b8a6; outline-offset: 2px; border-radius: .25rem; }
+.fv-cat-plot { position: relative; flex: none; width: 7em; height: 1em; }
 .fv-cat-data-only .fv-cat-plot { display: none; }
-.fv-cat-hours summary { cursor: pointer; }
 .fv-cat-hours table { width: 100%; margin-top: .375rem; }
 .feature-shell .fv-cat-hours :is(th, td) { display: table-cell; padding: .125rem .25rem; font-size: .75rem; text-align: right; }
 .feature-shell .fv-cat-hours :is(th, td):first-child { text-align: left; }
@@ -223,7 +225,7 @@
   .fv-cat-legend { order: 1; width: 100%; }
   .fv-cat-latency { grid-column: 1 / -1; }
   .feature-shell .fv-cat-table .fv-cat-row > td.fv-cat-latency:not(:has(.fv-cat-hours)) { display: none; }
-  .fv-cat-plot { width: 100%; height: 3.25rem; }
+  .fv-cat-plot { width: min(7em, 27vw); }
   .fv-cat-head { padding: .75rem 1rem .5rem; }
   .fv-cat-stale, .fv-cat-state { padding: 0 1rem .75rem; }
   .fv-cat-table > thead { display: none; }

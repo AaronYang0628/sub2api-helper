@@ -87,7 +87,7 @@
     'admin/accounts': { title: '账号管理', description: '管理 AI 平台账号和 Cookie', draw: drawAccounts,
       note: '账号行末的「定时」由 Helper 添加：设置运行时段，只改动本页的示例数据。有有效时段的账号，名称旁多一个闹钟，悬停可看时段。' },
     'admin/users': { title: '用户管理', description: '管理用户账户和权限', draw: drawUsers,
-      note: '用户行末的「邮件」由 Helper 添加。打开「更多」可以模拟充值：示例用户 B 余额低于今日消耗而标绿，充值到不低于消耗后绿色自动退去；示例用户 C 同时带着提醒标记，在「更多」里清除余额标记后，黄色的提醒颜色会重新露出来。' },
+      note: '用户行末的「邮件」由 Helper 添加。打开「更多」可以模拟充值：示例用户 B 今日总消耗 $2.35（钱包 $0.35、订阅 $2.00），高于余额时标绿，充值到不低于总消耗后绿色退去；示例用户 C 只用了订阅，也会标绿，同时带着提醒标记，在「更多」里清除余额标记后，黄色的提醒颜色会重新露出来。' },
     'admin/groups': { title: '分组管理', description: '管理 API 密钥分组和费率配置', draw: drawGroups,
       note: '分组行末的「编辑接入指南」由 Helper 添加：保存后到「API 密钥」点「使用密钥」，就能在原站弹窗里看到它。' },
     'keys': { title: 'API 密钥', description: '管理您的 API 密钥和访问令牌', draw: drawKeys,
