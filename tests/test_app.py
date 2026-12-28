@@ -207,7 +207,7 @@ class AppTests(unittest.TestCase):
         portal = '/_helper/api/portal/operations?period=2026-11'
         user, embedded_admin = self.portal(), self.portal('admin-jwt')
         entry = {'date': '2026-11-30', 'direction': 'income', 'category': 'recharge', 'amount': '300.00',
-                 'person': 'Alice', 'reference': 'private-slip', 'note': 'private-note'}
+                 'person': 'Alice', 'reference': 'private-slip', 'note': '公开备注 <b>八月</b>', 'paid_time': '19:45'}
         self.assertEqual(self.client.get(portal, headers=user).status_code, 404)
         for identity in (user, embedded_admin):
             self.assertEqual(self.client.post(root + '/entries', headers={**identity, 'Idempotency-Key': 'receipt'}, json=entry).status_code, 401)
@@ -223,15 +223,40 @@ class AppTests(unittest.TestCase):
         body = self.client.get(portal, headers=user).json()
         self.assertEqual(masked, body)
         self.assertEqual(body['summary'], {'income': '300.00', 'expense': '500.00', 'net': '-200.00'})
-        base_fields = {'date', 'direction', 'category', 'amount'}  # the public ledger names no one
+        base_fields = {'date', 'direction', 'category', 'amount', 'note', 'paid_time'}
         for row in body['items']:
+            self.assertEqual((row['note'], row['paid_time']), (entry['note'], '19:45'))
             self.assertEqual(set(row), base_fields | ({'subscription_platform', 'subscription_platform_label'} if row['category'] == 'subscription' else set()))
         self.assertEqual(body['annual_summary'], {'year': 2026, **body['summary'], 'count': 2})
-        for private in ('Alice', 'A***', 'person', 'private-note', 'private-slip', 'unresolved'):
+        for private in ('Alice', 'A***', 'person', 'reference', 'private-slip', 'unresolved'):
             self.assertNotIn(private, str(body))
         self.assertEqual({row['reference'] for row in self.client.get(root + '?period=2026-11', headers=self.auth).json()['items']}, {'private-slip'})
         self.enable_modules()
         self.assertEqual(self.client.get(portal, headers=user).status_code, 404)
+
+    def test_blank_payment_times_reach_the_portal_without_changing_selected_dates(self):
+        self.enable_modules(operations=True, visibility={'operations': 'user'})
+        self.set_basis()
+        member = self.portal()
+        root = '/_helper/api/admin/'
+        day = '2025-05-09'
+        entry = {'date': day, 'paid_time': None, 'direction': 'income', 'category': 'recharge', 'amount': '32'}
+        cost = {'name': '网络', 'paid_at': day, 'category': 'network', 'currency': 'CNY', 'period': 'day',
+                'original_amount': '12'}
+        zone = ZoneInfo(self.config.timezone)
+        start = datetime.now(zone)
+        headers = {**self.auth, 'Idempotency-Key': 'blank-time-portal'}
+        created = self.client.post(root + 'operations/entries', headers=headers, json=entry)
+        self.assertEqual(created.status_code, 200, created.text)
+        saved = self.client.put(root + 'pricing-settings', headers=self.auth, json={'cost_items': [cost]})
+        self.assertEqual(saved.status_code, 200, saved.text)
+        minutes = {start.strftime('%H:%M'), datetime.now(zone).strftime('%H:%M')}
+        items = self.client.get('/_helper/api/portal/operations?period=2025-05', headers=member).json()['items']
+        self.assertEqual(len(items), 2)
+        self.assertEqual({row['date'] for row in items}, {day})
+        times = {item['category']: item['paid_time'] for item in items}
+        self.assertEqual(times, {'recharge': created.json()['paid_time'], 'network': saved.json()['cost_items'][0]['paid_time']})
+        self.assertTrue(set(times.values()) <= minutes, times)
 
     def test_audit_without_query_params_is_still_a_bare_list_of_the_newest_200(self):
         self.store._db.execute("DELETE FROM audit")
@@ -1259,6 +1284,57 @@ class AppTests(unittest.TestCase):
             for field in ('actual_credits', 'break_even_multiplier', 'status', 'difference_cny'):
                 self.assertIsNone(invalid[field])
 
+    def test_overhead_uses_the_same_site_directory_for_every_viewer_but_never_expands_access(self):
+        self.enable_modules(pricing=True)
+        self.set_basis()
+        root = '/_helper/api/admin'
+        endpoint = '/_helper/api/portal/models?group_id=3'
+        group, = self.client.portal.call(self.upstream.list_groups)
+        directory = [group, *[dict(group, id=n, name=f'unlisted-{n}', platform='gemini') for n in (4, 5, 6)],
+                     dict(group, id=7, is_exclusive=True), dict(group, id=8, status='disabled'),
+                     dict(group, id=9, subscription_type='subscription')]
+        self.upstream.list_groups = AsyncMock(return_value=directory)
+        self.upstream.models = AsyncMock(return_value={'models': [self.usage('m', 3300, cost=6000)]})
+        costs = self.client.get(root + '/group-costs', headers=self.auth)
+        saved = self.client.put(root + '/group-costs', headers={**self.auth, 'If-Match': costs.headers['etag']},
+                                json={'group_id': 3, 'fixed_cny': '300', 'platforms': [], 'shares': []})
+        self.assertEqual(saved.status_code, 200, saved.text)
+        payment = self.client.post(root + '/operations/entries', headers={**self.auth, 'Idempotency-Key': 'overhead-1'},
+            json={'date': costs.json()['end_date'], 'direction': 'expense', 'category': 'electricity',
+                  'amount': '120', 'discounted_amount': '20', 'note': 'only-in-cashbook'})
+        self.assertEqual(payment.status_code, 200, payment.text)
+        editor = self.client.get(root + '/group-costs', headers=self.auth)
+        self.assertNotEqual(editor.headers['etag'], saved.headers['etag'])
+        self.upstream.list_groups.reset_mock()
+        member = self.portal()
+        result = self.client.get(endpoint, headers=member)
+        self.assertEqual(result.status_code, 200, result.text)
+        self.assertNotIn('unlisted-', result.text)
+        self.assertNotIn('only-in-cashbook', result.text)
+        estimate = result.json()['group_estimate']
+        self.assertEqual([estimate[k] for k in ('base_monthly_cny', 'monthly_cny', 'suggested_multiplier', 'status')],
+                         ['300.00', '330.00', '0.55', 'balanced'])
+        self.assertEqual(estimate['overhead'], editor.json()['overhead'])
+        self.assertEqual(estimate['overhead']['group_count'], 4)
+        self.assertEqual(estimate['overhead']['share_cny'], '30.00')
+        self.assertEqual(self.client.get(endpoint, headers=self.portal('admin-jwt')).json()['group_estimate'], estimate)
+        console = self.client.get(root + '/analytics/models?group_id=3', headers=self.auth)
+        self.assertEqual(console.json()['group_estimate'], estimate)
+        self.assertEqual(self.client.get('/_helper/api/portal/models?group_id=4', headers=member).status_code, 403)
+        self.assertEqual(self.upstream.models.await_count, 3)
+        self.assertEqual(self.upstream.list_groups.await_count, 3)
+        self.upstream.list_groups.side_effect = UpstreamError('unlisted-failure', 403)
+        other = self.client.get(endpoint + '&start_date=2026-01-01&end_date=2026-01-07', headers=member)
+        self.assertIsNone(other.json()['group_estimate'])
+        self.assertEqual(self.upstream.list_groups.await_count, 3)
+        unavailable = self.client.get(endpoint, headers=member)
+        self.assertNotIn('unlisted-', unavailable.text)
+        partial = unavailable.json()['group_estimate']
+        self.assertIsNone(partial['monthly_cny'])
+        self.assertIsNone(partial['status'])
+        self.assertEqual(partial['base_monthly_cny'], '300.00')
+        self.assertEqual(partial['overhead']['total_cny'], '120.00')
+
     def test_custom_period_skips_binding_and_failed_group_usage_never_falls_back(self):
         self.enable_modules(pricing=True)
         self.set_basis()
@@ -1950,14 +2026,16 @@ class AppTests(unittest.TestCase):
         self.assertEqual(created.status_code, 200, created.text)
         tid = created.json()["id"]
         listed = self.client.get("/_helper/api/admin/email-templates", headers=self.auth).json()
-        self.assertEqual([t["id"] for t in listed], [tid])
+        self.assertEqual([t['id'] for t in listed if not t.get('builtin')], [tid])
+        defaults = [t for t in listed if t.get('builtin')]
+        self.assertEqual([t['id'] for t in defaults], ['builtin:inactive', 'builtin:maintenance'])
         updated = self.client.put(f"/_helper/api/admin/email-templates/{tid}", json={
             "name": "紧急通知", "subject": "更新主题", "body": "更新正文",
         }, headers=self.auth)
         self.assertEqual(updated.status_code, 200)
         self.assertEqual(updated.json()["name"], "紧急通知")
         self.assertEqual(self.client.delete(f"/_helper/api/admin/email-templates/{tid}", headers=self.auth).status_code, 200)
-        self.assertEqual(self.client.get("/_helper/api/admin/email-templates", headers=self.auth).json(), [])
+        self.assertEqual(self.client.get("/_helper/api/admin/email-templates", headers=self.auth).json(), defaults)
         # Benchmark run recording keeps minimal summary only (no key/prompts/answers) and prunes to 20
         for idx in range(22):
             self.store.record_benchmark_run(
@@ -1988,6 +2066,44 @@ class AppTests(unittest.TestCase):
         self.assertEqual((ebody["start_date"], ebody["end_date"], ebody["timezone"]),
                          ("2026-11-01", "2026-11-30", self.config.timezone))
         self.assertEqual(self.upstream.ranking_calls[-1][:2], ("2026-11-01", "2026-11-30"))
+
+    def test_builtin_edits_and_reset_do_not_rewrite_sent_messages(self):
+        root = '/_helper/api/admin'
+        templates = root + '/email-templates'
+        path = templates + '/builtin:maintenance'
+        original = self.client.get(templates, headers=self.auth).json()
+        change = {'name': '夜间维护', 'color': 'blue', 'subject': '维护 · {username}', 'body': '您好 {email}'}
+        self.assertEqual(self.client.put(path, json=change, headers=self.portal()).status_code, 401)
+        self.assertEqual(self.client.put(templates + '/builtin:nope', json=change, headers=self.auth).status_code, 404)
+        self.assertEqual(self.client.delete(path, headers=self.auth).status_code, 409)
+        self.assertEqual(self.client.put(path, json=change, headers=self.auth).json(),
+                         {**change, 'id': 'builtin:maintenance', 'builtin': True})
+        self.assertEqual(self.client.get(templates, headers=self.auth).json()[1]['color'], 'blue')
+        mail = {'subject': '维护 · 本次通知', 'body': '您好！\n<em>临时调整至 03:00</em>'}
+        sent = self.client.post(root + '/users/8/email', headers=self.auth,
+                                json={**mail, 'template_id': 'builtin:maintenance'})
+        self.assertEqual(sent.status_code, 200, sent.text)
+        summary = self.client.get(root + '/mail-summaries', headers=self.auth).json()['summaries']['8']
+        self.assertEqual(summary['tone'], 'blue')
+        self.assertIn('夜间维护', summary['tone_label'])
+        self.assertEqual(self.client.post(path + '/reset', headers=self.auth).json(), original[1])
+        self.assertEqual(self.client.get(templates, headers=self.auth).json(), original)
+        history = root + '/mail-history'
+        item, = self.client.get(history, headers=self.auth).json()['items']
+        self.assertTrue(item['has_content'])
+        self.assertNotIn('body', item)
+        url = f"{history}/{item['id']}"
+        self.assertEqual(self.client.get(url, headers=self.portal('admin-jwt')).status_code, 401)
+        detail = self.client.get(url, headers=self.auth)
+        self.assertEqual(detail.json(), mail)
+        self.assertEqual(detail.headers['cache-control'], 'no-store')
+        self.assertNotIn('临时调整', self.client.get(root + '/audit', headers=self.auth).text)
+        for site in (self.config.sub2api_url, 'https://other.example.test'):
+            self.store.record_mail(scope=site, user_id=8, kind='manual_console', subject='old',
+                                   **({'body': 'other'} if site != self.config.sub2api_url else {}))
+            ident = self.store.mail_history_page(scope=site)['items'][0]['id']
+            self.assertEqual(self.client.get(f'{history}/{ident}', headers=self.auth).status_code, 404)
+        self.assertFalse(self.client.get(history, headers=self.auth).json()['items'][0]['has_content'])
 
     def test_admin_mail_history_pagination_filters_summaries_and_site_isolation(self):
         # Preview and failed sends never record mail history.
@@ -2025,6 +2141,10 @@ class AppTests(unittest.TestCase):
         d2 = p2.json()
         self.assertEqual((d2["total"], len(d2["items"]), d2["max_id"]), (4, 2, d1["max_id"]))
         self.assertEqual(len({item["id"] for item in d1["items"] + d2["items"]}), 4)
+        for item, (_, subject, body) in zip(reversed(d1['items'] + d2['items']), self.mailer.sent[:4], strict=True):
+            self.assertTrue(item['has_content'])
+            self.assertEqual(self.client.get(f"/_helper/api/admin/mail-history/{item['id']}", headers=self.auth).json(),
+                             {'subject': subject, 'body': body})
 
         # Kind & user_id filters
         manual = self.client.get("/_helper/api/admin/mail-history?kind=manual", headers=self.auth).json()
@@ -2311,6 +2431,30 @@ class PortalReadConcurrencyTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(set(result.json()), {'detail'})
                 self.upstream.models.assert_awaited_once()
                 self.upstream.user_key_group_ids.assert_not_awaited()
+
+    async def test_member_overhead_lookup_rechecks_module_and_binding_on_success_or_failure(self):
+        auth = {'Authorization': 'Bearer ' + self.config.admin_token}
+        day = (await self.client.get('/_helper/api/admin/group-costs', headers=auth)).json()['end_date']
+        expense = await self.client.post('/_helper/api/admin/operations/entries',
+            headers={**auth, 'Idempotency-Key': 'concurrent-fees'},
+            json={'date': day, 'amount': '20', 'category': 'fees', 'direction': 'expense'})
+        self.assertEqual(expense.status_code, 200, expense.text)
+        for status in (403, 409):
+            self.store.set_setting('modules', {'pricing': True})
+            member = {'X-Portal-Session': (await self.login()).json()['session']}
+            original = self.upstream.list_groups
+
+            async def changed():
+                if status == 403:
+                    self.store.set_setting('modules', {'pricing': True, 'visibility': {'pricing': 'admin'}})
+                    raise TimeoutError()
+                await self.rebind()
+                return await original()
+
+            with patch.object(self.upstream, 'list_groups', changed):
+                result = await self.client.get('/_helper/api/portal/models', headers=member)
+            self.assertEqual(result.status_code, status, result.text)
+            self.assertEqual(set(result.json()), {'detail'})
 
     async def test_catalog_overlaps_independent_reads_and_projects_current_access(self):
         headers = {'X-Portal-Session': (await self.login()).json()['session']}

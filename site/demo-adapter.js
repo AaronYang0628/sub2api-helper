@@ -157,7 +157,20 @@
   const teamModel = 'gpt-5.2';
   function demoCatalog() {
     const listed = { 3: [teamModel, 'gpt-5-mini'], 4: ['kimi-k2'], 5: ['gemini-2.5-flash', 'gemini-2.5-pro'] };
-    return { catalog: true, prices: false, groups: groups.filter(group => listed[group.id]).map(({ id, name, platform }) => ({
+    // A simulated site-local afternoon snapshot, with one gap and a duration-only model.
+    const date = new Date(Date.now() + 8 * 3600000).toISOString().slice(0, 10);
+    const sample = (model, values, durationOnly = false) => ({ model, hours: values.map((ms, h) => {
+      const spread = n => n == null ? { p50: null, p95: null } : { p50: n, p95: Math.round(n * 1.7) };
+      return { label: `${String(h).padStart(2, '0')}:00`, first_token: spread(durationOnly ? null : ms),
+        duration: spread(ms == null ? null : ms * 6) };
+    }) });
+    const expires_at = new Date(Date.parse(`${date}T00:00:00+08:00`) + 86400000).toISOString();
+    const latency = { date, timezone: 'Asia/Shanghai', expires_at, updated_at: `${date}T15:30:00+08:00`, models: [
+      sample(teamModel, [310, 340, 330, 270, 290, 275, 318, 740, 1100, 1240, 760, 920, 1360, 950, 670, 520]),
+      sample('kimi-k2', [670, 520, 540, 580, null, 620, 680, 1170, 1380, 1540, 1700, 840, 720, 860, 740, 690], true),
+      sample('gemini-2.5-flash', [240, 220, 260, 290, 210, 250, 270, 340, 425, 390, 640, 360, 380, 450, 310, 290]),
+    ] };
+    return { catalog: true, prices: false, latency, groups: groups.filter(group => listed[group.id]).map(({ id, name, platform }) => ({
       id, name, platform, status: 'ok', models: listed[id].map(model => ({ name: model, known: true, mode: 'chat',
         input_modalities: ['text', 'image'], output_modalities: ['text'], reasoning: { supported: true, efforts: ['low', 'medium', 'high'] },
         context_tokens: 128000, max_output_tokens: 16000 })),
@@ -299,7 +312,8 @@
   }
   function galleryFeed(summary = false) {
     const project = summary ? ({ content, prompt, ...work }) => ({ ...clone(work), has_preview: Boolean(content) }) : workPreview;
-    const latest = galleryConfigs.map(group => {
+    const visible = comparisonConfig ? galleryConfigs.filter(group => comparisonConfig.config_ids.includes(group.config_id)) : galleryConfigs;
+    const latest = visible.map(group => {
       const works = galleryWorks.get(group.config_id) || [];
       if (!works.length) return null;
       const [head, ...rest] = works;
@@ -316,7 +330,7 @@
       right.work.id - left.work.id
     );
     const due = [comparisonConfig?.enabled ? comparisonConfig.next_at : null,
-      ...galleryConfigs.filter(group => group.enabled && !comparisonConfig?.config_ids.includes(group.config_id)).map(group => group.next_at)]
+      ...visible.filter(group => group.enabled && !comparisonConfig?.config_ids.includes(group.config_id)).map(group => group.next_at)]
       .filter(value => value && Number.isFinite(Date.parse(value))).sort((left, right) => Date.parse(left) - Date.parse(right));
     return { items: latest, next_at: due[0] || null, timezone: 'Asia/Shanghai' };
   }
@@ -416,7 +430,15 @@
         percent: operand(percent), amount_cny: fixed(monthly * percent / 100),
       })) };
     });
-    const monthly = cost_breakdown.reduce((sum, item) => sum + Number(item.allocations.find(a => a.current).amount_cny), 0);
+    const base = cost_breakdown.reduce((sum, item) => sum + Number(item.allocations.find(a => a.current).amount_cny), 0);
+    const categories = [
+      { category: 'network', name: '网络', entries: 1, amount_cny: '35.00' },
+      { category: 'electricity', name: '电费', entries: 1, amount_cny: '22.00' },
+      { category: 'fees', name: '手续费', entries: 2, amount_cny: '3.00' },
+    ];
+    const total = categories.reduce((sum, item) => sum + Number(item.amount_cny), 0);
+    const overhead = { categories, total_cny: fixed(total), group_count: eligible.length, share_cny: fixed(total / eligible.length) };
+    const monthly = base + total / eligible.length;
     const feeCredits = monthly * CREDITS;
     const ratio = feeCredits / standard, suggested = Math.max(1, Math.ceil(feeCredits * 1000 / standard)) / 1000;
     const coverage = paid / feeCredits * 100;
@@ -429,7 +451,7 @@
     const rolling = start_date === day(29) && end_date === day(0);
     return { start_date, end_date, group_id,
       group_estimate: !rolling || !standard ? null : { monthly_cny: fixed(monthly), standard_credits: fixed(standard),
-        source: 'paid', cost_breakdown, credits_per_cny: String(CREDITS), actual_credits: fixed(paid), actual_cny: fixed(paid / CREDITS),
+        source: 'paid', cost_breakdown, base_monthly_cny: fixed(base), overhead, credits_per_cny: String(CREDITS), actual_credits: fixed(paid), actual_cny: fixed(paid / CREDITS),
         fee_comparison: paid > feeCredits ? '>' : paid < feeCredits ? '<' : '=',
         lower_multiplier: null, upper_multiplier: null, status: paid < feeCredits ? 'loss' : 30 * paid <= 31 * feeCredits ? 'balanced' : 'profit',
         effective_multiplier: String(round(paid / standard, 6)), break_even_multiplier: String(round(ratio, 6)),
@@ -712,7 +734,7 @@
     }
     if (path === '/api/gallery/comparison') return comparisonDetail();
     const work = path.match(/^\/api\/gallery\/configs\/(\d+)\/works\/(\d+)$/);
-    if (work) {
+    if (work && (!comparisonConfig || comparisonConfig.config_ids.includes(Number(work[1])))) {
       const item = (galleryWorks.get(Number(work[1])) || []).find(entry => entry.id === Number(work[2]));
       if (item) return clone(item);
     }

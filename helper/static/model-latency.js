@@ -4,69 +4,7 @@ window.helperModelLatency = (() => {
   // Survive page re-renders so an action elsewhere on the page keeps the chart open.
   let selected = '', metric = 'first_token';
 
-  const seconds = ms => ms == null ? '—' : ms < 100 ? `${ms}ms` : `${(ms / 1000).toFixed(ms < 10000 ? 2 : 1)}s`;
-
-  // Mirrors sub2api's TokenUsageTrend.vue. Both series measure seconds, so share one axis.
-  function trend(canvas, date, hours, key) {
-    const dark = document.documentElement.classList.contains('dark');
-    const text = dark ? '#e5e7eb' : '#374151', grid = dark ? '#374151' : '#e5e7eb';
-    const series = field => hours.map(h => h[key][field] == null ? null : h[key][field] / 1000);
-    const valueFormat = new Intl.NumberFormat('zh-CN', { minimumFractionDigits: 2, maximumFractionDigits: 3 });
-    const chart = new Chart(canvas, {
-      type: 'line',
-      data: {
-        labels: hours.map(h => `${date} ${h.label}`),
-        datasets: [
-          { label: '中位数', data: series('p50'), borderColor: '#06b6d4', backgroundColor: '#06b6d420', fill: true, tension: 0.3 },
-          { label: 'P95', data: series('p95'), borderColor: '#8b5cf6', backgroundColor: '#8b5cf620', borderDash: [5, 5], fill: false, tension: 0.3 }
-        ]
-      },
-      options: {
-        responsive: true,
-        maintainAspectRatio: false,
-        interaction: { intersect: false, mode: 'index' },
-        plugins: {
-          legend: {
-            position: 'top',
-            labels: { color: text, usePointStyle: true, pointStyle: 'circle', padding: 15, font: { size: 11 } }
-          },
-          tooltip: {
-            callbacks: {
-              label: context => `${context.dataset.label}: ${valueFormat.format(context.raw)}s`,
-              footer: items => {
-                const hour = hours[items[0]?.dataIndex];
-                return hour ? `请求数: ${hour.requests} | 有效样本: ${hour[key].count}` : '';
-              }
-            }
-          }
-        },
-        scales: {
-          x: { grid: { color: grid }, ticks: { color: text, font: { size: 10 } } },
-          y: { grid: { color: grid }, ticks: { color: text, font: { size: 10 }, callback: value => `${value}s` } }
-        }
-      }
-    });
-    // Arrow keys show the same native tooltip as a pointer, skipping gaps.
-    canvas.onkeydown = event => {
-      const step = { ArrowLeft: -1, ArrowRight: 1 }[event.key];
-      if (!step) return;
-      event.preventDefault();
-      const current = chart.tooltip.getActiveElements()[0]?.index ?? (step < 0 ? hours.length : -1);
-      for (let i = current + step; hours[i]; i += step) {
-        if (!hours[i][key].count) continue;
-        const points = chart.getSortedVisibleDatasetMetas().map(meta => ({ datasetIndex: meta.index, index: i }));
-        chart.tooltip.setActiveElements(points, { x: chart.scales.x.getPixelForValue(i), y: 0 });
-        chart.update('none');
-        break;
-      }
-    };
-    canvas.onblur = () => {
-      if (!chart.canvas) return; // removing a focused canvas blurs it after destroy()
-      chart.tooltip.setActiveElements([], { x: 0, y: 0 });
-      chart.update('none');
-    };
-    return chart;
-  }
+  const { trend, seconds } = window.helperLatencyTrend || {};
 
   function detail(model, redraw) {
     const toggle = el('div', { class: 'ml-toggle', role: 'group', 'aria-label': '图表指标' },
@@ -121,6 +59,10 @@ window.helperModelLatency = (() => {
       if (focus) body.querySelector(focus)?.focus({ preventScroll: true });
     }
     async function load() {
+      if (!trend || !window.Chart) {
+        body.replaceChildren(notice('模型性能图表资源加载失败，请刷新页面后重试。', 'error'));
+        return;
+      }
       try {
         for (;;) {
           const data = await request('/model-latency');

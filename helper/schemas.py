@@ -4,7 +4,7 @@ from typing import Annotated, Literal
 from unicodedata import category
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from pydantic import AfterValidator, BaseModel, ConfigDict, Field, field_validator, model_serializer, model_validator
+from pydantic import AfterValidator, BaseModel, BeforeValidator, ConfigDict, Field, field_validator, model_serializer, model_validator
 
 from .subscription_platforms import SUBSCRIPTION_PLATFORMS
 
@@ -149,6 +149,9 @@ class Modules(Input):
     visibility: ModuleVisibility = Field(default_factory=ModuleVisibility)
 
 
+# A blank form value and null mean the same thing. Only a new payment supplies a default.
+PaidTime = Annotated[str | None, Field(pattern=r'^(?:[01][0-9]|2[0-3]):[0-5][0-9]$'),
+                     BeforeValidator(lambda v: None if isinstance(v, str) and not v.strip() else v)]
 CostCategoryId = Annotated[str, Field(pattern=r'^[a-z][a-z0-9_]{0,63}$')]
 BillingDay = Annotated[int, Field(strict=True, ge=1, le=31)]
 BillingMonth = Annotated[int, Field(strict=True, ge=1, le=12)]
@@ -188,9 +191,12 @@ class CostItem(Input):
     payment_icon: Literal["", "alipay", "wechat", "card", "stripe", "paypal", "visa", "mastercard", "unionpay", "usdt", "bank", "cash"] = ""
     payment_method: str = Field(default="", max_length=40)
     paid_at: str | None = Field(default=None, pattern=r"^[0-9]{4}-[0-9]{2}-[0-9]{2}$")
+    paid_time: PaidTime = None
 
     @model_validator(mode="after")
     def monetary_input(self):
+        if self.paid_time is not None and (not self.paid_at or not self.currency):
+            raise ValueError("填写支付时分前请确认付款日期和原币金额")
         if self.currency is None and self.original_amount is None:
             if self.amount is None:
                 raise ValueError("请填写成本金额")

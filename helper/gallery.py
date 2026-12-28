@@ -309,7 +309,7 @@ class Gallery:
                     raise GalleryError("配置参与尚未结束的对比轮次，暂不能删除", 409)
                 if remaining:
                     self._db.execute("UPDATE gallery_rounds SET items=?,status=? WHERE id=?",
-                                     (json.dumps(remaining), self._round_status(remaining), row["id"]))
+                                     (json.dumps(remaining), self.round_status(remaining), row["id"]))
                 else:
                     self._db.execute("DELETE FROM gallery_rounds WHERE id=?", (row["id"],))
             self._db.execute("DELETE FROM gallery_runs WHERE config_id=?", (config_id,))
@@ -387,7 +387,7 @@ class Gallery:
                 works.append(item)
             return {"group": group, "stats": self._stats(config_id, now), "works": works}
 
-    def groups(self):
+    def groups(self, *, config_ids=None):
         with self._lock:
             summaries = []
             now = self._now()
@@ -395,6 +395,8 @@ class Gallery:
             conflicts = self._conflicts()
             blocked_round = bool(self._blocked_members(shared, conflicts) or self._untested_members(shared))
             for row in self._db.execute("SELECT * FROM gallery_jobs"):
+                if config_ids is not None and row["config_id"] not in config_ids:
+                    continue
                 cfg = effective_config(json.loads(row["config"]))
                 latest = self._db.execute(f"SELECT {METADATA_COLUMNS} FROM gallery_runs WHERE config_id=? ORDER BY id DESC LIMIT 1", (row["config_id"],)).fetchone()
                 # Catalog polling must not load stored artwork bodies.
@@ -427,11 +429,11 @@ class Gallery:
             finally:
                 self._db.execute("RELEASE gallery_feed")
 
-    def feed(self, allowed=None, *, summary=False):
+    def feed(self, allowed=None, *, summary=False, portal=False):
         if allowed is not None and not allowed:
             return {"items": [], "next_at": None}
         with self._feed_read():
-            latest, ids = self._feed_items(allowed, diagnostics=not summary)
+            latest, ids = self._feed_items(allowed, portal=portal, diagnostics=not summary)
             targets = self._preview_targets(latest)
             if not summary:
                 bodies = self._read_previews(work for work in targets if work.pop("has_preview"))
@@ -440,12 +442,12 @@ class Gallery:
                         work["preview"] = bodies[work["id"]]
             return {"items": latest, "next_at": self._feed_deadline(ids, self._now())}
 
-    def previews(self, requested, allowed=None):
+    def previews(self, requested, allowed=None, *, portal=False):
         """Only fetch bodies requested by exact pair and still eligible in this viewer's feed."""
         if allowed is not None and not allowed:
             return []
         with self._feed_read():
-            latest, _ = self._feed_items(allowed, diagnostics=False)
+            latest, _ = self._feed_items(allowed, portal=portal, diagnostics=False)
             eligible = {(w["config_id"], w["id"]): w for w in self._preview_targets(latest) if w["has_preview"]}
             works = [eligible[key] for key in dict.fromkeys(requested) if key in eligible]
             bodies = self._read_previews(works)
@@ -460,14 +462,22 @@ class Gallery:
         return dict(self._db.execute(f"SELECT id,CASE WHEN kind='text' THEN substr(content,1,2000) ELSE content END "
                                      f"FROM gallery_runs WHERE id IN ({marks})", ids))
 
-    def _feed_items(self, allowed, *, diagnostics):
-        # The caller's ACL is always upstream group IDs. Only after applying it
-        # do we use local config IDs for all history, ranking and deadlines.
+    def _visible_jobs(self, allowed, *, portal):
+        # Group access and the saved roster are independent: even a portal admin
+        # sees only selected configs. Pausing the timer does not clear the roster.
         if allowed is not None:
             allowed = {value for value in allowed if type(value) is int and 0 < value < 2**63}
-        jobs = {row['config_id']: row for row in self._db.execute(
+        roster = self._saved_comparison_ids() if portal else None
+        return {row['config_id']: row for row in self._db.execute(
             "SELECT config_id,group_id,json_extract(config,'$.name') AS name FROM gallery_jobs")
-            if allowed is None or row['group_id'] in allowed}
+            if (allowed is None or row['group_id'] in allowed) and (roster is None or row['config_id'] in roster)}
+
+    def portal_config_ids(self, allowed):
+        with self._lock:
+            return set(self._visible_jobs(allowed, portal=True))
+
+    def _feed_items(self, allowed, *, portal, diagnostics):
+        jobs = self._visible_jobs(allowed, portal=portal)
         ids = jobs.keys()
         if not ids:
             return [], ids
@@ -779,9 +789,12 @@ class Gallery:
         finally:
             self._tasks.pop(config_id, None)
 
+    def _saved_comparison_ids(self):
+        row = self._db.execute("SELECT json_extract(config,'$.config_ids') FROM gallery_comparison WHERE id=1").fetchone()
+        return set(json.loads(row[0])) if row else None
+
     def _comparison_members(self):
-        row = self._db.execute("SELECT config FROM gallery_comparison WHERE id=1").fetchone()
-        return set(json.loads(row[0])["config_ids"]) if row else set()
+        return self._saved_comparison_ids() or set()
 
     def _comparison_schedule(self):
         row = self._db.execute("SELECT * FROM gallery_comparison WHERE id=1").fetchone()
@@ -866,7 +879,7 @@ class Gallery:
                 cfg = json.loads(row[0])
                 self._db.execute("UPDATE gallery_jobs SET next_at=? WHERE config_id=?", ((now + timedelta(minutes=cfg["interval_minutes"])).timestamp(), config_id))
 
-    def comparison(self):
+    def comparison(self, *, preview_ids=None):
         with self._lock:
             config_row = self._db.execute("SELECT * FROM gallery_comparison WHERE id=1").fetchone()
             round_row = self._db.execute("SELECT * FROM gallery_rounds ORDER BY id DESC LIMIT 1").fetchone()
@@ -885,6 +898,11 @@ class Gallery:
                 for item in json.loads(round_row["items"]):
                     public = {key: item[key] for key in ("config_id", "group_id", "name", "model", "status")}
                     public["reasoning_effort"] = item.get("reasoning_effort", item.get("config", {}).get("reasoning_effort", "default"))
+                    # Keep the frozen roster for projection of partial round status and
+                    # finish time, but never spend a viewer's budget on hidden works.
+                    current["items"].append(public)
+                    if preview_ids is not None and item["config_id"] not in preview_ids:
+                        continue
                     work_id = item.get("work_id")
                     work = self._db.execute(f"SELECT {PREVIEW_COLUMNS} FROM gallery_runs WHERE id=? AND config_id=? AND round_id=?", (work_id, item["config_id"], round_row["id"])).fetchone() if work_id is not None else None
                     if work:
@@ -896,7 +914,6 @@ class Gallery:
                             if length <= 128 * 1024 and preview_bytes + length <= MAX_PREVIEW_BYTES:
                                 public["work"]["preview"] = preview
                                 preview_bytes += length
-                    current["items"].append(public)
             return {"config": config, "round": current}
 
     async def start_comparison(self, now=None):
@@ -971,7 +988,7 @@ class Gallery:
         return current
 
     @staticmethod
-    def _round_status(items):
+    def round_status(items):
         states = {item["status"] for item in items}
         if "interrupted" in states:
             return "interrupted"
@@ -1001,7 +1018,7 @@ class Gallery:
                     item.pop("work_id", None)
                 if item["status"] in {"queued", "running"}:
                     item["status"] = "interrupted"
-        status = self._round_status(items)
+        status = self.round_status(items)
         self._db.execute("UPDATE gallery_rounds SET items=?,status=?,finished_at=? WHERE id=?", (json.dumps(items), status, None if status == "running" else now.isoformat(), row["id"]))
         if status != "running":
             self._rearm_configs([item["config_id"] for item in items], now)

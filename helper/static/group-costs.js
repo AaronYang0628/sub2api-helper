@@ -58,15 +58,38 @@
 
   // Each cent × a two-decimal percent is exact in millionths. Sum in twelfths
   // of a millionth so ¥1,000 / 12 retains its full precision during allocation.
-  function monthlyText(twelfths) {
-    const digits = ((twelfths * 100n + 6n) / 12n).toString().padStart(9, '0');
+  function monthlyText(twelfths, groups = 1n) {
+    // Match money_text's eight-place half-even rounding, once after combining shares.
+    const n = twelfths * 100n, d = 12n * groups;
+    const whole = n / d, twice = (n % d) * 2n;
+    const digits = (whole + (twice > d || (twice === d && whole % 2n) ? 1n : 0n)).toString().padStart(9, '0');
     return `${digits.slice(0, -8)}.${digits.slice(-8).replace(/0+$/, '').padEnd(2, '0')}`;
+  }
+
+  const knownCount = overhead => Number.isSafeInteger(overhead.group_count) && overhead.group_count > 0;
+  function overheadBreakdown(overhead, source, base, monthly, editing = false) {
+    const row = (label, value, cls = '') => el('div', { class: `gc-expense-row ${cls}` }, el('span', {}, label), el('span', {}, value));
+    const label = source === 'paid' ? '本组订阅小计' : source === 'template' ? '本组订阅预算' : source === 'fixed' ? '固定月费' : '基础月费';
+    const count = Number.isSafeInteger(overhead.group_count) ? `${overhead.group_count} 个` : '数量待确认';
+    const split = knownCount(overhead) && present(overhead.share_cny)
+      ? `${money(overhead.total_cny)} ÷ ${overhead.group_count} ≈ ${money(overhead.share_cny)}` : '—';
+    return el('section', { class: 'gc-overhead' },
+      el('strong', {}, '运维费用分摊'),
+      el('small', {}, '近 30 天已付支出按记账原价平摊，不计折扣和未核实的定期流水。'),
+      overhead.categories.map(item => row(`${item.name} · ${item.entries} 笔`, money(item.amount_cny))),
+      row('运维费合计', money(overhead.total_cny)),
+      row(`本组运维份额（全站公开按量分组：${count}）`, split, 'gc-expense-share'),
+      row(label, money(base)),
+      row(editing ? '本组总月费预览' : '本组总月费', present(monthly)
+        ? `${money(base)} + ${money(overhead.share_cny)} ≈ ${money(monthly)}` : '—', 'gc-expense-total'),
+      overhead.group_count === 0 ? el('small', {}, '暂无可分摊的公开按量分组。')
+        : !present(base) ? el('small', {}, '基础月费未确定，不能只用运维份额估算回本倍率。') : null);
   }
 
   function editor(container, api, onSaved) {
     const state = {
       phase: 'collapsed', // collapsed | loading | ready | error
-      groups: [], items: [], subscriptions: [], period: '', annualPeriod: '', allocations: [], etag: '',
+      groups: [], items: [], subscriptions: [], overhead: null, period: '', annualPeriod: '', allocations: [], etag: '',
       groupId: null, draft: null, dirty: false, saving: false, error: '', loadError: '',
     };
     const root = el('div', { class: 'helper-gc' });
@@ -184,6 +207,7 @@
         if (Array.isArray(data.groups)) state.groups = data.groups;
         if (Array.isArray(data.items)) state.items = data.items;
         if (Array.isArray(data.subscriptions)) state.subscriptions = data.subscriptions;
+        state.overhead = data.overhead || null;
         state.period = `${data.start_date} 至 ${data.end_date}`;
         state.annualPeriod = data.annual_start_date ? `${data.annual_start_date} 至 ${data.end_date}` : '';
         if (Array.isArray(data.allocations)) state.allocations = data.allocations;
@@ -317,20 +341,30 @@
         others.length ? el('details', { class: 'gc-other', open: !visible.length },
           el('summary', {}, '添加暂无付款记录的平台'),
           el('ul', { class: 'gc-shares' }, others.map(row => shareRow(row, true)))) : null,
-        el('small', { class: 'gc-share-note' }, '不含未核实的定期流水和公共开支。同一平台各组占比合计最多 100%。'));
+        el('small', { class: 'gc-share-note' }, '订阅小计不含未核实的定期流水和另行分摊的运维费。同一平台各组占比合计最多 100%。'));
     }
     function preview(draft) {
-      if (draft.source !== 'paid') return '';
-      const missing = [];
+      if (draft.source === 'clear') return { message: state.overhead
+        ? '保存后将解除基础月费配置，运维份额仍按全站公开按量分组平摊。' : '保存后本组将不再分摊月费。' };
+      const missing = [], paid = draft.source === 'paid';
       let total = 0n;
-      for (const [id, share] of draft.platforms) {
-        const row = platformById(id);
-        const paid = scaled(share.annual ? row?.annual_paid_cny : row?.paid_cny);
-        if (paid === null) missing.push(row?.name || '未知平台');
-        else total += paid * scaled(share.percent) * (share.annual ? 1n : 12n) / (100n * SCALE);
+      if (draft.source === 'fixed') total = scaled(draft.fixed) * 12n;
+      else {
+        for (const [id, share] of paid ? draft.platforms : draft.shares) {
+          if (share.invalid) return {};
+          const row = paid ? platformById(id) : state.items.find(item => item.cost_id === id);
+          const amount = scaled(paid ? (share.annual ? row?.annual_paid_cny : row?.paid_cny) : row?.cny_amount);
+          if (amount === null) missing.push(row?.name || '未知平台');
+          else total += amount * scaled(share.percent) * (share.annual ? 1n : 12n) / (100n * SCALE);
+        }
       }
-      if (missing.length) return `${missing.join('、')} 暂无付款记录。可先保存，有流水后再计算。`;
-      return `本组折合月费：¥${monthlyText(total)}`;
+      if (missing.length) return { message: `${missing.join('、')} 暂无付款记录。可先保存，有流水后再计算。` };
+      const base = monthlyText(total), overhead = state.overhead;
+      if (!overhead) return { message: paid ? `本组折合月费：¥${base}` : '' };
+      const expenses = scaled(overhead.total_cny);
+      if (!knownCount(overhead) || !present(overhead.share_cny) || expenses === null) return { base };
+      const groups = BigInt(overhead.group_count);
+      return { base, monthly: monthlyText(total * groups + expenses * 12n, groups) };
     }
     function invalidRow(costId, share) {
       const unlink = el('button', { type: 'button', class: 'button small gc-unlink', disabled: state.saving, onclick: () => { state.draft.shares.delete(costId); state.dirty = true; paint(); } }, '解除');
@@ -347,19 +381,20 @@
     let footNodes = null;
     function refreshFoot() {
       if (!footNodes) return;
-      const { saveButton, feedback, status } = footNodes;
+      const { saveButton, feedback, expenses } = footNodes;
+      const verdict = validate();
+      const estimate = verdict.ok ? preview(state.draft) : {};
+      expenses?.replaceChildren(overheadBreakdown(state.overhead, state.draft.source, estimate.base, estimate.monthly, true));
+      saveButton.disabled = state.saving || !verdict.ok || !state.etag;
       // A write error must surface even when no group is selectable (no draft exists then).
       if (state.error) { feedback.textContent = state.error; feedback.className = 'gc-feedback gc-error'; return; }
       if (!state.draft) return;
-      const verdict = validate();
-      saveButton.disabled = state.saving || !verdict.ok || !state.etag;
       if (!state.etag) { feedback.textContent = '缺少配置版本号，无法保存；请重新读取。'; feedback.className = 'gc-feedback gc-error'; }
       else if (!verdict.ok) { feedback.textContent = verdict.message; feedback.className = state.dirty ? 'gc-feedback gc-error' : 'gc-feedback'; }
       else {
-        feedback.textContent = state.draft.source === 'clear' ? '保存后本组将不再分摊月费。' : preview(state.draft);
+        feedback.textContent = estimate.message || '';
         feedback.className = 'gc-feedback';
       }
-      status.textContent = allocationFor(state.groupId) ? `已保存：${describeAllocation(allocationFor(state.groupId))}` : '该分组尚未分摊成本';
     }
 
     function paint() {
@@ -367,7 +402,7 @@
       if (state.phase === 'collapsed') {
         root.replaceChildren(
           el('button', { type: 'button', class: 'button small gc-open', onclick: open }, '编辑分组成本'),
-          el('p', { class: 'caption gc-caption' }, '从「运营流水 → 官方订阅」读取付款记录。已关联的分组也按折扣前原价计算，不用重新绑定。'));
+          el('p', { class: 'caption gc-caption' }, '订阅按流水原价分摊。近 30 天的运维费另按全站公开按量分组平摊，固定月费请勿重复计入。'));
         return;
       }
       if (state.phase === 'loading') {
@@ -447,20 +482,25 @@
         if (state.phase === 'ready') onSaved?.(state.groupId);
       } }, '重新读取配置与流水');
       const feedback = el('p', { class: 'gc-feedback', role: 'status' });
-      const status = el('p', { class: 'caption gc-caption gc-status' });
-      footNodes = { saveButton, feedback, status };
+      const entry = allocationFor(state.groupId);
+      const expenses = state.overhead && draft ? el('div', { 'aria-live': 'polite' }) : null;
+      const saved = expenses && entry ? preview(freshDraft(state.groupId)) : null;
+      const status = el('p', { class: 'caption gc-caption gc-status' },
+        entry ? `已保存：${describeAllocation(entry)}` : state.overhead ? '该分组尚未配置基础月费' : '该分组尚未分摊成本',
+        saved ? ` · 含运维总月费 ${money(saved.monthly)}` : null);
+      footNodes = { saveButton, feedback, expenses };
 
       const body = state.groups.length ? [
         el('div', { class: 'gc-row' },
           el('label', { class: 'field gc-field-group' }, el('span', {}, '分组'), picker),
           el('label', { class: 'field gc-field-group' }, el('span', {}, '成本来源'), source), status),
-        sourceFields(),
-        el('small', { class: 'gc-visibility' }, '所有能在「模型价格统计」查看本组的成员，都能看到订阅成本分摊、经营数据和计算过程。'),
+        sourceFields(), expenses,
+        el('small', { class: 'gc-visibility' }, '所有能在「模型价格统计」查看本组的成员，都能看到运维和订阅成本分摊、经营数据和计算过程。'),
         el('details', { class: 'gc-ref' },
           el('summary', {}, '其他分组分摊参考'),
           reference),
       ] : [
-        el('p', { class: 'caption gc-caption' }, '暂无可用于价格统计的公开按量分组。'),
+        state.overhead ? overheadBreakdown(state.overhead) : el('p', { class: 'caption gc-caption' }, '暂无可用于价格统计的公开按量分组。'),
         referenceEntries.length ? el('div', { class: 'field' }, el('span', {}, '仍有历史分摊记录'), reference) : null,
       ];
 
@@ -506,7 +546,7 @@
     return el('div', { class: 'gc-equation' }, equation);
   }
 
-  function costBreakdown(rows, total) {
+  function costBreakdown(rows, total, hasOverhead) {
     const amounts = [];
     const platforms = rows.map(row => {
       const cycle = row.annual ? '年付' : '月付';
@@ -528,7 +568,7 @@
       ? `${amounts.map(money).join(' + ')} ≈ ` : '';
     return el('div', { class: 'gc-cost-breakdown' }, el('strong', {}, '订阅成本分摊'),
       el('div', { class: 'gc-cost-platforms' }, platforms),
-      el('div', { class: 'gc-cost-total' }, el('strong', {}, '本组折合月费合计'),
+      el('div', { class: 'gc-cost-total' }, el('strong', {}, hasOverhead ? '本组订阅小计' : '本组折合月费合计'),
         el('span', {}, sum, el('strong', {}, money(total)))),
       el('p', {}, '按付款记录的原价分摊，美元用记账时的汇率，不计折扣。只加总标有「本组」的金额。'));
   }
@@ -559,13 +599,22 @@
   // Use original prices for the ceiling step: even 200 / 12 rounded to eight
   // places would turn an exact 0.500 into a suggested 0.501 in some groups.
   function feeExpression(v, breakdown) {
-    if (v.source !== 'paid') return v.monthly_cny;
-    if (!breakdown.length) return null;
     const terms = [];
-    for (const row of breakdown) {
-      const share = row.allocations.find(item => item.current);
-      if (!present(row.paid_cny) || !present(share?.percent)) return null;
-      terms.push(`${row.paid_cny}${row.annual ? ' ÷ 12' : ''} × ${share.percent}%`);
+    if (v.source === 'paid') {
+      if (!breakdown.length) return null;
+      for (const row of breakdown) {
+        const share = row.allocations.find(item => item.current);
+        if (!present(row.paid_cny) || !present(share?.percent)) return null;
+        terms.push(`${row.paid_cny}${row.annual ? ' ÷ 12' : ''} × ${share.percent}%`);
+      }
+    } else {
+      if (!v.overhead) return v.monthly_cny;
+      if (!present(v.base_monthly_cny)) return null;
+      terms.push(v.base_monthly_cny);
+    }
+    if (v.overhead) {
+      if (!knownCount(v.overhead) || !present(v.overhead.total_cny) || !present(v.overhead.share_cny)) return null;
+      terms.push(`${v.overhead.total_cny} ÷ ${v.overhead.group_count}`);
     }
     return `(${terms.join(' + ')})`;
   }
@@ -583,7 +632,7 @@
       el('p', {}, '按全组近 30 天从余额扣费的用量估算。没有官方参考价的模型也算在内。金额和倍率按未舍入的数值计算和判定。'),
       target ? [
         formula('回本倍率', '本组月费 × 每元额度', '全组用量（乘倍率前）'),
-        formula('代入', `${v.monthly_cny} × ${v.credits_per_cny}`, v.standard_credits, v.break_even_multiplier),
+        formula('代入', `${v.overhead && exactFee ? exactFee : v.monthly_cny} × ${v.credits_per_cny}`, v.standard_credits, v.break_even_multiplier),
       ] : null,
       average ? [
         formula('平均收费倍率', '全组实际扣费', '全组用量（乘倍率前）'),
@@ -606,7 +655,8 @@
     const v = data || {}, status = Object.hasOwn(statuses, v.status) ? statuses[v.status] : null;
     const paid = v.source === 'paid';
     const breakdown = paid && Array.isArray(v.cost_breakdown) ? v.cost_breakdown : [];
-    const costLabel = paid ? '本组折合月费' : v.source === 'template' ? '月费预算' : '分组月费';
+    const base = v.overhead ? v.base_monthly_cny : v.monthly_cny;
+    const costLabel = v.overhead ? '本组总月费' : paid ? '本组折合月费' : v.source === 'template' ? '月费预算' : '分组月费';
     const figures = [
       ['近 30 天平均收费倍率', times(v.effective_multiplier)],
       [costLabel, present(v.monthly_cny) ? money(v.monthly_cny) + (paid ? '' : '/月') : '—'],
@@ -624,7 +674,8 @@
         el('dl', { class: 'gc-sum-grid' }, figures.map(pair => term(...pair)))),
       groupDeduction(v, costLabel),
       v.reason ? el('p', { class: 'gc-caption gc-sum-reason' }, v.reason) : null,
-      breakdown.length ? costBreakdown(breakdown, v.monthly_cny) : null,
+      breakdown.length ? costBreakdown(breakdown, base, v.overhead) : null,
+      v.overhead ? overheadBreakdown(v.overhead, v.source, base, v.monthly_cny) : null,
       el('div', { class: 'gc-foot' }, el('p', { class: 'gc-caption' }, '建议倍率不是你的扣费倍率。状态反映近 30 天的月费覆盖情况，不代表实际利润。'), calculation(v, status, breakdown)));
   }
 

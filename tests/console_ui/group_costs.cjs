@@ -425,6 +425,65 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
     await editor.getByRole('button', { name: '重新读取配置与流水', exact: true }).click();
     await picker.waitFor();
 
+    // Operating costs are automatic: only the base is edited or sent to the API.
+    const overhead = { categories: [
+      { category: 'servers', name: '服务器', amount_cny: '19.50', entries: 2 },
+      { category: 'fees', name: '手续费', amount_cny: '0.50', entries: 1 },
+    ], total_cny: '20.00', group_count: 3, share_cny: '6.66666667' };
+    const reload = editor.getByRole('button', { name: '重新读取配置与流水' });
+    const preview = editor.locator('.gc-overhead');
+    const previewTotal = preview.locator('.gc-expense-total span:last-child');
+    const groups = config.groups;
+    config.groups = [];
+    config.overhead = { ...overhead, group_count: 0, share_cny: null };
+    await reload.click();
+    await preview.getByText('暂无可分摊的公开按量分组。').waitFor();
+    assert.match(await preview.textContent(), /运维费合计¥20.00/);
+    assert.equal(await previewTotal.textContent(), '—');
+    config.groups = groups;
+    config.overhead = overhead;
+    config.subscriptions.find(row => row.platform === 'kimi').annual_paid_cny = '200.00';
+    await reload.click();
+    await picker.waitFor();
+    await picker.selectOption('2');
+    await source.selectOption('fixed');
+    await fixedInput.fill('300');
+    assert.equal(await previewTotal.textContent(), '¥300.00 + ¥6.66666667 ≈ ¥306.66666667');
+    await fixedInput.fill('');
+    assert.equal(await previewTotal.textContent(), '—', 'invalid drafts do not keep a previous total');
+    await source.selectOption('template');
+    await group2C1Box.check();
+    await c1Percent.fill('25');
+    assert.equal(await previewTotal.textContent(), '¥125.00 + ¥6.66666667 ≈ ¥131.66666667');
+    await source.selectOption('clear');
+    assert.equal(await previewTotal.textContent(), '—');
+    assert.match(await editor.locator('.gc-feedback').textContent(), /运维份额仍按全站公开按量分组平摊/);
+    await save.click();
+    await editor.getByText('该分组尚未配置基础月费', { exact: true }).waitFor();
+    assert.equal(await previewTotal.textContent(), '—');
+    await editor.getByText('添加暂无付款记录的平台').click();
+    await gemini.check();
+    assert.match(await preview.textContent(), /基础月费未确定/);
+    assert.equal(await previewTotal.textContent(), '—');
+    await gemini.uncheck();
+    await kimiAnnual.check();
+    const exactTotal = '¥16.66666667 + ¥6.66666667 ≈ ¥23.33333333';
+    assert.equal(await previewTotal.textContent(), exactTotal, 'sum the original fractions, not the two rounded shares');
+    await save.click();
+    await editor.getByText('已保存：Kimi 年付折月 100% · 含运维总月费 ¥23.33333333').waitFor();
+    assert.deepEqual(writes.at(-1).body, { group_id: 2, fixed_cny: null, shares: [], platforms: [{ platform: 'kimi', percent: '100', annual: true }] });
+    await editor.getByRole('textbox', { name: /Kimi 在本组/ }).fill('50');
+    assert.equal(await previewTotal.textContent(), '¥8.33333333 + ¥6.66666667 ≈ ¥15.00');
+    assert.match(await editor.locator('.gc-status').textContent(), /含运维总月费 ¥23.33333333/, 'a draft never changes the saved figure');
+    delete config.overhead;
+    await reload.click();
+    await preview.waitFor({ state: 'detached' });
+    await editor.getByText('本组折合月费：¥16.66666667').waitFor();
+    config.overhead = overhead;
+    await reload.click();
+    await preview.waitFor();
+    assert.equal(await previewTotal.textContent(), exactTotal);
+
     // The shared break-even summary renders figures, reasons and derivations without any request.
     const beforeSummary = requests.length;
     assert(writes.every(({ body }) => Array.isArray(body.platforms) && Array.isArray(body.shares) && 'fixed_cny' in body
@@ -542,6 +601,41 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
     assert.deepEqual(await breakdown.locator('.gc-cost-current span:last-child').allTextContents(), ['¥60.00', '¥240.00']);
     await summaryPanel.locator('.gc-sum-detail summary').click();
     assert((await summaryPanel.locator('.gc-equation').nth(1).textContent()).includes('300.00 × 10'));
+    const expenses = summaryPanel.locator('.gc-overhead');
+    const overall = expenses.locator('.gc-expense-total span:last-child');
+    const shared = { ...combined, overhead, base_monthly_cny: '16.66666667', monthly_cny: '23.33333333',
+      credits_per_cny: '9', standard_credits: '420.00', actual_credits: '210.00', actual_cny: '23.33333333',
+      fee_comparison: '=', difference_cny: '0.00', coverage_percent: '100.00', status: 'balanced', effective_multiplier: '0.5',
+      cost_breakdown: [{ ...yearly, name: 'Kimi', platform: 'kimi', paid_cny: '200.00', monthly_cny: '16.66666667', entries: 1,
+        allocations: [{ ...yearly.allocations[1], percent: '100', amount_cny: '16.66666667' }] }] };
+    for (const [usage, rate] of [['420.00', '0.5'], ['419.999999999', '0.501']]) {
+      await renderSummary({ ...shared, standard_credits: usage, suggested_multiplier: rate });
+      const details = await summaryPanel.locator('.gc-sum-detail').textContent();
+      assert(details.includes(`(200.00 ÷ 12 × 100% + 20.00 ÷ 3) × 9 ÷ ${usage} 按 0.001 向上取整，得到 ${rate}×`));
+      assert.equal(await summaryPanel.locator('math mfrac').nth(1).locator('mtext').first().textContent(), '(200.00 ÷ 12 × 100% + 20.00 ÷ 3) × 9');
+      assert.equal(await overall.textContent(), exactTotal);
+      assert.equal(await breakdown.locator('.gc-cost-total').textContent(), '本组订阅小计¥16.66666667');
+      assert.match(await deduction.textContent(), /= 本组总月费 ¥23.33333333/);
+      for (const label of ['服务器 · 2 笔¥19.50', '手续费 · 1 笔¥0.50', '运维费合计¥20.00', '全站公开按量分组：3 个', '¥20.00 ÷ 3 ≈ ¥6.66666667']) {
+        assert((await expenses.textContent()).includes(label), `operating cost details include ${label}`);
+      }
+    }
+    for (const source of ['fixed', 'template']) {
+      await renderSummary({ ...estimate, source, overhead: { ...overhead, group_count: 4, share_cny: '5.00' }, base_monthly_cny: '295.00' });
+      assert.equal(await overall.textContent(), '¥295.00 + ¥5.00 ≈ ¥300.00');
+      assert((await summaryPanel.locator('.gc-sum-detail').textContent()).includes('(295.00 + 20.00 ÷ 4) × 10 ÷ 6000 按 0.001 向上取整，得到 0.5×'));
+    }
+    await renderSummary({ overhead, base_monthly_cny: null, monthly_cny: null, reason: '未配置该分组的月费' });
+    assert.equal(await overall.textContent(), '—');
+    assert.equal(await statusLabel.count(), 0);
+    assert.match(await expenses.innerText(), /¥20.00 ÷ 3 ≈ ¥6.66666667/);
+    await renderSummary({ source: 'paid', cost_breakdown: combined.cost_breakdown, base_monthly_cny: '300.00', monthly_cny: null,
+      overhead: { ...overhead, group_count: null, share_cny: null }, reason: '无法确认全站公开按量分组或本组资格，无法分摊运维费用' });
+    assert.equal(await overall.textContent(), '—');
+    assert.match(await breakdown.locator('.gc-cost-total').textContent(), /¥300.00/);
+    assert.doesNotMatch(await summaryPanel.textContent(), /undefined|null|状态判断：|按 0.001 向上取整/);
+    await renderSummary(shared);
+    await summaryPanel.locator('.gc-sum-detail summary').click();
     await page.screenshot({ path: path.join(directory, 'group-costs-light.png'), fullPage: true });
     assert.equal(requests.length, beforeSummary, 'the summary never reads anything');
 
@@ -566,7 +660,12 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
     for (const width of [390, 320]) {
       await page.setViewportSize({ width, height: 844 });
       assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), `the editor never overflows ${width}px`);
-      if (width === 320) await page.screenshot({ path: path.join(directory, 'group-costs-mobile.png'), fullPage: true });
+      const fits = await page.locator('.gc-overhead, .gc-expense-row').evaluateAll(nodes => nodes.every(node => {
+        const { left, right } = node.getBoundingClientRect();
+        return left >= 0 && right <= innerWidth && node.scrollWidth <= node.clientWidth + 1;
+      }));
+      assert(fits, `operating cost rows fit at ${width}px`);
+      await page.screenshot({ path: path.join(directory, width === 320 ? 'group-costs-mobile.png' : 'group-costs-390.png'), fullPage: true });
     }
     // Missing inputs disable only dependent calculations, not the whole summary.
     const unpriced = { ...combined, suggested_multiplier: null, break_even_multiplier: null, status: null,

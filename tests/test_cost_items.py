@@ -1,3 +1,4 @@
+from datetime import datetime, timezone
 from decimal import Decimal
 from tempfile import TemporaryDirectory
 import unittest
@@ -31,6 +32,8 @@ class CostApiTests(unittest.TestCase):
         self.store = Store(config.db_path)
         self.client = self.enterContext(TestClient(create_app(config, store=self.store, background=False), raise_server_exceptions=False))
         self.auth = {'Authorization': 'Bearer ' + config.admin_token}
+        self.now = datetime(2027, 1, 31, 16, 7, 59, tzinfo=timezone.utc)
+        self.client.app.state.engine.costs.clock = lambda: self.now
 
     def get(self, path):
         resp = self.client.get(path, headers=self.auth)
@@ -145,6 +148,92 @@ class CostApiTests(unittest.TestCase):
         self.assertEqual(self.view()['items'][0]['revision'], 2)
         self.assertEqual(self.view()['categories']['expense'], [{'category': 'network', 'amount': '7.32', 'actual_amount': '7.32'}])
 
+    def test_cost_time_preserves_old_replays_and_rate_with_explicit_clear(self):
+        self.rates()
+        self.save([cost(period='month', paid_at=None, paid_time='10:30')], 422)
+        self.save([cost(paid_time='26:00')], 422)
+        saved = self.save([cost(paid_time='10:30')])
+        row, = saved['cost_items']
+        self.rates(usd='9.99')
+        # Whole-document editors with or without an ID may not know about minutes.
+        self.assertEqual(self.save([cost()]), saved)
+        self.assertEqual(self.save([cost(cost_id=row['cost_id'])]), saved)
+        self.assertEqual(self.view()['items'][0]['revision'], 1)
+        path = COSTS + '/' + row['cost_id']
+        self.put(path, {'paid_time': '12:00:00'}, 422)
+        self.put(path, {'paid_time': '00:00'})
+        self.put(path, {'name': '机房续费'})
+        single, = self.view()['items']
+        self.assertEqual((single['id'], single['paid_time'], single['note'], single['amount'], single['cny_per_usd']),
+                         (row['entry_id'], '00:00', '机房续费', '7.32', '7.25'))
+        self.assertIsNone(self.put(path, {'paid_time': None})['paid_time'])
+        self.assertIsNone(self.view()['items'][0]['paid_time'])
+        history = self.get(f"{OPERATIONS}/entries/{row['entry_id']}/history")
+        self.assertEqual([r['new']['paid_time'] for r in history], ['10:30', '00:00', '00:00', None])
+
+    def test_no_id_replay_reserves_explicit_minutes_before_omitted_minutes(self):
+        self.rates()
+        rows = [cost(), cost(paid_time=None), cost(paid_time=''), cost(paid_time='10:30')]
+        saved = self.save(rows)['cost_items']
+        self.assertEqual([r['paid_time'] for r in saved], ['00:07'] * 3 + ['10:30'])
+        self.now = self.now.replace(minute=15)
+        self.assertEqual(self.save(rows)['cost_items'], saved)
+        self.assertEqual(self.get(SETTINGS)['cost_items'], saved)
+        self.assertEqual([(item['paid_time'], item['revision']) for item in self.view()['items']],
+                         [('10:30', 1)] + [('00:07', 1)] * 3)
+        for ambiguous in (cost(), cost(paid_time=None), cost(paid_time='')):
+            self.save([ambiguous], 409)
+        self.save([])
+        self.save(rows, 409)
+        self.assertEqual(self.view()['total'], 4)
+
+    def test_no_id_replay_preserves_ids_when_default_equals_an_explicit_minute(self):
+        self.rates()
+        rows = [cost(paid_time=None), cost(paid_time='00:07')]
+        saved = self.save(rows)
+        self.now = self.now.replace(minute=15)
+        self.assertEqual(self.save(rows), saved)
+
+    def test_cost_blank_replays_and_explicit_correction(self):
+        self.rates()
+        rows = [cost(cost_id='receipt', paid_time=None), cost(paid_time='00:00'), cost(paid_time='')]
+        saved = self.save(rows)
+        self.now = self.now.replace(minute=15)
+        self.assertEqual(self.save(rows), saved)
+        self.assertEqual(self.save(rows[::-1])['cost_items'], saved['cost_items'][::-1])
+        self.assertEqual([(r['date'], r['paid_time'], r['revision']) for r in self.view()['items']],
+                         [(DAY, '00:07', 1), (DAY, '00:07', 1), (DAY, '00:00', 1)])
+        current = self.client.get(SETTINGS, headers=self.auth)
+        edited = current.json()['cost_items']
+        edited[-1]['paid_time'] = None
+        self.save(edited, headers={'If-Match': current.headers['etag']})
+        self.assertIsNone(self.put(COSTS + '/receipt', {'name': '无时间凭证'})['paid_time'])
+        entry = next(r for r in self.view()['items'] if r['id'] == edited[-1]['entry_id'])
+        self.assertIsNone(entry['paid_time'])
+
+    def test_save_and_rename_leave_unknown_historical_cost_time_unknown(self):
+        self.rates()
+        saved = self.save([cost()])
+        row, = saved['cost_items']
+        row.pop('paid_time')
+        self.store.set_setting('pricing_settings', saved)
+        with self.store._db as db:
+            db.execute('UPDATE cashbook_entries SET paid_time=NULL WHERE id=?', (row['entry_id'],))
+        self.now = self.now.replace(minute=24)
+        self.assertIsNone(self.save([cost(paid_time=None)])['cost_items'][0]['paid_time'])
+        self.assertEqual(self.view()['items'][0]['revision'], 1)
+        self.assertIsNone(self.put(COSTS + '/' + row['cost_id'], {'name': '旧凭证'})['paid_time'])
+        receipt, = self.view()['items']
+        self.assertEqual((receipt['id'], receipt['paid_time'], receipt['revision']), (row['entry_id'], None, 2))
+
+    def test_no_id_replay_does_not_guess_between_costs_with_different_minutes(self):
+        self.rates()
+        rows = [cost(paid_time='05:45'), cost(paid_time='11:00')]
+        saved = self.save(rows)
+        self.assertEqual(self.save(rows[::-1])['cost_items'], saved['cost_items'][::-1])
+        self.save([cost()], 409)
+        self.assertEqual([r['paid_time'] for r in self.view()['items']], ['11:00', '05:45'])
+
     def test_budget_then_payment_retries_and_authoritative_correction(self):
         self.rates()
         draft = cost(period='month', paid_at=None, payment_icon='wechat', payment_method='微信')
@@ -154,8 +243,15 @@ class CostApiTests(unittest.TestCase):
         self.assertEqual((row['cny_amount'], Decimal(row['amount'])), ('7.32', Decimal('73.20')))
         self.rates(usd='8')
         path = COSTS + '/' + row['cost_id']
-        linked = self.put(path, {'paid_at': DAY})
+        self.assertIsNone(row['paid_time'])
+        self.now = self.now.replace(minute=18)
+        payment = {'paid_at': DAY, 'paid_time': None}
+        linked = self.put(path, payment)
+        self.now = self.now.replace(minute=23)
+        self.assertEqual(self.put(path, payment), linked)
+        self.assertEqual(self.get(SETTINGS)['cost_items'][0]['paid_time'], '00:18')
         entry = self.view()['items'][0]
+        self.assertEqual((linked['paid_time'], entry['paid_time'], entry['date']), ('00:18', '00:18', DAY))
         self.assertEqual((entry['id'], entry['amount'], entry['currency'], entry['original_amount'], entry['cny_per_usd']),
                          (linked['entry_id'], '7.32', 'USD', '1.01', '7.25'))
         update = {'original_amount': '2.01', 'payment_method': '新凭证'}

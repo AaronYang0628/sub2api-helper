@@ -1,6 +1,6 @@
 'use strict';
 // The bound site's calendar and ledger determine the next occurrence. The preview is not a payment.
-function costScheduleControl(item, period, paidDate) {
+function costScheduleControl(item, period, paidDate, paidTime) {
   const toggle = el('input', { type: 'checkbox', name: 'recurring', checked: item?.recurring === true });
   const caption = el('span', {});
   const today = Object.fromEntries(new Intl.DateTimeFormat('en-US', { month: 'numeric', day: 'numeric', timeZone: state.status.timezone || 'Asia/Shanghai' })
@@ -49,6 +49,7 @@ function costScheduleControl(item, period, paidDate) {
     for (const opt of day.options) opt.disabled = Number(opt.value) > max;
     if (Number(day.value) > max) day.value = String(max);
     paidDate.disabled = lockedDate(); paidDate.required = !paidDate.disabled && (period.value === 'day' || !!item?.entry_id);
+    paidTime.disabled = paidDate.disabled || !paidDate.value;
     result = ''; error = ''; display();
     if (!enabled()) return;
     try {
@@ -70,6 +71,7 @@ function costScheduleControl(item, period, paidDate) {
   day.addEventListener('change', () => { dayChosen = true; update(); });
   month.addEventListener('change', () => { monthChosen = true; update(); });
   period.addEventListener('change', () => { toggle.checked = false; update(); });
+  paidDate.addEventListener('input', () => { paidTime.disabled = !paidDate.value; });
   queueMicrotask(() => { root.closest('form')?.addEventListener('input', display); update(); });
   return { root, values() {
     if (enabled() && !result) throw new Error(error || '请等待记账日期确认后再保存');

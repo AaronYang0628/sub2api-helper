@@ -121,7 +121,7 @@
 .dark .helper-ops .ov-table tbody tr:hover td { background: #1e293b; }
 .helper-ops .ov-table tbody tr:last-child td { border-bottom: 0; }
 .helper-ops .ov-table .ov-table-state { padding: 3rem 0; text-align: center; white-space: normal; color: var(--ov-ink-2); }
-.helper-ops .ov-note { white-space: normal; min-width: 10rem; max-width: 18rem; overflow-wrap: anywhere; }
+.helper-ops .ov-table td.ov-note { white-space: pre-wrap; min-width: 10rem; max-width: 18rem; overflow-wrap: anywhere; }
 .ov-platform { font-size: .75rem; color: var(--ov-ink-2); }
 .ov-platform-badge { display: inline-flex; align-items: center; gap: .25rem; vertical-align: middle; white-space: nowrap; }
 .ov-platform-badge svg { flex: none; }

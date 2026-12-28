@@ -10,6 +10,8 @@ import sqlite3
 import threading
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+from .credentials import CredentialVault
+
 
 MAIL_KINDS = frozenset(("idle_reminder", "reminder_test", "manual_console", "manual_native"))
 MAIL_HISTORY_LIMIT = 20000
@@ -41,6 +43,8 @@ class Store:
         if path != ":memory:":
             Path(path).parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
+        self._path = path
+        self.mail_vault = None
         self._db = sqlite3.connect(path, check_same_thread=False, timeout=15)
         self._db.row_factory = sqlite3.Row
         with self._lock, self._db:
@@ -83,7 +87,8 @@ class Store:
                   rule_id INTEGER,
                   rule_name TEXT NOT NULL DEFAULT '',
                   subject TEXT NOT NULL DEFAULT '',
-                  actor_id INTEGER
+                  actor_id INTEGER,
+                  content_sealed BLOB
                 );
                 CREATE INDEX IF NOT EXISTS idx_mail_history_scope_id ON mail_history(scope, id DESC);
                 CREATE INDEX IF NOT EXISTS idx_mail_history_scope_user ON mail_history(scope, user_id, id DESC);
@@ -113,6 +118,9 @@ class Store:
                   PRIMARY KEY (scope, user_id)
                 );
             """)
+            if "content_sealed" not in {row["name"] for row in self._db.execute("PRAGMA table_info(mail_history)")}:
+                self._db.execute("ALTER TABLE mail_history ADD COLUMN content_sealed BLOB")
+            self._db.execute("CREATE INDEX IF NOT EXISTS idx_mail_history_sealed ON mail_history(id) WHERE content_sealed IS NOT NULL")
 
     def _kind(self, kind):
         if kind not in self.kinds:
@@ -417,8 +425,23 @@ class Store:
     def bind_mail_scope(self, site):
         return self._mail_scope(site, bind=True)
 
+    def _mail_vault(self):
+        # Called under the store lock. Standalone engines have no app-provided vault.
+        if self.mail_vault is None:
+            self.mail_vault = CredentialVault(self, self._path)
+        return self.mail_vault
+
+    def mail_content(self, scope, history_id):
+        with self._lock:
+            scope_key, _ = self._mail_scope(scope, bind=False)
+            row = self._db.execute("SELECT content_sealed FROM mail_history WHERE scope=? AND id=?",
+                                   (scope_key, history_id)).fetchone()
+            if row is None or row["content_sealed"] is None:
+                return None
+            return self._mail_vault().open_mail(scope_key, history_id, row["content_sealed"])
+
     def record_mail(self, *, scope="", kind, user_id, recipient="", username="",
-                    rule_id=None, rule_name="", subject="", actor_id=None, at=None,
+                    rule_id=None, rule_name="", subject="", body=None, actor_id=None, at=None,
                     tone=None, tone_label=""):
         if kind not in MAIL_KINDS:
             raise ValueError("Unknown mail kind")
@@ -470,6 +493,18 @@ class Store:
                    )""",
                 (scope_key, scope_key, MAIL_HISTORY_LIMIT),
             )
+            has_content = False
+            if body is not None:
+                # SMTP already succeeded. Commit the history and marks before a snapshot failure
+                # could roll them back, keeping the lock through both transactions.
+                self._db.commit()
+                try:
+                    sealed = self._mail_vault().seal_mail(scope_key, cur.lastrowid, subject, body)
+                    with self._db:
+                        self._db.execute("UPDATE mail_history SET content_sealed=? WHERE id=?", (sealed, cur.lastrowid))
+                    has_content = True
+                except (RuntimeError, sqlite3.Error):
+                    pass
             return {
                 "id": cur.lastrowid,
                 "at": stamp,
@@ -481,6 +516,7 @@ class Store:
                 "rule_name": rname,
                 "subject": subj,
                 "actor_id": aid,
+                "has_content": has_content,
             }
 
     def mail_history_page(self, *, scope="", page=1, page_size=20, max_id=None, kind="all", user_id=None):
@@ -515,14 +551,14 @@ class Store:
                 ).fetchone()[0]
             rows = self._db.execute(
                 f"""SELECT id, at, kind, user_id, recipient, username,
-                           rule_id, rule_name, subject, actor_id
+                           rule_id, rule_name, subject, actor_id, content_sealed IS NOT NULL AS has_content
                     FROM mail_history
                     WHERE {where} AND id <= ?
                     ORDER BY id DESC LIMIT ? OFFSET ?""",
                 tuple(params + [snapshot, page_size, (page - 1) * page_size]),
             ).fetchall()
             return {
-                "items": [dict(r) for r in rows],
+                "items": [dict(r, has_content=bool(r["has_content"])) for r in rows],
                 "page": page,
                 "page_size": page_size,
                 "total": total,

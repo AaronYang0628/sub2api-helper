@@ -2,6 +2,8 @@
 'use strict';
 const assert = require('node:assert/strict');
 const path = require('node:path');
+const fs = require('node:fs/promises');
+const os = require('node:os');
 const { createRequire } = require('node:module');
 const root = path.resolve(__dirname, '../..');
 const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.env.HELPER_PLAYWRIGHT_PATH || 'playwright-core');
@@ -16,6 +18,7 @@ const groups = [11, 12, 13, 21].map(id => ({
 }));
 
 (async () => {
+  const shots = await fs.mkdtemp(path.join(os.tmpdir(), 'helper-group-ops-'));
   const browser = await chromium.launch({ executablePath: process.env.HELPER_CHROMIUM_PATH || '/usr/bin/chromium',
     headless: true, args: ['--no-sandbox', '--disable-dev-shm-usage'] });
   try {
@@ -24,9 +27,9 @@ const groups = [11, 12, 13, 21].map(id => ({
     await page.clock.install({ time: new Date(now) });
     await page.addInitScript(() => sessionStorage.setItem('helper_setup_session', 'fixture-only'));
     const errors = [], dialogs = [];
-    let pending, campaigns = [], expired = false;
+    let pending, campaigns = [], expired = false, dismiss = false;
     page.on('pageerror', error => errors.push(error.message));
-    page.on('dialog', dialog => { dialogs.push(dialog.type()); return dialog.accept(); });
+    page.on('dialog', dialog => { dialogs.push(dialog.type()); return dismiss ? dialog.dismiss() : dialog.accept(); });
     await page.route('**/*', async route => {
       const request = route.request(), url = new URL(request.url()), key = url.pathname;
       if (url.origin === origin && request.method() === 'GET') {
@@ -38,6 +41,13 @@ const groups = [11, 12, 13, 21].map(id => ({
         if (key === `${admin}/status`) return route.fulfill({ json: { timezone, upstream_url: origin, engine: { running: true } } });
         if (key === api) return route.fulfill({ json: { native_ui: true, groups, timezone, now, campaigns } });
         if (key === `${api}/campaigns`) return route.fulfill(expired ? { status: 401, json: { detail: '登录过期' } } : { json: { campaigns } });
+      }
+      if (url.origin === origin && request.method() === 'DELETE' && key === pending?.key && pending.remove) {
+        const { remove, conflict } = pending;
+        pending = null;
+        if (conflict) return route.fulfill({ status: 409, json: { detail: '仍有分组待恢复' } });
+        campaigns = campaigns.filter(row => row.id !== remove);
+        return route.fulfill({ json: { ok: true } });
       }
       if (url.origin === origin && request.method() === 'POST' && key === pending?.key) {
         const { json } = pending;
@@ -78,7 +88,10 @@ const groups = [11, 12, 13, 21].map(id => ({
     await page.locator('#navigation a[href="#groups"][aria-current=page]').waitFor();
     await button('预览活动').waitFor();
     assert.equal(await field('reduction').inputValue(), '0.1');
-    assert.equal(await field('duration_minutes').inputValue(), '60');
+    const duration = field('duration_minutes');
+    assert.equal(await duration.inputValue(), '720');
+    assert.deepEqual(await duration.evaluate(node => Array.from(node.options, o => [Number(o.value), o.text])),
+      [[720, '半天'], [1440, '1 天'], [4320, '3 天'], [10080, '1 周'], [20160, '2 周'], [43200, '1 个月（30 天）']]);
     assert.equal(await field('start_mode').inputValue(), 'now');
     assert.equal(await field('banner_text').getAttribute('maxlength'), '100');
     await field('platform').selectOption('openai');
@@ -93,13 +106,40 @@ const groups = [11, 12, 13, 21].map(id => ({
     assert.deepEqual(await selected(), [11, 13]);
     await button('清空').click();
 
+    const banner = ops.locator('.go-banner-preview');
+    const themes = ops.getByRole('group', { name: '横幅主题色' });
+    const radio = name => themes.getByRole('radio', { name, exact: true });
+    assert.deepEqual(await field('banner_theme').evaluateAll(nodes => nodes.map(n => n.value)), ['violet', 'blue', 'teal', 'amber', 'rose']);
+    assert(await radio('紫色').isChecked());
+    await field('banner_text').fill('   ');
+    assert.equal(await banner.count(), 0);
+    await field('banner_text').fill('周末限时优惠');
+    await unavailable('预览活动');
+    const palette = () => banner.evaluate(node => [getComputedStyle(node).backgroundColor,
+      getComputedStyle(node, '::before').backgroundImage, getComputedStyle(node.querySelector('time span')).color,
+      getComputedStyle(node.querySelector('b')).backgroundColor]);
+    const colors = [await palette()];
+    await radio('紫色').focus();
+    for (const name of ['蓝色', '青绿', '琥珀', '玫红', '紫色']) {
+      await page.keyboard.press('ArrowRight');
+      const choice = radio(name);
+      assert(await choice.isChecked());
+      assert(await choice.evaluate(n => n.matches(':focus-visible') && getComputedStyle(n.parentElement).outlineStyle !== 'none'));
+      assert.equal(await banner.getAttribute('data-banner-theme'), await choice.inputValue());
+      if (name !== '紫色') colors.push(await palette());
+    }
+    for (const index of colors[0].keys()) assert.equal(new Set(colors.map(c => c[index])).size, 5);
+    await field('banner_text').fill('');
+    assert.equal(await banner.count(), 0);
+
     for (const scheduled of [false, true]) {
       const name = scheduled ? '晚间特惠' : '午间特惠', banner_text = `${name} · 体验组 & 常用组`;
       const id = (scheduled ? 'b' : 'a').repeat(32), start_at = scheduled ? '2026-12-23T12:30:00.000Z' : now;
-      const draft = { platform: 'openai', group_ids: [12], name, banner_text, reduction: '0.1',
-        duration_minutes: 60, start_at: scheduled ? start_at : null };
+      const banner_theme = scheduled ? 'teal' : 'violet';
+      const draft = { platform: 'openai', group_ids: [12], name, banner_text, banner_theme, reduction: '0.1',
+        duration_minutes: scheduled ? 43200 : 720, start_at: scheduled ? start_at : null };
       const group = { id: 12, name: groups[1].name, original: '1.35', discounted: '1.25', status: 'pending', message: '' };
-      const preview = { id, name, banner_text, platform: 'openai', start_at, end_at: new Date(Date.parse(start_at) + 3600000).toISOString(),
+      const preview = { id, name, banner_text, banner_theme, platform: 'openai', start_at, end_at: new Date(Date.parse(start_at) + draft.duration_minutes * 60000).toISOString(),
         reduction: '0.1', status: 'scheduled', groups: [group] };
       const token = `preview-${id}`;
       await field('platform').selectOption('openai');
@@ -109,16 +149,49 @@ const groups = [11, 12, 13, 21].map(id => ({
       if (scheduled) {
         await field('start_mode').selectOption('scheduled');
         await field('start_at').fill('2026-12-23T20:30');
+        const old = { ...preview, end_at: '2026-12-24T00:30:00.000Z', banner_theme: undefined };
+        await post(button('预览活动'), '/campaigns/preview', { ...draft, duration_minutes: 720, banner_theme: 'violet' },
+          { token: 'outdated-theme', preview: old });
+        await button('确认创建').waitFor();
+        assert.deepEqual(await palette(), colors[0], 'legacy previews default to violet');
+        await radio('青绿').check();
+        await unavailable('确认创建');
+        assert.deepEqual(await palette(), colors[2]);
+        await post(button('预览活动'), '/campaigns/preview', { ...draft, duration_minutes: 720 },
+          { token: 'outdated-duration', preview: { ...old, banner_theme } });
+        await button('确认创建').waitFor();
+        await duration.selectOption('43200');
+        await unavailable('确认创建');
+        assert.equal(await banner.locator('time').textContent(), '限时30 天00:00:00');
+        for (const width of [1280, 320]) {
+          await page.setViewportSize({ width, height: 800 });
+          await themes.evaluate(node => node.scrollIntoView({ behavior: 'instant', block: 'center' }));
+          assert(await themes.evaluate(node => node.scrollWidth <= node.clientWidth && document.documentElement.scrollWidth <= innerWidth));
+          await page.screenshot({ path: path.join(shots, `theme-${width}.png`), animations: 'disabled' });
+        }
       }
       await post(button('预览活动'), '/campaigns/preview', draft, { token, preview });
       await ops.getByText(/1\.25/).first().waitFor();
-      const banner = ops.locator('.go-banner-preview');
-      assert.equal(await banner.locator('span').innerText(), banner_text);
-      assert.equal(await banner.locator('time').innerText(), '剩余 01:00:00');
+      assert.equal(await banner.count(), 1, 'formal preview replaces the live banner');
+      assert.equal(await ops.locator('.go-output .go-banner-preview').getAttribute('data-banner-theme'), banner_theme);
+      assert.deepEqual(await palette(), colors[scheduled ? 2 : 0]);
+      assert.equal(await banner.locator(':scope > span').innerText(), banner_text);
+      assert.equal(await banner.locator('time').textContent(), scheduled ? '限时30 天00:00:00' : '限时12:00:00');
+      assert.equal(await banner.locator('time b').count(), 3);
       assert.equal(await banner.locator('a,button').count(), 0);
+      assert.match(await ops.locator('.go-output').innerText(), scheduled ? /开始：.*20:30:00.*结束：.*2027.*20:30:00/ : /开始：.*08:00:00.*结束：.*20:00:00/);
       if (scheduled) {
-        await page.setViewportSize({ width: 360, height: 760 });
-        assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+        const glow = () => banner.evaluate(node => getComputedStyle(node, '::before').animationName);
+        assert.notEqual(await glow(), 'none');
+        for (const width of [1280, 390, 320]) {
+          await page.setViewportSize({ width, height: 760 });
+          await page.evaluate(width => document.documentElement.classList.toggle('dark', width === 390), width);
+          await banner.evaluate(node => node.scrollIntoView({ behavior: 'instant', block: 'center' }));
+          assert(await banner.evaluate(node => document.documentElement.scrollWidth <= innerWidth && node.scrollWidth <= node.clientWidth));
+          await page.screenshot({ path: path.join(shots, `console-${width}.png`), animations: 'disabled' });
+        }
+        await page.emulateMedia({ reducedMotion: 'reduce' });
+        assert.equal(await glow(), 'none');
         await page.setViewportSize({ width: 1280, height: 800 });
       }
       const campaign = scheduled ? preview : { ...preview, status: 'running', groups: [{ ...group, status: 'active' }] };
@@ -126,7 +199,11 @@ const groups = [11, 12, 13, 21].map(id => ({
       const row = ops.locator(`[data-campaign-id="${id}"]`);
       const stop = button(scheduled ? '取消预约' : '提前结束', row);
       await stop.waitFor();
+      assert.equal(await button('删除', row).count(), 0, 'scheduled and active records cannot be deleted');
       assert((await row.innerText()).includes(name));
+      assert((await row.innerText()).includes(scheduled ? '青绿' : '紫色'));
+      assert(await radio('紫色').isChecked());
+      assert.equal(await banner.count(), 0);
       await ops.locator('.go-choices').getByText(scheduled ? '1.35×' : '1.25×', { exact: true }).first().waitFor();
       const before = dialogs.length;
       await post(stop, `/campaigns/${id}/stop`, {}, { campaign: { ...campaign, status: scheduled ? 'cancelled' : 'ended',
@@ -135,6 +212,48 @@ const groups = [11, 12, 13, 21].map(id => ({
       await stop.waitFor({ state: 'hidden' });
       await ops.locator('[data-go-id="12"]').filter({ hasText: '1.35×' }).waitFor();
     }
+
+    // A poll which has received JSON before deletion, but completes afterwards,
+    // must never repaint the removed row, even if abort cannot interrupt it.
+    const ended = campaigns.find(c => c.status === 'ended');
+    const row = ops.locator(`[data-campaign-id="${ended.id}"]`), remove = button('删除', row);
+    assert.equal(await button('删除').count(), 1, 'a cancelled record has no delete action');
+    if (await row.evaluate(node => node.open)) await row.locator('summary').click();
+    await remove.waitFor();
+    const beforeDelete = dialogs.length;
+    dismiss = true;
+    await remove.click();
+    dismiss = false;
+    assert.equal(await row.evaluate(node => node.open), false);
+    const key = `${api}/campaigns/${ended.id}`;
+    pending = { key, remove: ended.id, conflict: true };
+    await remove.click();
+    await page.getByText('仍有分组待恢复', { exact: true }).waitFor();
+    assert(await remove.isEnabled(), 'a refused deletion preserves the record and releases the controls');
+    await page.evaluate(endpoint => {
+      const json = Response.prototype.json;
+      Response.prototype.json = async function () {
+        const data = await json.call(this);
+        if (this.url === endpoint) {
+          Response.prototype.json = json;
+          await new Promise(resolve => { window.releasePoll = resolve; });
+        }
+        return data;
+      };
+    }, origin + api + '/campaigns');
+    await page.clock.fastForward(16000);
+    await page.waitForFunction(() => !!window.releasePoll);
+    pending = { key, remove: ended.id };
+    const [deleted] = await Promise.all([page.waitForResponse(origin + key), remove.click()]);
+    assert.equal(deleted.request().method(), 'DELETE');
+    assert.equal(deleted.request().headers().authorization, 'Bearer fixture-only');
+    assert.equal(deleted.request().postData(), null);
+    assert.deepEqual(dialogs.slice(beforeDelete), ['confirm', 'confirm', 'confirm']);
+    await row.waitFor({ state: 'detached' });
+    await page.evaluate(() => window.releasePoll());
+    await page.clock.runFor(100);
+    assert.equal(await row.count(), 0, 'late poll discarded');
+    assert.equal(await ops.locator('[data-campaign-id]').count(), 1);
 
     await button('分组同步').click();
     await field('platform').selectOption('openai');
@@ -189,6 +308,6 @@ const groups = [11, 12, 13, 21].map(id => ({
     await ops.waitFor({ state: 'detached' });
     assert.equal(await page.locator('[data-campaign-id]').count(), 0, 'expired sessions leave no activity details');
     assert.deepEqual(errors, []);
-    console.log('Console group operations regression passed');
+    console.log('Console group operations regression passed', shots);
   } finally { await browser.close(); }
 })().catch(error => { console.error(error); process.exitCode = 1; });

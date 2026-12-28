@@ -130,6 +130,46 @@ class CashbookTests(unittest.IsolatedAsyncioTestCase):
         # the public book never carries the management-only actual figures
         self.assertEqual((await book.view("2026-12", public=True))["summary"], {"income": "300.00", "expense": "500.00", "net": "-200.00"})
 
+    async def test_overhead_payments_only_group_real_original_expenses_on_this_site(self):
+        book, store = make()
+        other, _ = make(OTHER_SITE, store=store)
+        first, last = '2026-12-01', '2026-12-30'
+        self.assertEqual(book.overhead_payments(SITE, first, last), [])
+        await other.create(expense('99', category='fees'), 'other-site')
+        with self.assertRaises(CashbookError) as refused:
+            book.overhead_payments(OTHER_SITE, first, last)
+        self.assertEqual(refused.exception.status, 409)
+        store.set_setting('price_basis', {'cny_per_usd': '7.25'})
+        await book.create(expense('2', category='servers', currency='USD', discounted_amount='0.00'), 'dollars')
+        store.set_setting('price_basis', {'cny_per_usd': '10'})
+        await book.create(expense('0.01', last, category='servers'), 'fen')
+        await book.create(expense('2', category='network'), 'network')
+        await book.create(expense('3', category='electricity'), 'power')
+        imported = await book.create(expense('4', category='maintenance'), 'import')
+        with store._db:
+            store._db.execute("UPDATE cashbook_entries SET source='import' WHERE id=?", (imported['id'],))
+            cost = dict(cost_id='annual', category='fees', name='annual fee', currency='CNY',
+                        paid_at=first, original_amount='60', cny_amount='60', payment_icon='', payment_method='')
+            book.apply_cost_item(SITE, cost)
+            book.post_recurring_cost(SITE, cost, '2026-12-05', {**cost, 'cny_per_usd': None})
+        for category in ('subscription', 'refund', 'other_expense', book.add_category('自建')['id']):
+            await book.create(expense('99', category=category), category)
+        await book.create(income('99'), 'income')
+        for day in ('2026-11-30', '2026-12-31'):
+            await book.create(expense('99', day, category='fees'), day)
+        voided = await book.create(expense('99', category='fees'), 'void')
+        await book.void(voided['id'], EntryVoid(revision=1, reason='duplicate'))
+        self.assertEqual(book.overhead_payments(SITE, first, last), [
+            {'category': 'servers', 'name': '服务器', 'entries': 2, 'amount_cny': '14.51'},
+            {'category': 'network', 'name': '网络', 'entries': 1, 'amount_cny': '2.00'},
+            {'category': 'electricity', 'name': '电费', 'entries': 1, 'amount_cny': '3.00'},
+            {'category': 'maintenance', 'name': '运维', 'entries': 1, 'amount_cny': '4.00'},
+            {'category': 'fees', 'name': '手续费', 'entries': 1, 'amount_cny': '60.00'},
+        ])
+        self.assertEqual(book.overhead_payments(SITE, last, last), [
+            {'category': 'servers', 'name': '服务器', 'entries': 1, 'amount_cny': '0.01'},
+        ])
+
     async def test_amounts_are_added_as_exact_fen(self):
         book, _ = make()
         for index, amount in enumerate(["0.10", "0.20", "19.99", "0.01", "123456789.01"]):
@@ -169,6 +209,123 @@ class CashbookTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await west.view("2026-04"))["items"][0]["date"], "2026-04-29")
         self.assertEqual((await west.view("2026-04"))["timezone"], "America/Los_Angeles")
 
+    async def test_manual_defaults_use_save_minute_only_once_in_site_zone(self):
+        book, store = make()
+        self.addCleanup(store.close)
+        await book.sync(FakeUpstream([order(1, currency='USD')]))
+        with mock.patch.object(operations, 'utcnow', return_value='2027-01-31T16:07:59+00:00') as clock:
+            for key, request in [('income', income('1')), ('expense', expense('2', paid_time=None)),
+                                 ('linked', income('3', order_id=1, paid_time='')),
+                                 ('refund', linked_refund('1', 1, 'voucher', paid_time=' '))]:
+                row = await book.create(request, key)
+                self.assertEqual((row['date'], row['paid_time']), ('2026-12-01', '00:07'))
+                self.assertEqual((await book.history(row['id']))[0]['new']['paid_time'], '00:07')
+            clock.return_value = '2027-01-31T16:28:00+00:00'
+            for request in (income('1'), income('1', paid_time=None), income('1', paid_time='')):
+                first = await book.create(request, 'income')
+                self.assertEqual((first['paid_time'], first['revision']), ('00:07', 1))
+            with self.assertRaises(CashbookError):
+                await book.create(income('1', paid_time='00:07'), 'income')
+            self.assertEqual((await book.create(income('1', paid_time='00:00'), 'midnight'))['paid_time'], '00:00')
+            await book.update(first['id'], change(first, '清空', paid_time=''))
+            self.assertIsNone((await book.create(income('1'), 'income'))['paid_time'])
+
+    async def test_manual_time_replay_corrections_and_pagination(self):
+        book, store = make()
+        self.addCleanup(store.close)
+        for bad in ('1:23', '01:2', '24:00', '12:60', '00:01:00', '１２:００', 1234):
+            with self.subTest(bad=bad), self.assertRaises(ValidationError):
+                income('1', paid_time=bad)
+        # Entry IDs break ties; even a known midnight precedes a date without a known time.
+        for idx, minute in enumerate(('12:03', '23:59', '00:00', '12:03'), 1):
+            await book.create(income(str(idx), paid_time=minute, note='旧账'), str(idx))
+        unknown = await book.create(income('5', note='旧账'), '5')
+        await book.update(unknown['id'], change(unknown, '无时间凭证', paid_time=None))
+        expected = [('2.00', '23:59'), ('4.00', '12:03'), ('1.00', '12:03'), ('3.00', '00:00'), ('5.00', None)]
+        for public in (False, True):
+            pages = [await book.view('2026', n, 2, public=public) for n in (1, 2, 3)]
+            self.assertEqual([(r['amount'], r['paid_time']) for p in pages for r in p['items']], expected)
+        first = await book.create(income('1', paid_time='12:03', note='旧账'), '1')
+        for minute in (None, '12:04'):
+            with self.assertRaises(CashbookError) as refused:
+                await book.create(income('1', paid_time=minute, note='旧账'), '1')
+            self.assertEqual(refused.exception.status, 409)
+        saved = await book.update(first['id'], change(first, '旧版更正', note='补记'))
+        self.assertEqual(saved['paid_time'], '12:03')  # omitted by the old editor
+        saved = await book.update(first['id'], change(saved, '核对凭证', paid_time='23:58', note='<b>更正</b>'))
+        current = (await book.view('2026', public=True))['items'][1]
+        self.assertEqual((current['paid_time'], current['note']), ('23:58', '<b>更正</b>'))
+        self.assertNotIn('核对凭证', json.dumps(current, ensure_ascii=False))
+        saved = await book.update(first['id'], change(saved, '无法确认', paid_time=None))
+        self.assertIsNone(saved['paid_time'])
+        history = await book.history(first['id'])
+        self.assertEqual([(r['old']['paid_time'], r['new']['paid_time']) for r in history[1:]],
+                         [('12:03', '12:03'), ('12:03', '23:58'), ('23:58', None)])
+
+    async def test_order_minutes_are_local_immutable_and_reconciled_on_sync(self):
+        book, store = make()
+        self.addCleanup(store.close)
+        await book.sync(FakeUpstream([order(1, paid_at='2026-12-31T16:00:59Z')]))
+        booked, = (await book.view('2027'))['items']
+        self.assertEqual((booked['date'], booked['paid_time']), ('2027-01-01', '00:00'))
+        for bad in (None, '00:01'):
+            with self.assertRaises(CashbookError):
+                await book.update(booked['id'], change(booked, '不能篡改订单时间', paid_time=bad))
+        updated = await book.update(booked['id'], change(booked, '旧版编辑', note='备注'))
+        self.assertEqual(updated['paid_time'], '00:00')
+        await book.sync(FakeUpstream([order(1, paid_at='2026-12-31T16:02:00Z')]))
+        self.assertEqual(codes(await book.view('2027')), {1: 'changed'})
+        self.assertEqual((await book.view('2027', public=True))['items'][0]['paid_time'], '00:00')
+        await book.sync(FakeUpstream([order(1, status='REFUNDED', paid_at='2026-12-31T16:02:00Z')]))
+        self.assertEqual(codes(await book.view('2027')), {1: 'refunded'})
+
+    async def test_acknowledging_a_time_change_does_not_hide_later_payment_changes(self):
+        book, store = make()
+        self.addCleanup(store.close)
+
+        async def sync(when, amount='100.00'):
+            await book.sync(FakeUpstream([order(1, pay_amount=amount, paid_at=f'2026-12-{when}Z')]))
+            view = await book.view('2026')
+            self.assertEqual(view['summary']['income'], '100.00')
+            return codes(view)
+
+        self.assertEqual(await sync('05T02:00:00'), {})
+        self.assertEqual(await sync('05T02:01:00'), {1: 'changed'})
+        await book.acknowledge(1, '时分差异已核实')
+        self.assertEqual(await sync('05T02:01:59'), {})
+        for when, amount in [('05T02:01:59', '120.00'), ('05T02:03:00', '120.00'), ('06T02:03:00', '120.00')]:
+            self.assertEqual(await sync(when, amount), {1: 'changed'})
+            await book.acknowledge(1, '仅确认当前差异')
+            self.assertEqual(await sync(when, amount), {})
+
+    async def test_legacy_order_time_recovery_is_scoped_and_does_not_rewrite_history(self):
+        east, store = make()
+        self.addCleanup(store.close)
+        west, _ = make(OTHER_SITE, 'UTC', store)
+        await east.sync(FakeUpstream([order(n, paid_at='2026-12-05T18:05:59Z') for n in range(1, 8)]))
+        await west.sync(FakeUpstream([order(1, paid_at='2026-12-05T18:05:59Z')]))
+        await east.create(income('72', date='2026-12-06', note='旧备注'), 'manual')
+        with store._db as db:
+            db.execute('ALTER TABLE cashbook_entries DROP COLUMN paid_time')
+            for ident, assignment in ((2, 'amount=1'), (3, "paid_date='2026-12-05'"), (4, "paid_at='2026-12-05T12:05:00Z'"),
+                                      (5, "paid_at='bad date'"), (6, 'entry_id=1'), (7, "currency='USD'")):
+                db.execute(f'UPDATE cashbook_orders SET {assignment} WHERE scope=? AND order_id=?', (SITE, ident))
+            db.execute("UPDATE cashbook_revisions SET new_value='{}'")
+        make('', store=store)  # an unbound startup must not guess the time zone of either site
+        for _ in range(2):
+            east, _ = make(store=store)
+            items = (await east.view('2026'))['items']
+            self.assertEqual([(r['order_id'], r['paid_time']) for r in items if r['paid_time']], [(1, '02:05')])
+            self.assertEqual((items[0]['revision'], items[0]['amount']), (1, '72.00'))
+            self.assertEqual((await east.history(items[0]['id']))[0]['new'], {})
+            self.assertEqual((await east.view('2026', public=True))['items'][1]['note'], '旧备注')
+            self.assertIsNone((await west.view('2026'))['items'][0]['paid_time'])
+        west, _ = make(OTHER_SITE, 'UTC', store)
+        self.assertEqual((await west.view('2026'))['items'][0]['paid_time'], '18:05')
+        # A future complete sync can fill in a missing time only after matching the stored payment.
+        await east.sync(FakeUpstream([order(2, paid_at='2026-12-05T19:30:00Z')]))
+        self.assertEqual(entry_with(await east.view('2026'), 2)['paid_time'], '03:30')
+
     async def test_paging_never_changes_the_range_totals(self):
         book, _ = make()
         for day in range(1, 26):
@@ -181,7 +338,7 @@ class CashbookTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_public_projection_is_a_whitelist_without_identities_or_private_fields(self):
         book, store = make()
-        await book.create(income("300", note="内部备注 V-9", reference="V-9", person="张伟", payment_method="微信"), "k1")
+        await book.create(income("300", note="历史备注", reference="V-9", person="张伟", payment_method="微信"), "k1")
         upstream = FakeUpstream([order(1, user_name="alice"), order(2, user_name="bob@example.com"),
                                  order(3, user_name="ab***"), order(4, user_name="abcd"), order(5, currency="USD")])
         await book.sync(upstream)
@@ -198,7 +355,8 @@ class CashbookTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(set(public["sync"]), {"state", "last_complete_at", "review_count"})
         self.assertNotIn("unresolved", public)
         text = json.dumps(public, ensure_ascii=False)
-        for secret in ("V-9", "内部备注", "张伟", "alice", "bob@example.com", "abcd", "ab***", "person", "order_id", "note", "reference",
+        self.assertEqual(public['items'][-1]['note'], '历史备注')
+        for secret in ("V-9", "张伟", "alice", "bob@example.com", "abcd", "ab***", "person", "order_id", "reference",
                        "payment_method", "微信", "TRADE-SECRET", "CODE-SECRET"):
             self.assertNotIn(secret, text)
         self.assertTrue(all("person" not in item for item in public["items"]), "the public ledger names no one, masked or not")

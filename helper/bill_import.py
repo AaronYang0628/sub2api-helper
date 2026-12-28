@@ -286,13 +286,14 @@ class Candidate:
     amount: int | None
     state: str
     reason: str = ''
+    paid_time: str | None = None
 
     @property
     def category(self):
         return 'other_' + self.direction if self.direction else None
 
     def project(self, key):
-        return dict(key=key, date=self.day, direction=self.direction, category=self.category,
+        return dict(key=key, date=self.day, paid_time=self.paid_time, direction=self.direction, category=self.category,
                     amount=money(self.amount) if self.amount is not None else None, state=self.state, reason=self.reason)
 
 
@@ -317,7 +318,8 @@ def _parse(data, site, zone):
         # An orphan product line cannot safely be assigned to (or excluded from) an order.
         if ordering and not identity:
             raise CashbookError('订单编号缺失或可能被表格截断，无法按整单核对')
-        paid = _timestamp(row.get('订单支付时间' if ordering else '交易时间', ''), date1904)
+        raw_paid = row.get('订单支付时间' if ordering else '交易时间', '')
+        paid = _timestamp(raw_paid, date1904)
         if ordering:
             # Short merchant order numbers may repeat. Disambiguate by immutable placement
             # time, not payment time (which can be corrected or absent on a refund line).
@@ -326,7 +328,12 @@ def _parse(data, site, zone):
                 raise CashbookError('下单时间缺失或无效，无法区分重复使用的订单编号')
             identity = f'{identity}|{placed.isoformat()}'
         digest = ('bill:' + kind + ':' + hashlib.sha256(f'{site}\x00{kind}\x00{identity}'.encode()).hexdigest()) if identity else ''
-        day = paid.astimezone(zone).date().isoformat() if paid else None
+        local = paid.astimezone(zone) if paid else None
+        day = local.date().isoformat() if local else None
+        # Keep the original booking day calculation. An integral Excel serial may be a date
+        # without a clock; only an explicit midnight or a fractional serial confirms a time.
+        date_only = paid and isinstance(raw_paid, ExcelNumber) and Decimal(raw_paid) % 1 == 0
+        minute = local.strftime('%H:%M') if local and not date_only else None
         direction = 'income' if ordering else {'收入': 'income', '支出': 'expense'}.get(row.get('收/支', '').strip())
         currency_ok = all(row.get(k, 'CNY').strip().upper() in ('CNY', 'RMB', '人民币', '元') for k in ('币种', '货币', '交易币种'))
         if ordering:
@@ -334,7 +341,7 @@ def _parse(data, site, zone):
             valid = (status == '已完成' and row.get('订单来源', '').strip() == '支付宝' and
                      not re.search('退|取消|撤销', row.get('订单类型', '')))
             if status != '已完成' and '退' not in status and '退' not in row.get('订单类型', ''):
-                unfinished.setdefault(identity, Candidate(digest, day, direction, None, 'skipped', NOT_FINAL))
+                unfinished.setdefault(identity, Candidate(digest, day, direction, None, 'skipped', NOT_FINAL, minute))
                 continue  # an unpaid product contributes nothing, even alongside completed lines
             unit = _amount(row.get('商品金额(元)', ''))
             qty = re.fullmatch(r'([1-9][0-9]{0,11})(?:\.0+)?', row.get('商品数量', '').strip())
@@ -352,7 +359,7 @@ def _parse(data, site, zone):
             state, reason = 'skipped', MISSING
         else:
             state, reason = 'ready', ''
-        item = Candidate(digest, day, direction, amount, state, reason)
+        item = Candidate(digest, day, direction, amount, state, reason, minute)
         previous = grouped.get(identity)
         if previous is None:
             grouped[identity or index] = item
@@ -460,7 +467,7 @@ class BillImports:
                 if checked.state != 'ready':
                     raise CashbookError(checked.reason + '；本次选择均未入账', 409)
                 icon = 'wechat' if kind == 'wechat' else 'alipay'
-                entry_id = book._insert(site, {'date': item.day, 'direction': item.direction, 'category': item.category,
+                entry_id = book._insert(site, {'date': item.day, 'paid_time': item.paid_time, 'direction': item.direction, 'category': item.category,
                     'amount': item.amount, 'person_raw': None, 'payment_icon': icon,
                     'payment_method': '微信支付' if icon == 'wechat' else '支付宝', 'note': '', 'reference': '',
                     'source': 'import', 'order_id': None}, now, item.digest)

@@ -9,6 +9,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 from helper.config import Config
+from helper.email_templates import set_builtin
 from helper.engine import Engine, eligible_user, in_window, render
 from helper.mailer import MailDeliveryError, MailNotSent, PROBLEM_TEXT
 from helper.store import Store
@@ -402,7 +403,7 @@ class EngineTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(self.engine.status["last_error"])
 
     async def test_idle_reminder_records_mail_history_only_on_success_and_isolates_scopes(self):
-        rule = self.rule(name="30天闲置", subject="提醒 {username}", body="秘密正文不应落库")
+        rule = self.rule(name="30天闲置", subject="提醒 {username}", body="已闲置 {days} 天\n收件人 {email}")
         # Configuration failure, retryable SMTP error, and ambiguous error must never record mail history.
         for error in (MailNotSent("settings_unavailable"), MailDeliveryError(retryable=True), MailDeliveryError(retryable=False)):
             store = Store(":memory:")
@@ -415,7 +416,9 @@ class EngineTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(store.mail_summaries(scope="https://site-a.test"), {})
             store.close()
 
-        # Successful send records durable history without body and updates user mark.
+        # The same-named manual template must never replace an existing rule or change its tint.
+        set_builtin(self.store, "https://site-a.test", "builtin:inactive", {
+            "name": "手工", "subject": "手工主题", "body": "手工内容", "color": "red"})
         eng = Engine(self.store, self.upstream, self.mailer, site=lambda: "https://site-a.test/")
         await eng.tick(NOW)
         page = self.store.mail_history_page(scope="https://site-a.test")
@@ -429,7 +432,14 @@ class EngineTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(row["rule_name"], "30天闲置")
         self.assertEqual(row["subject"], "提醒 user")
         self.assertNotIn("body", row)
-        self.assertNotIn("秘密正文不应落库", str(row))
+        self.assertIs(row["has_content"], True)
+        self.assertNotIn("已闲置", str(page))
+        self.assertNotIn("已闲置", str(self.store.audits()))
+        self.assertEqual(self.mailer.sent, [("user@example.test", "提醒 user", "已闲置 30 天\n收件人 user@example.test")])
+        self.store.update("rules", rule["id"], {"body": "后来修改"})
+        self.assertEqual(self.store.mail_content("https://site-a.test", row["id"]),
+                         {"subject": self.mailer.sent[0][1], "body": self.mailer.sent[0][2]})
+        self.assertIsNone(self.store.mail_content("https://site-b.test", row["id"]))
         cols = {r["name"] for r in self.store._db.execute("PRAGMA table_info(mail_history)").fetchall()}
         self.assertNotIn("body", cols)
 
@@ -437,10 +447,41 @@ class EngineTests(unittest.IsolatedAsyncioTestCase):
         summaries_a = self.store.mail_summaries(scope="https://site-a.test")
         self.assertIn(7, summaries_a)
         self.assertTrue(summaries_a[7]["reminded"])
+        self.assertEqual(summaries_a[7]["tone"], "yellow")
         self.assertEqual(summaries_a[7]["idle_reminder"]["rule_name"], "30天闲置")
         self.assertEqual(summaries_a[7]["count"], 1)
         self.assertEqual(self.store.mail_summaries(scope="https://site-b.test"), {})
         self.assertEqual(self.store.mail_history_page(scope="https://site-b.test")["total"], 0)
+
+    async def test_idle_archive_failure_retains_sent_state_and_never_retries_delivery(self):
+        rule = self.rule(disable_after_email=False)
+        key = Path(self.path + ".key")
+        key.write_bytes(b"unreadable")
+        key.chmod(0o600)
+        await self.engine.tick(NOW)
+        row, = self.store.mail_history_page()["items"]
+        self.assertIs(row["has_content"], False)
+        self.assertIsNone(self.store.mail_content("", row["id"]))
+        self.assertTrue(self.store.mail_summaries()[7]["reminded"])
+        self.assertIsNone(self.store.get("rules", rule["id"])["last_error"])
+        state, = self.store.ledger_list("rule:").values()
+        self.assertEqual((state["status"], state["email_sent"]), ("done", True))
+        await Engine(self.store, self.upstream, self.mailer).tick(NOW + timedelta(days=1))
+        self.assertEqual(len(self.mailer.sent), 1)
+        self.assertEqual(key.read_bytes(), b"unreadable")
+
+    async def test_snapshot_rollback_does_not_erase_success_history_or_marks(self):
+        self.rule(disable_after_email=False)
+        self.store._db.execute("""CREATE TRIGGER fail_snapshot BEFORE UPDATE OF content_sealed ON mail_history
+                                  BEGIN SELECT RAISE(ROLLBACK, 'snapshot failed'); END""")
+        await self.engine.tick(NOW)
+        await self.engine.tick(NOW + timedelta(days=1))
+        self.assertEqual(len(self.mailer.sent), 1)
+        row, = self.store.mail_history_page()["items"]
+        self.assertIs(row["has_content"], False)
+        self.assertEqual(self.store._db.execute("SELECT count FROM mail_user_marks WHERE user_id=7").fetchone()[0], 1)
+        state, = self.store.ledger_list("rule:").values()
+        self.assertEqual(state["status"], "done")
 
     async def test_mail_summaries_backfill_only_confirmed_legacy_ledger_on_home_site_and_survive_pruning(self):
         store = Store(":memory:")
@@ -461,10 +502,14 @@ class EngineTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(store.mail_summaries(scope="https://other.test"), {})
             # Pruning mail_history never drops a user's durable mark.
             with patch("helper.store.MAIL_HISTORY_LIMIT", 3):
-                store.record_mail(scope="https://home.test", kind="idle_reminder", user_id=20, rule_id=1, rule_name="R1", subject="s0")
+                other = store.record_mail(scope="https://other.test", kind="manual_native", user_id=20, body="other")
+                old = store.record_mail(scope="https://home.test", kind="idle_reminder", user_id=20,
+                                        rule_id=1, rule_name="R1", subject="s0", body="prune me")
                 for i in range(5):
-                    store.record_mail(scope="https://home.test", kind="manual_console", user_id=30 + i, subject=f"m{i}")
+                    store.record_mail(scope="https://home.test", kind="manual_console", user_id=30 + i, subject=f"m{i}", body=f"b{i}")
             self.assertEqual(store.mail_history_page(scope="https://home.test")["total"], 3)
+            self.assertIsNone(store.mail_content("https://home.test", old["id"]))
+            self.assertEqual(store.mail_content("https://other.test", other["id"])["body"], "other")
             after = store.mail_summaries(scope="https://home.test", user_ids=[20])
             self.assertIn(20, after)
             self.assertTrue(after[20]["reminded"])

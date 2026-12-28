@@ -138,6 +138,32 @@ class ModelLatency:
         self.job = None
         self.cached = None  # (key, finished at, result)
 
+    def catalog_snapshot(self, names: set[str]) -> dict | None:
+        """Project the last complete local day read, never starting or waiting for a refresh."""
+        if not names or not self.cached:
+            return None
+        (site, generation, day, zone), _, result = self.cached
+        if ((site, generation) != self.binding() or zone != self.timezone()
+                or day != self.clock(ZoneInfo(zone)).date().isoformat()):
+            return None
+
+        def percentiles(metric):
+            return {key: metric[key] for key in ("p50", "p95")}
+
+        models = []
+        # Don't expose the admin report's popularity order, totals or sample counts.
+        for model in sorted(result["models"], key=lambda item: item["model"]):
+            if model["model"] not in names or not (model["first_token"]["count"] or model["duration"]["count"]):
+                continue
+            hours = [{"label": row["label"], "first_token": percentiles(row["first_token"]),
+                      "duration": percentiles(row["duration"])} for row in model["hours"]]
+            models.append({"model": model["model"], "hours": hours})
+        if not models:
+            return None
+        end = _midnight(datetime.fromisoformat(day).date() + timedelta(days=1), ZoneInfo(zone))
+        return {"date": day, "timezone": zone, "updated_at": result["updated_at"],
+                "expires_at": end.isoformat(), "models": models}
+
     def _check(self, binding):
         if binding != self.binding():
             self.job = self.cached = None
@@ -217,7 +243,7 @@ class ModelLatency:
             key = (site, generation, day.isoformat(), zone.key)
             if self.cached and self.cached[0] == key and self.monotonic() - self.cached[1] < FRESH_FOR:
                 return self.cached[2]
-            self.cached = None
+            # Keep the complete read available to the catalog during a slow or failed refresh.
             if self.job is None or self.job.key != key or self.monotonic() - self.job.touched >= FRESH_FOR:
                 self.job = _Read(key, self.monotonic())
             job = self.job
@@ -233,8 +259,8 @@ class ModelLatency:
             if now.date() == day:
                 models, hidden = await asyncio.to_thread(summarize, list(job.samples.values()), _buckets(day, zone, now))
                 self._check(binding)
-            if self.clock(zone).date() != day:
-                # Midnight passed while reading: the caller asks again and gets the new day.
+            if self.timezone() != zone.key or self.clock(zone).date() != day:
+                # The site day changed while reading: the caller asks again for the new day.
                 return {"complete": False, "read": 0, "total": 0}
             result = {"complete": True, "date": key[2], "timezone": zone.key,
                       "updated_at": now.isoformat(timespec="seconds"), "records": len(job.samples),

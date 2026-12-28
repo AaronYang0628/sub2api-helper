@@ -1,15 +1,14 @@
-"""Encrypt connection credentials at rest, using a separate local master key.
+"""Encrypt connection credentials and sent mail using a separate local master key.
 
 The database and its adjacent ``.key`` file together grant access to the saved
-credential. Protect and back up both files. Losing the key is intentionally not
-handled by generating a replacement: that would hide an unrecoverable binding.
+data. Protect and back up both files. Losing the key is intentionally not
+handled by generating a replacement: that would hide unrecoverable data.
 """
 
 import json
 import os
 from pathlib import Path
 import stat
-import threading
 
 from cryptography.fernet import Fernet, InvalidToken
 
@@ -17,7 +16,7 @@ from cryptography.fernet import Fernet, InvalidToken
 _SETTING = "connection_sealed"
 SMTP_SETTING = "smtp_sealed"
 _MISSING = object()
-_ERROR = "Saved connection credentials are unavailable; restore the original vault key and database together"
+_ERROR = "Saved credentials or mail are unavailable; restore the original vault key and database together"
 
 
 class CredentialVault:
@@ -25,7 +24,8 @@ class CredentialVault:
         self.store = store
         self.key_path = None if db_path == ":memory:" else Path(str(db_path) + ".key")
         self._ephemeral_key = Fernet.generate_key() if self.key_path is None else None
-        self._lock = threading.RLock()
+        # Credential writes read the store; recording a mail calls the vault. Share one RLock.
+        self._lock = store._lock
 
     def _read_masterfile(self):
         flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NONBLOCK", 0)
@@ -107,17 +107,57 @@ class CredentialVault:
             except (OSError, ValueError, TypeError, InvalidToken, RuntimeError):
                 raise RuntimeError(_ERROR) from None
 
+    def _write_cipher(self):
+        existing = {s: blob for s in (_SETTING, SMTP_SETTING)
+                    if (blob := self.store.get_setting(s, _MISSING)) is not _MISSING}
+        if existing:
+            # Authenticate every credential before writing. A damaged mail snapshot must
+            # not prevent credential rotation when the existing bindings verify the key.
+            cipher = self._cipher()
+            for name, blob in existing.items():
+                self._open(name, blob, cipher)
+            return cipher
+        # Environment-only sites may depend on the key solely for mail. Check a signature
+        # without decrypting the body; allow one damaged row without scanning the archive.
+        rows = self.store._db.execute(
+            "SELECT content_sealed FROM mail_history WHERE content_sealed IS NOT NULL ORDER BY id DESC LIMIT 2"
+        ).fetchall()
+        cipher = self._cipher(allow_create=not rows)
+        for row in rows:
+            try:
+                cipher.extract_timestamp(row[0])
+                return cipher
+            except (InvalidToken, TypeError):
+                continue
+        if rows:
+            raise RuntimeError(_ERROR)
+        return cipher
+
     def _write(self, setting, value):
         with self._lock:
             try:
-                existing = {s: self.store.get_setting(s, _MISSING) for s in (_SETTING, SMTP_SETTING)}
-                cipher = self._cipher(allow_create=all(blob is _MISSING for blob in existing.values()))
-                # Authenticate both bindings with the very key used for this write.
-                for name, blob in existing.items():
-                    if blob is not _MISSING:
-                        self._open(name, blob, cipher)
-                sealed = cipher.encrypt(json.dumps(value, separators=(",", ":")).encode("utf-8"))
+                sealed = self._write_cipher().encrypt(json.dumps(value, separators=(",", ":")).encode("utf-8"))
                 self.store.set_setting(setting, sealed.decode("ascii"))
+            except (OSError, ValueError, TypeError, InvalidToken, RuntimeError):
+                raise RuntimeError(_ERROR) from None
+
+    def seal_mail(self, scope, history_id, subject, body):
+        with self._lock:
+            try:
+                value = {"scope": scope, "id": history_id, "subject": subject, "body": body}
+                return self._write_cipher().encrypt(json.dumps(value, ensure_ascii=False).encode("utf-8"))
+            except (OSError, ValueError, TypeError, InvalidToken, RuntimeError):
+                raise RuntimeError(_ERROR) from None
+
+    def open_mail(self, scope, history_id, sealed):
+        with self._lock:
+            try:
+                value = json.loads(self._cipher().decrypt(sealed))
+                if (not isinstance(value, dict) or set(value) != {"scope", "id", "subject", "body"}
+                        or value["scope"] != scope or value["id"] != history_id
+                        or not isinstance(value["subject"], str) or not isinstance(value["body"], str)):
+                    raise ValueError("Invalid mail snapshot")
+                return {"subject": value["subject"], "body": value["body"]}
             except (OSError, ValueError, TypeError, InvalidToken, RuntimeError):
                 raise RuntimeError(_ERROR) from None
 

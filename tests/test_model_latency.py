@@ -125,6 +125,68 @@ class ModelLatencyTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self.today(latency))["records"], 8)
         self.assertEqual([call["page"] for call in upstream.calls], [1, 2, 3, 4])
 
+    async def test_catalog_projection_is_exact_narrow_and_does_not_wait_for_a_read(self):
+        self.limits(MAX_MODELS=4)
+        latency, upstream = self.service([
+            record(1, model="z"), record(2, model="z"), record(3, model="a", first=0, duration=None),
+            record(4, model="b", first=None, duration=100), record(5, model="c", first=None, duration=None),
+            record(6, model="omitted"),
+        ])
+        names = {"a", "b", "c", "Z", "provider/z", "omitted"}
+        self.assertIsNone(latency.catalog_snapshot(names))
+        self.assertEqual(upstream.calls, [])
+        admin = await self.today(latency)
+        async with latency.lock:
+            self.assertIsNone(latency.catalog_snapshot(set()))
+            self.assertIsNone(latency.catalog_snapshot({"Z", "c", "omitted"}))
+            public = latency.catalog_snapshot(names)
+        self.assertEqual(set(public), {"date", "timezone", "updated_at", "expires_at", "models"})
+        self.assertEqual(public['expires_at'], '2026-12-23T16:00:00+00:00')
+        self.assertEqual([public[key] for key in ("date", "timezone", "updated_at")],
+                         ["2026-12-23", ZONE, admin["updated_at"]])
+        missing = {"p50": None, "p95": None}
+        empty = [{"label": f"{h:02}:00", "first_token": missing, "duration": missing} for h in range(13)]
+        a, b = empty.copy(), empty.copy()
+        a[9] = {**a[9], "first_token": {"p50": 0, "p95": 0}}
+        b[9] = {**b[9], "duration": {"p50": 100, "p95": 100}}
+        self.assertEqual(public["models"], [{"model": "a", "hours": a}, {"model": "b", "hours": b}])
+        public["models"][0]["hours"][9]["first_token"]["p50"] = 7
+        self.assertEqual(latency.catalog_snapshot({"a"})["models"][0]["hours"], a)
+        self.assertEqual([m["model"] for m in latency.catalog_snapshot({"a", "z"})["models"]], ["a", "z"])
+        self.assertEqual(len(upstream.calls), 1)
+
+    async def test_catalog_keeps_only_a_complete_read_until_site_generation_zone_or_day_changes(self):
+        self.limits(PAGE_SIZE=1, READ_BUDGET=0)
+        latency, upstream = self.service([record(1), record(2)])
+        snapshot = lambda: latency.catalog_snapshot({"deepseek"})
+        self.assertFalse((await self.today(latency))["complete"])
+        self.assertIsNone(snapshot())
+        await self.today(latency)
+        first = snapshot()
+        self.assertIsNotNone(first)
+        self.clock.now += model_latency.FRESH_FOR
+        upstream.records[0]["first_token_ms"] = 20
+        self.assertFalse((await self.today(latency))["complete"])
+        self.assertEqual(snapshot(), first)
+        upstream.broken = lambda _: {}
+        with self.assertRaises(UpstreamError):
+            await self.today(latency)
+        self.assertEqual(snapshot(), first)
+        upstream.broken = None
+        await self.today(latency)
+        await self.today(latency)
+        self.assertEqual(snapshot()["models"][0]["hours"][9]["first_token"]["p50"], 20)
+        original = self.binding
+        for self.binding in ((original[0], 1), ("https://another.example.test", 0)):
+            self.assertIsNone(snapshot())
+        self.binding = original
+        self.zone = "UTC"
+        self.assertIsNone(snapshot())
+        self.zone = ZONE
+        self.moment += timedelta(days=1)
+        self.assertIsNone(snapshot())
+        self.assertEqual(len(upstream.calls), 6)
+
     async def test_records_written_while_reading_wait_for_the_next_refresh(self):
         for existing in (0, 999, 1000, 1200):
             latency, upstream = self.service([record(i) for i in range(1, existing + 1)])

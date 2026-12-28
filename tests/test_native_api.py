@@ -14,6 +14,7 @@ import httpx
 from fastapi import FastAPI, Header, HTTPException
 from fastapi.testclient import TestClient
 
+from helper.email_templates import set_builtin
 from helper.engine import Engine, in_window
 from helper.mailer import MailDeliveryError, PROBLEM_TEXT
 from helper.native_api import install_native_api
@@ -708,7 +709,36 @@ class NativeApiTests(unittest.TestCase):
                 self.assertEqual(response.status_code, 200)
                 self.assertNotIn("balance", response.json())
 
-    def test_native_send_email_records_history_only_on_success_without_body(self):
+    def test_native_builtin_preview_tint_and_sent_snapshot_share_the_sending_site(self):
+        site, other = "https://a.test", "https://b.test"
+        self.config.sub2api_url = site + "/"
+        template_id = "builtin:maintenance"
+        template = set_builtin(self.store, site, template_id, {
+            "name": "提前维护", "subject": "通知 {username}", "body": "请留意 {email}", "color": "green"})
+        self.assertIn(template, self.client.get("/_helper/api/users/7").json()["templates"])
+        sent = {"subject": "通知 Alice", "body": "请留意 current@example.test\n<手动补充>"}
+        send = self.mailer.send
+
+        async def during_send(*args):
+            await send(*args)
+            set_builtin(self.store, site, template_id, None)
+            self.config.sub2api_url = other
+
+        self.mailer.send = during_send
+        response = self.client.post("/_helper/api/users/7/email", json=sent | {"template_id": template_id})
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(self.mailer.sent, [("current@example.test", sent["subject"], sent["body"])])
+        self.assertNotIn(template, self.client.get("/_helper/api/users/7").json()["templates"])
+        mark = self.store.mail_summaries(scope=site)[7]
+        self.assertEqual((mark["tone"], mark["tone_label"]), ("green", "已发模板邮件「提前维护」"))
+        row, = self.store.mail_history_page(scope=site)["items"]
+        self.assertIs(row["has_content"], True)
+        self.assertIsNone(self.store.mail_content(other, row["id"]))
+        self.store.clear_mail_marks(scope=site, user_id=7)
+        self.assertEqual(self.store.mail_content(site, row["id"]), sent)
+        self.assertNotIn("手动补充", str(self.store.audits()))
+
+    def test_native_send_email_records_history_only_on_success_without_body_in_list(self):
         self.mailer.error = MailDeliveryError(retryable=True)
         self.assertEqual(
             self.client.post("/_helper/api/users/7/email", json={"subject": "失败主题", "body": "敏感正文"}).status_code,
@@ -729,6 +759,7 @@ class NativeApiTests(unittest.TestCase):
         self.assertEqual(row["actor_id"], 99)
         self.assertNotIn("body", row)
         self.assertNotIn("敏感正文", str(row))
+        self.assertEqual(self.store.mail_content("", row["id"]), {"subject": "原生提醒", "body": "敏感正文"})
 
     def test_template_mail_tints_the_row_by_the_servers_colour_for_that_template_only(self):
         saved = self.store.create("email_templates", {"name": "续费提醒", "subject": "s", "body": "b", "color": "red"})

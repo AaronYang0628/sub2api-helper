@@ -56,7 +56,7 @@ from .native_api import install_native_api
 from .operations_api import install_operations_api
 from .polls import install_polls
 from .pricing_catalog import CustomPrices, PriceCatalog, PriceComparison, admin_models, console_analytics
-from .email_templates import resolve_template, template_color
+from .email_templates import builtin_templates, resolve_template, set_builtin, template_color
 from .schemas import AUTOMATION_FIELDS, Automation, Benchmark, BenchmarkSelection, Connection, Email, EmailTemplate, ModelSyncRequest, Modules, PriceBasis, PricingSettings, ReminderTest, Rule, Schedule, Session, SmtpPassword, Toggle, UpdatePolicy, UserStatus
 from .store import Store
 from .upstream import Upstream, UpstreamError, USER_BREAKDOWN_LIMIT, localized_group_name, safe_locale
@@ -178,6 +178,7 @@ def create_app(config=None, upstream=None, store=None, mailer=None, background=T
     environment_public_origin = config.public_url
     store = store or Store(config.db_path)
     vault = CredentialVault(store, config.db_path)
+    store.mail_vault = vault
     binding = vault.read()
     saved_public_origin = store.get_setting("public_url", "")
     if saved_public_origin:
@@ -1011,19 +1012,21 @@ def create_app(config=None, upstream=None, store=None, mailer=None, background=T
             raise HTTPException(409, mail["problem_text"])
         user = await upstream.get_user(user_id)
         recipient = user.get("email", "")
+        scope = config.sub2api_url
+        tone, tone_label = resolve_template(store, value.template_id, scope)
         try:
             await mailer.send(recipient, value.subject, value.body)
         except Exception:
             store.audit("user.email", str(user_id), status="error", detail="SMTP 发送失败，请检查配置；响应中不包含凭据")
             raise HTTPException(502, SEND_FAILED) from None
-        tone, tone_label = resolve_template(store, value.template_id)
         store.record_mail(
-            scope=config.sub2api_url,
+            scope=scope,
             kind="manual_console",
             user_id=user_id,
             recipient=str(recipient or ""),
             username=str(user.get("username") or ""),
             subject=value.subject,
+            body=value.body,
             tone=tone,
             tone_label=tone_label,
         )
@@ -1092,6 +1095,7 @@ def create_app(config=None, upstream=None, store=None, mailer=None, background=T
         subject, body = reminder_mail(rule, user)
         if value.token != reminder_token(value.rule_id, recipient, subject, body):
             raise HTTPException(409, "规则或用户资料在预览后发生了变化，请重新预览后再发送")
+        scope = config.sub2api_url
         try:
             await mailer.send(recipient, subject, body)
         except Exception:
@@ -1099,8 +1103,9 @@ def create_app(config=None, upstream=None, store=None, mailer=None, background=T
             raise HTTPException(502, SEND_FAILED) from None
         at = datetime.now(timezone.utc).isoformat()
         store.record_mail(
-            scope=config.sub2api_url,
+            scope=scope,
             kind="reminder_test",
+            body=body,
             user_id=user_id,
             recipient=recipient,
             username=str(user.get("username") or ""),
@@ -1128,6 +1133,16 @@ def create_app(config=None, upstream=None, store=None, mailer=None, background=T
             scope=config.sub2api_url, page=page, page_size=page_size,
             max_id=max_id, kind=kind, user_id=user_id,
         )
+
+    @admin_api.get("/mail-history/{history_id}", dependencies=[Depends(admin)])
+    async def mail_content(history_id: int = ApiPath(gt=0, le=2**63 - 1)):
+        try:
+            content = store.mail_content(config.sub2api_url, history_id)
+        except RuntimeError:
+            raise HTTPException(503, "邮件内容暂时无法解密，请核对数据卷和配套密钥") from None
+        if content is None:
+            raise HTTPException(404, "找不到该记录或未留存正文")
+        return content
 
     @admin_api.get("/mail-summaries", dependencies=[Depends(admin)])
     async def mail_summaries():
@@ -1208,7 +1223,20 @@ def create_app(config=None, upstream=None, store=None, mailer=None, background=T
     @admin_api.get("/email-templates", dependencies=[Depends(admin)])
     async def email_templates():
         # A template saved before colours existed reads as the default gray.
-        return [{**item, "color": template_color(item.get("color"))} for item in store.list("email_templates")]
+        saved = [{**item, "color": template_color(item.get("color"))} for item in store.list("email_templates")]
+        return saved + builtin_templates(store, config.sub2api_url)
+
+    def save_builtin(item_id, value):
+        result = set_builtin(store, config.sub2api_url, item_id, value)
+        if result is None:
+            raise HTTPException(404, "内置邮件模板不存在")
+        store.audit("email_template.reset" if value is None else "email_template.update", item_id)
+        return result
+
+    @admin_api.post("/email-templates/{item_id}/reset", dependencies=[Depends(admin)])
+    async def email_template_reset(item_id: str):
+        async with mutations:
+            return save_builtin(item_id, None)
 
     @admin_api.post("/email-templates", dependencies=[Depends(admin)])
     async def email_template_create(value: EmailTemplate):
@@ -1220,6 +1248,8 @@ def create_app(config=None, upstream=None, store=None, mailer=None, background=T
     @admin_api.put("/email-templates/{item_id}", dependencies=[Depends(admin)])
     async def email_template_update(item_id: str, value: EmailTemplate):
         async with mutations:
+            if item_id.startswith("builtin:"):
+                return save_builtin(item_id, value.model_dump())
             existing("email_templates", item_id)
             result = store.update("email_templates", item_id, value.model_dump())
             store.audit("email_template.update", item_id, detail=value.name)
@@ -1228,6 +1258,8 @@ def create_app(config=None, upstream=None, store=None, mailer=None, background=T
     @admin_api.delete("/email-templates/{item_id}", dependencies=[Depends(admin)])
     async def email_template_delete(item_id: str):
         async with mutations:
+            if item_id.startswith("builtin:"):
+                raise HTTPException(409, "内置邮件模板只能恢复默认，不能删除")
             existing("email_templates", item_id)
             store.delete("email_templates", item_id)
             store.audit("email_template.delete", item_id)
@@ -1573,11 +1605,24 @@ def create_app(config=None, upstream=None, store=None, mailer=None, background=T
     def comparison_for(scope, available):
         return PriceComparison(price_catalog, costs.saved()["model_prices"], available, price_basis(), scope)
 
-    def group_estimate(group_id, payload, span, groups):
+    async def group_estimate(group_id, payload, span, groups, *, member_check=None):
         if group_id is None or span != dates():
             return None
-        # Reuse the authorized, localized directory already loaded for this view.
-        return group_costs.usage_summary(group_id, payload, span, groups)
+        # The viewer's directory authorizes the selection and supplies localized names.
+        # Only the denominator may depend on groups outside that directory.
+        if member_check is None:
+            eligible_ids = {group['id'] for group in groups}
+        else:
+            eligible_ids = None
+            if group_costs.has_overhead(span):
+                try:
+                    rows = await upstream.list_groups()
+                except (UpstreamError, TimeoutError):
+                    pass  # Keep verified fees and usage visible, but withhold the combined estimate.
+                else:
+                    eligible_ids = {group['id'] for group in public_pricing_groups(rows)}
+                member_check()
+        return group_costs.usage_summary(group_id, payload, span, groups, eligible_ids=eligible_ids)
 
     @admin_api.get("/analytics/models", dependencies=[Depends(admin)])
     async def models(start_date: str | None = None, end_date: str | None = None,
@@ -1599,7 +1644,7 @@ def create_app(config=None, upstream=None, store=None, mailer=None, background=T
         check_portal_binding(generation)
         body = console_analytics(payload, available, comparison_for(scope, available))
         return {**body, "groups": groups, "group_id": group_id, "start_date": span[0], "end_date": span[1],
-                "group_estimate": group_estimate(group_id, payload, span, groups)}
+                "group_estimate": await group_estimate(group_id, payload, span, groups)}
 
     @admin_api.get("/pricing-models", dependencies=[Depends(admin)])
     async def pricing_models():
@@ -1791,14 +1836,15 @@ def create_app(config=None, upstream=None, store=None, mailer=None, background=T
             raise HTTPException(502, "上游返回的分组用量统计不完整或日期不符，请稍后重试")
         has_catalog = await price_catalog.ensure()
         check_access()
-        # The table and the estimate use the same verified balance rows. Only
-        # directory visibility differs by viewer; never return console diagnostics.
+        # Finish directory I/O before reading the pricing basis for both calculations.
+        estimate = await group_estimate(group_id, payload, (start, end), groups,
+                                        member_check=None if identity['profile'].get('role') == 'admin' else check_access)
         comparison = comparison_for(scope, has_catalog)
         models, summary = admin_models(stats, price_catalog, has_catalog, comparison)
         models.sort(key=lambda row: (row["actual_cost"] is None, -(row["actual_cost"] or 0), row["model"]))
         return {"start_date": start, "end_date": end, "group_id": group_id, "groups": groups, "catalog": has_catalog,
                 "models": models, "summary": summary, "comparison": comparison.summary(),
-                "group_estimate": group_estimate(group_id, payload, (start, end), groups)}
+                "group_estimate": estimate}
 
     @portal_api.get("/ranking")
     async def portal_ranking(identity=Depends(portal)):
@@ -1933,7 +1979,10 @@ def create_app(config=None, upstream=None, store=None, mailer=None, background=T
             return view
 
         updated = [listing["updated_at"] for listing in listings.values() if listing["updated_at"]]
-        return {"groups": [catalog_group(group) for group in groups],
+        visible = [catalog_group(group) for group in groups]
+        # Read only the completed dashboard snapshot, never start or join a usage scan.
+        snapshot = model_latency.catalog_snapshot({model['name'] for group in visible for model in group['models']})
+        return {"groups": visible, **({"latency": snapshot} if snapshot else {}),
                 **({"pending": any(row["status"] == "pending" for row in listings.values())} if quick else {}),
                 "catalog": has_catalog, "prices": include_price,
                 "catalog_verified_at": price_catalog.reference_at if has_catalog else None,
@@ -2096,8 +2145,9 @@ def create_app(config=None, upstream=None, store=None, mailer=None, background=T
     group_costs.install(admin_api, admin, upstream, public_pricing_groups, mutations, limit, lambda: binding_generation[0])
     install_group_ops(app, admin_api, engine, store, upstream, lambda: config, admin, native_user, limit,
                       lambda: binding_generation[0])
-    install_model_latency(admin_api, ModelLatency(
-        upstream, lambda: ((config.sub2api_url or '').strip().rstrip('/'), binding_generation[0]), lambda: config.timezone), admin)
+    model_latency = ModelLatency(
+        upstream, lambda: ((config.sub2api_url or '').strip().rstrip('/'), binding_generation[0]), lambda: config.timezone)
+    install_model_latency(admin_api, model_latency, admin)
     app.include_router(admin_api, prefix="/_helper/api/admin")
     app.include_router(portal_api, prefix="/_helper/api/portal")
     app.mount("/_helper/static", assets.AssetFiles(directory=STATIC), name="static")

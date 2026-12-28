@@ -44,7 +44,7 @@ function showBillPreview(preview, refresh) {
       const item = r.item, canSelect = selectable(r);
       const check = el('input', { type: 'checkbox', checked: r.selected, disabled: !canSelect, 'aria-label': `选择第 ${page * step + i + 1} 笔` });
       check.addEventListener('change', () => { r.selected = check.checked; update(); });
-      return row([check, item.date || '—', { income: '收入', expense: '支出' }[item.direction] || '—', item.amount == null ? '—' : String(item.amount),
+      return row([check, [item.date, item.paid_time].filter(Boolean).join(' ') || '—', { income: '收入', expense: '支出' }[item.direction] || '—', item.amount == null ? '—' : String(item.amount),
         el('div', {}, states[item.state] || '跳过', item.reason ? el('p', { class: 'caption' }, item.reason) : null)]);
     })) : empty('没有可导入的记录'), pages > 1 ? el('div', { class: 'button-group' },
       button('上一页', () => { page--; draw(); }, 'small', { disabled: page === 0 }), el('span', {}, `${page + 1} / ${pages}`),

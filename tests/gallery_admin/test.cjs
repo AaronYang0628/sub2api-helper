@@ -450,6 +450,7 @@ window.controller=helperGalleryAdmin(document.getElementById('admin'),{request})
     assert.equal(writes.at(-1).path, '/_helper/api/admin/gallery/configs/52/run');
     const sharedPanel = page.locator('details.helper-gallery-comparison'); assert.equal(await sharedPanel.getAttribute('open'), null); await sharedPanel.locator(':scope > summary').click();
     await page.locator('[name=gallery_comparison_config_ids][value="1"]').check(); await page.locator('[name=gallery_comparison_config_ids][value="52"]').check(); assert.equal(await page.locator('[name=gallery_comparison_config_ids][value="2"]').isDisabled(), true);
+    assert.match(await sharedPanel.innerText(), /门户只展示已勾选配置的作品，暂停同题定时不改变名单/);
     const commonPrompt = '所有分组请用 SVG 创作相同主题：海边落日。';
     assert.equal(await page.locator('[name=gallery_comparison_prompt]').inputValue(), '请生成一个精美、有创意、可交互的独立 HTML 或 SVG 作品。只输出完整代码，不使用外部资源。');
     await page.locator('[name=gallery_comparison_prompt]').fill(commonPrompt); await page.getByRole('button', { name: '保存同题设置', exact: true }).click(); await page.getByText('同题设置已保存。', { exact: true }).waitFor();
@@ -519,9 +520,12 @@ window.controller=helperGalleryAdmin(document.getElementById('admin'),{request})
     await sharedPanel.getByText('同题设置已保存。', { exact: true }).waitFor();
     assert.deepEqual(writes.at(-1).body, { config_ids: [1, 51], prompt: commonPrompt + ' 修改后', interval_minutes: 30, enabled: false });
     assert.equal(comparisonRound.prompt, commonPrompt, 'edits do not rewrite the stopped round');
+    assert.match(await result.locator('summary').innerText(), /成功 1 \/ 3/, 'management keeps the entire previous round after a participant leaves');
+    await capture(page, 'saved-comparison-roster.png');
     autoFinishRound = true;
     await page.locator('[name=gallery_comparison_prompt]').fill(commonPrompt+' 保留编辑。'); rejectComparison=true; await page.getByRole('button',{name:'保存同题设置',exact:true}).click(); await page.getByText('同题设置暂时无法保存，请重试。',{exact:true}).waitFor(); assert.equal(await page.locator('[name=gallery_comparison_prompt]').inputValue(),commonPrompt+' 保留编辑。'); rejectComparison=false;
     await page.getByRole('button',{name:'退出同题配置',exact:true}).click(); await page.getByText('已退出同题配置，作品已保留。',{exact:true}).waitFor(); assert.equal(comparisonConfig,null); assert.equal(comparisonRound.items.length,3); assert.match(await row(1).innerText(),/已暂停/);
+    assert.match(lastDialog, /门户将按分组权限展示所有配置的保留作品/);
     await row(52).getByRole('button',{name:/^查看配置 /}).click(); await page.waitForFunction(()=>window.VIEW_CREATED===true && window.VIEW_SOURCE===52);
     const remove = row(52).getByRole('button', { name: '删除' }), beforeDelete = writes.length;
     acceptDialog = false; await remove.click(); assert.match(lastDialog, /将同时删除该配置下的全部历史作品，且不可恢复/); assert.equal(writes.length, beforeDelete);
@@ -834,6 +838,39 @@ window.controller=helperGalleryAdmin(document.getElementById('admin'),{request})
     assert.match(await testDialog.innerText(), /模型\s+new-model[\s\S]*思考强度\s+xhigh[\s\S]*最大输出 Token\s+8192 Token/, 'the modal tests the saved configuration, not the displayed work');
     await closeTest();
     await workModal.getByRole('button', { name: '关闭', exact: true }).click();
+    // Exercise the same reader with portal revisions. An adapter ignoring abort must
+    // not block fresh previews or paint an old response after a re-selection.
+    await page.evaluate(() => {
+      window.realFeed.destroy();
+      const item = config_id => {
+        const work = { config_id, group_id: 3, id: config_id + 10, title: `作品 ${config_id}`, model: 'same', status: 'success', kind: 'text', has_preview: config_id === 1 };
+        return { config_id, group_id: 3, work };
+      };
+      window.roster = [1, 2];
+      let revision = 0;
+      window.realFeed = window.realHelperGallery(document.getElementById('real-feed'), { request(path) {
+        if (path.startsWith('/gallery/feed?')) return { revision: String(++revision).repeat(64), items: window.roster.map(item) };
+        if (path === '/gallery/previews') {
+          const batch = preview => ({ items: [{ ...item(1).work, preview }], deferred: [] });
+          if (window.releasePreview) return batch('重新勾选');
+          return new Promise(resolve => { window.releasePreview = () => resolve(batch('迟到预览')); });
+        }
+        if (path === '/gallery/configs/1/works/11') return new Promise(resolve => {
+          window.releaseWork = () => resolve({ ...item(1).work, content: '迟到详情' });
+        });
+        throw new Error('Unexpected gallery read');
+      } });
+    });
+    const leaving = realFeed.locator('[data-config-id="1"]');
+    await leaving.scrollIntoViewIfNeeded(); await page.waitForFunction(() => !!window.releasePreview);
+    await leaving.getByRole('button').click(); await workModal.waitFor();
+    await page.evaluate(() => { window.roster = [2]; return window.realFeed.refresh(); });
+    assert.equal(await workModal.count(), 0); assert.equal(await leaving.count(), 0);
+    assert.equal(await realFeed.locator('[data-config-id="2"]').count(), 1);
+    await page.evaluate(() => { window.roster = [1, 2]; return window.realFeed.refresh(); });
+    await leaving.scrollIntoViewIfNeeded(); await leaving.getByText('重新勾选').waitFor({ timeout: 3000 });
+    await page.evaluate(() => { window.releasePreview(); window.releaseWork(); });
+    assert.doesNotMatch(await realFeed.innerText(), /迟到预览/); assert.equal(await workModal.count(), 0);
     await page.evaluate(() => { window.realFeed.destroy(); document.getElementById('real-feed').remove(); });
     // ---- Maximum output tokens ---------------------------------------------
     // The budget is part of the setup a request sends. A test and a save of one form read the same

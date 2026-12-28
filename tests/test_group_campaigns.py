@@ -1,6 +1,7 @@
 import asyncio
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
+import json
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -29,6 +30,9 @@ class Upstream:
         self.writes = []
         self.offline = set()
         self.before_write = self.after_write = None
+
+    async def list_groups(self):
+        return list(self.groups.values())
 
     async def get_group(self, gid):
         self.gets.append(gid)
@@ -101,6 +105,20 @@ class CampaignTests(unittest.IsolatedAsyncioTestCase):
         self.assertCountEqual(self.upstream.writes[2:], [(1, '0.1001'), (2, '1.2')])
         self.assertEqual(self.campaigns.list()[0]['status'], 'ended')
         self.assertEqual({a['target'] for a in self.store.audits()}, {'1', '2'})
+
+    async def test_native_banner_reloads_theme_and_defaults_legacy_or_unknown_values(self):
+        for gid, theme in enumerate((None, 'blue', 'unsafe', 'teal'), 1):
+            preview = self.preview(gid)
+            preview['banner_text'] = f'活动 {gid}'
+            if theme is not None:
+                preview['banner_theme'] = theme
+            await self.campaigns.confirm(preview, NOW)
+        self.restart()
+        self.assertEqual(self.campaigns.notices(NOW), [])  # restart must verify the actual rates again
+        await self.campaigns.verify_notices()
+        expected = {'活动 1': 'violet', '活动 2': 'blue', '活动 3': 'violet', '活动 4': 'teal'}
+        self.assertEqual({c['banner_text']: c['banner_theme'] for c in self.campaigns.list()}, expected)
+        self.assertEqual({n['text']: n['banner_theme'] for n in self.campaigns.notices(NOW)}, expected)
 
     def test_business_validation(self):
         for value in ('0', '-0.01', '1.2', '1.3', '0.00001', 'NaN', 'Infinity'):
@@ -238,6 +256,37 @@ class CampaignTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(again['status'], 'attention')
         self.assertCountEqual(self.upstream.writes[3:], [(1, '1.2'), (3, '1.2')])
         self.assertEqual(self.upstream.groups[2]['rate_multiplier'], 1.03)
+
+    async def test_delete_checks_scope_and_every_group_before_removing_only_history(self):
+        self.upstream.offline.add(2)
+        campaign = await self.campaigns.confirm(self.preview(1, 2), NOW)
+        ident = campaign['id']
+        stopped = await self.campaigns.stop(ident, NOW + MINUTE)
+        self.assertEqual([g['status'] for g in stopped['groups']], ['restored', 'cancelled'])
+        self.assertEqual(stopped['status'], 'ended')
+        self.restart()
+        self.site = 'https://second.invalid'
+        with self.assertRaises(HTTPException) as missing:
+            self.campaigns.delete(ident)
+        self.assertEqual(missing.exception.status_code, 404)
+        self.site = 'https://first.invalid'
+        audits = self.store.audits()
+        for state in ('active', 'pending', 'applying', 'restoring', 'conflict', 'skipped', 'failed', 'unknown', None):
+            # Simulate stale aggregate/finished markers; the per-group intent must survive.
+            groups = [stopped['groups'][0], {'status': state}] if state else []
+            with self.store._lock, self.store._db:
+                self.store._db.execute('UPDATE group_campaigns SET value=? WHERE id=?',
+                                       (json.dumps(stopped | {'groups': groups}), ident))
+            with self.subTest(state=state), self.assertRaises(HTTPException) as unsafe:
+                self.campaigns.delete(ident)
+            self.assertEqual(unsafe.exception.status_code, 409)
+        self.assertEqual(self.store.audits(), audits)
+        self.campaigns._save(self.campaigns._scope(), stopped)
+        self.campaigns.delete(ident)
+        self.restart()
+        self.assertEqual(self.campaigns.list(), [])
+        self.assertEqual(self.store.audits()[1:], audits)
+        self.assertEqual(self.upstream.writes, [(1, '1.1'), (1, '1.2')])
 
     async def test_timeout_after_commit_and_unreachable_readback_reconcile_on_restart(self):
         def lost(gid):

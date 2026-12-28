@@ -8,7 +8,7 @@ from typing import Annotated, Literal
 from fastapi import Depends, Header, HTTPException, Path, Query, Request, Response
 from pydantic import Field, field_validator
 
-from .gallery import GalleryError
+from .gallery import Gallery
 from .gallery_generation import MAX_OUTPUT_TOKENS
 from .schemas import Input
 from .upstream import UpstreamError, safe_locale
@@ -161,7 +161,7 @@ def project_comparison(data, allowed, visible_ids):
     config = data.get("config")
     visible_config = None
     if config:
-        config_ids = [cid for cid in config["config_ids"] if visible_ids is None or cid in visible_ids]
+        config_ids = [cid for cid in config["config_ids"] if cid in visible_ids]
         if config_ids:
             visible_config = {key: config.get(key) for key in ("enabled", "interval_minutes", "next_at", "running")}
             visible_config["config_ids"] = config_ids
@@ -170,22 +170,14 @@ def project_comparison(data, allowed, visible_ids):
     if source:
         items = []
         for item in source["items"]:
-            if allowed is not None and (item["group_id"] not in allowed or item["config_id"] not in visible_ids):
+            if item["config_id"] not in visible_ids or (allowed is not None and item["group_id"] not in allowed):
                 continue
             safe = {key: item.get(key) for key in ("config_id", "group_id", "name", "model", "reasoning_effort", "status")}
             if belongs_to(item.get("work"), item):
                 safe["work"] = project_work(item["work"])
             items.append(safe)
         if items:
-            states = {item["status"] for item in items}
-            if allowed is None:
-                status = source["status"]
-            elif states.intersection({"queued", "running"}):
-                status = "running"
-            elif len(states) == 1:
-                status = states.pop()
-            else:
-                status = "partial"
+            status = source["status"] if len(items) == len(source["items"]) else Gallery.round_status(items)
             visible_round = {key: source.get(key) for key in ("id", "prompt", "created_at", "finished_at")}
             if len(items) != len(source["items"]):
                 # The global finish time can belong to a hidden participant.
@@ -207,10 +199,10 @@ def install_gallery_api(admin_api, portal_api, gallery, upstream, config_provide
         if stamp != (config_provider().sub2api_url, binding_generation()):
             raise HTTPException(409, "上游连接已变更，请重新打开页面")
 
-    def feed_response(allowed, directory, view, revision, stamp, locale=None):
+    def feed_response(allowed, directory, view, revision, stamp, locale=None, *, portal_view):
         check_binding(stamp)
         summary = view == "summary"
-        snapshot = gallery.feed(allowed=allowed, summary=True) if summary else gallery.feed(allowed=allowed)
+        snapshot = gallery.feed(allowed=allowed, summary=summary, portal=portal_view)
         data = project_feed(snapshot, allowed, directory, summary=summary) | {"timezone": config_provider().timezone}
         if not summary:
             return data
@@ -235,13 +227,7 @@ def install_gallery_api(admin_api, portal_api, gallery, upstream, config_provide
 
     async def check_access(identity, config_id, locale=None):
         allowed = await visible_groups(identity, locale)
-        try:
-            owner = gallery.group_id_for(config_id)
-        except GalleryError as exc:
-            if exc.status != 404:
-                raise
-            owner = None
-        if owner is None or (allowed is not None and owner not in allowed):
+        if config_id not in gallery.portal_config_ids(allowed):
             raise HTTPException(404, "当前分组没有可用的作品")
 
     @admin_api.get("/gallery", dependencies=[Depends(admin)])
@@ -285,12 +271,12 @@ def install_gallery_api(admin_api, portal_api, gallery, upstream, config_provide
             directory = {row["id"]: row for row in await upstream.list_groups() if isinstance(row, dict) and type(row.get("id")) is int}
         except UpstreamError:
             directory = {}
-        return feed_response(None, directory, view, revision, stamp)
+        return feed_response(None, directory, view, revision, stamp, portal_view=False)
 
     @admin_api.post("/gallery/previews", dependencies=[Depends(binding), Depends(admin)])
     async def admin_gallery_previews(value: PreviewBatch, stamp=Depends(binding)):
         check_binding(stamp)
-        return preview_response(gallery.previews(value.pairs()))
+        return preview_response(gallery.previews(value.pairs(), portal=False))
 
     @admin_api.get("/gallery/comparison", dependencies=[Depends(admin)])
     async def get_comparison():
@@ -376,8 +362,8 @@ def install_gallery_api(admin_api, portal_api, gallery, upstream, config_provide
     @portal_api.get("/gallery")
     async def portal_gallery(identity=Depends(portal), x_locale: str | None = Header(default=None, alias="X-Locale")):
         allowed = await visible_groups(identity, x_locale)
-        return {"groups": [project_group(group) for group in gallery.groups()
-                           if allowed is None or group["group_id"] in allowed],
+        visible_ids = gallery.portal_config_ids(allowed)
+        return {"groups": [project_group(group) for group in gallery.groups(config_ids=visible_ids)],
                 "timezone": config_provider().timezone}
 
     @portal_api.get("/gallery/feed")
@@ -386,7 +372,7 @@ def install_gallery_api(admin_api, portal_api, gallery, upstream, config_provide
         check_binding(stamp)
         allowed, directory = await visible(identity, x_locale)
         module_access("benchmark", identity)  # The module can change during named_groups().
-        return feed_response(allowed, directory, view, revision, stamp, x_locale)
+        return feed_response(allowed, directory, view, revision, stamp, x_locale, portal_view=True)
 
     @portal_api.post("/gallery/previews")
     async def portal_gallery_previews(value: PreviewBatch, stamp=Depends(binding), identity=Depends(portal),
@@ -395,14 +381,14 @@ def install_gallery_api(admin_api, portal_api, gallery, upstream, config_provide
         allowed = await visible_groups(identity, x_locale)
         check_binding(stamp)
         module_access("benchmark", identity)
-        return preview_response(gallery.previews(value.pairs(), allowed=allowed))
+        return preview_response(gallery.previews(value.pairs(), allowed=allowed, portal=True))
 
     @portal_api.get("/gallery/comparison")
     async def portal_comparison(identity=Depends(portal), x_locale: str | None = Header(default=None, alias="X-Locale")):
         allowed = await visible_groups(identity, x_locale)
-        visible_ids = (None if allowed is None else
-                       {row["config_id"] for row in gallery.groups() if row["group_id"] in allowed})
-        return {**project_comparison(gallery.comparison(), allowed, visible_ids), "timezone": config_provider().timezone}
+        visible_ids = gallery.portal_config_ids(allowed)
+        data = gallery.comparison(preview_ids=visible_ids)
+        return {**project_comparison(data, allowed, visible_ids), "timezone": config_provider().timezone}
 
     @portal_api.get("/gallery/configs/{config_id}")
     async def portal_gallery_group(config_id: int = Path(gt=0), identity=Depends(portal), x_locale: str | None = Header(default=None, alias="X-Locale")):

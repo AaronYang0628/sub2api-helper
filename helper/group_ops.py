@@ -15,7 +15,7 @@ from typing import Annotated, Literal
 from fastapi import Depends, Header, HTTPException, Request
 from pydantic import AwareDatetime, Field, field_validator, model_validator
 
-from .group_campaigns import Campaigns
+from .group_campaigns import BannerTheme, Campaigns, DEFAULT_BANNER_THEME
 from .group_pricing_sync import plan_pricing, pricing_equal
 from .schemas import Input
 from .subscription_platforms import SUBSCRIPTION_PLATFORMS
@@ -41,6 +41,7 @@ class Selection(Input):
 class CampaignInput(Selection):
     name: str = Field(default='', max_length=80)
     banner_text: str = Field(default='', max_length=100)
+    banner_theme: BannerTheme = DEFAULT_BANNER_THEME
     reduction: Decimal = Field(gt=0, lt=1000000, decimal_places=4, allow_inf_nan=False)
     start_at: AwareDatetime | None = None
     duration_minutes: int = Field(strict=True, ge=1, le=525600)
@@ -224,7 +225,7 @@ def install_group_ops(app, router, engine, store, upstream, config, admin, nativ
         start = value.start_at.astimezone(timezone.utc) if value.start_at else None
         preview = campaigns.preview(selected, value.name or f"{selected[0]['platform_name']} 限时优惠", value.reduction,
                                     start, value.duration_minutes, now)
-        preview['banner_text'] = value.banner_text
+        preview.update(banner_text=value.banner_text, banner_theme=value.banner_theme)
         return {'token': remember('campaign', binding, preview),
                 'preview': {k: v for k, v in preview.items() if not k.startswith('_')}}
 
@@ -241,6 +242,14 @@ def install_group_ops(app, router, engine, store, upstream, config, admin, nativ
         async with engine._tick_lock:
             check_binding(binding)
             return {'campaign': await campaigns.stop(campaign_id, _now())}
+
+    @router.delete(ROOT + '/campaigns/{campaign_id}')
+    async def delete_campaign(campaign_id: str, request: Request, binding=Depends(stamp), actor=Depends(admin)):
+        limit(request, 'group_campaign.delete', 30)
+        async with engine._tick_lock:
+            check_binding(binding)
+            campaigns.delete(campaign_id)
+            return {'ok': True}
 
     @router.post(ROOT + '/sync/preview')
     async def preview_sync(value: SyncInput, request: Request, binding=Depends(stamp), actor=Depends(admin)):

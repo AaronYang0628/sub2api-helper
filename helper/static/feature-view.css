@@ -201,16 +201,37 @@
 /* An entered reference price says so under the amounts, in the warning badge a reader already knows. */
 .fv-cat-source { margin-top: .125rem; font-weight: 400; }
 .fv-cat-none { padding: 2rem .25rem; text-align: center; }
-.fv-cat-foot { padding-top: .25rem; }
+.fv-cat-foot { padding-top: .25rem; font-size: .75rem; }
+.fv-cat-legend { display: flex; flex-wrap: wrap; align-items: center; gap: .125rem .625rem; font-size: .75rem; }
+.fv-cat-median::before, .fv-cat-p95::before { content: ''; display: inline-block; width: 1.125rem; margin-right: .25rem; vertical-align: middle; border-top: 2px solid #06b6d4; }
+.dark .fv-cat-median::before { border-color: #06aecb; }
+.fv-cat-p95::before { border-top: 2px dashed #8b5cf6; }
+.fv-cat-latency, .fv-cat-tooltip { font-size: .75rem; line-height: 1.125rem; font-variant-numeric: tabular-nums; }
+.fv-cat-plot { position: relative; width: 11.5rem; height: 2.875rem; }
+.fv-cat-plot canvas:focus-visible { outline: 2px solid #14b8a6; outline-offset: 1px; }
+.fv-cat-data-only .fv-cat-plot { display: none; }
+.fv-cat-hours summary { cursor: pointer; }
+.fv-cat-hours table { width: 100%; margin-top: .375rem; }
+.feature-shell .fv-cat-hours :is(th, td) { display: table-cell; padding: .125rem .25rem; font-size: .75rem; text-align: right; }
+.feature-shell .fv-cat-hours :is(th, td):first-child { text-align: left; }
+.fv-cat-tooltip { position: fixed; z-index: 100; display: grid; gap: .125rem; padding: .5rem .75rem; border-radius: .5rem; width: max-content; max-width: calc(100vw - 1rem); background: #111827; color: #f9fafb; box-shadow: 0 4px 12px rgb(0 0 0 / .15); pointer-events: none; }
+.dark .fv-cat-tooltip { background: #1e293b; border: 1px solid #475569; }
+@media (min-width: 720px) and (max-width: 1160px) {
+  .feature-shell .fv-cat-table:has(.fv-cat-latency) :is(th,td) { padding-inline: .625rem; }
+}
 @media (max-width: 719px) {
+  .fv-cat-legend { order: 1; width: 100%; }
+  .fv-cat-latency { grid-column: 1 / -1; }
+  .feature-shell .fv-cat-table .fv-cat-row > td.fv-cat-latency:not(:has(.fv-cat-hours)) { display: none; }
+  .fv-cat-plot { width: 100%; height: 3.25rem; }
   .fv-cat-head { padding: .75rem 1rem .5rem; }
   .fv-cat-stale, .fv-cat-state { padding: 0 1rem .75rem; }
-  .fv-cat-table thead { display: none; }
-  .fv-cat-table tbody { display: block; }
+  .fv-cat-table > thead { display: none; }
+  .fv-cat-table > tbody { display: block; }
   .fv-cat-table tr.fv-cat-row { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: .625rem 1rem; padding: .75rem 1rem; border-bottom: 1px solid #f3f4f6; }
   .fv-cat-table tbody tr:last-child { border-bottom: 0; }
   .dark .fv-cat-row { border-color: rgba(51, 65, 85, .6); }
-  .feature-shell .fv-cat-table td { display: block; padding: 0; border: 0; }
+  .feature-shell .fv-cat-table .fv-cat-row > td { display: block; padding: 0; border: 0; }
   .fv-cat-table td[data-label]::before { content: attr(data-label); display: block; margin-bottom: .125rem; font-size: .75rem; line-height: 1rem; color: #6b7280; }
   .dark .fv-cat-table td[data-label]::before { color: #94a3b8; }
   .fv-cat-model, .fv-cat-price { grid-column: 1 / -1; }

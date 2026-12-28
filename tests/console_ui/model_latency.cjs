@@ -99,6 +99,8 @@ const report = {
     };
     const first = await inspect();
     assert.equal(first.version, '4.5.1');
+    assert.equal(await canvas.evaluate(node => Chart.getChart(node).options.plugins.tooltip.enabled), true,
+      'the console retains its native tooltip when sharing the catalog trend configuration');
     assert.equal(first.height, 192);
     assert.deepEqual(first.labels, day.map(h => `2026-12-23 ${h.label}`));
     const values = field => day.map(h => h.first_token.count ? h.first_token[field] / 1000 : null);
@@ -193,6 +195,12 @@ const report = {
     await page.locator('#navigation [href="#rules"]').click();
     await panel.waitFor({ state: 'detached' });
     assert.deepEqual(await instances(), [], 'leaving the page destroys the last chart');
+    await page.route('**/latency-trend.js', route => route.abort(), { times: 1 });
+    await page.reload();
+    await page.locator('#navigation [href="#system"]').click();
+    await panel.getByText(/图表资源加载失败/).waitFor();
+    await page.locator('#system-mail').waitFor();
+    assert.equal(reads, 1, 'a missing renderer must not start a scan or break the system page');
     assert.deepEqual(errors, []);
     console.log('Model latency panel: batched read, gaps, tooltip, metric and model switching, narrow dark layout, empty and error states, abandoned page');
   } finally {

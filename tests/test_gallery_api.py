@@ -392,13 +392,14 @@ class GalleryApiTests(unittest.TestCase):
             detail = self.client.get(hidden_path, headers=ordinary)
             work = self.client.get(f"{hidden_path}/works/{work_id}", headers=ordinary)
             if 4 in allowed:
-                self.assertEqual({row["config_id"] for row in listed}, {visible, also_visible, other, hidden})
+                self.assertEqual({row["config_id"] for row in listed}, {other, hidden})
                 self.assertIsNotNone(feed["next_at"])
                 self.assertEqual(set(comparison["config"]["config_ids"]), {other, hidden})
                 self.assertEqual((detail.status_code, work.status_code), (200, 200))
             else:
-                self.assertEqual({row["config_id"] for row in listed}, {visible, also_visible})
-                self.assertEqual(self.client.get(f"{portal}/configs/{also_visible}", headers=ordinary).status_code, 200)
+                self.assertEqual(listed, [], "No selected config belongs to the remaining group")
+                for cid in (visible, also_visible):
+                    self.assertEqual(self.client.get(f"{portal}/configs/{cid}", headers=ordinary).status_code, 404)
                 self.assertEqual((feed["items"], feed["next_at"]), ([], None))
                 self.assertEqual((comparison["config"], comparison["round"]), (None, None))
                 missing = self.client.get(f"{portal}/configs/999", headers=ordinary)
@@ -874,6 +875,90 @@ class GalleryApiTests(unittest.TestCase):
         self.assertIsNone(response.json()["config"])
         self.assertIsNone(response.json()["round"])
 
+    def test_saved_roster_filters_both_portal_roles_but_not_management_and_preserves_history(self):
+        admin, portal = '/_helper/api/admin/gallery', '/_helper/api/portal/gallery'
+        removed = self.create_config(3, name='Removed sibling', enabled=True)['group']['config_id']
+        kept = self.create_config(3, reasoning_effort='high')['group']['config_id']
+        foreign = self.create_config(4)['group']['config_id']
+        old = self.seed_work(removed, 'Removed history')
+        members = [removed, kept, foreign]
+
+        def save(ids):
+            response = self.client.put(admin + '/comparison', headers=self.auth, json=self.comparison(config_ids=ids, enabled=True))
+            self.assertEqual(response.status_code, 200, response.text)
+
+        save(members)
+        latest = self.generate_comparison()
+        works = {item['config_id']: item['work'] for item in latest['items']}
+        batch = {'works': [old, *({'config_id': cid, 'work_id': work['id']} for cid, work in works.items())]}
+        config = f'/configs/{removed}'
+        detail = f"{config}/works/{works[removed]['id']}"
+        user, administrator = self.portal(), self.portal('admin-jwt')
+        feed = portal + '/feed?view=summary'
+        revision = self.client.get(feed, headers=user).json()['revision']
+        save([kept, foreign])
+        changed = self.client.get(feed + '&revision=' + revision, headers=user).json()
+        self.assertEqual([item['config_id'] for item in changed['items']], [kept])
+        self.assertNotEqual(changed['revision'], revision)
+        self.assertIsNotNone(changed['next_at'])
+        self.assertEqual(self.client.post(admin + '/comparison/pause', headers=self.auth).status_code, 200)
+        for headers, expected in ((user, [kept]), (administrator, [kept, foreign])):
+            with self.subTest(expected=expected):
+                groups = self.client.get(portal, headers=headers).json()['groups']
+                self.assertCountEqual([group['config_id'] for group in groups], expected)
+                for suffix in ('/feed', '/feed?view=summary'):
+                    data = self.client.get(portal + suffix, headers=headers).json()
+                    self.assertCountEqual([item['config_id'] for item in data['items']], expected)
+                    self.assertIsNone(data['next_at'])
+                    self.assertNotIn('Removed', json.dumps(data))
+                previews = self.client.post(portal + '/previews', headers=headers, json=batch).json()
+                self.assertEqual([item['config_id'] for item in previews['items']], expected)
+                self.assertEqual(previews['deferred'], [])
+                with patch('helper.gallery.MAX_PREVIEW_BYTES', len(works[kept]['preview'].encode())):
+                    comparison = self.client.get(portal + '/comparison', headers=headers).json()
+                self.assertEqual(comparison['config']['config_ids'], expected)
+                self.assertFalse(comparison['config']['enabled'])
+                self.assertEqual([it['config_id'] for it in comparison['round']['items']], expected)
+                self.assertIn('preview', comparison['round']['items'][0]['work'])
+                for suffix in (config, detail, f"{config}/works/{old['work_id']}"):
+                    hidden = self.client.get(portal + suffix, headers=headers)
+                    self.assertEqual(hidden.status_code, 404, hidden.text)
+                    self.assertEqual(hidden.json(), {'detail': '当前分组没有可用的作品'})
+
+        self.assertEqual(self.client.get(admin + '/comparison', headers=self.auth).json()['round'], latest)
+        self.assertEqual(len(self.client.get(admin, headers=self.auth).json()['groups']), 3)
+        management = self.client.get(admin + '/feed?view=summary', headers=self.auth).json()
+        self.assertEqual(len(management['items']), 3)
+        self.assertIsNotNone(management['next_at'])
+        self.assertEqual(len(self.client.post(admin + '/previews', headers=self.auth, json=batch).json()['items']), 4)
+        self.assertEqual(self.client.get(admin + detail, headers=self.auth).status_code, 200)
+        save(members)
+        restored = self.client.get(portal + config, headers=user).json()
+        self.assertEqual(restored['stats']['total'], 2)
+        self.assertEqual([work['id'] for work in restored['works']], [works[removed]['id'], old['work_id']])
+        self.assertEqual(self.client.get(portal + detail, headers=user).status_code, 200)
+        save([kept, foreign])
+        self.assertEqual(self.client.delete(admin + '/comparison', headers=self.auth).status_code, 200)
+        self.assertEqual(self.client.get(portal + detail, headers=user).status_code, 200)
+        self.assertIsNotNone(self.client.get(feed, headers=user).json()['next_at'])
+        self.assertEqual(self.generator.await_count, len(members), 'roster edits and reads never generate work')
+
+    def test_legacy_portal_link_checks_current_roster_after_reopening_saved_gallery(self):
+        removed = self.create_config(3, reasoning_effort='high')['group']['config_id']
+        work = self.seed_work(removed, 'Old link')
+        self.configure_comparison()
+        legacy = create_app(replace(self.config, legacy_routes=True), upstream=GalleryUpstream(), mailer=FakeMailer(), background=False)
+        with TestClient(legacy) as client:
+            session = client.post('/api/portal/session', json={'token': 'user-jwt'}).json()['session']
+            headers = {'X-Portal-Session': session}
+            path = f"/api/portal/gallery/configs/{removed}/works/{work['work_id']}"
+            self.assertEqual(client.get(path, headers=headers).status_code, 404)
+            saved = client.put('/api/gallery/comparison', headers=self.auth,
+                               json=self.comparison(config_ids=[removed, self.config_ids[3]]))
+            self.assertEqual(saved.status_code, 200, saved.text)
+            self.assertEqual(client.get(path, headers=headers).json()['content'], 'Old link')
+        self.generator.assert_not_awaited()
+
     def test_public_comparison_status_depends_only_on_visible_items_not_hidden_failures(self):
         self.configure_comparison()
         ordinary = self.portal()
@@ -889,15 +974,34 @@ class GalleryApiTests(unittest.TestCase):
                            "work": {"id": 12, "config_id": 2, "group_id": 4, "round_id": 17, "status": "failed", "error": "Hidden failure details"}},
                       ]},
         }
-        with patch.object(self.app.state.gallery, "comparison", return_value=hidden_state):
-            response = self.client.get("/_helper/api/portal/gallery/comparison", headers=ordinary)
-        self.assertEqual(response.status_code, 200, response.text)
-        self.assertEqual(response.json()["round"]["status"], "success")
-        self.assertIsNone(response.json()["round"]["finished_at"], "the hidden participant's finish time is not public")
-        self.assertEqual(len(response.json()["round"]["items"]), 1)
-        for hidden in ("Hidden failed Kimi", "hidden-model", "Hidden failure details", "Unexecuted private configuration",
-                       "Do not expose prompt", "key_id", MODEL_KEY):
-            self.assertNotIn(hidden, response.text)
+        for headers in (ordinary, self.portal('admin-jwt')):
+            if headers != ordinary:
+                # The administrator has access to both groups, but the failed job left the roster.
+                replacement = self.create_config(3, model='replacement')['group']['config_id']
+                ids = [self.config_ids[3], replacement]
+                self.app.state.gallery.configure_comparison({'config_ids': ids})
+                hidden_state['config']['config_ids'] = ids
+            with patch.object(self.app.state.gallery, "comparison", return_value=hidden_state):
+                response = self.client.get("/_helper/api/portal/gallery/comparison", headers=headers)
+            self.assertEqual(response.status_code, 200, response.text)
+            self.assertEqual(response.json()["round"]["status"], "success")
+            self.assertIsNone(response.json()["round"]["finished_at"], "the hidden participant's finish time is not public")
+            self.assertEqual(len(response.json()["round"]["items"]), 1)
+            for hidden in ("Hidden failed Kimi", "hidden-model", "Hidden failure details", "Unexecuted private configuration",
+                           "Do not expose prompt", "key_id", MODEL_KEY):
+                self.assertNotIn(hidden, response.text)
+
+    def test_interrupted_round_stays_interrupted_after_removing_a_participant(self):
+        self.configure_comparison()
+        ids = [self.config_ids[3], self.config_ids[4]]
+        items = [{'group_id': gid, 'config_id': cid, 'status': status}
+                 for gid, cid, status in [(3, ids[0], 'success'), (4, ids[1], 'interrupted'), (4, 999, 'interrupted')]]
+        state = {'config': {'config_ids': ids}, 'round': {'status': 'interrupted', 'items': items}}
+        with patch.object(self.app.state.gallery, 'comparison', return_value=state):
+            response = self.client.get('/_helper/api/portal/gallery/comparison', headers=self.portal('admin-jwt'))
+        result = response.json()['round']
+        self.assertEqual([item['config_id'] for item in result['items']], ids)
+        self.assertEqual(result['status'], 'interrupted')
 
     def test_public_comparison_requires_a_session_and_an_enabled_benchmark_module(self):
         self.assertEqual(self.client.get("/_helper/api/portal/gallery/comparison").status_code, 401)
@@ -1319,7 +1423,7 @@ class GalleryApiTests(unittest.TestCase):
         with patch.object(self.app.state.gallery, "feed", wraps=self.app.state.gallery.feed) as snapshot:
             response = self.client.get("/_helper/api/portal/gallery/feed", headers=ordinary)
         self.assertEqual(response.status_code, 200, response.text)
-        snapshot.assert_called_once_with(allowed={3})
+        snapshot.assert_called_once_with(allowed={3}, summary=False, portal=True)
         self.assertEqual(self.upstream.available_calls, ["user-jwt"], "One aggregate feed must resolve current ACL only once")
         items = response.json()["items"]
         self.assertEqual([item["work"]["id"] for item in items], [latest["id"]])
@@ -1383,7 +1487,7 @@ class GalleryApiTests(unittest.TestCase):
         with patch.object(self.app.state.gallery, "feed", return_value=data) as snapshot:
             response = self.client.get("/_helper/api/portal/gallery/feed", headers=ordinary)
         self.assertEqual(response.status_code, 200, response.text)
-        snapshot.assert_called_once_with(allowed={3})
+        snapshot.assert_called_once_with(allowed={3}, summary=False, portal=True)
         self.assertEqual(set(response.json()), {"items", "next_at", "timezone"})
         self.assertEqual(len(response.json()["items"]), 1)
         item = response.json()["items"][0]

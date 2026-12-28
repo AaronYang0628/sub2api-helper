@@ -665,7 +665,7 @@
       const run = button('同题生成一轮', () => runComparison(), 'button', 'play');
       const stop = button('终止本轮', stopComparison, 'button danger');
       const clear = button('退出同题配置', async () => {
-        if (!comparison.data?.config || comparison.busy || state.busy || !confirm('退出同题配置？保留作品，各模型恢复原本的独立定时设置。')) return;
+        if (!comparison.data?.config || comparison.busy || state.busy || !confirm('退出同题配置？门户将按分组权限展示所有配置的保留作品，各模型恢复原本的独立定时设置。')) return;
         await mutateComparison('DELETE', '', undefined, '已退出同题配置，作品已保留。');
       }, 'button ghost', 'x');
       const toggle = input('gallery_comparison_enabled', '', { type: 'checkbox', checked: config?.enabled === true }); toggle.className = '';
@@ -675,6 +675,7 @@
       const untestedHint = el('p', { class: 'caption helper-gallery-admin-untested', role: 'status' });
       const status = el('div', { class: 'helper-gallery-admin-status', role: 'status' }), round = el('div', { class: 'helper-gallery-comparison-round' });
       const fields = el('fieldset', { class: 'helper-gallery-admin-fields' }, el('div', { class: 'field' }, el('span', {}, '参与配置'), choices), count,
+        el('p', { class: 'caption' }, '保存后，门户只展示已勾选配置的作品，暂停同题定时不改变名单。取消勾选不会删除作品，也不会关闭该配置的独立定时。'),
         field('统一提示词', prompt, '所有选中的模型配置收到完全相同的提示词，并保留各自的模型与 Key。此提示词会随作品向用户展示。'),
         field('同题生成间隔（分钟）', interval, '默认 30 分钟；首次保存保持暂停。'),
         el('div', { class: 'helper-gallery-admin-actions' }, el('div', { class: 'button-group' }, save, run, stop, clear), toggleControl(toggle, toggleLabel)),

@@ -71,6 +71,12 @@ class AssetDeliveryTests(unittest.TestCase):
         self.assertEqual(every, listed, "feature.html and the per-module manifest disagree")
         catalog = assets.feature_page(html, "catalog")
         self.assertIn("feature.js?v=", catalog)
+        self.assertNotIn('latency-trend.js', catalog, 'even the small renderer must not block the catalog')
+        self.assertNotIn("chart.umd.js", catalog, "only request the library for a visible model with latency data")
+        self.assertNotIn("latency-trend.js", assets.feature_page(html, "pricing"))
+        setup = self.client.get("/_helper/setup").text
+        self.assertLess(setup.index(f"latency-trend.js?v={self.v}"), setup.index("model-latency.js?v="))
+        self.assertIn(f"chart.umd.js?v={self.v}", setup)
         self.assertNotIn("operations-view", catalog)
         self.assertNotIn("polls.js", catalog)
         self.assertNotIn("group-costs.js", catalog)

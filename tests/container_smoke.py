@@ -147,24 +147,28 @@ asyncio.run(test())
         assert 'defaults' not in handbook
         assert public['document'] == handbook['document']
         ranking = request("/_helper/api/portal/ranking", headers=headers)
-        # Public category labels are intentional; the private cost name and unreferenced
-        # categories must stay out of this embedded view. Exercise the real container routes.
+        # A linked cost's name is its public note, not its category. Unused categories,
+        # payer fields, vouchers and notes from other periods stay out of this view.
         categories = '/_helper/api/admin/operations/categories'
         request(categories, 'POST', {'name': 'Model hosting'})
         request(categories, 'POST', {'name': 'Unused category'})
         chosen = next(c['id'] for c in request(categories)['items'] if c['name'] == 'Model hosting')
         request('/_helper/api/admin/price-comparison', 'PUT', {'credits_per_cny': '10', 'cny_per_usd': '7.20'})
-        request('/_helper/api/admin/pricing-settings', 'PUT', {'cost_items': [{'name': 'private-contract-title', 'period': 'month',
+        booking = request('/_helper/api/admin/pricing-settings', 'PUT', {'cost_items': [{'name': 'November hosting', 'period': 'month',
                 'category': chosen, 'currency': 'USD', 'original_amount': '10', 'paid_at': '2026-11-02'}]})
+        booked_minute = booking['cost_items'][0]['paid_time']
+        assert datetime.strptime(booked_minute, '%H:%M').strftime('%H:%M') == booked_minute
         request('/_helper/api/admin/modules', 'PUT', {**saved, 'operations': True, 'visibility': {**saved['visibility'], 'operations': 'user'}})
         public_book = request('/_helper/api/portal/operations?period=2026-11', headers=headers)
         assert public_book['category_labels'][chosen] == 'Model hosting'
         assert public_book['summary']['expense'] == '72.00'
         assert public_book['items'][0]['category'] == chosen and 'original_usd_amount' not in public_book['items'][0]
-        assert not any(s in json.dumps(public_book) for s in ('private-contract-title', 'Unused category'))
+        assert (public_book['items'][0]['note'], public_book['items'][0]['paid_time']) == ('November hosting', booked_minute)
+        assert 'Unused category' not in json.dumps(public_book)
         request('/_helper/api/admin/operations/entries', 'POST', {
             'date': '2026-12-04', 'direction': 'expense', 'category': 'subscription', 'currency': 'USD', 'amount': '20.00',
-            'subscription_platform': 'openai', 'note': 'private-subscription-account', 'reference': 'private-voucher',
+            'subscription_platform': 'openai', 'note': 'December subscription', 'paid_time': '00:07',
+            'person': 'private-payer', 'reference': 'private-voucher',
         }, headers={'Idempotency-Key': 'smoke-subscription-platform'})
         december = request('/_helper/api/portal/operations?period=2026-12', headers=headers)
         empty_month = request('/_helper/api/portal/operations?period=2026-01', headers=headers)
@@ -172,9 +176,10 @@ asyncio.run(test())
         assert december['summary']['expense'] == '144.00' and december['annual_summary']['expense'] == '216.00'
         subscription, = december['items']
         assert (subscription['amount'], subscription['original_usd_amount']) == ('144.00', '20.00')
-        assert not ({'currency', 'original_amount', 'cny_per_usd', 'reference', 'order_id', 'note'} & subscription.keys())
+        assert (subscription['note'], subscription['paid_time']) == ('December subscription', '00:07')
+        assert not ({'currency', 'original_amount', 'cny_per_usd', 'reference', 'order_id', 'person', 'public_person'} & subscription.keys())
         assert subscription['subscription_platform'] == 'openai' and subscription['subscription_platform_label'] == 'OpenAI'
-        assert not any(s in json.dumps(december) for s in ('private-subscription-account', 'private-voucher', 'private-contract-title'))
+        assert not any(s in json.dumps(december) for s in ('private-payer', 'private-voucher', 'November hosting'))
         request('/_helper/api/admin/modules', 'PUT', saved)
         # The catalog lists the pay-as-you-go groups this user may use, read through the
         # administrator's ordinary keys. The subscription group is never published, not even

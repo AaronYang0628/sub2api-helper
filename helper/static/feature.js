@@ -651,7 +651,143 @@ function effortButton(level, isDefault, live) {
   return button;
 }
 function modalities(labels) { return labels.map(kind => MODALITY_LABELS[kind] || kind).join(' '); }
-function catalogCells(model, data) {
+// Only a visible plot needs scripts. Resolve both relative to this versioned entry point,
+// not the iframe URL (which may also live below a Pages repository prefix).
+const featureScript = new URL(document.currentScript.src);
+let trendScripts;
+function loadCatalogCharts() {
+  const load = file => new Promise(resolve => {
+    const src = new URL(file, featureScript);
+    src.search = featureScript.search;
+    const script = node('script', { src: src.href, onload: () => resolve(true), onerror: () => resolve(false) });
+    document.head.append(script);
+  });
+  return trendScripts ||= Promise.all([window.Chart || load('chart.umd.js'),
+    window.helperLatencyTrend || load('latency-trend.js')]).then(() => Boolean(window.Chart && window.helperLatencyTrend));
+}
+
+// A snapshot covers the whole site, not one group. Never join by an alias or guess a missing hour.
+function catalogSamples(snapshot) {
+  const samples = new Map();
+  if (!Array.isArray(snapshot?.models) || typeof snapshot.updated_at !== 'string') return samples;
+  for (const item of snapshot.models) {
+    if (!Array.isArray(item?.hours)) continue;
+    const { model, hours } = item;
+    const metric = ['first_token', 'duration'].find(key => hours.every(hour => typeof hour?.label === 'string' && hour[key])
+      && hours.some(hour => hour[key].p50 != null));
+    if (metric) samples.set(model, { date: snapshot.date, hours, metric });
+  }
+  return samples;
+}
+
+function catalogTrends(groups, signal) {
+  const plots = new Map();
+  const tip = node('div', { class: 'fv-cat-tooltip', role: 'tooltip', 'aria-live': 'polite', hidden: true });
+  let source, loading, ready = false;
+  function hide() { tip.hidden = true; tip.replaceChildren(); source = null; }
+  function clearCursor() {
+    const chart = source;
+    if (!chart?.canvas) return;
+    hide();
+    chart.tooltip.setActiveElements([], { x: 0, y: 0 });
+    chart.draw();
+  }
+  function tooltip({ chart, tooltip }) {
+    if (!tooltip.opacity) { if (source === chart) hide(); return; }
+    // An on-canvas tooltip would be clipped to the sparkline or the table's scrolling container.
+    source = chart;
+    tip.replaceChildren(node('strong', {}, tooltip.title[0]),
+      ...tooltip.body.map((item, i) => node('span', { class: i ? 'fv-cat-p95' : 'fv-cat-median' }, item.lines[0])));
+    tip.hidden = false;
+    position();
+  }
+  function position() {
+    if (!source?.canvas) return;
+    const box = source.canvas.getBoundingClientRect();
+    const left = box.left + source.tooltip.caretX - tip.offsetWidth / 2;
+    tip.style.left = `${Math.max(8, Math.min(left, innerWidth - tip.offsetWidth - 8))}px`;
+    const top = box.top >= tip.offsetHeight + 12 ? box.top - tip.offsetHeight - 6 : box.bottom + 6;
+    tip.style.top = `${Math.max(6, Math.min(top, innerHeight - tip.offsetHeight - 6))}px`;
+  }
+  function unmount(plot, row) {
+    if (!row.chart) return;
+    if (source === row.chart) hide();
+    row.chart.destroy(); row.chart = null;
+    plot.replaceChildren();
+  }
+  function sync() {
+    for (const [plot, row] of plots) {
+      if (!plot.isConnected || !row.visible || plot.closest('[hidden]')) {
+        unmount(plot, row);
+        if (!plot.isConnected) { viewport.unobserve(plot); plots.delete(plot); }
+      } else if (ready && !row.chart) {
+        const canvas = node('canvas', { tabindex: '0', role: 'img', 'aria-label': `${row.title}，左右方向键查看各小时数值` });
+        plot.append(canvas);
+        row.chart = helperLatencyTrend.trend(canvas, row.date, row.hours, row.metric, tooltip);
+      }
+    }
+  }
+  const viewport = window.IntersectionObserver && new IntersectionObserver(entries => {
+    for (const entry of entries) {
+      const row = plots.get(entry.target);
+      if (!row) continue;
+      row.visible = entry.isIntersecting;
+      if (row.visible && !loading) {
+        loading = loadCatalogCharts().then(ok => {
+          ready = ok;
+          groups.classList.toggle('fv-cat-data-only', !ok);
+          sync(); // a filter, full response or access change may have removed the row
+        });
+      }
+    }
+    sync();
+  });
+  const theme = new MutationObserver(() => {
+    for (const [plot, row] of plots) unmount(plot, row);
+    sync();
+  });
+  function destroy() {
+    viewport?.disconnect(); theme.disconnect();
+    for (const [plot, row] of plots) unmount(plot, row);
+    plots.clear(); tip.remove();
+    window.removeEventListener('scroll', clearCursor, true);
+    window.removeEventListener('resize', position);
+  }
+  signal.addEventListener('abort', destroy, { once: true });
+  window.addEventListener('scroll', clearCursor, true);
+  window.addEventListener('resize', position);
+  theme.observe(document.documentElement, { attributes: true, attributeFilter: ['class'] });
+  document.body.append(tip);
+
+  function cell(name, sample) {
+    if (!sample) return null;
+    const { metric, hours } = sample;
+    const label = metric === 'first_token' ? '首字延迟' : '总耗时';
+    const title = `${name} · ${label}`;
+    const latest = hours.filter(hour => hour[metric].p50 != null).at(-1);
+    // The text and table remain usable even while either plot script is unavailable.
+    const seconds = ms => ms < 100 ? `${ms}ms` : `${(ms / 1000).toFixed(ms < 10000 ? 2 : 1)}s`;
+    const plot = viewport ? node('div', { class: 'fv-cat-plot' }) : null;
+    if (plot) {
+      plots.set(plot, { ...sample, title });
+      viewport.observe(plot);
+    }
+    const details = node('details', { class: 'fv-cat-hours' }, node('summary', {
+      title: `${latest.label} · ${label}中位数 / P95，展开逐小时数据`, 'aria-label': `${title}，逐小时数据` },
+      `${label} ${seconds(latest[metric].p50)} / ${seconds(latest[metric].p95)}`));
+    details.addEventListener('toggle', () => {
+      if (!details.open || details.childElementCount > 1) return;
+      const line = (tag, values) => node('tr', {}, values.map(value => node(tag, {}, value)));
+      const exact = ms => ms == null ? '—' : `${ms / 1000}s`;
+      details.append(node('table', { 'aria-label': title },
+        node('thead', {}, line('th', ['时间', '中位数', 'P95'])),
+        node('tbody', {}, hours.map(hour => line('td', [hour.label, exact(hour[metric].p50), exact(hour[metric].p95)])))));
+    });
+    return [plot, details];
+  }
+  return { cell, sync, destroy };
+}
+function catalogCells(model, data, sample) {
   const known = model.known === true;
   const name = node('code', {}, model.name);
   const mode = MODE_LABELS[model.mode] ? node('span', { class: 'badge badge-gray fv-cat-mode' }, MODE_LABELS[model.mode]) : null;
@@ -681,6 +817,7 @@ function catalogCells(model, data) {
         ? [node('span', { title: prov.context_tokens ? '管理员补录，非公开模型库数据' : '' }, model.context_tokens ? compact(model.context_tokens) : '—'),
           node('span', { class: 'fv-cat-sep' }, ' / '),
           node('span', { title: prov.max_output_tokens ? '管理员补录，非公开模型库数据' : '' }, model.max_output_tokens ? compact(model.max_output_tokens) : '—')] : null),
+    latency: node('td', { class: 'fv-cat-latency', 'data-label': '今日性能' }, data.trends?.cell(model.name, sample)),
     price: node('td', { class: 'fv-cat-price', 'data-label': '参考价' }, priceCell(model, data)),
   };
   // A missing fact reads as "not stated", never as a blank or an invented value.
@@ -705,6 +842,7 @@ function priceCell(model, data) {
 const CATALOG_COLUMNS = [['model', '模型'], ['modalities', '输入 → 输出', '输入与输出模态：优先为公开模型库数据；标「管理员补录」的为管理员补录，未核验'],
   ['reasoning', '思考强度', 'reasoning_effort 的取值：网关另有说明时以网关为准，否则为公开模型库公布的档位；标「补录」的为管理员补录。点击档位可复制'],
   ['tokens', '上下文 / 最大输出', 'Token 上限：优先为公开模型库数据；标「管理员补录」的为管理员补录，未核验'],
+  ['latency', '今日性能', '全站同名模型的每小时首字延迟；未记录首字时间时展示总耗时。展开查看逐小时数据'],
   ['price', '参考价', '优先为公开模型库的厂商公开价；标「管理员补录」的为管理员补录的参考价，未核验为官方价。USD / 百万 Token，不是本站售价', 'right']];
 // The price column needs the administrator's switch and at least one price to show, public or supplied.
 const catalogHasPrice = data => data.prices && (data.catalog || data.groups?.some(item => item.models?.some(model => model.price)));
@@ -712,10 +850,12 @@ const catalogHasPrice = data => data.prices && (data.catalog || data.groups?.som
 // that fact anyway — the only source then is the administrator's supplement, marked per cell.
 const catalogHasCapability = data => data.catalog || data.groups?.some(item => item.models?.some(model =>
   model.input_modalities?.length || model.output_modalities?.length || model.reasoning || model.context_tokens || model.max_output_tokens));
-function catalogGroup(item, data) {
-  const columns = CATALOG_COLUMNS.filter(([key]) => key === 'model' || (key === 'price' ? catalogHasPrice(data) : catalogHasCapability(data)));
-  const rows = item.models.map(model => {
-    const cells = catalogCells(model, data);
+function catalogGroup(item, data, samples) {
+  const performance = samples.some(Boolean);
+  const columns = CATALOG_COLUMNS.filter(([key]) => key === 'latency' ? performance
+    : key === 'model' || (key === 'price' ? catalogHasPrice(data) : catalogHasCapability(data)));
+  const rows = item.models.map((model, index) => {
+    const cells = catalogCells(model, data, samples[index]);
     return { name: model.name, key: model.name.toLowerCase(), element: node('tr', { class: 'fv-cat-row' }, columns.map(([key]) => cells[key])) };
   });
   const copyAll = node('button', { type: 'button', class: 'btn btn-sm btn-secondary fv-cat-copy-all' }, '复制全部');
@@ -733,12 +873,16 @@ function catalogGroup(item, data) {
   const count = node('span', { class: 'fv-muted fv-cat-count' }, !listed ? '' : item.status === 'empty' ? '当前未公布可用模型' : `${rows.length} 个模型`);
   // Why a listing is stale or missing is sent to administrators only.
   const card = node('article', { class: 'card fv-cat-group' },
-    node('header', { class: 'fv-cat-head' }, groupBadge(item), count, listed && rows.length ? copyAll : null),
+    node('header', { class: 'fv-cat-head' }, groupBadge(item), count,
+      performance ? node('div', { class: 'fv-muted fv-cat-legend' },
+        node('span', { title: `${data.latency.date} · ${data.latency.timezone}` }, `今日性能 · 全站 · 更新于 ${data.latency.updated_at.slice(11, 16)}`),
+        node('span', { class: 'fv-cat-median' }, '中位数'), node('span', { class: 'fv-cat-p95' }, 'P95')) : null,
+      listed && rows.length ? copyAll : null),
     item.stale ? node('p', { class: 'fv-muted fv-cat-stale' }, '暂时无法更新，以下为上次读取的清单', item.note ? `：${item.note}` : null) : null,
     pending ? node('p', { class: 'fv-muted fv-cat-state', role: 'status' }, node('span', { class: 'spinner', 'aria-hidden': 'true' }), '正在读取该分组…')
       : listed ? null : node('p', { class: 'fv-muted fv-cat-state' }, '暂时无法读取该分组的模型清单，请稍后再试', item.note ? node('span', { class: 'fv-cat-note' }, item.note) : null),
     rows.length ? node('div', { class: 'table-wrap' }, node('table', { class: 'table fv-table fv-cat-table' },
-      node('thead', {}, node('tr', {}, columns.map(([key, label, hint, align]) => node('th', { class: `fv-cat-th${align === 'right' ? ' fv-num' : ''}`, scope: 'col', title: hint }, label)))),
+      node('thead', {}, node('tr', {}, columns.map(([key, label, hint, align]) => node('th', { class: `fv-cat-th${align === 'right' ? ' fv-num' : ''}${key === 'latency' ? ' fv-cat-latency' : ''}`, scope: 'col', title: hint }, label)))),
       node('tbody', {}, rows.map(row => row.element)))) : null);
   return { id: String(item.id), name: String(item.name || '').toLowerCase(), element: card, rows, count, total: rows.length };
 }
@@ -755,8 +899,27 @@ async function catalog() {
   const foot = node('p', { class: 'fv-muted fv-foot fv-cat-foot' });
   featureMain.replaceChildren(node('section', { class: 'fv fv-cat' }, toolbar, live, progress, report, groups, none, foot));
   foot.hidden = true;
-  let cards = [], inFlight = false, pending = false;
+  let cards = [], inFlight = false, pending = false, trends;
   const snapshots = new Map();
+  // Expire in the site's time zone, even if this iframe slept through midnight.
+  // Drop only the performance column; do not refresh the model directory or usage.
+  let expiryTimer, expiresAt;
+  function expire() {
+    clearTimeout(expiryTimer);
+    if (!expiresAt) return;
+    const remaining = expiresAt - Date.now();
+    if (remaining > 0) {
+      expiryTimer = setTimeout(expire, Math.min(remaining, 86400000));
+      return;
+    }
+    expiresAt = null;
+    trends?.destroy(); trends = null;
+    groups.querySelectorAll('.fv-cat-legend, .fv-cat-latency').forEach(el => el.remove());
+    for (const entry of snapshots.values()) entry.key = null;
+    foot.querySelector('.fv-cat-timing-note')?.remove();
+  }
+  document.addEventListener('visibilitychange', expire, { signal: lifetime.signal });
+  lifetime.signal.addEventListener('abort', () => clearTimeout(expiryTimer), { once: true });
   const filter = () => {
     const query = search.value.trim().toLowerCase();
     let visible = 0;
@@ -770,6 +933,7 @@ async function catalog() {
       visible += card.element.hidden ? 0 : shown;
     }
     none.hidden = !toolbar.hidden && !pending ? !(query && visible === 0) : true;
+    trends?.sync();
   };
   search.addEventListener('input', filter);
   function paint(data, complete) {
@@ -781,16 +945,21 @@ async function catalog() {
     }
     pending = data.groups.some(item => item.status === 'pending');
     const display = [catalogHasPrice(data), catalogHasCapability(data)];
+    expiresAt = Date.parse(data.latency?.expires_at);
+    const samples = expiresAt <= Date.now() ? new Map() : catalogSamples(data.latency);
+    if (samples.size) trends ||= catalogTrends(groups, lifetime.signal);
+    data.trends = trends;
     data.live = live;
     const retained = new Set();
     cards = data.groups.map(item => {
       const id = String(item.id);
       retained.add(id);
-      const key = JSON.stringify([display, item]);
+      const hourly = item.models.map(model => samples.get(model.name));
+      const key = JSON.stringify([display, item, hourly.some(Boolean) && [data.latency.updated_at, data.latency.timezone, hourly]]);
       let entry = snapshots.get(id);
       if (!entry || entry.key !== key) {
         entry?.card.element.remove();
-        snapshots.set(id, entry = { key, card: catalogGroup(item, data) });
+        snapshots.set(id, entry = { key, card: catalogGroup(item, data, hourly) });
       }
       return entry.card;
     });
@@ -817,8 +986,11 @@ async function catalog() {
     if (data.prices && data.catalog) notes.push('参考价优先为公开模型库的厂商公开价（USD / 百万 Token）；标「管理员补录」的为管理员补录的参考价，未核验为官方价。均不是本站售价。');
     else if (catalogHasPrice(data)) notes.push('标「管理员补录」的参考价为管理员补录，未核验为官方价，不是本站售价。');
     foot.textContent = notes.join(' ');
+    if (samples.size) foot.append(node('span', { class: 'fv-cat-timing-note' },
+      ' 图下是最近有数据时段的中位数和 P95，点击可查看逐小时数据。'));
     foot.hidden = false;
     filter();
+    expire();
   }
   async function load() {
     if (inFlight) return;
@@ -839,6 +1011,7 @@ async function catalog() {
       if (signal.aborted) return;
       const denied = accessStopped(error);
       if (denied) {
+        trends?.destroy();
         cards = []; snapshots.clear(); groups.replaceChildren();
         toolbar.hidden = none.hidden = foot.hidden = true;
       } else {
@@ -901,9 +1074,7 @@ async function initialize() {
     }
     if (feature === 'operations') {
       const container = node('div'); featureMain.replaceChildren(container);
-      const admin = portalRole === 'admin';
-      await helperOperationsView(container, { request: query => request(`/operations?${query}`), publicPage: true, admin,
-        actions: admin ? { console: '/_helper/setup#operations' } : {} }).ready;
+      await helperOperationsView(container, { request: query => request(`/operations?${query}`), publicPage: true }).ready;
     } else if (feature === 'pricing') await pricing(); else await ranking();
   } catch (err) {
     if (signal.aborted) return;

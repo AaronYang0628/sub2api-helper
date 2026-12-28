@@ -16,6 +16,7 @@ await mkdir(assets, { recursive: true });
 // console (index.html, app.js and its parts) is not among them, and no page of the demo opens it.
 for (const name of ['icons.js', 'style.css', 'native.css', 'gallery-view.js', 'gallery-view.css', 'benchmark-results.js', 'benchmark-results.css',
   'price-detail.js', 'price-detail.css', 'group-costs.js', 'group-costs.css', 'feature-view.css', 'feature.js',
+  'latency-trend.js', 'chart.umd.js',
   'guide-steps.js', 'guide-steps.css', 'onboarding.js', 'onboarding.css']) await cp(join(root, 'helper/static', name), join(assets, name));
 // The green icons of the Helper's entries in the custom menu.
 await mkdir(join(assets, 'feature-icons'));

@@ -32,14 +32,23 @@
     document.head.append(style, script);
   }
 
-  // AppHeader.vue already sticks to the top. Keep its navigation intact and let
-  // our own first child take up space, including when a short screen wraps it.
-  const CAMPAIGN_HEADER = 'header.glass.sticky.top-0';
+  // Match AppLayout.vue, not another sticky header. The mobile backdrop may
+  // sit between the sidebar and the main column. Only this shell gets an inset.
+  const CAMPAIGN_MAIN = '#app > .min-h-screen > aside.sidebar ~ div.relative.min-h-screen > header.glass.sticky.top-0 + main';
+  const CAMPAIGN_THEMES = ['violet', 'blue', 'teal', 'amber', 'rose'];
   let campaigns = null, pageHidden = false;
+  function sizeCampaign(view) {
+    if (campaigns !== view || !view.bar.isConnected) return;
+    const height = `${view.bar.offsetHeight}px`;
+    if (view.layout.style.getPropertyValue('--helper-campaign-height') !== height) {
+      view.layout.style.setProperty('--helper-campaign-height', height);
+    }
+  }
   function removeCampaignBar(view) {
     view.size?.disconnect();
     view.bar.remove();
-    document.documentElement.style.removeProperty('--helper-campaign-height');
+    view.layout.removeAttribute('data-helper-campaign');
+    view.layout.style.removeProperty('--helper-campaign-height');
   }
   function stopCampaigns() {
     if (!campaigns) return;
@@ -48,30 +57,30 @@
     removeCampaignBar(campaigns); campaigns = null;
   }
   function scanCampaigns() {
-    const header = window === window.top && !pageHidden && !document.hidden && document.querySelector(CAMPAIGN_HEADER);
-    if (!header) return stopCampaigns();
-    // A copied header may carry a stale snapshot, not the node we update.
-    if (!campaigns || header !== campaigns.header || (campaigns.items.length && !campaigns.bar.isConnected)) {
-      for (const copy of header.querySelectorAll(':scope > .helper-campaign-banner')) {
-        if (copy !== campaigns?.bar) copy.remove();
-      }
-    }
-    if (!state.observedToken) return stopCampaigns();
+    const main = window === window.top && !pageHidden && !document.hidden && state.observedToken && document.querySelector(CAMPAIGN_MAIN);
+    if (!main) return stopCampaigns();
+    const layout = main.parentElement.parentElement;
     if (campaigns) {
-      // Vue can replace the header without changing the session or our poll cadence.
-      campaigns.header = header;
-      if (campaigns.items.length && header.firstChild !== campaigns.bar) drawCampaign(campaigns);
+      // Vue may replace the whole layout without changing our session or poll cadence.
+      campaigns.main = main;
+      if (layout !== campaigns.layout) {
+        removeCampaignBar(campaigns);
+        campaigns.layout = layout;
+      }
+      if (campaigns.items.length && campaigns.bar.parentNode !== document.body) drawCampaign(campaigns);
       return;
     }
-    const text = document.createTextNode(''), clock = document.createTextNode('');
-    const time = element('time', { role: 'timer' }, clock);
-    const bar = element('div', { class: 'helper-campaign-banner' }, element('span', { dir: 'auto' }, text), time);
-    campaigns = { header, bar, text, time, clock, controller: new AbortController(), items: [], start: performance.now() };
+    const text = document.createTextNode(''), days = document.createTextNode('');
+    const digits = Array.from({ length: 3 }, () => document.createTextNode(''));
+    const [hh, mm, ss] = digits.map(node => element('b', {}, node));
+    const time = element('time', { role: 'timer' }, element('span', {}, '限时'), days, hh, ':', mm, ':', ss);
+    const bar = element('div', { class: 'helper-campaign-banner' }, time, element('span', { dir: 'auto' }, text));
+    campaigns = { main, layout, bar, text, time, days, digits, controller: new AbortController(), items: [], start: performance.now() };
     refreshCampaigns(campaigns);
   }
   function currentCampaigns(view) {
     if (campaigns !== view) return false;
-    if (!document.hidden && token() === state.observedToken && view.header.isConnected && view.header.matches(CAMPAIGN_HEADER)) return true;
+    if (!document.hidden && token() === state.observedToken && view.main.isConnected && view.main.matches(CAMPAIGN_MAIN)) return true;
     stopCampaigns(); scheduleScan(); return false;
   }
   async function refreshCampaigns(view) {
@@ -85,7 +94,8 @@
     const received = performance.now();
     view.items = Number.isFinite(server) && Array.isArray(data.items) ? data.items
       .filter(item => typeof item?.text === 'string' && item.text.trim() && typeof item.end_at === 'string')
-      .map(item => ({ text: item.text, end: received + (Date.parse(item.end_at) - server) })) : [];
+      .map(item => ({ text: item.text, end: received + (Date.parse(item.end_at) - server),
+        theme: CAMPAIGN_THEMES.includes(item.banner_theme) ? item.banner_theme : 'violet' })) : [];
     drawCampaign(view);
     view.poll = setTimeout(() => refreshCampaigns(view), 30000);
   }
@@ -101,21 +111,19 @@
     const hms = [Math.floor(seconds / 3600) % 24, Math.floor(seconds / 60) % 60, seconds % 60];
     // Text node edits, unlike replacing children, don't trigger the page-wide row observer.
     if (view.text.data !== item.text) view.text.data = item.text;
+    if (view.bar.dataset.bannerTheme !== item.theme) view.bar.dataset.bannerTheme = item.theme;
     view.time.dateTime = `PT${seconds}S`;
-    view.clock.data = `剩余 ${days ? `${days} 天 ` : ''}${hms.map(n => String(n).padStart(2, '0')).join(':')}`;
-    if (view.header.firstChild !== view.bar) {
-      view.header.prepend(view.bar);
-      // TablePageLayout and CustomPageView subtract only the original 64px header.
-      // Measure after wrapping, including when the next rotating offer is taller.
+    view.days.data = days ? `${days} 天` : '';
+    hms.forEach((value, index) => { view.digits[index].data = String(value).padStart(2, '0'); });
+    if (view.bar.parentNode !== document.body) {
+      document.body.append(view.bar);
+      view.layout.setAttribute('data-helper-campaign', '');
       if (window.ResizeObserver) {
-        view.size ??= new ResizeObserver(() => {
-          if (campaigns === view && view.bar.isConnected) {
-            document.documentElement.style.setProperty('--helper-campaign-height', `${view.bar.offsetHeight}px`);
-          }
-        });
+        view.size ??= new ResizeObserver(() => sizeCampaign(view));
         view.size.observe(view.bar);
       }
-    }
+      sizeCampaign(view);
+    } else if (!view.size) sizeCampaign(view);
     view.tick = setTimeout(() => drawCampaign(view), Math.ceil(remaining - (seconds - 1) * 1000));
   }
 

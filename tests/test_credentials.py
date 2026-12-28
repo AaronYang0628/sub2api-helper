@@ -1,5 +1,6 @@
 from pathlib import Path
 import os
+import sqlite3
 import stat
 import tempfile
 import unittest
@@ -42,6 +43,117 @@ class CredentialVaultTests(unittest.TestCase):
             raw = file.read_bytes()
             self.assertNotIn(self.key.encode(), raw)
             self.assertNotIn(self.url.encode(), raw)
+
+    def test_legacy_history_migrates_repeatedly_and_full_sent_content_survives_restart(self):
+        path = self.path.parent / "old.db"
+        db = sqlite3.connect(path)
+        try:
+            db.executescript("""
+                CREATE TABLE mail_history (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT, scope TEXT, at TEXT, kind TEXT, user_id INTEGER,
+                    recipient TEXT, username TEXT, rule_id INTEGER, rule_name TEXT, subject TEXT, actor_id INTEGER);
+                INSERT INTO mail_history(scope, at, kind, user_id, subject)
+                VALUES ('site', '2026-11-01', 'manual_native', 1, 'old');
+            """)
+        finally:
+            db.close()
+        content = {"subject": "长" * 200 + "private-subject-tail", "body": "private-body\n保留换行\n"}
+        store = Store(path)
+        try:
+            old, = store.mail_history_page(scope="site")["items"]
+            self.assertIs(old["has_content"], False)
+            self.assertIsNone(store.mail_content("site", old["id"]))
+            self.assertFalse(Path(str(path) + ".key").exists())
+            new = store.record_mail(scope="site/", user_id=1, kind="idle_reminder", **content)
+            self.assertEqual(new["subject"], content["subject"][:200])
+            self.assertIs(new["has_content"], True)
+            self.assertNotIn("private-", str(store.mail_history_page(scope="site")))
+            for file in path.parent.glob("old.db*"):
+                self.assertNotIn(b"private-", file.read_bytes())
+        finally:
+            store.close()
+        store = Store(path)
+        try:
+            self.assertEqual(store.mail_history_page(scope="site")["items"], [new, old])
+            self.assertEqual(store.mail_content("site", new["id"]), content)
+            self.assertIsNone(store.mail_content("elsewhere", new["id"]))
+        finally:
+            store.close()
+
+    def test_mail_alone_protects_the_key_for_every_writer_even_after_restart(self):
+        content = {"subject": "test", "body": "private body"}
+        row = self.store.record_mail(scope=self.url, kind="manual_console", user_id=1, **content)
+        self.assertEqual(stat.S_IMODE(self.key_path.stat().st_mode), 0o600)
+        original = self.key_path.read_bytes()
+        self.store.close()
+        self.store = Store(self.path)
+        vault = CredentialVault(self.store, self.path)
+        self.store.mail_vault = vault
+        for replacement in (None, Fernet.generate_key()):
+            with self.subTest(missing=replacement is None):
+                if replacement is None:
+                    self.key_path.unlink()
+                else:
+                    self.key_path.write_bytes(replacement)
+                    self.key_path.chmod(0o600)
+                self.assertIsNone(self.store.mail_content("another-site", row["id"]))
+                with self.assertRaises(RuntimeError):
+                    self.store.mail_content(self.url, row["id"])
+                with self.assertRaises(RuntimeError):
+                    vault.write(self.url, self.key)
+                with self.assertRaises(RuntimeError):
+                    vault.write_smtp("smtp.test", 465, "user", self.key)
+                newer = self.store.record_mail(scope="another-site", kind="manual_native", user_id=2, tone="blue", **content)
+                self.assertIs(newer["has_content"], False)
+                self.assertEqual(self.store.mail_summaries(scope="another-site")[2]["tone"], "blue")
+                self.assertEqual(self.key_path.read_bytes() if self.key_path.exists() else None, replacement)
+        self.key_path.write_bytes(original)
+        self.assertEqual(self.store.mail_content(self.url, row["id"]), content)
+        vault.write(self.url, self.key)
+        self.assertEqual(vault.read()["admin_key"], self.key)
+
+    def test_one_unreadable_mail_does_not_block_a_verified_key(self):
+        def archive():
+            return self.store.record_mail(scope=self.url, kind='manual_native', user_id=7, body='archived')
+
+        def corrupt(row):
+            with self.store._db:
+                self.store._db.execute('UPDATE mail_history SET content_sealed=? WHERE id=?', (b'broken', row['id']))
+            with self.assertRaises(RuntimeError):
+                self.store.mail_content(self.url, row['id'])
+
+        first = archive()
+        corrupt(archive())
+        # A second retained snapshot establishes the key even for environment-only sites.
+        self.assertTrue(archive()['has_content'])
+        self.assertEqual(self.store.mail_content(self.url, first['id'])['body'], 'archived')
+        self.vault.write(self.url, self.key)
+        with self.store._db:
+            self.store._db.execute('UPDATE mail_history SET content_sealed=?', (b'broken',))
+        # Verified credentials suffice even with no usable history.
+        self.vault.write(self.url, 'rotated')
+        self.assertEqual(self.vault.read()['admin_key'], 'rotated')
+        self.assertTrue(archive()['has_content'])
+
+    def test_existing_credentials_prevent_archiving_with_a_missing_key(self):
+        self.vault.write_smtp("smtp.test", 465, "user", self.key)
+        self.key_path.unlink()
+        row = self.store.record_mail(kind="reminder_test", user_id=1, body="sent")
+        self.assertIs(row["has_content"], False)
+        self.assertFalse(self.key_path.exists())
+
+    def test_snapshot_rejects_credential_and_other_message_tokens_without_disclosure(self):
+        self.vault.write(self.url, self.key)
+        first, second = [self.store.record_mail(scope=self.url, kind="manual_console", user_id=i, body="private body")
+                         for i in (1, 2)]
+        sealed = self.store._db.execute("SELECT content_sealed FROM mail_history WHERE id=?", (first["id"],)).fetchone()[0]
+        for token in (sealed, self.store.get_setting("connection_sealed"), b"corrupt"):
+            with self.store._db:
+                self.store._db.execute("UPDATE mail_history SET content_sealed=? WHERE id=?", (token, second["id"]))
+            with self.assertRaises(RuntimeError) as error:
+                self.store.mail_content(self.url, second["id"])
+            for private in ("private body", self.key, self.url):
+                self.assertNotIn(private, str(error.exception))
 
     def test_smtp_round_trip_restart_and_clear_only_the_smtp_record(self):
         value = {"host": "smtp.example.test", "port": 587, "username": "service@example.test", "password": "private test value"}

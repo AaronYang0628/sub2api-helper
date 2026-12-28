@@ -2,7 +2,8 @@
 
 Administrators choose one cost basis per public pay-as-you-go group: recorded subscription
 prices before discounts (rolling 30 days, or active annual purchases amortized over 12 months),
-a fixed yuan amount or monthly subscription budgets.
+a fixed yuan amount or monthly subscription budgets. Add the group's equal share of
+30-day operating expenses, using the site's full eligible directory, not the viewer's.
 Reading the estimate never writes to the ledger:
 
     break-even effective multiplier = monthly fee (yuan) x credits per yuan / sum(cost)
@@ -238,8 +239,26 @@ class GroupCosts:
         today = self.costs._today()
         return (today - timedelta(days=29)).isoformat(), today.isoformat()
 
-    def _snapshot(self, site):
+    def has_overhead(self, span):
+        # A preflight for the member directory lookup only. Re-read at estimate time
+        # because a booking may change while the caller awaits upstream.
+        return self.costs.book.has_overhead(*span)
+
+    def _overhead(self, site, span, eligible_ids, group_id=None):
+        categories = self.costs.book.overhead_payments(site, *span)
+        if not categories:
+            return None, None
+        total = sum(Decimal(row['amount_cny']) for row in categories)
+        count = len(eligible_ids) if eligible_ids is not None else None
+        # For an editor snapshot the share applies to every selectable group. A
+        # viewer's group may be absent from the independently fetched directory.
+        share = Fraction(total) / count if count and (group_id is None or group_id in eligible_ids) else None
+        return {'categories': categories, 'total_cny': _money(total), 'group_count': count,
+                'share_cny': _cost_text(share)}, share
+
+    def _snapshot(self, site, groups):
         start, end = self._span()
+        overhead, _ = self._overhead(site, (start, end), {group['id'] for group in groups})
         paid = self.costs.book.subscription_payments(site, start, end, include_annual=True)
         subscriptions = []
         for key, name in SUBSCRIPTION_PLATFORMS.items():
@@ -251,6 +270,7 @@ class GroupCosts:
                                   'annual_entries': row.get('annual_entries', 0)})
         return self._document(site), self._items(site), {
             'start_date': start, 'end_date': end, 'subscriptions': subscriptions,
+            **({'overhead': overhead} if overhead else {}),
             'annual_start_date': self.costs.book.annual_payment_start(end)}
 
     @staticmethod
@@ -304,7 +324,7 @@ class GroupCosts:
         if not site:
             raise CashbookError('请先连接 sub2api，再核对分组成本', 409)
         with self.store._lock:
-            document, linkable, payments = self._snapshot(site)
+            document, linkable, payments = self._snapshot(site, group_rows)
             projection = self._project(document, linkable, group_rows, payments)
             return projection, self._etag(site, projection)
 
@@ -322,10 +342,10 @@ class GroupCosts:
         unlink = value.fixed_cny is None and not value.shares and not value.platforms
         with self.store._lock, self.store._db:
             self.store._db.execute('BEGIN IMMEDIATE')
-            document, linkable, payments = self._snapshot(site)
+            document, linkable, payments = self._snapshot(site, group_rows)
             projection = self._project(document, linkable, group_rows, payments)
             if expected.strip() != self._etag(site, projection):
-                raise CashbookError('分组配置、平台周期或订阅流水已变动，请重新读取后核对', 412)
+                raise CashbookError('分组配置、平台周期、订阅或运维流水已变动，请重新读取后核对', 412)
             key = str(value.group_id)
             existing = document['allocations'].get(key)
             if existing:
@@ -470,23 +490,30 @@ class GroupCosts:
             paid += actual
         return standard, paid
 
-    def summary(self, group_id, stats, basis, groups=()):
-        return self._estimate(group_id, self._totals(stats), basis, self._span(), groups=groups)
+    def summary(self, group_id, stats, basis, groups=(), *, eligible_ids=None):
+        return self._estimate(group_id, self._totals(stats), basis, self._span(),
+                              groups=groups, eligible_ids=eligible_ids)
 
-    def _estimate(self, group_id, totals, basis, span, *, groups):
+    def _estimate(self, group_id, totals, basis, span, *, groups, eligible_ids):
         breakdown = []
         with self.store._lock:
             site = self._site()
             document = self._document(site)
             entry = document['allocations'].get(str(group_id), {})
             if entry.get('platforms'):
-                monthly, source, reason = self._paid_amount(
+                base, source, reason = self._paid_amount(
                     site, document, group_id, entry['platforms'], span, groups, breakdown)
             else:
-                monthly, source, reason = self._amount(site, entry)
+                base, source, reason = self._amount(site, entry)
+            overhead, share = self._overhead(site, span, eligible_ids, group_id)
         credits = basis_decimals(basis).get('credits_per_cny')
         standard, actual = totals or (None, None)
         reasons = [reason] if reason else []
+        monthly = base
+        if overhead:
+            if share is None:
+                reasons.append('无法确认全站公开按量分组或本组资格，无法分摊运维费用')
+            monthly = Fraction(base) + share if base is not None and share is not None else None
         if monthly is not None and monthly <= 0:
             reasons.append('本组月费为零，无法估算回本倍率')
         if monthly is not None and credits is None:
@@ -516,6 +543,7 @@ class GroupCosts:
                 'source': source, 'fee_comparison': fee_comparison,
                 'lower_multiplier': None, 'upper_multiplier': None,
                 **({'cost_breakdown': breakdown} if breakdown else {}),
+                **({'overhead': overhead, 'base_monthly_cny': _cost_text(base)} if overhead else {}),
                 'credits_per_cny': _plain(credits) if credits is not None else None,
                 'standard_credits': _credit_text(standard) if totals else None,
                 'actual_credits': _credit_text(actual) if totals else None,
@@ -528,11 +556,12 @@ class GroupCosts:
                 and not payload.get('truncated') and not payload.get('incomplete')
                 and (payload.get('start_date', span[0]), payload.get('end_date', span[1])) == span)
 
-    def usage_summary(self, group_id, payload, span, groups):
+    def usage_summary(self, group_id, payload, span, groups, *, eligible_ids):
         if not self.complete(payload, span):
             return {'reason': '上游统计不完整或日期不符，无法估算回本倍率'}
         # Invalid deductions block the usage verdict, not independently known fees.
-        return self._estimate(group_id, self._totals(payload['models']), self.costs.basis(), span, groups=groups)
+        return self._estimate(group_id, self._totals(payload['models']), self.costs.basis(), span,
+                              groups=groups, eligible_ids=eligible_ids)
 
     def install(self, admin_api, admin, upstream, public_pricing_groups, mutations, limit, generation):
         """Register GET/PUT /group-costs on the admin router.

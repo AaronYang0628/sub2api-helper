@@ -9,6 +9,7 @@ from calendar import monthrange
 from collections import Counter
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal, ROUND_HALF_UP
+from functools import cache
 import hashlib
 import json
 from typing import Literal
@@ -17,12 +18,14 @@ from pydantic import Field, ValidationError
 
 from .group_costs import GroupCosts
 from .operations import CashbookError, UNCLASSIFIED
-from .schemas import BillingDay, BillingMonth, CostCategoryId, CostItem, Input, PricingSettings, SubscriptionPlatform
+from .schemas import BillingDay, BillingMonth, CostCategoryId, CostItem, Input, PaidTime, PricingSettings, SubscriptionPlatform
 from .store import utcnow
 
 LEGACY = ('name', 'amount', 'period', 'payment_icon', 'payment_method', 'paid_at')
 WRITABLE = ('name', 'period', 'payment_icon', 'payment_method', 'paid_at', 'currency', 'original_amount')
-TEMPLATE_FIELDS = ('category', 'subscription_platform', 'recurring', 'billing_day', 'billing_month')
+# Keep WRITABLE (and thus the original no-ID request key) stable across upgrades. An older
+# editor can omit any of these fields, but must not guess between otherwise similar costs.
+TEMPLATE_FIELDS = ('category', 'subscription_platform', 'recurring', 'billing_day', 'billing_month', 'paid_time')
 NO_LINK = {'entry_id': None, 'entry_state': None}
 MAX = Decimal('1000000000')
 
@@ -39,6 +42,7 @@ class CostEdit(Input):
     payment_icon: str | None = Field(default=None, max_length=20)
     payment_method: str | None = Field(default=None, max_length=40)
     paid_at: str | None = Field(default=None, max_length=10)
+    paid_time: PaidTime = None
     currency: Literal['CNY', 'USD'] | None = None
     original_amount: Decimal | None = Field(default=None, gt=0, le=MAX, decimal_places=2)
 
@@ -232,11 +236,13 @@ class CostSettings:
         with self.store._lock:
             return list(self._rows(data, self._site()))
 
-    def _save_template(self, site, row, item, previous, supplied):
+    def _save_template(self, site, row, item, previous, supplied, payment_minute):
         cost_id = row['cost_id']
         plan = self._plan(site, cost_id)
         active = bool(plan and plan['next_due'])
         enabled = item.recurring if 'recurring' in supplied else active
+        if previous and 'paid_time' not in supplied:
+            row['paid_time'] = previous.get('paid_time')
         old_category = previous.get('category') if previous else None
         category = item.category if 'category' in supplied else old_category
         if not category and (old_category or not previous or not previous.get('currency')):
@@ -275,8 +281,8 @@ class CostSettings:
                 raise CashbookError('停用年费时请保留原续费月', 409)
             if enabled and (item.period != ('year' if month else 'month') or not category):
                 raise CashbookError('请选择与成本周期一致的记账方式和具体分类；年费需要续费月份')
-            if item.paid_at != (previous or {}).get('paid_at'):
-                raise CashbookError('定期模板与单笔付款分开保存，不能修改历史支付日期', 409)
+            if any(row[k] != (previous or {}).get(k) for k in ('paid_at', 'paid_time')):
+                raise CashbookError('定期模板与单笔付款分开保存，不能修改历史支付日期和时分', 409)
             old_day = plan['billing_day'] if plan else None
             today = self._today()
             day = item.billing_day if 'billing_day' in supplied else old_day
@@ -296,9 +302,12 @@ class CostSettings:
         else:
             if item.billing_day or item.billing_month:
                 raise CashbookError('请先启用自动记账，再选择记账日期')
-            if self.book.cost_item_link(site, cost_id) and not item.paid_at:
+            receipt = self.book.cost_item_link(site, cost_id)
+            if receipt and not item.paid_at:
                 raise CashbookError('已入账的成本不能移除支付日期；如未付款，请在运营流水作废该笔支出', 409)
             if item.paid_at:
+                if not receipt and row['paid_time'] is None:
+                    row['paid_time'] = payment_minute()
                 row.update(self.book.apply_cost_item(site, row))
         row.update(self._schedule_fields(site, cost_id))
 
@@ -327,6 +336,8 @@ class CostSettings:
                 index = target['index']
                 merged = old['cost_items'].copy()
                 merged[index] = {**merged[index], **patch.model_dump(mode='json', exclude_unset=True), 'cost_id': cost_id}
+                if not merged[index].get('paid_at') and 'paid_time' not in patch.model_fields_set:
+                    merged[index].pop('paid_time', None)  # Let the booked-date removal guard handle this edit.
                 if not merged[index].get('currency') or not merged[index].get('original_amount'):
                     raise CashbookError('请按实际付款或预算凭证确认原币金额和币种，旧额度不能作为实付金额')
                 try:
@@ -345,7 +356,17 @@ class CostSettings:
             prior_legacy = Counter(tuple(r[k] for k in LEGACY) for r in old_rows if r['status'] == 'legacy')
             unidentified_change = False
             basis = self.basis()
-            for n, item in enumerate(value.cost_items):
+            # One local minute for the entire save, only sampled if a new receipt needs it.
+            @cache
+            def payment_minute():
+                return self.clock().astimezone(self.book._zone()).strftime('%H:%M')
+
+            # Reserve explicit minutes before blanks so [null, 10:30] reuses the same IDs
+            # in either order. Keep the submitted order in the document and on first insert.
+            order = list(enumerate(value.cost_items))
+            if any(r.get('paid_time') is not None for r in old_rows):
+                order.sort(key=lambda pair: pair[1].paid_time is None)
+            for n, item in order:
                 row = doc['cost_items'][n]
                 if item.currency is None:
                     if item.category or item.subscription_platform or item.recurring or item.billing_day or item.billing_month:
@@ -377,17 +398,30 @@ class CostSettings:
                 if not site:
                     raise CashbookError('请先连接 sub2api，再登记成本', 409)
                 cost_id = item.cost_id
+                supplied = patch.model_fields_set if edit and edit[0] == cost_id else item.model_fields_set
+                # A retry of a create/first payment can still contain null. Clear only
+                # on an identified correction: a current version, an echoed receipt, or
+                # a single-item edit of the time alone (not a replay of the payment date).
+                if 'paid_time' in supplied and item.paid_time is None:
+                    if edit:
+                        correction = 'paid_at' not in supplied
+                    else:
+                        correction = item.entry_id is not None and item.entry_id == by_id.get(cost_id, {}).get('entry_id')
+                    if not cost_id or (expected is None and not correction):
+                        supplied = supplied - {'paid_time'}
                 if not cost_id:
                     # A replay of the same whole-document PUT (including duplicate-looking
                     # expenses) must reuse its first IDs, not book the same payments again.
                     original = _original_key(row)
                     candidates = [r for r in old_rows if r['cost_id'] not in used and r.get('currency')
                                   and original == _original_key(r) and all(
-                                      key not in item.model_fields_set or r.get(key) == row[key]
+                                      key not in supplied or r.get(key) == row[key]
                                       for key in TEMPLATE_FIELDS)]
                     if len({tuple(r.get(k) for k in TEMPLATE_FIELDS) for r in candidates}) > 1:
                         raise CashbookError('存在相似成本，请刷新后保留成本项标识', 409)
-                    match = next(iter(candidates), None)
+                    # If the explicit minute equalled the generated one, these candidates
+                    # are indistinguishable. Preserve their IDs on an unchanged replay.
+                    match = next((r for r in candidates if r['index'] == n), candidates[0] if candidates else None)
                     if match:
                         cost_id = match['cost_id']
                     else:
@@ -408,7 +442,7 @@ class CostSettings:
                         raise CashbookError('旧成本项已变更，请重新打开页面', 409)
                 self.db.execute('INSERT OR IGNORE INTO pricing_cost_ids(cost_id,scope) VALUES (?,?)', (cost_id, site))
                 row.update(cost_id=cost_id, **_snapshot(item, previous, basis), **NO_LINK)
-                self._save_template(site, row, item, previous, patch.model_fields_set if edit and edit[0] == cost_id else item.model_fields_set)
+                self._save_template(site, row, item, previous, supplied, payment_minute)
             removed = [r for r in old_rows if r['cost_id'] not in used]
             for r in removed:
                 if self._plan(site, r['cost_id']):

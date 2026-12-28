@@ -1,13 +1,52 @@
 /* Layout only. Native sub2api .btn/.input/.modal-* supply controls and theme. */
-/* In the sticky site header, above (never over) the navigation. */
-.helper-campaign-banner { display: flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: .25rem .75rem; padding: .375rem .75rem; background: linear-gradient(100deg,#ecfdf5,#ccfbf1,#ecfeff); color: #115e59; text-align: center; font-size: .8125rem; font-weight: 500; line-height: 1.25rem; }
+/* Above AppSidebar (40), below the native modal backdrop (50). Mirror the console preview. */
+.helper-campaign-banner {
+  --campaign-ink: #040213; --campaign-tint: #35106b70; --campaign-glow: #8b43efb3; --campaign-halo: #6424c240;
+  --campaign-accent: 181 140 255; --campaign-label: #d4bcff;
+}
+.helper-campaign-banner[data-banner-theme="blue"] {
+  --campaign-ink: #020b20; --campaign-tint: #123e8870; --campaign-glow: #2478edb3; --campaign-halo: #1855c340;
+  --campaign-accent: 119 189 255; --campaign-label: #b8dcff;
+}
+.helper-campaign-banner[data-banner-theme="teal"] {
+  --campaign-ink: #021815; --campaign-tint: #08574e70; --campaign-glow: #0d9488b3; --campaign-halo: #0f766e40;
+  --campaign-accent: 94 234 212; --campaign-label: #99f6e4;
+}
+.helper-campaign-banner[data-banner-theme="amber"] {
+  --campaign-ink: #1b0c01; --campaign-tint: #78350f70; --campaign-glow: #ca650db3; --campaign-halo: #b4530940;
+  --campaign-accent: 252 196 83; --campaign-label: #fde3a2;
+}
+.helper-campaign-banner[data-banner-theme="rose"] {
+  --campaign-ink: #200411; --campaign-tint: #88133770; --campaign-glow: #de285fb3; --campaign-halo: #be123c40;
+  --campaign-accent: 255 143 172; --campaign-label: #fecdd6;
+}
+body > .helper-campaign-banner {
+  position: fixed; inset: 0 0 auto; z-index: 41; isolation: isolate; box-sizing: border-box;
+  display: flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: .375rem 1rem;
+  min-height: 44px; padding: .5rem .75rem; text-align: center; font-size: .9375rem; font-weight: 700; line-height: 1.25rem;
+  color: #fff; background: var(--campaign-ink) linear-gradient(105deg, transparent 46%, var(--campaign-tint) 84%, transparent);
+}
+.helper-campaign-banner::before {
+  content: ''; position: absolute; inset: 0; z-index: -1; pointer-events: none;
+  background: radial-gradient(ellipse 32% 210% at 84% 100%, var(--campaign-glow), var(--campaign-halo) 55%, transparent);
+  animation: helper-campaign-glow 3.6s ease-in-out infinite alternate;
+}
+@keyframes helper-campaign-glow { from { opacity: .56; } to { opacity: 1; } }
+@media (prefers-reduced-motion: reduce) { .helper-campaign-banner::before { animation: none; } }
 .helper-campaign-banner > span { min-width: 0; overflow-wrap: anywhere; }
-.helper-campaign-banner > time { padding: .0625rem .5rem; border-radius: .375rem; background: #0f766e; color: #fff; font-size: .75rem; font-weight: 600; font-variant-numeric: tabular-nums; white-space: nowrap; }
-.dark .helper-campaign-banner { background: linear-gradient(100deg,#102825,#134e4a,#102734); color: #ccfbf1; }
-.dark .helper-campaign-banner > time { background: #99f6e4; color: #134e4a; }
-header:has(> .helper-campaign-banner) + main .custom-page-layout,
-header:has(> .helper-campaign-banner) + main .table-page-layout:not(.mobile-mode) {
-  height: calc(100vh - 64px - 4rem - var(--helper-campaign-height, 0px));
+.helper-campaign-banner time { display: flex; align-items: center; gap: .1875rem; white-space: nowrap; font-size: .875rem; font-variant-numeric: tabular-nums; }
+.helper-campaign-banner time span { margin-right: .375rem; padding: .0625rem .375rem; border-radius: .3125rem; border: 1px solid rgb(var(--campaign-accent) / .5); background: rgb(var(--campaign-accent) / .12); color: var(--campaign-label); font-size: .75rem; }
+.helper-campaign-banner time b { width: 1.625rem; line-height: 1.625rem; border-radius: .25rem; background: rgb(var(--campaign-accent)); color: var(--campaign-ink); font-weight: 700; }
+
+/* AppLayout.vue: inset its content once, without touching teleported dialogs or other pages. */
+#app > [data-helper-campaign] { padding-top: var(--helper-campaign-height); }
+#app > [data-helper-campaign] > aside.sidebar,
+#app > [data-helper-campaign] > aside.sidebar + .fixed.inset-0.z-30,
+#app > [data-helper-campaign] > div.relative.min-h-screen > header.glass.sticky { top: var(--helper-campaign-height); }
+#app > [data-helper-campaign] > div.relative.min-h-screen { min-height: calc(100vh - var(--helper-campaign-height)); transition-property: margin-left; }
+#app > [data-helper-campaign] > div.relative.min-h-screen > main > :is(.custom-page-layout, .table-page-layout:not(.mobile-mode)),
+#app > [data-helper-campaign] > div.relative.min-h-screen > main > .w-full.min-w-0 > .table-page-layout:not(.mobile-mode) {
+  height: calc(100vh - 65px - 4rem - var(--helper-campaign-height)); /* h-16 + border, lg:p-8 */
 }
 
 /* A skipped version check does not warrant the upstream green check mark. */

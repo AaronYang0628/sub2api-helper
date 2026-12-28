@@ -57,7 +57,7 @@ class LocalCosts(unittest.IsolatedAsyncioTestCase):
             self.assertEqual((result['total'], result['summary']['expense']), (1, '72.00'))
             self.assertEqual(set(result['items'][0]), set(PUBLIC_FIELDS) | {'planned'})
             self.assertIs(result['items'][0]['planned'], True)
-            self.assertNotIn('private contract', json.dumps(result))
+            self.assertEqual((result['items'][0]['note'], result['items'][0]['paid_time']), (row['name'], None))
 
     async def test_annual_renewal_once_after_paid_year_and_legacy_echo(self):
         self.now = instant('2026-06-15')
@@ -119,20 +119,25 @@ class LocalCosts(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.costs.read()['cost_items'][0]['next_due'], '2032-02-29')
 
     async def test_older_editor_cannot_rewrite_or_remove_converted_rows(self):
-        december, = self.save(template(recurring=False, billing_day=None, paid_at='2027-12-01'))
+        december, = self.save(template(recurring=False, billing_day=None, paid_at='2027-12-01', paid_time='23:07'))
         original, = (await self.book.view('2027-12'))['items']
         self.basis['cny_per_usd'] = '8'
         change = {**december, 'recurring': True, 'billing_day': 15, 'category': 'electricity', 'original_amount': '15'}
         row, = self.save(change)
         self.assertEqual(row['next_due'], '2028-01-15')  # already paid in December
         old = {k: v for k, v in row.items() if k not in ('recurring', 'category', 'billing_day', 'next_due', 'recurring_note')}
+        old.pop('paid_time')
         self.assertEqual(self.save(old), [row])
+        with self.assertRaises(CashbookError):
+            self.edit(row['cost_id'], paid_time='09:23')
         with self.assertRaises(CashbookError):
             self.save({**old, 'original_amount': '18'})
         with self.assertRaises(CashbookError):
             self.save()
         self.tick('2028-01-16')  # current-month downtime, post on the scheduled day
         january, = (await self.book.view('2028-01'))['items']
+        self.assertIsNone(january['paid_time'])
+        self.assertEqual(original['paid_time'], '23:07')
         self.assertEqual((january['date'], january['category'], january['original_amount'], january['amount']),
                          ('2028-01-15', 'electricity', '15.00', '120.00'))
         self.assertEqual((await self.book.view('2027-12'))['items'], [original])
@@ -196,7 +201,7 @@ class LocalCosts(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([(r['subscription_platform'], r['subscription_platform_label']) for r in booked['items']],
                          [('openscale', 'OpenScale'), ('zhipu', '智谱 GLM'), ('openai', 'OpenAI')])
         self.assertEqual(booked['categories']['expense'], [{'category': 'subscription', 'amount': '216.00'}])
-        self.assertNotIn(draft['name'], json.dumps(booked))
+        self.assertEqual([r['note'] for r in booked['items']], [draft['name']] * 3)
         old, = (await self.book.view('2027', public=True))['items']
         self.assertIsNone(old.get('subscription_platform'))
         snapshots = self.store._db.execute('SELECT snapshot FROM cost_periods WHERE cost_id=? ORDER BY month', (ident,))
@@ -246,7 +251,7 @@ class LocalCosts(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(view['category_labels'], {first['id']: '线路托管'})
         self.assertEqual(view['categories']['expense'], [{'category': first['id'], 'amount': '72.00'}])
         self.assertNotIn(unused['id'], json.dumps(view))
-        self.assertNotIn('private contract', json.dumps(view))
+        self.assertEqual(view['items'][0]['note'], row['name'])
         self.assertNotIn('category_labels', await self.book.view('2026', public=True))
         self.assertFalse(next(c for c in self.book.categories() if c['id'] == first['id'])['active'])
         with self.assertRaises(CashbookError):

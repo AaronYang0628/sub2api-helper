@@ -16,7 +16,7 @@ module.exports = async function checkImportForm(browser, origin) {
       else if (path === 'operations/import/preview') {
         assert.equal(req.headers()['content-type'], 'application/octet-stream'); assert.deepEqual(req.postDataBuffer(), file);
         calls.push('preview'); result = { format:'ordering_assistant', preview_id:'test-preview', rows:[
-          { key:'one', date:'2026-12-01', direction:'income', state:'ready', amount:'45.10', reason:'' },
+          { key:'one', date:'2026-12-01', paid_time:'00:07', direction:'income', state:'ready', amount:'45.10', reason:'' },
           { key:'two', date:'2026-12-02', direction:'income', state:'duplicate', amount:'25.00', reason:'已导入' }] };
       } else if (path === 'operations/import/confirm') { calls.push(req.postDataJSON()); result = {imported:1}; }
       else throw new Error(`Unexpected request in import fixture: ${path}`);
@@ -29,6 +29,8 @@ module.exports = async function checkImportForm(browser, origin) {
     await editor.getByRole('button',{name:'预览账单'}).click();
     const confirm = editor.getByRole('button',{name:'确认入账'});
     await confirm.waitFor(); assert.deepEqual(calls,['preview']);
+    assert.equal(await editor.getByText('2026-12-01 00:07', {exact:true}).count(), 1);
+    assert.equal(await editor.getByText('2026-12-02', {exact:true}).count(), 1);
     assert(await confirm.isDisabled()); assert(await editor.getByRole('checkbox',{name:'选择第 2 笔'}).isDisabled());
     await editor.getByRole('checkbox',{name:'选择第 1 笔'}).check();
     assert.equal(await editor.getByRole('textbox').count(), 0);

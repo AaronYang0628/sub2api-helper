@@ -159,7 +159,8 @@ class GroupCostsTests(unittest.TestCase):
 
     def summary(self, group_id, stats, basis=None):
         basis = {'credits_per_cny': '10', 'cny_per_usd': '7.25', 'effective_at': None} if basis is None else basis
-        return self.h.group_costs.summary(group_id, stats, basis, public_pricing_groups(self.h.upstream.groups))
+        groups = public_pricing_groups(self.h.upstream.groups)
+        return self.h.group_costs.summary(group_id, stats, basis, groups, eligible_ids={g['id'] for g in groups})
 
     # ---- cash book fixtures: real entries through the local Cashbook, never raw SQL ----
 
@@ -187,6 +188,97 @@ class GroupCostsTests(unittest.TestCase):
                                   'standard_credits': '6000.00', 'actual_credits': '3000.00', 'effective_multiplier': '0.5',
                                   'actual_cny': '300.00', 'fee_comparison': '=', 'difference_cny': '0.00',
                                   'coverage_percent': '100.00', 'reason': ''})
+
+    def overhead(self, amount, category='servers', **fields):
+        entry = Entry(date=START, direction='expense', category=category, amount=amount, **fields)
+        return asyncio.run(self.h.book.create(entry, 'expense-' + str(next(ENTRY_KEYS))))
+
+    def test_overhead_uses_full_public_directory_and_invalidates_editor(self):
+        self.h.upstream.groups.extend([GROUPS[1], {**GROUPS[0], 'platform': 'gemini', 'id': 8},
+                                       {**GROUPS[1], 'id': 9}])
+        service = self.h.group_costs
+        span = (START, END)
+        self.assertFalse(service.has_overhead(span))
+        before = self.link(3, fixed='300')
+        self.assertNotIn('overhead', before.json())
+        self.overhead('80', discounted_amount='20', note='not-a-pricing-field')
+        self.overhead('30')
+        self.overhead('10', 'fees')
+        self.assertTrue(service.has_overhead(span))
+        self.put({'group_id': 3, 'fixed_cny': '400'}, tag=before.headers['etag'], code=412)
+        expected = {'total_cny': '120.00', 'group_count': 4, 'share_cny': '30.00', 'categories': [
+            {'category': 'servers', 'name': '服务器', 'entries': 2, 'amount_cny': '110.00'},
+            {'category': 'fees', 'name': '手续费', 'entries': 1, 'amount_cny': '10.00'}]}
+        self.assertEqual(self.get().json()['overhead'], expected)
+        visible = public_pricing_groups(GROUPS[:1])
+        payload = {'models': [{'cost': 6000, 'actual_cost': 3100}]}
+        result = service.usage_summary(3, payload, span, visible, eligible_ids={3, 4, 8, 9})
+        self.assertEqual(result, self.read_estimate(payload))
+        self.assertEqual(result['overhead'], expected)
+        self.assertEqual((result['base_monthly_cny'], result['monthly_cny']), ('300.00', '330.00'))
+        self.assertEqual((result['break_even_multiplier'], result['suggested_multiplier'], result['status']),
+                         ('0.55', '0.55', 'loss'))
+        self.assertEqual((result['difference_cny'], result['coverage_percent']), ('-20.00', '93.94'))
+        self.h.now += timedelta(days=1)
+        self.assertFalse(service.has_overhead(service._span()))
+        self.assertNotIn('overhead', self.get().json())
+        result = self.summary(3, payload['models'])
+        self.assertNotIn('base_monthly_cny', result)
+        self.assertEqual(result['monthly_cny'], '300.00')
+
+    def test_overhead_never_falls_back_to_viewers_directory(self):
+        self.pay('500')
+        self.link(3, platforms=[{'platform': 'openai', 'percent': '60'}])
+        visible = public_pricing_groups(GROUPS[:1])
+        payload = {'models': [{'cost': 6000, 'actual_cost': 3000}]}
+        estimate = self.h.group_costs.usage_summary
+        self.assertEqual(estimate(3, payload, (START, END), visible, eligible_ids=None)['monthly_cny'], '300.00')
+        self.overhead('120')  # may arrive after a negative preflight
+        for ids, count in ((None, None), (set(), 0), ({4}, 1)):
+            with self.subTest(ids=ids):
+                result = estimate(3, payload, (START, END), visible, eligible_ids=ids)
+                self.assert_no_estimate(result)
+                self.assertEqual(result['overhead']['group_count'], count)
+                self.assertIsNone(result['overhead']['share_cny'])
+                self.assertIsNone(result['monthly_cny'])
+                self.assertEqual(result['base_monthly_cny'], '300.00')
+                self.assertEqual(result['cost_breakdown'][0]['paid_cny'], '500.00')
+                self.assertEqual(result['effective_multiplier'], '0.5')
+                self.assertIn('全站公开按量分组', result['reason'])
+
+    def test_overhead_cannot_replace_a_missing_or_cleared_base(self):
+        self.overhead('120')
+        self.link(3, self.h.monthly_cost_id(), percent='50')
+        result = self.read_estimate()
+        self.assertEqual((result['base_monthly_cny'], result['monthly_cny']), ('150.00', '210.00'))
+        for platforms in ([{'platform': 'openai', 'percent': '50'}], []):
+            response = self.link(3, platforms=platforms).json()
+            result = self.read_estimate()
+            self.assertEqual(result['overhead'], response['overhead'])
+            self.assertEqual(result['overhead']['share_cny'], '60.00')
+            self.assertIsNone(result['base_monthly_cny'])
+            self.assertIsNone(result['monthly_cny'])
+            self.assertTrue(result['reason'])
+            self.assert_no_estimate(result)
+
+    def test_annual_and_overhead_share_round_only_after_adding(self):
+        self.h.upstream.groups.append({**GROUPS[0], 'id': 8})
+        self.pay('200', date='2026-07-01')
+        self.overhead('20')
+        self.link(3, platforms=[{'platform': 'openai', 'percent': '100', 'annual': True}])
+        # (200 / 12 + 20 / 3) × 9 = 210 exactly. Adding the displayed shares
+        # would suggest 0.501 at 420 and report a loss at exactly 210.
+        for usage, actual, suggestion, status in [(420, 210, '0.5', 'balanced'),
+                                                   (419.999999999, 217, '0.501', 'balanced'),
+                                                   (420, 217.000000001, '0.5', 'profit')]:
+            with self.subTest(usage=usage, actual=actual):
+                result = self.summary(3, [{'cost': usage, 'actual_cost': actual}], {'credits_per_cny': '9'})
+                self.assertEqual((result['base_monthly_cny'], result['overhead']['share_cny'], result['monthly_cny']),
+                                 ('16.66666667', '6.66666667', '23.33333333'))
+                self.assertEqual((result['break_even_multiplier'], result['suggested_multiplier'], result['status']),
+                                 ('0.5', suggestion, status))
+                if actual == 210:
+                    self.assertEqual((result['difference_cny'], result['coverage_percent']), ('0.00', '100.00'))
 
     def test_compare_actual_deduction_with_monthly_fee_before_rounding(self):
         # 1000 / 12 = 83.33333333…; even amounts identical at eight places can differ.
@@ -776,7 +868,7 @@ class GroupCostsTests(unittest.TestCase):
         if payload is None:
             payload = {'models': [{'cost': 4000, 'actual_cost': 2000}, {'cost': 2000, 'actual_cost': 1100}]}
         groups = public_pricing_groups(self.h.upstream.groups)
-        return self.h.group_costs.usage_summary(3, payload, (START, END), groups)
+        return self.h.group_costs.usage_summary(3, payload, (START, END), groups, eligible_ids={g['id'] for g in groups})
 
     def test_legacy_flags_round_trip_but_never_limit_the_estimate(self):
         self.pay('3600', date='2026-06-15', discounted_amount='1800')

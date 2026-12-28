@@ -2,6 +2,8 @@
 'use strict';
 const assert = require('node:assert/strict');
 const path = require('node:path');
+const fs = require('node:fs/promises');
+const os = require('node:os');
 const { createRequire } = require('node:module');
 const root = path.resolve(__dirname, '../..');
 const requireDependency = createRequire(path.join(root, 'ui/package.json'));
@@ -19,20 +21,27 @@ const header = `<header class="glass sticky top-0 z-30 border-b border-gray-200/
 </header>`;
 const html = `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1"><link rel="icon" href="data:,">
+<link rel="stylesheet" href="/_helper/style.css">
 <style>
-  * { box-sizing:border-box } body,h1 { margin:0 } h1 { font-size:18px }
-  .sticky { position:sticky } .top-0 { top:0 } .z-30 { z-index:30 } .glass { background:white }
-  .flex { display:flex } .items-center { align-items:center } .justify-between { justify-content:space-between }
-  .h-16 { height:4rem } .relative { position:relative } main { min-height:240vh; padding:1rem }
+  h1 { font-size:18px; font-weight:600 } header { border-bottom:1px solid #8883 }
+  .sticky { position:sticky } .top-0 { top:0 } .z-30 { z-index:30 } .min-h-screen { min-height:100vh }
+  .flex { display:flex; gap:1rem } .items-center { align-items:center } .justify-between { justify-content:space-between }
+  .h-16 { height:4rem; padding:0 1rem } .relative { position:relative } main { padding:1rem } main.long { min-height:240vh }
+  .transition-all.duration-300 { transition:all .3s } .sidebar { width:16rem; transition:none } .sidebar-nav { padding:1rem 1.5rem; line-height:2.5rem }
+  .sidebar.collapsed { width:72px } .sidebar.collapsed > * { visibility:hidden }
   .table-page-layout, .custom-page-layout { height:calc(100vh - 64px - 4rem); }
-  @media (min-width:1024px) { aside.sidebar + div { margin-left:16rem } main { padding:2rem } }
+  .fixed.inset-0 { position:fixed; inset:0; background:#0008 }
+  @media (min-width:1024px) { aside.sidebar ~ div.relative { margin-left:16rem } aside.sidebar.collapsed ~ div.relative { margin-left:72px } main.p-4 { padding:2rem } }
+  @media (max-width:1023px) { .sidebar:not(.open) { transform:translateX(-100%) } }
 </style>
 <link rel="stylesheet" href="/_helper/native.css"><script src="/_helper/native.js" defer></script></head>
-<body><div id="app"><div class="min-h-screen bg-gray-50 dark:bg-dark-950"><aside class="sidebar"></aside>
+<body><div id="app"><div class="min-h-screen bg-gray-50 dark:bg-dark-950">
+<aside class="sidebar"><div class="sidebar-header"><strong>用量中心</strong></div><nav class="sidebar-nav">概览<br>密钥管理<br>使用记录</nav></aside>
 <div class="relative min-h-screen transition-all duration-300 lg:ml-64">${header}
 <main class="p-4 md:p-6 lg:p-8">概览</main></div></div></div></body></html>`;
 
 (async () => {
+  const shots = await fs.mkdtemp(path.join(os.tmpdir(), 'helper-campaigns-'));
   const browser = await chromium.launch({ executablePath: process.env.HELPER_CHROMIUM_PATH || '/usr/bin/chromium', headless: true, args: ['--no-sandbox', '--disable-dev-shm-usage'] });
   try {
     const page = await browser.newPage({ offline: true, locale: 'zh-CN', viewport: { width: 1280, height: 760 } });
@@ -52,7 +61,7 @@ const html = `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
       }
       if (url === origin + '/_helper/api/session/revoke' && request.method() === 'POST') return route.fulfill({ status: 204 });
       if (url === origin + '/dashboard') return route.fulfill({ contentType: 'text/html', body: html });
-      for (const name of ['native.js', 'native.css']) {
+      for (const name of ['native.js', 'native.css', 'style.css']) {
         if (url === origin + '/_helper/' + name) return route.fulfill({ path: path.join(root, 'helper/static', name) });
       }
       errors.push(`Unexpected request: ${url}`);
@@ -95,10 +104,23 @@ const html = `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
     assert.ok((await banner.innerText()).includes(text), 'the configured copy is displayed literally');
     assert.equal(await banner.locator('a, button, [role="link"], [role="button"], script, iframe').count(), 0);
     assert.equal(await page.evaluate(() => window.injected), undefined);
-    const seconds = async () => Number((await time.innerText()).match(/00:00:(\d\d)/)?.[1]);
+    const seconds = async () => Number(await time.locator('b').last().innerText());
+    assert.equal(await time.locator('b').count(), 3);
+    assert.equal(await time.locator('span').innerText(), '限时');
+    const palette = () => banner.evaluate(node => [node.dataset.bannerTheme, getComputedStyle(node).backgroundColor,
+      getComputedStyle(node.querySelector('time span')).color, getComputedStyle(node.querySelector('b')).backgroundColor]);
+    const violet = ['violet', 'rgb(4, 2, 19)', 'rgb(212, 188, 255)', 'rgb(181, 140, 255)'];
+    assert.deepEqual(await palette(), violet, 'legacy campaigns retain the original purple');
     const initial = await seconds();
+    await page.evaluate(() => {
+      window.mutations = 0;
+      new MutationObserver(() => window.mutations++).observe(document.body, {
+        subtree: true, childList: true, attributes: true, attributeFilter: ['data-row-id', 'hidden', 'aria-hidden'],
+      });
+    });
     await page.clock.runFor(2100);
     assert.ok(initial <= 20 && await seconds() < initial, 'the visible countdown advances on server time');
+    assert.equal(await page.evaluate(() => window.mutations), 0, 'ticking does not wake the native row scanner');
     const first = await banner.elementHandle();
     for (const pathname of ['/keys', '/usage', '/dashboard', '/keys']) {
       await navigate(pathname);
@@ -106,45 +128,112 @@ const html = `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
       assert.ok(await first.evaluate(node => node.isConnected), 'SPA scans reuse the original banner');
     }
     await page.evaluate(markup => { document.querySelector('header').outerHTML = markup; }, header);
-    await page.locator('header .helper-campaign-banner').waitFor();
-    assert.equal(await banner.count(), 1);
+    await frames();
+    assert.equal(await page.locator('body > .helper-campaign-banner').count(), 1);
     assert.equal(calls.length, 1, 'replacing the whole header does not start another fetch loop');
     await page.setViewportSize({ width: 1024, height: 760 });
-    for (const layout of ['table-page-layout', 'custom-page-layout']) {
+    for (const layout of ['table-page-layout', 'custom-page-layout', 'nested-table']) {
       await page.evaluate(layout => {
         const box = document.createElement('div');
         box.className = layout;
+        if (layout === 'nested-table') {
+          box.className = 'w-full min-w-0';
+          box.innerHTML = '<div class="table-page-layout"></div>';
+        }
         document.querySelector('main').replaceChildren(box);
       }, layout);
       await frames();
-      assert(await page.evaluate(() => document.querySelector('main > div').getBoundingClientRect().bottom <= innerHeight),
-        `wrapping banners leave the ${layout} footer in the viewport`);
+      assert.deepEqual(await page.evaluate(() => [innerHeight - document.querySelector('main > div').getBoundingClientRect().bottom,
+        document.documentElement.scrollHeight - innerHeight]), [32, 0], `the ${layout} footer and bottom padding fit the viewport`);
     }
-    await page.evaluate(() => scrollTo(0, 500));
-    for (const width of [1280, 320]) {
+    await page.evaluate(() => {
+      document.querySelector('main').classList.add('long');
+      document.querySelector('main').textContent = '可滚动正文';
+      scrollTo({ top: 500, behavior: 'instant' });
+    });
+    for (const width of [1280, 1024, 390, 320]) {
       await page.setViewportSize({ width, height: 700 });
+      await page.evaluate(width => document.querySelector('aside').classList.toggle('collapsed', width === 1024), width);
       await frames();
-      assert.ok(await banner.evaluate(node => {
-        const bar = node.getBoundingClientRect(), nav = document.querySelector('header .h-16').getBoundingClientRect();
-        const timer = node.querySelector('time').getBoundingClientRect();
-        return scrollY > 0 && Math.abs(bar.top) < 1 && bar.bottom <= nav.top && timer.bottom <= bar.bottom &&
-          timer.left >= 0 && timer.right <= innerWidth && document.documentElement.scrollWidth <= innerWidth;
-      }), `sticky banner fits above the native controls at ${width}px`);
+      await page.evaluate(() => Promise.all(document.querySelector('header').parentElement.getAnimations().map(a => a.finished)));
+      const geometry = await banner.evaluate(node => {
+        const bar = node.getBoundingClientRect(), nav = document.querySelector('header').getBoundingClientRect();
+        const side = document.querySelector('aside').getBoundingClientRect(), timer = node.querySelector('time').getBoundingClientRect();
+        return { scrollY, bar, nav, side, timer, scrollWidth: document.documentElement.scrollWidth };
+      });
+      const { scrollY, bar, nav, side, timer, scrollWidth } = geometry;
+      assert.ok(scrollY > 0 && bar.top === 0 && bar.left === 0 && bar.right === width && bar.height >= 44 &&
+        bar.bottom === side.top && side.bottom === 700 && nav.top === bar.bottom && nav.left === side.right &&
+        timer.bottom <= bar.bottom && timer.left >= 0 && timer.right <= width && scrollWidth <= width,
+      `full-width banner fits above both native columns at ${width}px: ${JSON.stringify(geometry)}`);
     }
+    await page.evaluate(() => {
+      const side = document.querySelector('aside'), overlay = document.createElement('div'), modal = document.createElement('div');
+      side.classList.add('open');
+      overlay.className = 'fixed inset-0 z-30';
+      side.after(overlay);
+      modal.className = 'modal-overlay';
+      modal.innerHTML = '<header class="glass sticky top-0"></header><main><div class="custom-page-layout"></div></main>';
+      document.body.append(modal);
+    });
+    await frames();
+    assert(await banner.evaluate(node => {
+      const bottom = node.getBoundingClientRect().bottom, modal = document.querySelector('.modal-overlay');
+      return document.elementFromPoint(5, 5) === modal && getComputedStyle(modal.querySelector('header')).top === '0px' &&
+        modal.querySelector('.custom-page-layout').offsetHeight === innerHeight - 128 &&
+        document.querySelector('aside').getBoundingClientRect().left === 0 && document.querySelector('aside + .fixed').getBoundingClientRect().top === bottom;
+    }), 'mobile drawer starts below the banner; a modal covers it without receiving any insets');
+    await page.evaluate(() => {
+      document.querySelector('.modal-overlay').remove();
+      document.querySelector('aside + .fixed').remove();
+      document.querySelector('aside').classList.remove('open');
+      document.querySelector('main').classList.remove('long');
+      scrollTo(0, 0);
+    });
     await page.clock.runFor(21000);
     await banner.waitFor({ state: 'detached' });
     assert.equal(calls.length, 1, 'expiry does not wait for another poll');
-    assert.equal(await page.evaluate(() => document.documentElement.style.getPropertyValue('--helper-campaign-height')), '');
+    const clean = async () => assert(await page.evaluate(() => !document.querySelector('[data-helper-campaign], .helper-campaign-banner, [style*="--helper-campaign-height"]') &&
+      document.querySelector('header').getBoundingClientRect().top === 0 && document.querySelector('aside').getBoundingClientRect().top === 0 &&
+      document.documentElement.scrollHeight === innerHeight));
+    await clean();
+    await page.evaluate(() => Promise.all(document.querySelector('header').parentElement.getAnimations().map(a => a.finished)));
+    await clean();
     await logout();
 
-    items = [{ text: '社区问答夜开放报名', end_at: '2025-03-01T02:00:00Z' }];
+    items = [{ text: '周末限时优惠，体验组和常用组倍率立减 0.1', end_at: '2025-03-03T09:35:49Z', banner_theme: 'teal' },
+      { text: '社区问答夜开放报名', end_at: '2025-03-01T02:00:00Z', banner_theme: 'amber' },
+      { text: '社区问答夜开放报名', end_at: '2025-03-01T02:00:00Z', banner_theme: 'red; color: orange' }];
     await navigate('/admin/dashboard', 'admin');
     await time.waitFor();
+    await page.evaluate(() => { document.querySelector('main').innerHTML = '<section class="card"><div class="card-body">活动期间，所选分组自动按优惠倍率计费。</div></section>'; });
+    assert.match(await time.textContent(), /2 天09:35:/);
+    const glow = () => banner.evaluate(node => getComputedStyle(node, '::before').animationName);
+    assert.notEqual(await glow(), 'none');
+    assert(await banner.evaluate(node => getComputedStyle(node).animationName === 'none'));
+    assert.deepEqual(await palette(), ['teal', 'rgb(2, 24, 21)', 'rgb(153, 246, 228)', 'rgb(94, 234, 212)']);
+    for (const width of [1280, 390, 320]) {
+      await page.setViewportSize({ width, height: 760 });
+      await page.evaluate(width => document.documentElement.classList.toggle('dark', width === 390), width);
+      await frames();
+      assert.equal(await banner.locator(':scope > span').textContent(), items[0].text);
+      await page.evaluate(() => Promise.all(document.querySelector('header').parentElement.getAnimations().map(a => a.finished)));
+      assert(await banner.evaluate(node => node.getBoundingClientRect().bottom === document.querySelector('header').getBoundingClientRect().top &&
+        document.querySelector('main').getBoundingClientRect().top === document.querySelector('header').getBoundingClientRect().bottom &&
+        document.querySelector('main').getBoundingClientRect().left === document.querySelector('aside').getBoundingClientRect().right));
+      await page.screenshot({ path: path.join(shots, `banner-${width}.png`), animations: 'disabled' });
+    }
+    await page.emulateMedia({ reducedMotion: 'reduce' });
+    assert.equal(await glow(), 'none');
+    await page.clock.runFor(6200);
     await navigate('/admin/groups');
-    assert.ok((await banner.innerText()).includes(items[0].text));
+    assert.ok((await banner.innerText()).includes(items[1].text), 'rotation retains the server deadline for each campaign');
+    assert.deepEqual(await palette(), ['amber', 'rgb(27, 12, 1)', 'rgb(253, 227, 162)', 'rgb(252, 196, 83)']);
+    await page.clock.runFor(6200);
+    assert.deepEqual(await palette(), violet, 'invalid themes revert to violet even when the copy is identical');
     assert.deepEqual(calls.slice(1), [['GET', 'Bearer fixture-admin-jwt']]);
     await logout();
-    assert.equal(await banner.count(), 0, 'logout removes a live banner');
+    await clean();
 
     items = [];
     const empty = page.waitForResponse(origin + endpoint);
@@ -170,7 +259,28 @@ const html = `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
     assert.equal(await banner.count(), 0, 'a late response cannot restore a signed-out banner');
     await page.clock.runFor(31000); await frames();
     assert.deepEqual(calls.slice(2), [['GET', 'Bearer fixture-user-jwt'], ['GET', 'Bearer fixture-user-jwt']], 'no polling after logout');
+    await page.goto(origin + '/dashboard');
+    await navigate('/dashboard', 'user');
+    await time.waitFor();
+    const poll = page.waitForResponse(origin + endpoint);
+    items = [];
+    await page.clock.fastForward(31000);
+    await (await poll).finished(); await frames();
+    await clean();
+    items = [{ text: '限时体验', end_at: '2025-03-01T02:00:00Z' }];
+    await navigate('/dashboard', 'admin');
+    await time.waitFor();
+    await page.evaluate(() => window.dispatchEvent(new Event('pagehide')));
+    await frames(); await clean();
+    await page.evaluate(() => window.dispatchEvent(new Event('pageshow')));
+    await time.waitFor();
+    await page.evaluate(() => document.querySelector('aside').remove());
+    await frames();
+    assert.equal(await banner.count(), 0, 'a lone sticky header is not an authenticated app layout');
+    const total = calls.length;
+    await page.clock.fastForward(31000);
+    assert.equal(calls.length, total, 'unmount stops the campaign poll');
     assert.deepEqual(errors, []);
-    console.log('Native campaign banner regression passed');
+    console.log('Native campaign banner regression passed', shots);
   } finally { await browser.close(); }
 })().catch(error => { console.error(error); process.exitCode = 1; });

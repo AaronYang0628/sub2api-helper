@@ -87,14 +87,15 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
       username: `user-${(index % 5) + 1}`,
       rule_id: kind.startsWith('manual') ? null : 1,
       rule_name: kind.startsWith('manual') ? '' : rules[0].name,
-      subject: `测试主题 #${25 - index}`,
+      subject: `测试主题 #${25 - index}`, has_content: index === 0,
       actor_id: kind === 'idle_reminder' ? null : 1,
     };
   });
   let failMailHistory = false, syncModelMode = 'unchanged';
   const previewToken = (userId, ruleId) => `preview-${userId}-${ruleId}`;
   let rejectReminder = false;
-  let emailTemplates = [];
+  const builtin = { id: 'builtin:maintenance', builtin: true, name: '服务维护通知', subject: '维护通知', body: '您好 {username}', color: 'gray' };
+  let emailTemplates = [builtin];
   let automations = [
     { id: '1', name: '旧订阅倍率规则', type: 'subscription_multiplier', timezone: 'Europe/London', enabled: false, group_id: 88, expires_within_days: 2, remaining_fraction_gt: 0.5, quota_period: 'month', multiplier: 0.5, scope: 'user_group', restore_on_exit: false },
     { id: '2', name: '旧月度奖励规则', type: 'monthly_rewards', timezone: 'Europe/London', enabled: false, mode: 'approval', rewards: [{ rank: 1, amount: 50 }, { rank: 2, amount: 30 }, { rank: 3, amount: 10 }] }
@@ -111,7 +112,7 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
   // the second user has no email on file.
   const longEmail = 'fixture-ranking-user-03@sub.example.test';
   let priceBasis = { credits_per_cny: '10', cny_per_usd: '7.20', effective_at: '2026-11-02T08:00:00Z' };
-  let cashRows = [ { id: 1, date: '2026-11-01', direction: 'income', category: 'recharge', amount: '300.00', person: 'test-user', source: 'manual', revision: 1 }, { id: 2, date: '2026-11-02', direction: 'expense', category: 'subscription', amount: '500.00', source: 'manual', revision: 1 } ];
+  let cashRows = [ { id: 1, date: '2026-11-01', paid_time: '19:07', direction: 'income', category: 'recharge', amount: '300.00', order_id: 88, source: 'order', revision: 1 }, { id: 2, date: '2026-11-02', direction: 'expense', category: 'subscription', amount: '500.00', source: 'manual', revision: 1 } ];
   function modelMetric(index, group) {
     const actual_cost = [72, 40, 20, null, 1.4][Math.min(index, 4)];
     const reference_cny = metricCoverage === 'ok' ? ['9.00', '3.00', '2.00', '3.00'][index] ?? null : null;
@@ -320,6 +321,7 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
       }
       else if (route === '/email-templates' || route.startsWith('/email-templates/')) {
         if (req.method === 'GET') result = emailTemplates;
+        else if (req.method === 'POST' && route === `/email-templates/${builtin.id}/reset`) result = emailTemplates[0] = builtin;
         else if (req.method === 'POST') { const created = { id: String(emailTemplates.length + 1), ...body }; emailTemplates.push(created); result = created; }
         else if (req.method === 'PUT') { const id = route.split('/')[2]; const idx = emailTemplates.findIndex(t => String(t.id) === id); emailTemplates[idx] = { ...emailTemplates[idx], ...body, id }; result = emailTemplates[idx]; }
         else if (req.method === 'DELETE') { const id = route.split('/')[2]; emailTemplates = emailTemplates.filter(t => String(t.id) !== id); result = { ok: true }; }
@@ -365,6 +367,7 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
         result = { ok: true, cleared: Boolean(mailState[id] || reminderMarks[id]), reminded: Boolean(mailState[id]?.reminded), count: mailState[id]?.count || 0 };
         delete mailState[id]; delete reminderMarks[id];
       }
+      else if (route === '/mail-history/25') result = { subject: '测试主题 #25', body: '您好 user-1\n<img src=x>内容按纯文本展示' };
       else if (route === '/mail-history') {
         if (failMailHistory) { code = 503; result = { detail: '邮件发送记录暂不可用' }; }
         else {
@@ -716,6 +719,10 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
     assert.equal(moduleWrite().ranking_admins, false);
     const beforeCancel = writes.length;
     confirmDialogs = false;
+    const publishLedger = page.waitForEvent('dialog');
+    await page.locator('input[name=module-placement-operations][value=user]').click();
+    assert.match((await publishLedger).message(), /已有和新增流水的备注全文.*成本项名称/);
+    assert.equal(modules.visibility.operations, 'admin');
     const enterRanking = page.waitForEvent('dialog');
     await adminSwitch.click();
     assert.equal((await enterRanking).message(), '确认让管理员参与排名与月度奖励？');
@@ -1109,8 +1116,19 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
     await dialog.locator('select[name="color"]').selectOption('green');
     await dialog.getByRole('button', { name: '保存', exact: true }).click();
     await usersSection.getByText('节假日维护模板', { exact: true }).waitFor();
-    assert.equal(emailTemplates.length, 1);
-    assert.equal(emailTemplates[0].color, 'green');
+    assert.equal(emailTemplates.length, 2);
+    assert.equal(emailTemplates[1].color, 'green');
+    const builtInRow = usersSection.getByRole('row').filter({ has: page.getByText('内置', { exact: true }) });
+    assert.equal(await builtInRow.getByRole('button', { name: '删除' }).count(), 0);
+    await builtInRow.getByRole('button', { name: '编辑', exact: true }).click();
+    await dialog.locator('input[name=name]').fill('夜间维护');
+    await dialog.locator('textarea[name=body]').fill('您好 {username}，将在夜间维护。');
+    await dialog.getByRole('button', { name: '保存', exact: true }).click();
+    await builtInRow.getByText('夜间维护', { exact: true }).waitFor();
+    assert.equal(emailTemplates[0].body, '您好 {username}，将在夜间维护。');
+    await builtInRow.getByRole('button', { name: '恢复默认', exact: true }).click();
+    await builtInRow.getByText('服务维护通知', { exact: true }).waitFor();
+    assert.deepEqual(emailTemplates[0], builtin);
     assert.equal(await usersSection.locator('.tone-swatch[data-tone="green"]').count(), 1, 'the template list shows its colour');
     assert.equal(await usersSection.getByRole('row').filter({ hasText: '节假日维护模板' }).getByText('绿色', { exact: true }).count(), 1);
 
@@ -1291,6 +1309,14 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
     assert.ok(await mailHistoryCardEl.locator('.pill.blue').filter({ hasText: '测试提醒' }).count() > 0, 'test reminder uses blue pill');
     assert.ok(await mailHistoryCardEl.locator('.pill:not(.amber):not(.blue)').filter({ hasText: '手工邮件' }).count() > 0, 'manual mail uses gray pill');
     assert.ok(await mailHistoryCardEl.getByText('原站页内发送', { exact: true }).count() > 0, 'manual_native shows origin caption');
+    assert.equal(await mailHistoryCardEl.getByText('未留存正文', { exact: true }).count(), 19);
+    assert.equal(requests.filter(r => r.path === '/mail-history/25').length, 0);
+    await mailHistoryCardEl.getByRole('button', { name: '查看内容' }).click();
+    await dialog.getByText('测试主题 #25', { exact: true }).waitFor();
+    assert.match(await dialog.textContent(), /您好 user-1\n<img src=x>内容按纯文本展示/);
+    assert.equal(await dialog.locator('img').count(), 0);
+    await dialog.getByRole('button', { name: '关闭', exact: true }).click();
+    await dialog.getByText(/内容按纯文本展示/).waitFor({ state: 'detached' });
     requests.length = 0;
     await mailHistoryCardEl.getByRole('button', { name: '下一页', exact: true }).click();
     await mailHistoryCardEl.getByText('显示第 21 到 26 条，共 26 条', { exact: true }).waitFor();
@@ -1667,7 +1693,7 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
     const lastPricingPut = () => writes.filter(w => w.path.endsWith('/pricing-settings') && w.method === 'PUT').at(-1).body;
     const submitPricing = () => dialog.getByRole('button', { name: '保存', exact: true }).click();
     await costCard.getByRole('button', { name: '新增成本项' }).click();
-    const submittedCost = { name: '机房', category: 'custom_hosting', currency: 'USD', original_amount: '1.25', period: 'day', payment_icon: 'wechat', payment_method: '微信支付', paid_at: '2026-11-01' };
+    const submittedCost = { name: '机房', category: 'custom_hosting', currency: 'USD', original_amount: '1.25', period: 'day', payment_icon: 'wechat', payment_method: '微信支付', paid_at: '2026-11-01', paid_time: '22:36' };
     const cost = { ...submittedCost, entry_id: 10, entry_state: 'valid', cny_amount: '9.00', amount: '90.00' };
     const method = dialog.getByRole('combobox', { name: '支付方式', exact: true });
     const paymentId = dialog.locator('[name=payment_icon]');
@@ -1697,6 +1723,10 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
     await submitPricing(); assert.equal(await dialog.getByLabel('支付日期').evaluate(date => date.validity.valueMissing), true);
     await dialog.getByLabel('周期').selectOption('month'); assert.equal(await dialog.getByLabel('支付日期').evaluate(date => date.required), false);
     await dialog.getByLabel('周期').selectOption(cost.period); await dialog.getByLabel('支付日期').fill(cost.paid_at);
+    await dialog.getByText(/首次入账时留空，自动填入保存时的站点时间/).waitFor();
+    assert.equal(await dialog.locator('[name=paid_time]').inputValue(), '');
+    await dialog.getByLabel(/支付时间/).fill(cost.paid_time);
+    await dialog.getByText(/名称会作为备注显示/).waitFor();
     const price = { input: '2.00', output: '4.25', cache_read: null, cache_write: null };
     const otherPrices = { 'fixture-alpha': price, 'fixture-beta': { ...price, input: '1.00' } };
     pricingSettings.model_prices = otherPrices;
@@ -1704,7 +1734,7 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
     cost.cost_id = lastPricingPut().cost_items[0].cost_id;
     assert.match(cost.cost_id, /^[a-f0-9]{32}$/);
     assert.deepEqual(lastPricingPut(), { cost_items: [{ ...submittedCost, cost_id: cost.cost_id }], model_prices: otherPrices });
-    assert.deepEqual((await costCard.locator('tbody td').allTextContents()).slice(0, 8), ['机房已入账', '托管设备', '日', 'USD 1.25', '90.00', '2700.00', cost.payment_method, cost.paid_at]);
+    assert.deepEqual((await costCard.locator('tbody td').allTextContents()).slice(0, 8), ['机房已入账', '托管设备', '日', 'USD 1.25', '90.00', '2700.00', cost.payment_method, `${cost.paid_at} ${cost.paid_time}`]);
     assert.equal(await costCard.locator('tbody td').nth(6).locator('svg').evaluate(svg => svg.outerHTML === paymentIcon('wechat', 'h-5 w-5').outerHTML), true);
     // The item's payment date alone can change between opening and saving, before ETag protection begins.
     await costCard.locator('tbody tr').getByRole('button', { name: '编辑' }).click();
@@ -2022,14 +2052,24 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
     await page.goto(origin + '/_helper/setup#operations');
     await page.locator('.ov-table').waitFor();
     assert((await page.locator('.helper-ops').textContent()).includes('200.00'));
+    await page.locator('.ov-table tbody tr').filter({ hasText: '19:07' }).getByRole('button', { name: '编辑' }).click();
+    assert.deepEqual(await dialog.locator('form').evaluate(form => ['date', 'paid_time'].map(name =>
+      [form.elements[name].readOnly, new FormData(form).get(name)])), [[true, '2026-11-01'], [true, '19:07']]);
+    await dialog.getByRole('button', { name: '取消' }).click();
     await page.getByRole('button', { name: '记一笔', exact: true }).click();
     const discountedInput = page.locator('#editor [name=discounted_amount]');
     assert.equal(await discountedInput.evaluate(node => node.closest('.field').hidden && node.disabled), true, 'income hides and disables the discounted amount');
     await dialog.getByText('按凭证填写实际收到的原币金额。美元按折算基准换算成人民币入账。', { exact: true }).waitFor();
     await page.locator('#editor [name=amount]').fill('0.01');
+    await dialog.getByText('留空自动填入保存时的站点时间。', { exact: true }).waitFor();
+    assert.equal(await dialog.getByLabel(/支付时间/).inputValue(), '', 'time is determined at save, not on opening the dialog');
+    await dialog.getByLabel(/支付时间/).fill('00:07');
+    await dialog.getByLabel(/备注（公开）/).fill('充值记录');
     await page.locator('#editor').getByRole('button', { name: '保存', exact: true }).click();
     await page.locator('.ov-table').getByText('¥0.01', { exact: true }).waitFor();
-    assert.equal('discounted_amount' in writes.filter(w => w.path === '/_helper/api/admin/operations/entries' && w.method === 'POST').at(-1).body, false, 'income never carries a discounted amount');
+    const recorded = writes.filter(w => w.path === '/_helper/api/admin/operations/entries' && w.method === 'POST').at(-1).body;
+    assert.deepEqual([recorded.paid_time, recorded.note], ['00:07', '充值记录']);
+    assert.equal('discounted_amount' in recorded, false, 'income never carries a discounted amount');
     // An expense may carry a discounted amount in the same original currency; blank means no discount.
     await page.getByRole('button', { name: '记一笔', exact: true }).click();
     await dialog.locator('[name=direction]').selectOption('expense'); await dialog.locator('[name=category]').selectOption('servers');
@@ -2043,6 +2083,7 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
     await dialog.locator('[name=amount]').fill('20');
     await dialog.getByRole('button', { name: '保存', exact: true }).click(); await dialog.waitFor({ state: 'hidden' });
     const blankExpense = writes.filter(w => w.path === '/_helper/api/admin/operations/entries' && w.method === 'POST').at(-1).body;
+    assert.equal(blankExpense.paid_time, null, 'a blank payment time lets the server stamp the booking in the site timezone');
     assert.equal(blankExpense.discounted_amount, null, 'a blank discounted amount on an expense is sent as null');
     assert.equal(Object.hasOwn(blankExpense, 'discounted_amount'), true);
     await page.getByRole('button', { name: '记一笔', exact: true }).click();

@@ -30,6 +30,11 @@ from helper.upstream import UpstreamError
 from test_app import FakeMailer, FakeUpstream
 
 class FixtureUpstream(FakeUpstream):
+    async def request(self, method, path, *, params):
+        assert (method, path) == ('GET', '/api/v1/admin/usage')
+        return {'items': [{'id': 1, 'model': 'gpt-sample', 'created_at': params['start_date'] + 'T00:00:00+08:00',
+                           'first_token_ms': 875, 'duration_ms': 1250}], 'total': 1}
+
     async def standard_user_mode(self, token, owner_id):
         return token == 'real-feature-user-jwt' and owner_id == 7
 
@@ -1726,12 +1731,141 @@ async function checkPublicGuide(browser, backendOrigin, siteOrigin, guideAuth, h
     assert.equal(await rows.nth(2).locator('.fv-cat-price').evaluate(node => getComputedStyle(node, '::before').content), '"参考价"');
     assert(await models.evaluate(() => document.documentElement.scrollWidth <= innerWidth), 'the catalog fits a narrow embedded page');
     await models.screenshot({ path: path.join(directory, 'catalog-mobile-dark.png'), fullPage: true });
+    // Same-name site trends never make a model row depend on the chart library.
+    const chartURL = url => url.pathname === '/_helper/static/chart.umd.js';
+    const trendURL = url => url.pathname === '/_helper/static/latency-trend.js';
+    const chartCount = count => models.waitForFunction(n => window.Chart && Object.keys(Chart.instances).length === n, count);
+    const hours = [0, 1350, 920, 2100, 800, 450, 650, 700, 800, 830, null, 1250, 900, 1330, 980, 721].map((ms, index) => ({
+      label: `${String(index).padStart(2, '0')}:00`, first_token: { p50: ms, p95: ms == null ? null : ms + 900 }, duration: { p50: 4000, p95: 9000 }
+    }));
+    const emptyTime = { p50: null, p95: null };
+    const latency = { date: '2026-12-23', updated_at: '2026-12-23T15:32:00+08:00', timezone: 'Asia/Shanghai', models: [
+      { model: 'gpt-5.2', hours },
+      { model: 'claude-opus-4-5', hours: hours.map((h, i) => ({ ...h, first_token: emptyTime, duration: i === 8 ? h.duration : emptyTime })) },
+    ] };
+    const firstPlot = row.locator('.fv-cat-plot canvas'), tooltip = models.locator('.fv-cat-tooltip');
+    let releaseScript;
+    const scriptHeld = new Promise(resolve => { releaseScript = resolve; });
+    for (const url of [trendURL, chartURL]) {
+      await models.route(url, async route => { await scriptHeld; await route.continue(); }, { times: 1 });
+    }
+    const requested = [trendURL, chartURL].map(url => models.waitForRequest(request => url(new URL(request.url()))));
+    await openCatalog(catalogContract({ latency }));
+    await Promise.all(requested);
+    assert.equal(await firstPlot.count(), 0);
+    assert.match(await text(models.locator('.fv-cat-legend')), /全站 · 更新于 15:32/);
+    await search.fill('gpt');
+    await models.evaluate(() => { navigator.clipboard.writeText = async value => { window.__copied = value; }; });
+    await copy.click();
+    assert.equal(await models.evaluate(() => window.__copied), 'gpt-5.2');
+    releaseScript();
+    await chartCount(1);
+    assert.deepEqual(await firstPlot.evaluate(canvas => {
+      const c = Chart.getChart(canvas);
+      return [c.options.animation, c.options.plugins.legend.display, c.options.plugins.tooltip.enabled,
+        c.data.datasets.map(ds => [ds.borderColor, ds.fill, ds.borderDash || [], ds.data[0], ds.data[10]]),
+        c.getDatasetMeta(0).dataset.segments.map(segment => [segment.start, segment.end])];
+    }), [false, false, false, [['#06b6d4', true, [], 0, null], ['#8b5cf6', false, [5, 5], 0.9, null]], [[0, 9], [11, 15]]]);
+    await search.fill('');
+    await chartCount(2);
+    assert.match(await rows.nth(1).locator('summary').textContent(), /总耗时 4.00s \/ 9.00s/);
+    assert(await rows.nth(1).locator('canvas').evaluate(canvas => Chart.getChart(canvas).getDatasetMeta(0).data[8].options.radius > 0));
+    assert.equal(await rows.nth(2).locator('.fv-cat-latency').textContent(), '—');
+    await firstPlot.focus();
+    await models.keyboard.press('ArrowRight');
+    await tooltip.waitFor();
+    assert.match(await text(tooltip), /00:00.*中位数: 0.00s.*P95: 0.90s/);
+    await firstPlot.hover({ position: await firstPlot.evaluate(canvas => ({ x: Chart.getChart(canvas).scales.x.getPixelForValue(9), y: 10 })) });
+    await tooltip.filter({ hasText: '09:00' }).waitFor();
+    await models.evaluate(() => window.dispatchEvent(new Event('scroll')));
+    await tooltip.waitFor({ state: 'hidden' });
+    assert.equal(await firstPlot.evaluate(canvas => Chart.getChart(canvas).tooltip.getActiveElements().length), 0);
+    await firstPlot.hover({ position: await firstPlot.evaluate(canvas => ({ x: Chart.getChart(canvas).scales.x.getPixelForValue(9), y: 12 })) });
+    await tooltip.filter({ hasText: '09:00' }).waitFor();
+    await models.keyboard.press('ArrowRight');
+    await tooltip.filter({ hasText: '11:00' }).waitFor();
+    assert(!/请求|样本|undefined/.test(await text(tooltip)));
+    await models.screenshot({ path: path.join(directory, 'catalog-latency.png') });
+    await models.keyboard.press('Escape');
+    await tooltip.waitFor({ state: 'hidden' });
+    await row.locator('summary').click();
+    assert.match(await row.locator('.fv-cat-hours tbody tr').nth(10).textContent(), /10:00——/);
+    await row.locator('summary').click();
+    await models.evaluate(() => document.documentElement.classList.add('dark'));
+    await models.waitForFunction(() => Chart.getChart(document.querySelector('.fv-cat-plot canvas'))?.options.plugins.legend.labels.color === '#e5e7eb');
+    for (const width of [390, 320]) {
+      await models.mouse.move(0, 0);
+      await models.setViewportSize({ width, height: 844 });
+      await models.waitForFunction(() => {
+        const canvas = document.querySelector('.fv-cat-plot canvas');
+        return canvas && Chart.getChart(canvas).width === canvas.parentElement.clientWidth;
+      });
+      await firstPlot.focus();
+      await models.keyboard.press('ArrowLeft');
+      await tooltip.waitFor();
+      assert(await tooltip.evaluate(node => {
+        const r = node.getBoundingClientRect();
+        return r.left >= 7 && r.right <= innerWidth - 7 && r.top >= 0 && r.bottom <= innerHeight &&
+          [...node.children].every(line => line.clientHeight <= 20);
+      }), 'last-hour tooltip stays inside the viewport without wrapping the date or readings');
+      assert.equal(await rows.nth(2).locator('.fv-cat-latency').isVisible(), false, 'no empty mobile performance block');
+      assert(await rows.first().evaluate(node => node.closest('.table-wrap').scrollWidth <= node.closest('.table-wrap').clientWidth && document.documentElement.scrollWidth <= innerWidth));
+      await models.screenshot({ path: path.join(directory, `catalog-latency-dark-${width}.png`), animations: 'disabled' });
+      await search.focus();
+    }
+    await models.setViewportSize({ width: 320, height: 480 });
+    await models.evaluate(() => window.scrollTo(0, document.body.scrollHeight));
+    await chartCount(0);
+    await models.evaluate(() => window.scrollTo(0, 0));
+    await firstPlot.waitFor();
+    await search.fill('enterprise');
+    await chartCount(0);
+    await search.fill('gpt');
+    await chartCount(1);
+    await models.evaluate(() => window.dispatchEvent(new PageTransitionEvent('pagehide', { persisted: true })));
+    await chartCount(0);
+    assert.equal(await tooltip.count(), 0);
+    await models.route(chartURL, route => route.abort(), { times: 1 });
+    await openCatalog(catalogContract({ latency }));
+    await models.locator('.fv-cat-data-only').waitFor();
+    await search.fill('gpt');
+    await row.locator('summary').click();
+    await row.locator('.fv-cat-hours tbody tr').first().waitFor();
+    assert.equal(await row.locator('.fv-cat-hours tbody tr').count(), hours.length);
+    const midnight = await browser.newPage();
+    try {
+      const now = new Date('2026-12-23T23:59:55+08:00');
+      await midnight.clock.install({ time: now });
+      await midnight.clock.pauseAt(new Date(now.getTime() + 1000));
+      catalogBody = catalogContract({ latency: { ...latency, expires_at: '2026-12-23T16:00:00Z' } });
+      await midnight.goto(origin + '/_helper/features/catalog?token=fixture-jwt&theme=light');
+      await midnight.locator('.fv-cat-plot canvas').first().waitFor({ timeout: 5000 });
+      const reads = catalogViews.length;
+      await midnight.clock.fastForward(5000);
+      assert.equal(await midnight.locator('.fv-cat-latency, .fv-cat-legend, .fv-cat-tooltip').count(), 0);
+      assert.equal(await midnight.locator('.fv-cat-row').count(), 4);
+      assert.equal(catalogViews.length, reads, 'expiring performance does not trigger a catalog read');
+    } finally { await midnight.close(); }
+    catalogBody = catalogContract({ latency });
+    const dataOnly = await browser.newPage();
+    try {
+      await dataOnly.addInitScript(() => { window.IntersectionObserver = undefined; });
+      await dataOnly.goto(origin + '/_helper/features/catalog?token=fixture-jwt&theme=light');
+      await dataOnly.locator('.fv-cat-hours summary').first().click({ timeout: 5000 });
+      const readings = dataOnly.locator('.fv-cat-hours[open] tbody tr');
+      await readings.first().waitFor({ timeout: 5000 }); // <details> schedules its toggle after the click.
+      assert.equal(await readings.count(), hours.length);
+      assert.equal(await dataOnly.locator('.fv-cat-plot').count(), 0);
+    } finally { await dataOnly.close(); }
+    await models.evaluate(() => { navigator.clipboard.writeText = async value => { window.__copied = value; }; });
+    await copy.click();
+    assert.equal(await models.evaluate(() => window.__copied), 'gpt-5.2');
     // A mixed cache state shows the fresh groups at once with per-group spinners on the pending
     // ones, then exactly one full read completes them. Rows that were usable stay usable and
     // searchable through the whole update.
-    quickCatalog = { ...catalogContract(), pending: true, groups: catalogContract().groups.map(group =>
+    quickCatalog = { ...catalogContract({ latency }), pending: true, groups: catalogContract().groups.map(group =>
       group.id === 5 ? { ...group, status: 'pending', models: [] } : group) };
-    catalogBody = catalogContract();
+    catalogBody = catalogContract({ latency: { ...latency, models: latency.models.slice(1) } });
     // Hold the full follow-up read before the page opens: the quick answer passes (its query is
     // not empty), the bare full read waits, so the in-flight state is deterministic.
     let releaseFull, fullIntercepts = 0;
@@ -1755,8 +1889,11 @@ async function checkPublicGuide(browser, backendOrigin, siteOrigin, guideAuth, h
     assert.equal(await models.locator('.fv-cat-row:not([hidden])').count(), 1, 'the search and its rows survive the wait for the full read');
     assert.equal(await models.locator('.fv-cat-none').isVisible(), false, 'a mixed state never flashes the no-match line');
     assert((await text(models.locator('.fv-cat-group').nth(1))).includes('正在读取'), 'the pending group keeps spinning while the full read is in flight');
+    await chartCount(1);
     releaseFull();
     await models.locator('.fv-cat-group').nth(1).locator('.spinner').waitFor({ state: 'detached' });
+    await chartCount(0);
+    assert.equal(await row.locator('.fv-cat-plot').count(), 0, 'full response replaced latency on an otherwise identical group');
     assert((await text(models.locator('.fv-cat-group').nth(1))).includes('当前未公布可用模型'), 'the completed group replaces its spinner with the real state');
     assert.equal(await models.getByRole('searchbox', { name: '搜索模型或分组' }).inputValue(), 'gpt', 'the full completion keeps the search text');
     assert.equal(await models.locator('.fv-cat-row:not([hidden])').count(), 1, 'and keeps the filtered rows usable');
@@ -1776,6 +1913,16 @@ async function checkPublicGuide(browser, backendOrigin, siteOrigin, guideAuth, h
     await models.locator('.fv-cat-group').nth(1).locator('.spinner').waitFor();
     releaseRetry();
     await models.getByText('当前未公布可用模型', { exact: true }).first().waitFor();
+    let deny;
+    const revocation = new Promise(resolve => { deny = resolve; });
+    await models.route(fullCatalogURL, async route => { await revocation; await route.fulfill({ status: 403, json: {} }); }, { times: 1 });
+    await openCatalog(catalogContract());
+    await chartCount(2);
+    deny();
+    await models.getByRole('alert').waitFor();
+    await chartCount(0);
+    assert.equal(await tooltip.count(), 0);
+    assert.equal(await rows.count(), 0);
     quickCatalog = null;
     // A malformed catalog read fails into the report with a retry instead of silent emptiness.
     feedProblem = 'catalog-nonjson';
@@ -1979,7 +2126,7 @@ async function checkPublicGuide(browser, backendOrigin, siteOrigin, guideAuth, h
       await reference.tap(); await detail.waitFor(); await reference.tap(); await detail.waitFor({state:'detached'});
     }
 
-    // Both portal roles see the published description; the management shortcut is not a private data view.
+    // Both portal roles see the same public ledger, without the management shortcut.
     for (const auth of ['user', 'admin']) {
       await livePage.goto(parentOrigin + `/real-menu?mode=cross&auth=${auth}&feature=operations`);
       await menu().getByRole('heading', { name: '站点收支公开', exact: true }).waitFor();
@@ -1987,6 +2134,8 @@ async function checkPublicGuide(browser, backendOrigin, siteOrigin, guideAuth, h
       assert.equal(await menu().getByText(/本站以覆盖运行成本为目标/).count(), 1);
       await menu().getByRole('heading', { name: /\d{4} 年度收支/ }).waitFor();
       assert.equal(await menu().getByRole('button', { name: '记一笔' }).count(), 0);
+      assert.equal(await menu().getByText('前往管理台记账').count(), 0);
+      assert.equal(await menu().locator('a[href$="#operations"]').count(), 0);
     }
 
     // Ranking through the real portal API: upstream's usage table plus one 预计奖励 column.
@@ -2076,6 +2225,15 @@ async function checkPublicGuide(browser, backendOrigin, siteOrigin, guideAuth, h
     const localizedAdmin = JSON.parse(await openCatalogLive('admin', '&lang=zh-CN'));
     assert.equal(localizedAdmin.groups[0].name, '中文主力分组', 'an administrator gets the translation the admin API returns unlocalised');
     assert.equal(JSON.parse(await openCatalogLive('admin')).groups[0].name, 'OpenAI 主力', 'without a language the group keeps its own name');
+    assert.equal(traffic.some(request => /\/(chart\.umd|latency-trend)\.js/.test(request.url)), false, 'no plot assets on a cold catalog');
+    const report = await fetch(realBackendOrigin + '/_helper/api/admin/model-latency', { headers: guideAuth });
+    assert.equal(report.status, 200);
+    assert.deepEqual(JSON.parse(await openCatalogLive('user')).latency.models.map(item => item.model), ['gpt-sample']);
+    await menu().locator('.fv-cat-plot canvas').waitFor();
+    const chartAssets = traffic.filter(request => request.url.includes('/chart.umd.js'));
+    assert.equal(chartAssets.length, 1);
+    assert.match(chartAssets[0].url, /\/_helper\/static\/chart\.umd\.js\?v=[a-f0-9]{12}$/);
+    assert(!chartAssets[0].headers.referer, 'the lazy chart request carries no menu URL');
     const beforeInvalid = traffic.length;
     await livePage.goto(parentOrigin + '/real-menu?mode=cross&auth=invalid');
     await menu().getByRole('alert').waitFor();

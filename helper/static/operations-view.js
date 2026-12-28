@@ -443,15 +443,12 @@
     }
     // Write shortcuts belong to the host; each receives the loaded result (and the row for row actions).
     function shortcuts(review) {
-      if (!admin) return [];
+      if (!detail) return [];
       const items = [];
       if (typeof actions.create === 'function') items.push(el('button', { type: 'button', class: 'btn btn-primary btn-sm', onclick: () => run('create', state.result) }, '记一笔'));
       if (typeof actions.importBill === 'function') items.push(el('button', { type: 'button', class: 'btn btn-secondary btn-sm', onclick: () => run('importBill') }, '导入账单'));
       if (typeof actions.sync === 'function') items.push(el('button', { type: 'button', class: 'btn btn-secondary btn-sm', onclick: () => run('sync', state.result) }, '同步订单'));
       if (review && typeof actions.review === 'function') items.push(el('button', { type: 'button', class: 'btn btn-secondary btn-sm', onclick: () => run('review', { period: state.period, count: review }, state.result) }, `查看待核对 ${review} 笔`));
-      // An administrator inside the embedded module is led to the Helper console to do the bookkeeping.
-      if (typeof actions.console === 'string' && /^\/(?![/\\])/.test(actions.console)) items.push(el('a', { href: actions.console, class: 'btn btn-secondary btn-sm' }, '前往管理台记账'));
-      else if (typeof actions.console === 'function') items.push(el('button', { type: 'button', class: 'btn btn-secondary btn-sm', onclick: () => run('console', state.result) }, '前往管理台记账'));
       return items;
     }
     function basisLine(sync, review, model, detail) {
@@ -713,9 +710,9 @@
     }
 
     function drawList(data, model, total, detail) {
-      const items = data.items.filter(item => item && typeof item === 'object');
+      const items = data.items.filter(item => item && typeof item === 'object' && (detail || !item.voided));
       // Who paid is management's column. The public ledger has the payment instead, by its canonical mark.
-      const columns = ['日期', '分类', '金额', ...(detail ? ['用户', '来源', '支付方式', '备注', '凭证', '操作'] : ['支付方式'])];
+      const columns = ['日期与时间', '分类', '金额', ...(detail ? ['用户', '来源'] : []), '支付方式', '备注', ...(detail ? ['凭证', '操作'] : [])];
       const head = el('thead', {}, el('tr', {}, columns.map(label => el('th', { scope: 'col', class: label === '金额' ? 'ov-num' : undefined }, label))));
       const rows = el('tbody');
       if (!items.length) rows.append(el('tr', {}, el('td', { colspan: String(columns.length), class: 'ov-table-state' }, '该期间暂无收支记录')));
@@ -748,7 +745,7 @@
       // The stored category key and direction qualify an official subscription. A display label, a
       // platform or a note never does.
       const subscription = key === 'subscription' && item.direction === 'expense';
-      // Only the server's public platform label qualifies a subscription. Never infer it from private notes.
+      // Only the server's public platform label qualifies a subscription. Never infer it from a note.
       const platform = subscription
         ? el('span', { class: 'ov-platform' }, el('span', { class: 'ov-platform-separator' }, ' · '),
           helperSubscriptionPlatform(item.subscription_platform, item.subscription_platform_label)) : null;
@@ -761,8 +758,11 @@
       const discountedOriginal = detail && item.direction === 'expense' && item.currency === 'USD' && actualAmount !== null
         ? (typeof item.discounted_original_amount === 'string' && MONEY.test(item.discounted_original_amount) ? item.discounted_original_amount : text(item.original_amount))
         : null;
+      // These are already the site's calendar and clock. Don't reinterpret them in the browser zone.
+      const minute = /^(?:[01]\d|2[0-3]):[0-5]\d$/.test(text(item.paid_time)) ? ` ${item.paid_time}` : '';
+      const note = el('td', { class: 'ov-note' }, text(item.note) || '—');
       const cells = [
-        el('td', {}, text(item.date) || '—'),
+        el('td', {}, item.date ? `${item.date}${minute}` : '—'),
         el('td', { class: 'ov-category' }, el('span', { class: `ov-dot ${colour}`, 'aria-hidden': 'true' }), model.labelOf(key), platform,
           !detail && item.planned === true ? el('small', { class: 'secondary' }, '按计划登记，未核实扣款') : null, voided ? el('span', { class: 'pill gray ov-pill' }, '已作废') : null),
         el('td', { class: 'ov-num ov-strong' }, amount === null ? text(item.amount) || '—' : el('span', {
@@ -778,20 +778,20 @@
       // Who paid is a column of the management console alone. The public ledger names the payment
       // instead, by the mark and the label the server chose from its allowlist: never the saved
       // wording (`payment_method`), and never a name.
-      cells.push(detail ? el('td', { class: 'ov-person' }, text(item.person) || '—') : publicPayment(item));
-      if (detail) {
+      if (!detail) cells.push(publicPayment(item), note);
+      else {
         // The brand mark comes from payment-icons.js when the host page loads it; the label is the saved text.
         const source = text(item.source), identified = !voided && item.id !== undefined && item.id !== null && item.id !== '';
         const rowButton = (name, label) => typeof actions[name] === 'function' && identified
           ? el('button', { type: 'button', class: 'btn btn-secondary btn-sm', onclick: () => run(name, item, state.result) }, label) : null;
         cells.push(
+          el('td', { class: 'ov-person' }, text(item.person) || '—'),
           el('td', {}, source ? SOURCE_LABELS[source] || source : '—', source === 'recurring_cost' ? el('span', { class: 'secondary' }, '按计划登记，未核实实际扣款') : null,
             item.order_id != null ? el('span', { class: 'secondary' }, `订单 #${item.order_id}`) : null),
           el('td', { class: 'ov-payment' }, item.payment_icon && text(item.payment_method)
             ? el('span', { class: 'inline-flex items-center gap-2' }, typeof paymentIcon === 'function' ? paymentIcon(item.payment_icon, 'h-5 w-5') : null, text(item.payment_method))
             : text(item.payment_method) || '—'),
-          el('td', { class: 'ov-note' }, text(item.note) || '—'),
-          el('td', { class: 'ov-reference' }, text(item.reference) || '—'),
+          note, el('td', { class: 'ov-reference' }, text(item.reference) || '—'),
           el('td', { class: 'ov-row-actions' }, rowButton('edit', '编辑'), rowButton('void', '作废')));
       }
       return el('tr', { class: voided ? 'is-voided' : undefined }, cells);

@@ -63,19 +63,24 @@
 
 以下接口除明确写出 `/_helper/api/portal/` 的门户只读接口外，均以 `/_helper/api/admin` 为前缀，只供管理会话：
 
-- `GET/PUT /group-costs` 按站点、分组 ID 选择订阅流水原价 `platforms`、固定月费 `fixed_cny` 或订阅月费模板 `shares`。`platforms[].annual` 严格布尔，省略时沿用本站该平台的周期（默认月付）。月付取近 30 天，年付取付款日起一年内有效的原价合计除以 12 后分摊。保留字段名 `paid_cny`、`annual_paid_cny` 和 `source=paid`，金额均取有效付款的 `amount`（原币按入账汇率折算的人民币分），不取折扣后金额，不计计划。`If-Match` 核对日期窗口、平台周期、原价汇总、模板、历史展示标志等兼容字段和各组占比。旧 `lower_multiplier` / `upper_multiplier` 可成对读写，但不再用于判断状态。只改折扣不改变分组估算或其 ETag，不影响流水实际支出的独立计算。
+- `GET/PUT /group-costs` 按站点、分组 ID 选择订阅流水原价 `platforms`、固定月费 `fixed_cny` 或订阅月费模板 `shares`。`platforms[].annual` 严格布尔，省略时沿用本站该平台的周期（默认月付）。月付取近 30 天，年付取付款日起一年内有效的原价合计除以 12 后分摊。保留字段名 `paid_cny`、`annual_paid_cny` 和 `source=paid`，金额均取有效付款的 `amount`（原币按入账汇率折算的人民币分），不取折扣后金额，不计计划。`If-Match` 核对日期窗口、平台周期、原价汇总、运维分摊、模板、历史展示标志等兼容字段和各组占比。旧 `lower_multiplier` / `upper_multiplier` 可成对读写，但不再用于判断状态。只改折扣不改变分组估算或其 ETag，不影响流水实际支出的独立计算。
 - 成员与管理员在「模型价格统计」查看同一分组的近 30 天时均返回完整的 `group_estimate`；其中订阅流水来源的 `cost_breakdown` 按平台列出原价合计、有效笔数、折月金额和各组分摊比例、承担额，只把标记为 `current` 的份额计入本组月费。使用当前访客的分组目录，不读单笔凭证或逐组请求上游。倍率分母为站点近 30 天、`billing_type=0` 的全组 `Σcost`（v0.2.30 `usage_log_repo_trend.go` 以 `SUM(total_cost)` 返回，按模型汇总、无分页），不限定有官方参考价的行。历史平均收费倍率为 `Σactual_cost / Σcost`，`actual_cny` 为全组 `Σactual_cost / credits_per_cny`，不按显示倍率倒推。
 - `break_even_multiplier` 是所需的平均倍率；`suggested_multiplier` 从未舍入的值向上取整至 0.001 步长，超过 999999.999 时为 `null`。`status` 用全组扣费 A = `Σactual_cost` 与月费对应额度 F = `monthly_cny × credits_per_cny` 精确比较：A < F 为 `loss`，F ≤ A ≤ 31F/30 为 `balanced`，再高为 `profit`。`difference_cny` 为 (A − F) ÷ 每元额度，`coverage_percent` 为 100A/F。仅为近 30 天估算，不写上游。
-- `/_helper/api/portal/models` 对两种身份使用相同的 `summary`、`models`、`comparison` 和 `group_estimate` 结构，不再返回精简的 `group_meter`。回本计算复用本次查询的全组用量，不额外查询密钥或用量。旧 `public_meter` 和 `public_details` 字段仅为兼容历史配置，不限制统计展示。门户不返回管理台原始用量响应、成本模板名称、付款凭证或私有备注。
+- `/_helper/api/portal/models` 对两种身份使用相同的 `summary`、`models`、`comparison` 和 `group_estimate` 结构，不再返回精简的 `group_meter`。回本计算复用本次查询的全组用量，不额外查询密钥或用量。旧 `public_meter` 和 `public_details` 字段仅为兼容历史配置，不限制统计展示。价格页不返回管理台原始用量响应、成本模板名称、付款凭证或流水备注。
+- 有运维费时，管理台 `GET /group-costs` 及价格页 `group_estimate` 提供 `overhead`（分类、原价合计、组数和份额），估算中 `base_monthly_cny` 为基础月费，`monthly_cny` 为含运维的总额。近 30 天五类有效已付支出按完整管理目录中启用、非专属的标准组数均摊；成员先授权，再单独读取管理目录计数，不将其作为本人可见组或组名来源。目录不可用或缺本组时不按个人组数回退。运维汇总随编辑器 ETag 校验。
+- `GET /_helper/api/portal/catalog` 两阶段只读 `ModelLatency.catalog_snapshot`，可选的 `latency` 仅含同站当日快照日期、时区、更新时间、次日零点失效时间及授权清单精确同名模型的逐小时 P50/P95（毫秒）。不调用性能统计接口，不等待进行中的统计。
+- `POST /group-ops/campaigns/preview` 的 `banner_theme` 仅接受 `violet`（默认）、`blue`、`teal`、`amber` 和 `rose`。主题随预览令牌确认；原生横幅仅下发活动文案、截止时间和主题 ID，旧活动按默认色显示。
+- `DELETE /group-ops/campaigns/{id}` 仅删除本站已结束且所有组已恢复或取消的本地活动，保留审计，不调用分组写接口。时间到期不代表恢复已完成。
+- `PUT /email-templates/{id}` 可覆盖本站内置模板，`POST /email-templates/{id}/reset` 恢复默认。`GET /mail-history` 的 `has_content` 标识是否有快照，`GET /mail-history/{id}` 仅同站管理会话可读完整主题与正文。
 - `PUT /compatibility/update-policy` 只改本站自动检查策略。`GET /compatibility` 中 `skip_automatic` 是策略，`update_skipped` 是最近一次探测结果；`POST /compatibility/check` 始终手动检查。
 
 - `GET /analytics/models` 保留上游行，并与门户 `/portal/models` 共用 `comparison`。每行标明参考来源和可比状态；可比时返回 `site_cny`、`reference_usd`、`reference_cny`、`difference_cny` 及 `percent`（参考价为零时为 `null`）。按当前基准用 Decimal 折算同一批用量：`site_cny = actual_cost / credits_per_cny`；`reference_cny = Σ(各类 Token × 对应美元单价 / 10⁶) × cny_per_usd`；价差为前者减后者。`comparison.official` 与 `.custom` 各自先加总可比行，再求百分比，不平均各行百分比；`excluded` 标明未计入的行数。仅当未比价的行非空、属于按量范围且扣费全部有效时，`excluded_usage` 返回这部分的 `actual_cost` 合计和对应的 `site_cny`（缺每元额度时为 `null`），不计入价差；成员与管理员均统计全组。订阅、混合或未知范围不比较，缺计数、无效扣费或已使用的 Token 缺单价整行排除。缺折算基准时保留可计算的额度和美元值。`pricing.coverage` 只说明公开库是否可用；`cost` 和 `account_cost` 不进入价差。门户兼容字段 `summary.net` 对两种身份均固定为 `null`，不再计算或返回旧口径的净盈亏金额。
 - `GET/PUT /price-comparison` 单独读写 `credits_per_cny` 和 `cny_per_usd`。两者默认未设置，提供时必须是有限正数。`effective_at` 为当前数值生效时间；可用 `GET` 返回的 `ETag` 做 `If-Match` 条件更新，过期返回 412。设置只在 Helper 生效，不修改上游历史计费。
 - `GET /pricing-models` 合并近 366 天的全站模型用量、启用分组的网关清单与已有补录项，排除已有公开价的模型。每项只返回 `name,used,priced`，不返回 Key；分组超过 500、部分读取失败或使用旧清单时以 `incomplete,notes` 提示。价格库不可用时 `coverage=unavailable`，仅返回已有补录项。
 - `GET/PUT /pricing-settings` 读写本地文档，不依赖候选清单、不调用上游设置接口，也不改变历史计费。新成本项使用 `currency`/`original_amount` 及服务端折算快照，填写 `paid_at` 后同事务生成或维护唯一关联的现金支出。一次性付款与显式开启的月度或年度计划分别处理；月费按年月、年费按年份认领账期，不覆盖旧付款。运营页是成本项的唯一管理入口，排名页补录模型价格时仍须保留同一文档中的成本项和计划。两者都不调用支付平台。旧额度预算不会自动入账；管理端可在 `/operations/cost-items` 核对并补记原币实付。
-- `GET /users/{id}/reminder-preview?rule_id=N` 用已保存规则和新读的用户资料渲染，不发信、不写审计或台账；`POST /users/{id}/reminder-test` 提交 `rule_id,token`，重读资料并校验收件人及正文、主题，变化返回 409，需重新预览。停用规则、未闲置用户及管理员均可测试。仅 SMTP 确认发送后记录 `reminder-test:user:{id}`，`GET /reminder-marks` 提供各用户最后一次成功标记。测试不读写 `rule:` 台账、不修改用户状态；自动提醒不会因测试而取消或触发。
+- `GET /users/{id}/reminder-preview?rule_id=N` 用已保存规则和新读的用户资料渲染，不发信、不写审计或台账；`POST /users/{id}/reminder-test` 提交 `rule_id,token`，重读资料并校验收件人及正文、主题，变化返回 409，需重新预览。停用规则、未闲置用户及管理员均可测试。仅 SMTP 确认发送后写入 `mail_history` 和用户标记，`GET /reminder-marks` 提供各用户最后一次成功标记。测试不读写 `rule:` 台账、不修改用户状态；自动提醒不会因测试而取消或触发。
 
-官方订阅的公开平台选项对应本次跟版上游 `backend/internal/domain/platforms.go` 的具体平台清单，跟版时须同步核对 ID 与展示名。`composite` 是分组而非账号平台，OAuth/API Key 是凭证类型，两者都不列作订阅平台。Helper 在上游清单末尾补充 Ollama、Devin、OpenDesign、OpenScale 四个订阅产品名，仅用于记账。流水只存管理员明确选定的平台，不扫描上游账号，不从私有备注猜测。
+官方订阅的公开平台选项对应本次跟版上游 `backend/internal/domain/platforms.go` 的具体平台清单，跟版时须同步核对 ID 与展示名。`composite` 是分组而非账号平台，OAuth/API Key 是凭证类型，两者都不列作订阅平台。Helper 在上游清单末尾补充 Ollama、Devin、OpenDesign、OpenScale 四个订阅产品名，仅用于记账。流水只存管理员明确选定的平台，不扫描上游账号，不从流水备注猜测。
 
 ## 支付订单契约
 
@@ -90,14 +95,14 @@
 
 Helper 仅从上游读取管理设置和订单列表，不请求支付凭证、订单详情、渠道配置、兑换码列表或执行任何支付操作。明确 `payment_enabled=false` 时转手工口径并保留最近完整同步时间；无权限、接口不可用、超时或分页失败都不等于零收入。处理待核对项时须绑定原订单，不要另记无关联收入。
 
-**本地权限**：`/_helper/api/admin/operations` 的管理会话可以记账、同步、核对和查更正历史。新增用 `Idempotency-Key`；编辑/作废提交当前 `revision` 与原因，旧值、新值与操作同事务保存。`GET /_helper/api/portal/operations` 受 `module_access` 保护：模块关闭返回 404，仅管理员端时普通用户返回 403。授权访客（包括管理员）只收到所选期间的分类、合计、同步覆盖信息及公开明细：日期、收支方向、分类、金额、可识别的支付方式，以及官方订阅适用的公开平台和美元原额。不返回付款人、内部 ID、订单号、支付方式自由文本、凭证或备注。门户没有写入接口。
+**本地权限**：`/_helper/api/admin/operations` 的管理会话可以记账、同步、核对和查更正历史。新增用 `Idempotency-Key`；首次手工入账及成本付款未填 `paid_time` 时，使用站点时区保存时的时分。默认时分不改变原请求的幂等判定。编辑/作废提交当前 `revision` 与原因，旧值、新值与操作同事务保存。`GET /_helper/api/portal/operations` 受 `module_access` 保护：模块关闭返回 404，仅管理员端时普通用户返回 403。授权访客（包括管理员）收到所选期间的分类、合计、同步覆盖信息及公开明细：日期、站点当地时分 `paid_time`（未知不补零）、收支方向、分类、金额、备注 `note`、可识别的支付方式，以及官方订阅适用的公开平台和美元原额。备注直接展示当前值，包括旧记录与成本项自动写入的名称。不另传付款人、内部 ID、订单号、支付方式自由文本、凭证或修订历史。门户没有写入接口。
 
 ## 必须保留的行为与限制
 
 - 调度只修改账号 `schedulable`，不恢复错误状态、刷新凭证或覆盖账号 `status`。适用于每天跨午夜的免费额度时段。
 - 用户 `last_used_at` 是实际模型使用时间，`last_active_at` 是面板访问活动。上游 `admin_user.go` 在查询最后使用时间失败时可能只写日志、返回空值，因此空值不应自动当作长期未使用。自动禁用应排除管理员并在执行前重新读取用户状态和最后使用时间。
 - 上游没有发送自定义主题和正文的管理邮件接口。`/admin/settings/send-test-email` 使用写死的测试内容；读取 SMTP 设置只返回密码是否已配置。Helper 用管理 Key 读取上游 SMTP 的主机、端口、账号、发件人与 TLS 开关并在每次发信前重新解析，密码由管理员在 Helper 另行填写、加密保存并与主机和账号绑定，不能凭管理 Key 取得；只有成功读到上游主机和发件人均为空时才整体回退到 Helper 环境变量；读取失败不回退。Helper 对上游配置仅在 `smtp_use_tls=true` 且端口为 465 时使用隐式 TLS，其余均强制 STARTTLS，始终验证证书。
-- 智商检测作品画廊通过管理员凭证查找其所属账号已有的普通模型密钥，调用配置绑定的确切分组。每轮生成前重新验证密钥有效性，用量和费用记在所选模型 Key 上。浏览器只接收密钥名称和 ID，原始密钥只用于服务端请求。普通用户的画廊列表和作品详情均以当前 JWT 的可用分组为准。固定题检测后端保留原有调用方式与历史摘要，但「智商检测」管理页不再提供固定题自检入口。
+- 智商检测作品画廊通过管理员凭证查找其所属账号已有的普通模型密钥，调用配置绑定的确切分组。每轮生成前重新验证密钥有效性，用量和费用记在所选模型 Key 上。浏览器只接收密钥名称和 ID，原始密钥只用于服务端请求。普通用户的画廊列表和作品详情均以当前 JWT 的可用分组为准。有同题名单时，所有门户身份还要按已保存的配置 ID 筛选，含轮次、预览和作品详情，管理接口不受此筛选影响。固定题检测后端保留原有调用方式与历史摘要，但「智商检测」管理页不再提供固定题自检入口。
 - 画廊单条配置的 `prompt` 仅为旧库兼容保留，旧客户端提交该字段会被忽略。独立配置的手动及定时任务启动时读取已保存的同题提示词（不限同题成员）；无同题设置时使用 `DEFAULT_PROMPT`。作品记录的是实际执行的提示词，编辑或清除设置不改历史，同题轮次仍使用本轮快照。
 - 管理台按选定分组和普通 API Key 读取 `/v1/models`；模型清单和档位仅供选择，不保证网关实际采用某一档。「测试生成」与正式生成共用单任务槽，只请求一次并消耗所选 Key 的额度，结果仅供管理端预览，不进入公开作品和统计。生成可预览作品后记录与分组、Key ID、模型、接口、档位和超时匹配的通过标记；新建或更改调用设置的配置在未通过测试时不得加入同题对比或周期生成。它不证明换题后一定成功。旧配置未修改时保留原计划。
 - 新配置不接受 `reasoning_effort=none`。旧 `none` 在执行和重复检查时等同 `default`，Chat/Responses 都省略思考强度字段；历史作品保留当时的值。若转换后同组有相同模型、Key、接口格式和档位，阻止冲突旧配置及包含它的同题轮次发出手动/定时请求，不删除配置、不自动重试。

@@ -86,9 +86,10 @@ class Parsing(unittest.TestCase):
             with self.subTest(encoding=encoding, delimiter=delimiter):
                 kind, rows = parsed(csvfile([['支付宝交易明细'], [], A, alipay(), alipay(), ['-----'], ['共1笔记录']], delimiter, encoding))
                 self.assertEqual(kind, 'alipay')
-                self.assertEqual(rows, [dict(key='opaque', date='2026-11-02', direction='income', amount='10.50',
+                self.assertEqual(rows, [dict(key='opaque', date='2026-11-02', paid_time='05:30', direction='income', amount='10.50',
                                              category='other_income', state='ready', reason='')])
-        self.assertEqual(parsed(csvfile([W, wechat('`1234567890123456789\t')]), ZoneInfo('UTC'))[1][0]['date'], '2026-11-01')
+        row = parsed(csvfile([W, wechat('`1234567890123456789\t')]), ZoneInfo('UTC'))[1][0]
+        self.assertEqual((row['date'], row['paid_time']), ('2026-11-01', '21:30'))
 
     def test_wechat_xlsx_and_csv_have_identical_scoped_transaction_keys(self):
         rows = [W, wechat()]
@@ -132,7 +133,10 @@ class Parsing(unittest.TestCase):
     def test_xlsx_date_systems_and_lossy_numeric_identifiers(self):
         for offset, mode in ((0, False), (1462, True)):
             row = wechat(); row[0] = 46328.25 - offset
-            self.assertEqual(parsed(workbook([W, row], numeric=True, date1904=mode))[1][0]['date'], '2026-11-02')
+            parsed_row = parsed(workbook([W, row], numeric=True, date1904=mode))[1][0]
+            self.assertEqual((parsed_row['date'], parsed_row['paid_time']), ('2026-11-02', '06:00'))
+            row[0] = 46328 - offset
+            self.assertIsNone(parsed(workbook([W, row], numeric=True, date1904=mode))[1][0]['paid_time'])
         row = order(123456789012345678)
         with self.assertRaisesRegex(CashbookError, '截断'):
             parsed(workbook([O, row], numeric=True))
@@ -220,7 +224,7 @@ class ImportApi(unittest.IsolatedAsyncioTestCase):
     async def test_select_confirm_once_overlapping_uploads_and_privacy(self):
         preview = await self.preview(csvfile([A, alipay(), alipay('B'), alipay('P', status='等待付款')]))
         self.assertEqual(set(preview), {'preview_id', 'format', 'rows'})
-        self.assertEqual(set(preview['rows'][0]), {'key', 'date', 'direction', 'amount', 'category', 'state', 'reason'})
+        self.assertEqual(set(preview['rows'][0]), {'key', 'date', 'paid_time', 'direction', 'amount', 'category', 'state', 'reason'})
         one, two, pending = [{'key': r['key']} for r in preview['rows']]
         for selection in ((one, pending), (one, one), (one, {'key': 'unknown'}), (one, dict(two, amount='9.99'))):
             self.assertEqual((await self.confirm(preview, *selection)).status_code, 422)
@@ -231,6 +235,7 @@ class ImportApi(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([r['state'] for r in second['rows']], ['ready', 'duplicate'])
         item = (await self.book.view('2026'))['items'][0]
         history = await self.book.history(item['id'])
+        self.assertEqual((history[0]['new']['paid_time'], item['paid_time'], item['note']), ('05:30', '05:30', ''))
         self.assertEqual((history[0]['action'], item['source'], item['payment_icon']), ('import', 'import', 'alipay'))
         db = '\n'.join(self.store._db.iterdump())
         for private in (PRIVATE, 'TRADE-A', '中文,', '备注'):
@@ -252,6 +257,20 @@ class ImportApi(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([r['state'] for r in (await self.preview(data))['rows']], ['duplicate', 'skipped'])
         cross_file = await self.preview(csvfile([A, alipay(amount='8.10')]))
         self.assertEqual(cross_file['rows'][0]['state'], 'skipped')
+
+    async def test_order_payment_not_placement_time_survives_site_day_change_and_replay(self):
+        self.book._timezone = lambda: 'UTC'
+        row = order()
+        row[9], row[10] = '2026-11-02 00:30:00', '2026-11-02 05:49:58'
+        preview = await self.preview(workbook([O, row]))
+        shown, = preview['rows']
+        self.assertEqual((shown['date'], shown['paid_time']), ('2026-11-01', '21:49'))
+        self.assertEqual((await self.confirm(preview, {'key': shown['key']})).json(), {'imported': 1})
+        stored, = (await self.book.view('2026-11', public=True))['items']
+        self.assertEqual((stored['date'], stored['paid_time'], stored['note']), ('2026-11-01', '21:49', ''))
+        row[10] = '2026-11-02 09:01:00'
+        self.assertEqual((await self.preview(workbook([O, row])))['rows'][0]['state'], 'duplicate')
+        self.assertEqual((await self.book.view('2026-11', public=True))['items'], [stored])
 
     async def test_expiry_scope_and_no_cross_site_deduplication(self):
         data = csvfile([W, wechat()])

@@ -30,7 +30,36 @@ def template_color(value):
     return value if value in TONES else "gray"
 
 
-def resolve_template(store, template_id):
+def _builtin_key(scope, template_id):
+    return f"email_template:{template_id}:{str(scope or '').strip().rstrip('/')}"
+
+
+def _effective_builtin(store, scope, default):
+    saved = store.get_setting(_builtin_key(scope, default["id"]))
+    if not isinstance(saved, dict):
+        return default.copy()
+    return default | {field: saved[field] for field in ("name", "subject", "body") if isinstance(saved.get(field), str)} | {
+        "color": template_color(saved.get("color"))}
+
+
+def builtin_templates(store, scope):
+    return [_effective_builtin(store, scope, item) for item in BUILTIN_EMAIL_TEMPLATES]
+
+
+def set_builtin(store, scope, template_id, value):
+    """Save a validated EmailTemplate or remove only this site's override."""
+    for item in BUILTIN_EMAIL_TEMPLATES:
+        if item["id"] == template_id:
+            key = _builtin_key(scope, template_id)
+            if value is None:
+                store.delete_setting(key)
+            else:
+                store.set_setting(key, value)
+            return _effective_builtin(store, scope, item)
+    return None
+
+
+def resolve_template(store, template_id, scope=""):
     """``(tone, label)`` for the template a manual mail was composed from, ``(None, "")`` for free-form mail.
 
     An id that no longer exists (a template deleted while the dialog was open) is treated as free-form:
@@ -40,7 +69,8 @@ def resolve_template(store, template_id):
         return None, ""
     for item in BUILTIN_EMAIL_TEMPLATES:
         if item["id"] == template_id:
-            return template_color(item["color"]), f"已发模板邮件「{item['name']}」"
+            effective = _effective_builtin(store, scope, item)
+            return effective["color"], f"已发模板邮件「{effective['name']}」"
     # Ids are positive SQLite integers; anything else (or an absurdly long number) simply names no template.
     if not template_id.isascii() or not template_id.isdigit() or len(template_id) > 18:
         return None, ""

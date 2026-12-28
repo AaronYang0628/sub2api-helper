@@ -788,7 +788,7 @@ function costChange(original, index, replacement) {
     }
     // Old rows in pricing-settings have no ID. The operations projection supplies a legacy handle
     // for the same row; check all old fields (the server verifies that handle when converting it).
-    const keys = ['name', 'category', 'period', 'amount', 'currency', 'original_amount', 'cny_amount', 'payment_icon', 'payment_method', 'paid_at', 'entry_id', 'entry_state', 'recurring', 'billing_day', 'billing_month', 'subscription_platform'];
+    const keys = ['name', 'category', 'period', 'amount', 'currency', 'original_amount', 'cny_amount', 'payment_icon', 'payment_method', 'paid_at', 'paid_time', 'entry_id', 'entry_state', 'recurring', 'billing_day', 'billing_month', 'subscription_platform'];
     const matches = row => row && (!row.cost_id && !original.currency || row.cost_id === original.cost_id)
       && keys.every(key => (row[key] ?? '') === (original[key] ?? ''));
     const candidates = cost_items.flatMap((row, i) => matches(row) ? [i] : []);
@@ -901,21 +901,27 @@ function editCostItem(item, index, refresh) {
   const period = el('select', { name: 'period' }, Object.entries(costPeriods).map(([value, label]) => el('option', { value }, label)));
   period.value = item?.period || 'month';
   const date = input('paid_at', item?.paid_at || '', 'date', { min: '2000-01-01', max: '9998-12-31', required: period.value === 'day' || !!item?.entry_id });
-  const schedule = costScheduleControl(item, period, date);
+  const time = input('paid_time', item?.paid_time || '', 'time');
+  const schedule = costScheduleControl(item, period, date, time);
   modal(item ? '编辑成本项' : '新增成本项', [
     field('名称', input('name', item?.name, 'text', { required: true, maxlength: 100 })),
+    el('p', { class: 'caption' }, '入账后，名称会作为备注显示在「站点收支公开」。请勿填写账号或凭证。'),
     item && item.original_amount == null ? notice(`旧记录只有 ${item.amount} 站点额度。请按原始凭证填写币种和金额，不要把额度当作人民币。`) : null,
     el('div', { class: 'field-row' }, currencyField(item?.currency || 'CNY'),
       field('原币金额', input('original_amount', item?.original_amount ?? '', 'number', { required: true, min: '0.01', max: '1000000000', step: '0.01' }))),
     costCategoryField(item?.category, item?.subscription_platform),
-    el('div', { class: 'field-row' }, field('周期', period), field('支付日期', date)),
-    schedule.root, paymentMethodField(item),
+    el('div', { class: 'field-row' }, field('周期', period), paymentMethodField(item)),
+    el('div', { class: 'field-row items-start' }, field('支付日期', date), field('支付时间（站点时区，选填）', time,
+      item?.entry_id || item?.billing_day ? null : '首次入账时留空，自动填入保存时的站点时间。')),
+    schedule.root,
     el('p', { class: 'caption' }, '不开启定期记账时，只在填写的支付日期登记一笔。日成本必填日期；月、年成本可留空作预算。折算基准在「排名与奖励 → 定价设置」维护。')
   ], async form => {
     const data = new FormData(form);
+    const paidTime = date.disabled ? item?.paid_time : data.get('paid_time');
     await costChange(item, index, { cost_id: costId, name: data.get('name').trim(), category: data.get('category'),
       ...platformValue(data), currency: data.get('currency'), original_amount: data.get('original_amount'), period: period.value,
-      payment_icon: data.get('payment_icon'), payment_method: data.get('payment_method'), paid_at: schedule.paymentDate(), ...schedule.values() });
+      payment_icon: data.get('payment_icon'), payment_method: data.get('payment_method'), paid_at: schedule.paymentDate(),
+      ...(paidTime || item?.paid_time ? { paid_time: paidTime || null } : {}), ...schedule.values() });
     if (refresh) await refresh();
   }, '保存', !refresh);
 }
@@ -1116,7 +1122,7 @@ function costItemsCard(version, load, refresh) {
     const data = items.some(item => item.category) ? await api('/operations/categories') : {};
     return { items, names: new Map((data.items || []).map(c => [c.id, c.name])), platforms: new Map((data.subscription_platforms || []).map(p => [p.id, p.name])) };
   }
-  return lazyCard(version, '成本项', '公开流水展示分类与订阅平台，不展示私有成本名称。',
+  return lazyCard(version, '成本项', '入账后，成本项名称将作为流水备注公开。',
     '正在读取成本项…', loadWithCategories, ({ items, names, platforms }) => items.length ? table(['名称', '分类', '周期', '原币金额', '站点额度', '折合每月（额度）', '支付方式', '支付日期', '自动记账', '操作'],
       items.map((item, i) => {
         const index = item.index ?? i;
@@ -1135,7 +1141,7 @@ function costItemsCard(version, load, refresh) {
         const schedule = item.recurring ? nameCell(cadence, [item.next_due && `下次记账：${item.next_due}`, item.recurring_note].filter(Boolean).join(' · ')) : '—';
         const label = item.category === 'subscription' ? el('span', {}, '官方订阅 · ', helperSubscriptionPlatform(item.subscription_platform, platforms.get(item.subscription_platform))) : names.get(item.category) || '待选分类';
         return row([nameCell(item.name, state), label, costPeriods[item.period], item.original_amount == null ? '未记录' : `${item.currency} ${item.original_amount}`,
-          item.amount, monthlyAmount(item), costPaymentCell(item), item.paid_at || '—', schedule, actions]);
+          item.amount, monthlyAmount(item), costPaymentCell(item), [item.paid_at, item.paid_time].filter(Boolean).join(' ') || '—', schedule, actions]);
       })) : empty('暂无成本项'), [], button('＋ 新增成本项', () => editCostItem(null, null, refresh), 'primary'));
 }
 // Same window as upstream Pagination.vue: first, …, current ± 2, …, last.
@@ -1227,7 +1233,7 @@ function pricingSection(version, refreshModels) {
     el('div', { class: 'rules-section-head' }, el('div', {}, el('h2', {}, '定价设置'), el('p', {}, '折算基准用于模型价格比较、成本项和外币流水，不改变站点计费。'))),
     el('div', { class: 'overview-grid' }, comparisonBasisCard(version),
       modelSupplementsCard(version, refreshModels)),
-    card('分组月费', '按订阅原价、固定月费或预算估算回本倍率，不改费率，不生成流水。', costs));
+    card('分组月费', '基础月费加上全站运维分摊，用于估算回本倍率，不改实际费率。', costs));
 }
 function modelMetricsCard(version) {
   const body = el('div', {}, el('div', { class: 'loading' }, el('span', { class: 'spinner' }), '正在读取统计数据…'));
@@ -1376,7 +1382,7 @@ function editOperation(refresh, item = null, linked = null, labels = {}) {
     discountedInput.disabled = !expense;
     if (!expense) discountedInput.value = '';
     amountCaption.textContent = expense
-      ? '原币金额按凭证填写折扣前原价（用于对外统计和官方订阅分摊）；实付有折扣时，在折扣后金额填写同币种实际支付金额，留空默认与原币金额一致。美元按折算基准换算成人民币入账。'
+      ? '原币金额按凭证填写折扣前原价（用于对外统计、订阅和运维费用分摊）；实付有折扣时，在折扣后金额填写同币种实际支付金额，留空默认与原币金额一致。美元按折算基准换算成人民币入账。'
       : '按凭证填写实际收到的原币金额。美元按折算基准换算成人民币入账。';
   };
   direction.addEventListener('change', syncDiscounted);
@@ -1399,21 +1405,24 @@ function editOperation(refresh, item = null, linked = null, labels = {}) {
     updateEvidence();
   }
   const siteDate = new Intl.DateTimeFormat('sv-SE', { timeZone: state.status.timezone || 'Asia/Shanghai', year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date());
+  const synced = item?.source === 'order';
   let key;
   modal(item ? '编辑收支记录' : linked?.category === 'refund' ? '登记实际退款' : '记一笔', [
     el('div', { class: 'field-row' }, field('收支方向', direction), field('分类', category)), platform.root, platformStatus,
     el('div', { class: 'field-row' }, currencyField(item?.currency || 'CNY'),
       field('原币金额', input('amount', item?.original_amount ?? (item?.currency === 'USD' ? '' : item?.amount) ?? '', 'text', { required: true, inputmode: 'decimal', pattern: '[0-9]+([.][0-9]{1,2})?' }))),
     discountedField,
-    el('div', { class: 'field-row' }, field('支付日期', input('date', item?.date ?? linked?.date ?? siteDate, 'date', { required: true })), paymentMethodField(item)),
+    el('div', { class: 'field-row items-start' }, field('支付日期', input('date', item?.date ?? linked?.date ?? siteDate, 'date', { required: !synced, readonly: synced })),
+      field(synced ? '支付时间（订单同步）' : '支付时间（站点时区，选填）', input('paid_time', item?.paid_time || '', 'time', { readonly: synced }),
+        item ? null : '留空自动填入保存时的站点时间。')),
     amountCaption,
-    referenceField,
-    field('备注（仅管理端）', textArea('note', item?.note ?? '', { maxlength: 500 })),
+    el('div', { class: 'field-row' }, paymentMethodField(item), referenceField),
+    field('备注（公开）', textArea('note', item?.note ?? '', { maxlength: 500 }), '已有和新增备注均在「站点收支公开」显示，请勿填写个人信息或凭证。'),
     item ? field('更正原因', input('reason', '', 'text', { required: true, maxlength: 160 })) : null
   ], async form => {
     const data = new FormData(form);
     const value = Object.fromEntries(['currency', 'amount', 'date', 'payment_icon', 'payment_method', 'reference', 'note'].map(name => [name, String(data.get(name) ?? '').trim()]));
-    Object.assign(value, { direction: direction.value, category: category.value }, platformValue(data));
+    Object.assign(value, { direction: direction.value, category: category.value, paid_time: data.get('paid_time') || null }, platformValue(data));
     if (direction.value === 'expense') {
       // An empty field on an expense means no discount: null explicitly clears a previously saved one.
       const rawDiscount = String(data.get('discounted_amount') ?? '').trim();
@@ -1558,6 +1567,7 @@ async function modulesPage() {
   const placementOf = key => state.modules.visibility?.[key] === 'admin' ? 'admin' : 'user';
   const placements = [];
   const revokeHint = '免登录公开链接也将关闭；重新上线或移回用户端不会自动恢复。';
+  const ledgerHint = '用户将看到已有和新增流水的备注全文，包括入账时写入的成本项名称。请先核对是否有敏感信息。';
   async function saveModules(changes, message) {
     busy = true; paint(); setFeedback('正在更新功能并核对上游菜单…');
     // Consent to public access is never part of an ordinary module save, even from a stale tab.
@@ -1577,7 +1587,8 @@ async function modulesPage() {
           const target = event.target.value;
           if (target === placementOf(key)) return;
           const wording = target === 'admin' ? '移到管理员端？普通用户将无法再打开该页面' : '移回用户端';
-          const hint = key === 'guide' && target === 'admin' ? `\n${revokeHint}` : '';
+          const hint = key === 'guide' && target === 'admin' ? `\n${revokeHint}`
+            : key === 'operations' && target === 'user' ? `\n${ledgerHint}` : '';
           if (!confirm(`确认将「${title}」${wording}，并同步上游菜单？${hint}`)) { sync(); return; }
           try { await saveModules({ visibility: { ...(state.modules.visibility || {}), [key]: target } }, `「${title}」已${target === 'admin' ? '移到管理员端' : '移回用户端'}，菜单已同步`); }
           catch (error) { sync(); toast(errorText(error), true); }
@@ -1694,7 +1705,8 @@ async function modulesPage() {
   }
   const cards = el('div', { class: 'module-grid' }, definitions.map(([key, icon, title]) => {
     const toggle = switcher(state.modules[key], async value => {
-        const hint = key === 'guide' && !value ? `\n${revokeHint}` : '';
+        const hint = key === 'guide' && !value ? `\n${revokeHint}`
+          : key === 'operations' && value && placementOf(key) === 'user' ? `\n${ledgerHint}` : '';
         if (!confirm(`确认${value ? '上线' : '下线'}「${title}」并同步上游菜单？${hint}`)) throw new Error('已取消操作');
         await saveModules({ [key]: value }, '功能状态与上游菜单已确认同步');
       }, state.modules[key] ? '已启用' : '启用');
@@ -1900,12 +1912,32 @@ function mailHistoryCard(version) {
   const node = card('邮件发送记录', subtitleText, [bodyWrap, pagerWrap], kindSelect);
   const subtitleLine = node.querySelector('.card-header p');
   subtitleLine.hidden = true;
+  async function showContent(item) {
+    const content = el('div', { class: 'dialog-body' }, el('p', { role: 'status' }, '正在读取邮件内容…'));
+    const controller = new AbortController();
+    const close = () => editor.close();
+    editor.replaceChildren(el('div', { class: 'dialog-header' }, el('h2', {}, '邮件内容'),
+      button('✕', close, 'ghost', { 'aria-label': '关闭' })), content);
+    editor.showModal();
+    editor.addEventListener('close', () => { controller.abort(); content.remove(); }, { once: true });
+    const current = () => editor.open && editor.contains(content) && version === generation;
+    try {
+      const mail = await api(`/mail-history/${item.id}`, 'GET', undefined, { signal: controller.signal });
+      if (!current()) return;
+      content.replaceChildren(el('p', { class: 'caption break-words' }, `${item.recipient} · ${fmtTime(item.at)}`),
+        el('h3', { class: 'my-3 break-words font-semibold' }, mail.subject),
+        el('div', { class: 'whitespace-pre-wrap break-words text-sm' }, mail.body));
+    } catch (error) {
+      if (current()) content.replaceChildren(notice(errorText(error), 'error'));
+    }
+  }
   function mailTable(rows) {
-    return table(['时间', '用户', '类型', '规则 / 主题'], rows.map(item => row([
+    return table(['时间', '用户', '类型', '规则 / 主题', '内容'], rows.map(item => row([
       fmtTime(item.at),
       nameCell(item.recipient || '—', item.username ? `${item.username} · #${item.user_id}` : item.user_id != null ? `#${item.user_id}` : ''),
       mailHistoryBadge(item.kind),
-      el('div', { class: 'wrap' }, nameCell(item.subject || '—', item.rule_name || (item.kind === 'manual_native' ? '原站页内发送' : '')))
+      el('div', { class: 'wrap' }, nameCell(item.subject || '—', item.rule_name || (item.kind === 'manual_native' ? '原站页内发送' : ''))),
+      item.has_content ? button('查看内容', () => showContent(item), 'link') : el('span', { class: 'caption' }, '未留存正文')
     ])));
   }
   function paint() {
@@ -2032,13 +2064,15 @@ async function rulesHubPage() {
       button('删除', () => { if (confirm(`确认删除规则「${r.name}」？`)) run(() => api(`/rules/${r.id}`, 'DELETE'), '规则已删除'); }, 'link danger'))
   ]));
   const templateRows = state.emailTemplates.map(t => row([
-    nameCell(t.name, `模板 #${t.id}`),
+    t.builtin ? el('div', { class: 'inline-flex items-center gap-2' }, nameCell(t.name), pill('内置', 'blue')) : nameCell(t.name, `模板 #${t.id}`),
     el('span', { class: 'inline-flex items-center gap-1.5' }, swatch(t.color || 'gray'), tones[t.color] || tones.gray),
     t.subject,
     el('div', { class: 'template-preview' }, t.body),
     el('div', { class: 'button-group' },
       button('编辑', () => editEmailTemplate(t), 'link'),
-      button('删除', () => { if (confirm(`确认删除邮件模板「${t.name}」？`)) run(() => api(`/email-templates/${t.id}`, 'DELETE'), '邮件模板已删除'); }, 'link danger'))
+      t.builtin ? button('恢复默认', () => {
+        if (confirm(`恢复「${t.name}」的内置名称、主题、正文和标注颜色？`)) run(() => api(`/email-templates/${t.id}/reset`, 'POST'), '已恢复内置邮件模板');
+      }, 'link') : button('删除', () => { if (confirm(`确认删除邮件模板「${t.name}」？`)) run(() => api(`/email-templates/${t.id}`, 'DELETE'), '邮件模板已删除'); }, 'link danger'))
   ]));
   const usersSection = el('section', { id: 'rules-users', class: 'rules-section' },
     el('div', { class: 'rules-section-head' },
@@ -2050,7 +2084,7 @@ async function rulesHubPage() {
     ruleErr ? notice(`闲置提醒读取失败：${ruleErr}`, 'error') : card('闲置用户提醒规则', `共 ${ruleRows.length} 条规则`, ruleRows.length
       ? table(['规则', '触发条件', '执行动作', '启用状态', '操作'], ruleRows)
       : empty('还没有闲置提醒规则')),
-    templateErr ? notice(`邮件模板读取失败：${templateErr}`, 'error') : card('可复用邮件模板', `共 ${templateRows.length} 个自定义模板`, templateRows.length
+    templateErr ? notice(`邮件模板读取失败：${templateErr}`, 'error') : card('可复用邮件模板', `共 ${templateRows.length} 个模板`, templateRows.length
       ? table(['模板名称', '标注颜色', '默认主题', '正文预览', '操作'], templateRows)
       : empty('还没有自定义邮件模板')),
     mailHistory.node);

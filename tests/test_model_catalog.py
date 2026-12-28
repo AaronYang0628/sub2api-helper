@@ -865,6 +865,38 @@ class CatalogApiTests(unittest.TestCase):
         self.assertEqual([(row['id'], row['name'], row['status']) for row in full['groups']], [(4, '空分组@en', 'empty')])
         self.assertEqual((fake.key_reads, len(fake.reads)), (1, 2))
 
+    def test_catalog_only_projects_the_admin_latency_read_for_currently_listed_names(self):
+        self.store.set_setting('modules', self.modules)
+        allowed = self.upstream.allowed['user-jwt']
+        allowed[:] = [3]
+        headers = self.portal()
+        url = '/_helper/api/portal/catalog'
+
+        def usage(method, path, *, params):
+            self.assertEqual((method, path), ('GET', '/api/v1/admin/usage'))
+            items = [{'id': i, 'model': name, 'created_at': params['start_date'] + 'T00:00:00+08:00',
+                      'first_token_ms': i, 'duration_ms': 500, 'output_tokens': 99} for i, name in enumerate(
+                ['gpt-5.2', 'Gpt-5.2', 'grok-4.7', 'unknown-custom-model', 'private-model'], 1)]
+            return {'items': items, 'total': len(items)}
+
+        self.upstream.request = AsyncMock(side_effect=usage)
+        self.assertNotIn('latency', self.read()[1])
+        self.upstream.request.assert_not_awaited()
+        response = self.client.get('/_helper/api/admin/model-latency', headers=self.auth)
+        self.assertEqual(response.status_code, 200, response.text)
+        allowed.append(5)  # Pending in quick mode: its unique model is still absent.
+        quick = self.client.get(url + '?view=quick', headers=headers).json()
+        self.assertTrue(quick['pending'])
+        self.assertEqual([m['model'] for m in quick['latency']['models']], ['gpt-5.2', 'grok-4.7'])
+        full = self.client.get(url, headers=headers).json()
+        self.assertEqual([m['model'] for m in full['latency']['models']], ['gpt-5.2', 'grok-4.7', 'unknown-custom-model'])
+        self.assertEqual(full['latency']['updated_at'], response.json()['updated_at'])
+        self.assertEqual(full['latency']['models'][0]['hours'][0], {'label': '00:00',
+                         'first_token': {'p50': 1, 'p95': 1}, 'duration': {'p50': 500, 'p95': 500}})
+        allowed[:] = [4]
+        self.assertNotIn('latency', self.client.get(url, headers=headers).json())
+        self.upstream.request.assert_awaited_once()
+
     def test_ordinary_users_see_only_their_active_groups_and_only_those_are_read(self):
         self.store.set_setting("modules", self.modules)
         text, body = self.read()

@@ -146,7 +146,8 @@ class GroupOperationsTests(unittest.TestCase):
         self.post('/campaigns/confirm', confirm, 409)
         self.assertCountEqual(self.upstream.writes, [(1, '1.1'), (2, '0.7')])
         self.assertEqual(campaign['status'], 'running')
-        self.assertEqual(self.notices(), [{'text': self.sale['banner_text'], 'end_at': campaign['end_at']}])
+        self.assertEqual(campaign['banner_theme'], 'violet')
+        self.assertEqual(self.notices(), [{'text': self.sale['banner_text'], 'end_at': campaign['end_at'], 'banner_theme': 'violet'}])
         self.proxy.profile.return_value['role'] = 'admin'
         self.assertEqual(len(self.notices()), 1)
         self.proxy.profile.return_value['status'] = 'disabled'
@@ -161,6 +162,58 @@ class GroupOperationsTests(unittest.TestCase):
         self.client.portal.call(self.app.state.engine.tick, self.clock.return_value)
         self.assertCountEqual(self.upstream.writes[2:], [(1, '1.2'), (2, '0.8')])
         self.assertEqual(self.client.get(ROOT + '/campaigns', headers=self.auth).json()['campaigns'][0]['status'], 'ended')
+
+    def test_theme_is_validated_and_frozen_alongside_the_advertised_copy(self):
+        for invalid in ('#123456', 'url(https://invalid.example)', 'purple', 1, None, ['teal']):
+            self.post('/campaigns/preview', self.sale | {'banner_theme': invalid}, 422)
+        for theme in ('violet', 'blue', 'teal', 'amber', 'rose'):
+            draft = self.post('/campaigns/preview', self.sale | {'banner_theme': theme})
+            self.assertEqual(draft['preview']['banner_theme'], theme)
+        self.assertFalse(self.upstream.writes)
+        token = {'token': draft['token']}
+        self.post('/campaigns/confirm', token | {'banner_theme': 'amber'}, 422)
+        campaign = self.post('/campaigns/confirm', token)['campaign']
+        self.assertEqual(campaign['banner_theme'], 'rose')
+        self.assertEqual(self.client.get(ROOT + '/campaigns', headers=self.auth).json()['campaigns'], [campaign])
+        self.assertEqual(self.notices(), [{'text': self.sale['banner_text'], 'end_at': campaign['end_at'], 'banner_theme': 'rose'}])
+
+    def test_only_admin_can_delete_fully_restored_campaign_without_upstream_io(self):
+        sale = self.create_sale()
+        url = ROOT + '/campaigns/' + sale['id']
+        engine = self.app.state.engine
+        self.assertEqual(self.client.delete(url).status_code, 401)
+        self.assertEqual(self.client.delete(url, headers=self.member).status_code, 401)
+        self.assertEqual(self.client.delete(url, headers=self.auth).status_code, 409)
+        self.clock.return_value = NOW + timedelta(hours=1)
+        self.assertEqual(self.client.delete(url, headers=self.auth).status_code, 409)  # expired, not restored
+        self.upstream.failures[1] = 'ignore'
+        self.client.portal.call(engine.tick, self.clock.return_value)
+        self.assertEqual(engine.campaigns.list()[0]['status'], 'restoring')
+        self.assertEqual(self.client.delete(url, headers=self.auth).status_code, 409)
+        self.upstream.failures.clear()
+        self.client.portal.call(engine.tick, self.clock.return_value + timedelta(minutes=1))
+        before = self.app.state.store.audits()
+        writes = self.upstream.writes.copy()
+        delete = engine.campaigns.delete
+
+        def locked(ident):
+            self.assertTrue(engine._tick_lock.locked())
+            delete(ident)
+
+        with patch.object(engine.campaigns, 'delete', locked), patch.object(self.upstream, 'list_groups') as listing, \
+                patch.object(self.upstream, 'get_group') as read:
+            response = self.client.delete(url, headers=self.auth)
+            self.assertEqual(response.status_code, 200, response.text)
+            self.assertEqual(response.json(), {'ok': True})
+            self.assertEqual(self.client.delete(url, headers=self.auth).status_code, 404)
+            listing.assert_not_awaited()
+            read.assert_not_awaited()
+        self.assertEqual(self.upstream.writes, writes)
+        self.assertEqual(self.client.get(ROOT + '/campaigns', headers=self.auth).json()['campaigns'], [])
+        event, *history = self.app.state.store.audits()
+        self.assertEqual(history, before)
+        self.assertEqual((event['action'], event['target']), ('group_campaign.delete', sale['id']))
+        self.assertNotIn(self.sale['banner_text'], str(event))
 
     def test_banner_fails_closed_on_verification_failure_and_manual_price_change(self):
         sale = self.create_sale()
@@ -178,6 +231,7 @@ class GroupOperationsTests(unittest.TestCase):
         self.assertEqual(self.notices(), [])
         ended = self.post(f"/campaigns/{sale['id']}/stop", {})['campaign']
         self.assertEqual([g['status'] for g in ended['groups']], ['restored', 'conflict'])
+        self.assertEqual(self.client.delete(ROOT + '/campaigns/' + sale['id'], headers=self.auth).status_code, 409)
         self.assertEqual(self.upstream.groups[2]['rate_multiplier'], 1.6)
 
     def test_appointment_checks_billing_type_before_writing(self):
@@ -192,7 +246,10 @@ class GroupOperationsTests(unittest.TestCase):
         scheduled = self.create_sale(start_at=(NOW + timedelta(hours=1)).isoformat())
         self.assertFalse(self.upstream.writes)
         self.assertEqual(self.notices(), [])
+        url = ROOT + '/campaigns/' + scheduled['id']
+        self.assertEqual(self.client.delete(url, headers=self.auth).status_code, 409)
         self.post(f"/campaigns/{scheduled['id']}/stop", {})
+        self.assertEqual(self.client.delete(url, headers=self.auth).status_code, 409)
         silent = self.create_sale(banner_text='')
         self.assertEqual(self.notices(), [])
         self.post(f"/campaigns/{silent['id']}/stop", {})

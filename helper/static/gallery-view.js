@@ -245,6 +245,10 @@
     function releaseBacking(backing) {
       if (backing.host) { viewport.unobserve(backing.host); thumbs.delete(backing.host); }
       queue.delete(backing);
+      // A revision can remove a participant while its preview is in flight. Keep
+      // a mixed batch for surviving siblings, but don't block a later re-selection.
+      if (backing.state === 'loading' && ![...thumbs.values()].some(other => other.state === 'loading')) batchRead?.abort();
+      backing.state = 'released'; backing.preview = null;
       backing.host = null; backing.stage = null;
     }
     function want(backing) {

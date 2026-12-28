@@ -20,7 +20,7 @@ const root = path.resolve(__dirname, '../..');
 const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.env.HELPER_PLAYWRIGHT_PATH || 'playwright-core');
 const CSP = "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'";
 // The embedded ledger names no one: who paid is a column of the management console alone.
-const PUBLIC_COLUMNS = ['日期', '分类', '金额', '支付方式'];
+const PUBLIC_COLUMNS = ['日期与时间', '分类', '金额', '支付方式', '备注'];
 const PAGE = '<!doctype html><html lang="zh-CN"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1"><link rel="icon" href="data:,"><title>operations view fixture</title>'
   + '<script src="/_helper/static/icons.js" defer></script><script src="/_helper/static/payment-icons.js" defer></script><script src="/_helper/static/subscription-platform.js" defer></script><script src="/_helper/static/operations-view.js" defer></script>'
   + '<link rel="stylesheet" href="/_helper/static/style.css"><link rel="stylesheet" href="/_helper/static/operations-view.css"></head>'
@@ -73,7 +73,7 @@ const FIXTURES = String.raw`
     ],
   };
   // The embedded module's projection: the same ledger without any management field, even for an administrator.
-  window.__portal = { ...window.__rich, items: window.__rich.items.map(({ id, revision, source, payment_icon, payment_method, note, reference, voided, ...public }) => public) };
+  window.__portal = { ...window.__rich, items: window.__rich.items.filter(item => !item.voided).map(({ id, revision, source, person, payment_icon, payment_method, reference, ...public }) => public) };
   delete window.__portal.unresolved;
   window.__portal.sync = { state: window.__rich.sync.state, last_complete_at: window.__rich.sync.last_complete_at, review_count: 2 };
 `;
@@ -132,7 +132,7 @@ async function checkRefundForm(page, origin) {
         const body = route.request().postDataJSON(); costWrites.push(body);
         const row = body.cost_items.find(item => item.cost_id === 'legacy-server-handle');
         settings.cost_items = body.cost_items.map(item => item === row ? { ...row, entry_id: 11, entry_state: 'valid', amount: '490.00', cny_amount: '49.00' } : item);
-        const entry = { id: 11, source: 'cost_item', direction: 'expense', category: row.category, amount: '49.00', actual_amount: '49.00', discounted_original_amount: null, date: row.paid_at, note: row.name };
+        const entry = { id: 11, source: 'cost_item', direction: 'expense', category: row.category, amount: '49.00', actual_amount: '49.00', discounted_original_amount: null, date: row.paid_at, paid_time: row.paid_time, note: row.name };
         if (rows.some(r => r.id === entry.id)) Object.assign(rows.find(r => r.id === entry.id), entry); else rows.push(entry);
         if (failAfterCostCommit) { failAfterCostCommit = false; return route.fulfill({ status: 503, json: { detail: '响应中断' } }); }
       }
@@ -188,6 +188,8 @@ async function checkRefundForm(page, origin) {
   const evidence = editor.getByLabel(/凭证编号（仅管理端）/);
   await editor.getByText(/关联订单 #502.*每笔填写各自的退款流水号/).waitFor();
   await field('amount').fill('10.00'); await field('date').fill('2026-12-03');
+  await field('paid_time').fill('09:03');
+  assert.match(await editor.textContent(), /备注（公开）/);
   await field('note').fill('第二笔部分退款');
   await save.click();
   assert.ok(await evidence.evaluate(node => node.validity.valueMissing));
@@ -201,12 +203,15 @@ async function checkRefundForm(page, origin) {
   assert.equal(writes.length, 2);
   assert.match(writes[0].key, /^[a-f0-9]{32}$/); assert.equal(writes[1].key, writes[0].key);
   assert.deepEqual(writes[1].body, { ...writes[0].body, reference: 'R-502-B' });
+  assert.equal(writes[1].body.paid_time, '09:03');
   assert.equal(writes[1].body.order_id, order.order_id); assert.equal(writes[1].body.category, 'refund');
   const refunds = page.locator('.ov-list-card tr').filter({ hasText: '退款' });
   assert.deepEqual(await refunds.locator('.ov-reference').allTextContents(), ['R-502-A', 'R-502-B']);
   assert.deepEqual(await refunds.locator('.ov-num').allTextContents(), ['¥10.00（¥10.00）', '¥10.00（¥10.00）'], 'un-discounted expenses annotate their own amount');
   assert.equal(await refunds.getByText('订单 #502', { exact: true }).count(), 2);
+  assert.equal(await refunds.nth(1).locator('td').first().textContent(), '2026-12-03 09:03');
   await refunds.nth(1).getByRole('button', { name: '编辑' }).click();
+  assert.equal(await field('paid_time').inputValue(), '09:03');
   assert.equal(await evidence.inputValue(), 'R-502-B');
   await field('reason').fill('更正凭证'); await evidence.fill(''); await save.click();
   assert.ok(await evidence.evaluate(node => node.validity.valueMissing));
@@ -216,6 +221,7 @@ async function checkRefundForm(page, origin) {
   assert.equal(await evidence.evaluate(node => node.required), false, 'unlinked records still have optional evidence');
   assert.equal(await field('person').count(), 0); assert.equal(await field('currency').inputValue(), 'CNY');
   await field('currency').selectOption('USD'); await field('amount').fill('12.50');
+  await field('paid_time').fill('00:00');
   await editor.getByRole('combobox', { name: '支付方式' }).selectOption('支付宝'); await field('note').fill('美元实收');
   await save.click(); await editor.waitFor({ state: 'hidden' });
   assert.equal(writes.at(-1).body.currency, 'USD'); assert.equal(writes.at(-1).body.amount, '12.50'); assert.equal('person' in writes.at(-1).body, false);
@@ -223,7 +229,10 @@ async function checkRefundForm(page, origin) {
   const dollars = ledger.locator('tr').filter({ hasText: '美元实收' });
   await dollars.getByRole('button', { name: '编辑' }).click();
   assert.equal(await field('currency').inputValue(), 'USD'); assert.equal(await field('amount').inputValue(), '12.50', 'not the converted 87.50 CNY');
+  assert.equal(await field('paid_time').inputValue(), '00:00');
+  await field('paid_time').fill('');
   await field('reason').fill('更新凭证'); await save.click(); await editor.waitFor({ state: 'hidden' });
+  assert.equal(edits[0].paid_time, null);
   assert.equal(edits[0].amount, '12.50'); assert.equal(edits[0].payment_icon, 'alipay'); assert.equal('person' in edits[0], false);
 
   const month = page.getByRole('combobox', { name: '月', exact: true });
@@ -247,7 +256,8 @@ async function checkRefundForm(page, origin) {
   assert.equal(await field('payment_method').inputValue(), '公司微信'); assert.equal(await field('payment_icon').inputValue(), 'wechat');
   await field('period').selectOption('day'); await field('currency').selectOption('USD'); await field('original_amount').fill('7.00');
   await save.click(); assert.ok(await field('paid_at').evaluate(node => node.validity.valueMissing));
-  await field('paid_at').fill('2026-11-07');
+  await field('paid_at').fill('2026-11-07'); await field('paid_time').fill('18:06');
+  assert.match(await editor.textContent(), /名称.*备注.*站点收支公开/);
   await save.click(); assert.ok(await field('category').evaluate(node => node.validity.valueMissing));
   await field('category').selectOption('servers');
   settings.cost_items.unshift({ name: '独立预算', period: 'year', amount: '50', category: 'subscription', subscription_platform: 'openai' }); // another editor inserts before this row
@@ -256,24 +266,28 @@ async function checkRefundForm(page, origin) {
   await save.click(); await editor.waitFor({ state: 'hidden' });
   assert.equal(costWrites.length, 1, 'ambiguous save already booked; retry does not POST or PUT again');
   assert.deepEqual(costWrites[0].cost_items, [settings.cost_items[0], { cost_id: 'legacy-server-handle', name: '旧机房', currency: 'USD', original_amount: '7.00',
-    category: 'servers', period: 'day', payment_method: '公司微信', payment_icon: 'wechat', paid_at: '2026-11-07' }]);
+    category: 'servers', period: 'day', payment_method: '公司微信', payment_icon: 'wechat', paid_at: '2026-11-07', paid_time: '18:06' }]);
   assert.equal(writes.length, before); assert.equal(lastPeriod, '2026-11'); assert.equal(await month.inputValue(), '11');
   const costBadge = costs.locator('tr').filter({ hasText: '独立预算' }).locator('.ov-platform-badge');
   assert.equal(await costBadge.innerText(), 'OpenAI');
   assert.equal(await costBadge.locator('svg[aria-hidden="true"] path').count(), 1);
   const linked = ledger.locator('tr').filter({ hasText: '旧机房' }); assert.equal(await linked.count(), 1);
   await linked.getByRole('button', { name: '编辑' }).click();
+  assert.equal(await linked.locator('td').first().textContent(), '2026-11-07 18:06');
+  assert.equal(await field('paid_time').inputValue(), '18:06');
+  await field('paid_time').fill('18:09');
   assert.equal(await field('name').inputValue(), '旧机房'); assert.equal(await field('original_amount').inputValue(), '7.00');
   const beforeCorrection = { count: rows.length, id: rows.at(-1).id, amount: rows.at(-1).amount };
   await field('category').selectOption('network'); await save.click(); await editor.waitFor({ state: 'hidden' });
   await linked.getByText('网络', { exact: true }).waitFor(); await costs.getByText('网络', { exact: true }).waitFor();
   assert.deepEqual({ count: rows.length, id: rows.at(-1).id, amount: rows.at(-1).amount }, beforeCorrection);
-  assert.deepEqual(costWrites.at(-1).cost_items[1], { ...costWrites[0].cost_items[1], category: 'network' });
+  assert.deepEqual(costWrites.at(-1).cost_items[1], { ...costWrites[0].cost_items[1], paid_time: '18:09', category: 'network' });
   assert.equal(writes.length, before, 'correction updates the same cost ID, never POSTs a manual entry');
   await costs.locator('tr').filter({ hasText: '旧机房' }).getByRole('button', { name: '编辑' }).click();
   await field('period').selectOption('month'); assert.equal(await field('recurring').isChecked(), false);
   await field('recurring').check(); await editor.getByText('下次记账：2026-12-07 · US$7.00').waitFor();
   assert.equal(await field('paid_at').isDisabled(), true);
+  assert.equal(await field('paid_time').isDisabled(), true);
   let releasePreview;
   const gate = new Promise(resolve => { releasePreview = resolve; });
   await page.route('**/operations/cost-items/preview-schedule', async route => {
@@ -286,7 +300,7 @@ async function checkRefundForm(page, origin) {
   releasePreview(); await (await oldResponse).finished();
   await editor.getByText('下次记账：2026-12-15 · US$7.00').waitFor();
   await save.click(); await editor.waitFor({ state: 'hidden' });
-  assert.deepEqual(costWrites.at(-1).cost_items[1], { ...costWrites[0].cost_items[1], category: 'network', period: 'month', recurring: true, billing_day: 15 });
+  assert.deepEqual(costWrites.at(-1).cost_items[1], { ...costWrites[0].cost_items[1], paid_time: '18:09', category: 'network', period: 'month', recurring: true, billing_day: 15 });
   assert.deepEqual({ count: rows.length, id: rows.at(-1).id, amount: rows.at(-1).amount }, beforeCorrection);
   await linked.getByRole('button', { name: '编辑' }).click(); await editor.getByText(/编辑模板不会更正这笔流水/).waitFor();
   assert.equal(await editor.getByRole('button', { name: '保存' }).count(), 0); await editor.getByRole('button', { name: '关闭' }).click();
@@ -361,7 +375,7 @@ async def main():
     store.set_setting('price_basis', {'cny_per_usd': '7.20'})
     book = Cashbook(store, lambda: 'https://site.invalid', lambda: 'Asia/Shanghai')
     rows = [
-        ('mark', '2026-11-06', 'income', 'recharge', '300.00', dict(payment_icon='alipay', payment_method=private['wording'], person=private['person'], note=private['note'], reference='V-9')),
+        ('mark', '2026-11-06', 'income', 'recharge', '300.00', dict(payment_icon='alipay', payment_method=private['wording'], person=private['person'], note=sys.argv[3], paid_time='00:03', reference='V-9')),
         # The advisor case: US$20 discounted to US$15, and a CNY expense discounted to zero. Both
         # discounted figures are management-only; the public projection must not carry them.
         ('dollars', '2026-11-05', 'expense', 'subscription', '20.00', dict(currency='USD', subscription_platform='openai', payment_icon='card', payment_method=private['wording'], person=private['person'], discounted_amount='15.00')),
@@ -372,6 +386,8 @@ async def main():
     ]
     for key, date, direction, category, amount, fields in rows:
         await book.create(Entry(date=date, direction=direction, category=category, amount=amount, **fields), key)
+    # An old payment has no known time; new manual payments default to the site clock.
+    store._db.execute("UPDATE cashbook_entries SET paid_time=NULL WHERE request_key='dollars'")
     store._db.execute("UPDATE cashbook_entries SET payment_icon='WeChat' WHERE id=(SELECT id FROM cashbook_entries WHERE request_key='odd')")
     await book.sync(Orders())
     print(json.dumps(await book.view('2026-11', public=True), ensure_ascii=False))
@@ -411,18 +427,22 @@ async def main():
 asyncio.run(main())
 `;
 async function checkFeaturePage(browser, origin, directory, check) {
-  const private_ = { wording: '公司账户 V-9 私有文案', person: 'Alice Example', user: 'upstream-username', note: 'private note' };
+  const private_ = { wording: '公司账户 V-9 私有文案', person: 'Alice Example', user: 'upstream-username' };
+  const note = '<img src=x onerror=window.PWNED=1> ' + 'x'.repeat(100);
   const secrets = [...Object.values(private_), 'V-9'];
   const cells = ['微信支付', '支付宝', '银行卡/信用卡', '现金', '银行转账', '—', '—'];
-  const run = spawnSync(process.env.HELPER_PYTHON_PATH || 'python3', ['-c', PROJECTION, root, JSON.stringify(private_)], { encoding: 'utf8', env: { ...process.env, PYTHONIOENCODING: 'utf-8' } });
+  const run = spawnSync(process.env.HELPER_PYTHON_PATH || 'python3', ['-c', PROJECTION, root, JSON.stringify(private_), note], { encoding: 'utf8', env: { ...process.env, PYTHONIOENCODING: 'utf-8' } });
   assert.equal(run.status, 0, `the public projection did not run: ${run.stderr}`);
   const projection = JSON.parse(run.stdout);
   // What the server sends a reader of the embedded page, whoever they are: no name, no saved wording,
   // no management field, and a payment only as the canonical mark and label of a stored icon.
-  assert.ok(projection.items.every(item => !['person', 'payment_method', 'note', 'reference', 'source', 'order_id', 'id'].some(key => key in item)), 'the public projection has no name, wording or management field');
+  assert.ok(projection.items.every(item => !['person', 'payment_method', 'reference', 'source', 'order_id', 'id'].some(key => key in item)), 'the public projection has no name, wording or management field');
   assert.ok(projection.items.every(item => !['discounted_original_amount', 'actual_amount', 'discounted_amount'].some(key => key in item)), 'the public projection never carries a discounted or actual figure');
   assert.ok(!run.stdout.includes('actual_expense') && !run.stdout.includes('actual_net') && !run.stdout.includes('discounted'), 'and neither do its totals');
   assert.ok(secrets.every(secret => !run.stdout.includes(secret)), 'and no private text');
+  assert.equal(projection.items[1].note, note);
+  assert.deepEqual(projection.items.slice(0, 3).map(item => item.paid_time), ['10:00', '00:03', null]);
+  for (const item of projection.items.slice(3)) assert.match(item.paid_time, /^(?:[01]\d|2[0-3]):[0-5]\d$/);
   assert.deepEqual(projection.items.map(item => [item.date, item.amount, item.payment_label || '—', item.original_usd_amount || null]), [
     ['2026-11-07', '72.00', '微信支付', null], ['2026-11-06', '300.00', '支付宝', null], ['2026-11-05', '144.00', '银行卡/信用卡', '20.00'], ['2026-11-04', '30.00', '现金', null],
     ['2026-11-03', '12.00', '银行转账', null], ['2026-11-02', '3.00', '—', null], ['2026-11-01', '1.00', '—', null]]);
@@ -469,12 +489,21 @@ async function checkFeaturePage(browser, origin, directory, check) {
     assert.deepEqual(await page.locator('.ov-list-card .ov-payment').allTextContents(), cells);
     assert.deepEqual(await leaked(), []);
     check('a member on the embedded page gets the public columns and none of the names or wording the book holds',
-      await page.locator('.ov-person, .ov-note, .ov-reference, .helper-ops .btn, .helper-ops a').count() === 0);
+      await page.locator('.ov-person, .ov-reference, .helper-ops .btn, .helper-ops a').count() === 0);
 
+    const notes = page.locator('.ov-list-card .ov-note');
+    assert.deepEqual(await notes.allTextContents(), ['—', note, '—', '—', '—', '—', '—']);
+    assert.equal(await notes.locator('*').count(), 0);
+    assert.deepEqual((await page.locator('.ov-list-card tbody td:first-child').allTextContents()).slice(0, 3),
+      ['2026-11-07 10:00', '2026-11-06 00:03', '2026-11-05']);
     for (const width of [1280, 640, 390, 320]) {
       await page.setViewportSize({ width, height: 900 });
       await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
       const shape = await alignment();
+      check(`${width}px: a long unbroken note wraps within its cell`, await notes.nth(1).evaluate(node => {
+        const range = document.createRange(); range.selectNodeContents(node);
+        return node.scrollWidth <= node.clientWidth && range.getClientRects().length > 1 && document.documentElement.scrollWidth <= innerWidth;
+      }));
       check(`${width}px: the amount heading, every CNY figure and every dollar line under it end at the same right edge`,
         shape.heading.align === 'right' && near(shape.heading.text, shape.heading.edge) && shape.rows.some(row => row.dollars.length)
         && shape.rows.every(row => near(row.edge, shape.heading.edge) && near(row.cny, row.edge) && row.dollars.every(right => near(right, row.edge))));
@@ -509,8 +538,8 @@ async function checkFeaturePage(browser, origin, directory, check) {
     assert.deepEqual(await page.locator('.ov-list-card .ov-table th').allTextContents(), PUBLIC_COLUMNS);
     assert.deepEqual(await page.locator('.ov-list-card .ov-payment').allTextContents(), cells);
     assert.deepEqual(await leaked(), []);
-    check('an administrator on the embedded page sees what a member sees, and only the link to the console',
-      await page.locator('.helper-ops a').getAttribute('href') === '/_helper/setup#operations' && await page.locator('.ov-unresolved-card').count() === 0);
+    check('administrators also see the current note but no link or management actions',
+      await notes.nth(1).textContent() === note && await page.locator('.helper-ops a, .ov-actions button, .ov-unresolved-card').count() === 0);
     // The embedded page never switches to the private columns, whatever a response carries: not a
     // management-shaped item, not unresolved orders, not the sync's reason.
     body = { ...structuredClone(projection), unresolved: [{ order_id: 501, status: 'PAID', review: 'currency', review_text: '订单币种不是人民币或缺失，未自动入账', amount: '12.50', currency: 'USD', paid_date: '2026-11-01', entry_id: null, payment_type: 'stripe', updated_at: '' }],
@@ -518,7 +547,7 @@ async function checkFeaturePage(browser, origin, directory, check) {
       annual_summary: projection.annual_summary ? { ...projection.annual_summary, actual_expense: '1.00', actual_net: '371.00' } : projection.annual_summary,
       categories: { income: projection.categories.income, expense: projection.categories.expense.map(row => ({ ...row, actual_amount: '0.01' })) },
       sync: { ...projection.sync, error: 'timeout', error_text: '读取订单超时，已保留上次完整快照', last_attempt_at: null },
-      items: projection.items.map((item, index) => ({ ...item, id: index + 1, revision: 1, source: 'manual', person: private_.person, payment_method: private_.wording, note: private_.note, reference: 'V-9',
+      items: projection.items.map((item, index) => ({ ...item, id: index + 1, revision: 1, source: 'manual', person: private_.person, payment_method: private_.wording, reference: 'V-9',
         currency: 'USD', original_amount: '20.00', cny_per_usd: '7.2', discounted_original_amount: '15.00', actual_amount: '0.01' })) };
     await open();
     assert.deepEqual(await page.locator('.ov-list-card .ov-table th').allTextContents(), PUBLIC_COLUMNS);
@@ -526,7 +555,7 @@ async function checkFeaturePage(browser, origin, directory, check) {
     assert.deepEqual(await leaked(), []);
     const management = await page.locator('.helper-ops').textContent();
     check('a management-shaped response on the embedded page still draws the public ledger only',
-      await page.locator('.ov-person, .ov-note, .ov-reference, .ov-unresolved-card, .helper-ops tbody button, .helper-ops tbody a').count() === 0 && !/未自动入账|读取订单超时/.test(management));
+      await page.locator('.ov-person, .ov-reference, .ov-unresolved-card, .helper-ops tbody button, .helper-ops tbody a').count() === 0 && !/未自动入账|读取订单超时/.test(management));
     check('injected discounted and actual figures are invisible on the embedded page, text and diagram included',
       await page.locator('.ov-actual, .ov-svg-actual').count() === 0 && !/（(?:¥|\+¥|−¥|折后)/.test(management) && !/（(?:¥|\+¥|−¥|折后)/.test(await page.locator('.ov-hit').evaluateAll(nodes => nodes.map(node => node.getAttribute('aria-label')).join(' '))) && !/US\$20\.00（/.test(management));
     // payment-icons.js stands on its own. With icons.js not delivered, the ledger and every mark still
@@ -610,7 +639,7 @@ async function checkFeaturePage(browser, origin, directory, check) {
     checks.push('the gap balances the diagram on the left: 资金缺口 ¥200.00 and no 盈余');
     check('public statement, period and basis are stated', state.text.includes('本站以覆盖运行成本为目标') && state.text.includes('资金缺口') && state.text.includes('¥200.01') && state.text.includes('统计期间 2026 年 11 月') && state.text.includes('手工录入'));
     assert.deepEqual(await page.locator('.ov-list-card .ov-table th').allTextContents(), PUBLIC_COLUMNS);
-    checks.push('the public list has only date, category, amount and payment: no person');
+    checks.push('the public list has only date/time, category, amount, payment and note: no person');
     let shape = await geometry();
     check('both columns are as tall as the pool: each side conserves the same total', shape.leftSpan === shape.pool.h && shape.rightSpan === shape.pool.h);
     check('a ¥300 flow takes 60% of a ¥500 column', Math.abs(shape.left.find(node => node.cls.includes('ov-slot-1')).h / shape.pool.h - 0.6) < 0.02);
@@ -662,10 +691,10 @@ async function checkFeaturePage(browser, origin, directory, check) {
     await page.evaluate(() => window.controller.refresh()); await settleRequest(7);
     check('refresh reloads the confirmed period and page', (await requests())[6] === 'period=2026-11&page=1&page_size=10');
 
-    // A public platform describes only a subscription row, not the category total. Private notes are never a fallback.
+    // A public platform describes only a subscription row, not the category total. Notes are never a platform fallback.
     const subscriptions = await page.evaluate(() => ({ ...window.__balanced, items: [
-      { ...window.__balanced.items[1], amount: '300.00', subscription_platform: 'openai', subscription_platform_label: 'OpenAI', note: 'private invoice A' },
-      { ...window.__balanced.items[1], amount: '200.00', note: 'private invoice B' },
+      { ...window.__balanced.items[1], amount: '300.00', subscription_platform: 'openai', subscription_platform_label: 'OpenAI', note: '订阅备注 A' },
+      { ...window.__balanced.items[1], amount: '200.00', note: '订阅备注 B' },
       { ...window.__balanced.items[0], subscription_platform: 'openai', subscription_platform_label: 'unrelated platform label' },
       { ...window.__balanced.items[1], subscription_platform: '__proto__', subscription_platform_label: '待识别平台' },
     ], unresolved: [] }));
@@ -676,7 +705,7 @@ async function checkFeaturePage(browser, origin, directory, check) {
       assert.equal(await categoryCells.locator('svg').count(), 1);
       assert.equal(await categoryCells.first().locator('svg[aria-hidden="true"][focusable="false"] path').count(), 1);
       assert.deepEqual((await legend())[1].rows, [entry('官方订阅', '¥500.00')]);
-      assert.equal((await dom()).text.includes('private invoice'), admin);
+      assert.deepEqual(await page.locator('.ov-list-card .ov-note').allTextContents(), ['订阅备注 A', '订阅备注 B', '—', '—']);
       // A response that names no dollars leaves it at that: each subscription row says so in its amount
       // cell and nothing is derived from the CNY figure. Management has no such line.
       assert.deepEqual((await amountCells(page)).map(([, lines]) => lines.join()), admin ? ['', '', '', ''] : ['美元原额未提供|', '美元原额未提供|', '', '美元原额未提供|']);
@@ -717,11 +746,11 @@ async function checkFeaturePage(browser, origin, directory, check) {
       await setDark(false);
     }
     await page.setViewportSize({ width: 1280, height: 1000 });
-    checks.push('public and private lists show recorded subscription platforms or an explicit legacy fallback, without changing totals or leaking private notes; labels fit 320/390px');
+    checks.push('public and private lists show recorded subscription platforms or an explicit legacy fallback, without changing totals or inferring a platform from notes; labels fit 320/390px');
 
     // Official subscriptions carry the dollars the book stored, in the same cell as their CNY amount.
     // Only the stored category key and the direction make a row a subscription: a display label, a
-    // platform, a private note, a field on another row or the CNY figure itself never does.
+    // platform, a note, a field on another row or the CNY figure itself never does.
     const dollars = await page.evaluate(() => {
       const row = (date, direction, category, amount, extra = {}) => ({ date, direction, category, amount, person: '用户', ...extra });
       const subscription = extra => row('2026-11-05', 'expense', 'subscription', '144.00', { subscription_platform: 'openai', subscription_platform_label: 'OpenAI', ...extra });
@@ -754,7 +783,7 @@ async function checkFeaturePage(browser, origin, directory, check) {
     await page.screenshot({ path: path.join(directory, 'public-usd-desktop-light.png'), fullPage: true });
     await mount({ data: dollars, admin: true, consoleUrl: '/_helper/setup#operations' }); await settle();
     assert.deepEqual(await amountCells(page), shown);
-    assert.equal(await page.locator('.ov-list-card .ov-table th').count(), 4);
+    assert.equal(await page.locator('.ov-list-card .ov-table th').count(), PUBLIC_COLUMNS.length);
     checks.push('an administrator on the embedded page sees the same public amounts and no more');
 
     // The public ledger names a payment by the marks payment-icons.js knows: the id selects the preset
@@ -800,7 +829,7 @@ async function checkFeaturePage(browser, origin, directory, check) {
     assert.deepEqual(await amountCells(page), [
       ['¥144.00', ['US$20.00|记账汇率：7.2 元/美元']], ['¥36.00', ['US$5.00|记账汇率：7.2 元/美元']], ['¥500.00', []], ['¥300.00', []], ['¥72.00', ['US$10.00|记账汇率：7.2 元/美元']], ['¥300.00', []],
     ]);
-    checks.push('the management list keeps its own original-currency line with the rate for every USD entry, and gains no public note');
+    checks.push('the management list keeps its own original-currency line with the rate for every USD entry');
     const traps = await page.evaluate(() => ({ period: '2026-11', timezone: 'Asia/Shanghai', currency: 'CNY', page: 1, page_size: 20, total: 4,
       category_labels: { custom_lookalike: '官方订阅', unclassified: '待选分类' }, summary: { income: '20.00', expense: '358.00', net: '-338.00' },
       categories: { income: [{ category: 'subscription', amount: '20.00' }], expense: [{ category: 'subscription', amount: '300.00' }, { category: 'custom_lookalike', amount: '50.00' }, { category: 'unclassified', amount: '8.00' }] },
@@ -808,11 +837,11 @@ async function checkFeaturePage(browser, origin, directory, check) {
         { date: '2026-11-09', direction: 'income', category: 'subscription', amount: '20.00', person: '用户', original_usd_amount: '20.00' },
         { date: '2026-11-08', direction: 'expense', category: 'custom_lookalike', amount: '50.00', person: '用户', original_usd_amount: '9.00' },
         { date: '2026-11-07', direction: 'expense', category: 'unclassified', amount: '8.00', person: '用户', original_usd_amount: '9.00', subscription_platform: 'openai', subscription_platform_label: 'OpenAI' },
-        { date: '2026-11-06', direction: 'expense', category: 'subscription', amount: '300.00', person: '用户', note: 'private invoice: US$99', source: 'cost_item' },
+        { date: '2026-11-06', direction: 'expense', category: 'subscription', amount: '300.00', person: '用户', note: '订阅备注: US$99', source: 'cost_item' },
       ], sync: { state: 'never', last_complete_at: null, review_count: 0 } }));
     await mount({ data: traps }); await settle();
     assert.deepEqual(await amountCells(page), [['¥20.00', []], ['¥50.00', []], ['¥8.00', []], ['¥300.00', ['美元原额未提供|']]]);
-    checks.push('neither a label that reads 官方订阅, another category, another direction nor a private note earns a dollar line');
+    checks.push('neither a label that reads 官方订阅, another category, another direction nor a note earns a dollar line');
     // The dollars are shown as the exact string the server sent, or not at all.
     const unreadable = [20, 20.5, '20', '20.0', ' 20.00', '20.00 ', '20.00\n', '1,200.00', '$20.00', '-20.00', '+20.00', '2e1', '', null, true, {}, [], '<img src=x onerror=window.PWNED=1>'];
     const exact = ['1000000000.00', '0.05', '1234.56'];
@@ -904,6 +933,7 @@ async function checkFeaturePage(browser, origin, directory, check) {
     await mount({ data: 'rich' }); await settle();
     state = await dom();
     check('an untrusted category key and note stay text', state.pwned === undefined && state.injected === 0 && state.inline === 0);
+    assert.deepEqual(await page.locator('.ov-list-card .ov-note').allTextContents(), ['<img src=x onerror=window.PWNED=1>', '—'], 'no voided row or its note');
     assert.deepEqual(await page.locator('.ov-stats .ov-stat-value').allTextContents(), ['¥90,071,992,547,410.03', '¥1,251.35', '+¥90,071,992,546,158.68']);
     checks.push('grouped figures with two decimals from integer fen');
     assert.deepEqual(await legend(), [
@@ -940,7 +970,7 @@ async function checkFeaturePage(browser, origin, directory, check) {
     assert.deepEqual(await more.locator('dl > div').allTextContents(), ['手续费¥0.10', '异地备份¥0.12', '证书托管¥0.28']);
     check('overflow details expose exact amounts by keyboard without changing category names', await more.locator('dl').isVisible());
     await page.keyboard.press('Space'); assert.equal(await more.locator('dl').isVisible(), false);
-    check('the public ledger shows the custom label without the private cost name or source', await page.locator('.ov-category').textContent() === '异地备份' && !(await dom()).text.includes('private backup invoice') && !(await dom()).text.includes('定期成本'));
+    check('the public ledger shows the cost name as a note, separately from the category and without the source', await page.locator('.ov-category').textContent() === '异地备份' && await page.locator('.ov-note').textContent() === 'private backup invoice' && !(await dom()).text.includes('定期成本'));
     shape = await geometry();
     check('seven flows on the right keep the whole column balanced and their labels apart', shape.right.length === 7 && shape.rightSpan === shape.pool.h && shape.leftSpan === shape.pool.h && !overlaps(shape.labels));
     check('a failed sync keeps the last complete cutoff in fixed words, without the administrator reason', (await page.locator('.ov-basis').textContent()).includes('订单同步失败，合计沿用截至 2026-10-01 00:00 的订单') && (await page.locator('.ov-basis').textContent()).includes('待核对 3 笔') && !(await page.locator('.ov-basis').textContent()).includes('读取订单超时'));
@@ -1018,12 +1048,12 @@ async function checkFeaturePage(browser, origin, directory, check) {
     // Administrator: private columns, and write shortcuts that belong to the host.
     await mount({ data: 'rich', admin: true, publicPage: false, actions: ['create', 'sync', 'edit', 'void', 'review'], consoleUrl: '/_helper/setup#operations' }); await settle();
     state = await dom();
-    assert.deepEqual(await page.locator('.ov-list-card .ov-table th').allTextContents(), ['日期', '分类', '金额', '用户', '来源', '支付方式', '备注', '凭证', '操作']);
+    assert.deepEqual(await page.locator('.ov-list-card .ov-table th').allTextContents(), ['日期与时间', '分类', '金额', '用户', '来源', '支付方式', '备注', '凭证', '操作']);
     checks.push('admin columns include source, payment, note, reference and actions');
     check('admin sees private fields as text only', ['INV-1', '支付宝（公司账户）', '订单同步', '手工录入'].every(value => state.text.includes(value)) && state.pwned === undefined && state.inline === 0 && state.injected === 0);
     check('a payment mark is shown with its saved label; an icon without a label shows a dash', await page.locator('.ov-payment svg').count() === 1 && (await page.locator('.ov-payment').first().textContent()) === '支付宝（公司账户）' && (await page.locator('.ov-payment').nth(1).textContent()) === '—');
     const shortcuts = (await page.locator('.ov-actions').textContent()).replace(/\s+/g, ' ');
-    check('toolbar shortcuts and the link that leads an administrator to the console', ['记一笔', '同步订单', '查看待核对 2 笔', '前往管理台记账'].every(label => shortcuts.includes(label)) && await page.locator('.ov-actions a').getAttribute('href') === '/_helper/setup#operations');
+    check('the console keeps its write shortcuts', ['记一笔', '同步订单', '查看待核对 2 笔'].every(label => shortcuts.includes(label)) && await page.locator('.ov-actions a').count() === 0);
     let total = await count();
     await page.getByRole('button', { name: '编辑', exact: true }).click(); await settleRequest(total + 1);
     const logged = await page.evaluate(() => ({ name: window.actionLog[0].name, same: window.actionLog[0].args[0] === window.actionLog[0].args[1].items[0], row: window.actionLog[0].args[0] }));
@@ -1295,12 +1325,12 @@ async function checkFeaturePage(browser, origin, directory, check) {
     }
     checks.push('the embedded page ignores injected actual_expense, actual_net, actual_amount and discounted_original_amount for members and administrators alike');
 
-    // The embedded module: an administrator gets the public projection and only the link to the console.
-    await mount({ data: 'portal', admin: true, consoleUrl: '/_helper/setup#operations' }); await settle();
+    // Even a stale host supplying shortcuts cannot add writes or a management link to the embedded page.
+    await mount({ data: 'portal', admin: true, actions: ['create', 'sync', 'review'], consoleUrl: '/_helper/setup#operations' }); await settle();
     state = await dom();
     assert.deepEqual(await page.locator('.ov-list-card .ov-table th').allTextContents(), PUBLIC_COLUMNS);
     checks.push('an administrator on the embedded page sees the public columns only');
-    check('the embedded page still leads an administrator to the console and shows no unresolved orders', await page.locator('.ov-actions a').getAttribute('href') === '/_helper/setup#operations' && await page.locator('.ov-unresolved-card').count() === 0 && !state.text.includes('未自动入账'));
+    check('the embedded page has no bookkeeping controls or unresolved orders', await page.locator('.ov-actions a, .ov-actions button').count() === 0 && await page.locator('.ov-unresolved-card').count() === 0 && !state.text.includes('未自动入账'));
     await setDark(true);
     await page.screenshot({ path: path.join(directory, 'admin-balanced-desktop-dark.png'), fullPage: true });
     await setDark(false);

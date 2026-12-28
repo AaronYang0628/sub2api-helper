@@ -12,7 +12,7 @@ from fastapi import Depends, HTTPException, Path, Query, Request
 from pydantic import Field, ValidationError, field_validator, model_validator
 
 from .balance_marks import BalanceFlagDismiss, WalletDirectory, project_user
-from .email_templates import BUILTIN_EMAIL_TEMPLATES, resolve_template, template_color
+from .email_templates import builtin_templates, resolve_template, template_color
 from .engine import in_window
 from .mailer import SEND_FAILED
 from .schemas import Email, Input, Schedule
@@ -464,7 +464,7 @@ def install_native_api(app, store, upstream, mailer, engine, config_provider, na
         balance = _wallet_balance(row.get("balance"))
         if balance is not None:
             result["balance"] = balance
-        result["templates"] = saved + list(BUILTIN_EMAIL_TEMPLATES)
+        result["templates"] = saved + builtin_templates(store, mail_scope())
         return result
 
     @app.post(prefix + "/users/{user_id}/email")
@@ -476,19 +476,21 @@ def install_native_api(app, store, upstream, mailer, engine, config_provider, na
         row = await user(user_id)
         if not isinstance(row.get("email"), str) or not row["email"]:
             raise HTTPException(409, "该用户尚未设置邮箱")
+        scope = mail_scope()
+        tone, tone_label = resolve_template(store, value.template_id, scope)
         try:
             await mailer.send(row["email"], value.subject, value.body)
         except Exception:
             store.audit("native.user.email", user_id, "error", f"actor={actor['id']} SMTP delivery failed")
             raise HTTPException(502, SEND_FAILED) from None
-        tone, tone_label = resolve_template(store, value.template_id)
         store.record_mail(
-            scope=mail_scope(),
+            scope=scope,
             kind="manual_native",
             user_id=user_id,
             recipient=row["email"],
             username=str(row.get("username") or ""),
             subject=value.subject,
+            body=value.body,
             actor_id=actor.get("id"),
             tone=tone,
             tone_label=tone_label,

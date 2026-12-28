@@ -1,6 +1,6 @@
 """Site-bound, reversible changes to a group's default rate.
 
-The caller serializes confirm, stop and tick on the engine lock. Persist the exact
+The caller serializes confirm, stop, delete and tick on the engine lock. Persist the exact
 pair of rates *before* each write: after interruption only a fresh admin GET can
 establish which of them is live. Never subtract from a rate read during recovery.
 """
@@ -13,11 +13,15 @@ import hashlib
 import json
 import secrets
 from time import monotonic
+from typing import Literal, get_args
 
 from fastapi import HTTPException
 
 from .upstream import UpstreamError
 
+
+BannerTheme = Literal['violet', 'blue', 'teal', 'amber', 'rose']
+DEFAULT_BANNER_THEME: BannerTheme = 'violet'
 
 _OPEN = {'pending', 'applying', 'active', 'restoring'}
 _ISSUES = {'skipped', 'conflict', 'failed'}
@@ -48,8 +52,15 @@ def _window(campaign):
     return datetime.fromisoformat(campaign['start_at']), datetime.fromisoformat(campaign['end_at'])
 
 
+def _banner_theme(campaign):
+    # Older records have no theme. Only known preset IDs cross the native UI boundary.
+    theme = campaign.get('banner_theme')
+    return theme if theme in get_args(BannerTheme) else DEFAULT_BANNER_THEME
+
+
 def _public(campaign):
-    return {key: value for key, value in campaign.items() if not key.startswith('_')}
+    return {key: value for key, value in campaign.items() if not key.startswith('_')} | {
+        'banner_theme': _banner_theme(campaign)}
 
 
 def _live_rate(row, campaign, group):
@@ -110,7 +121,8 @@ class Campaigns:
 
     def notices(self, now):
         scope = self._scope()
-        return [{'text': c['banner_text'], 'end_at': c['end_at']} for c in self._open(scope)
+        return [{'text': c['banner_text'], 'end_at': c['end_at'], 'banner_theme': _banner_theme(c)}
+                for c in self._open(scope)
                 if self._advertised(c) and self._verified.get((scope, c['id']), 0) > monotonic()
                 and _window(c)[0] <= now < _window(c)[1]]
 
@@ -247,6 +259,24 @@ class Campaigns:
         if campaign['status'] == 'restoring':
             await self.tick(now)
         return self._result(scope, id)
+
+    def delete(self, campaign_id):
+        scope = self._scope()
+        with self.store._lock, self.store._db:
+            campaign = self._get(scope, campaign_id)
+            if not scope or not campaign:
+                raise HTTPException(404, '活动不存在')
+            # finished_at also marks cancellations and unresolved conflicts. Never
+            # discard a recovery intent, even if the aggregate status is stale.
+            groups = campaign.get('groups')
+            if (campaign.get('status') != 'ended' or not isinstance(groups, list) or not groups
+                    or not all(isinstance(g, dict) and g.get('status') in ('restored', 'cancelled') for g in groups)):
+                raise HTTPException(409, '仅可删除已结束且各分组均已恢复或取消的活动')
+            deleted = self.store._db.execute(
+                'DELETE FROM group_campaigns WHERE scope=? AND id=? AND finished_at IS NOT NULL', (scope, campaign_id))
+            if not deleted.rowcount:
+                raise HTTPException(409, '活动尚未完成，无法删除')
+            self.store.audit('group_campaign.delete', campaign_id)
 
     def _result(self, scope, campaign_id):
         if scope != self._scope():

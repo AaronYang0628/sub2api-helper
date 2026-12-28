@@ -20,22 +20,27 @@
     groupName(g), `${g.original}×`, `${g.discounted}×`, badge(g.status), g.message || '—',
   ])));
 
-  function bannerPreview(campaign) {
-    const seconds = Math.round((Date.parse(campaign.end_at) - Date.parse(campaign.start_at)) / 1000);
+  const themes = { violet: '紫色', blue: '蓝色', teal: '青绿', amber: '琥珀', rose: '玫红' };
+  const bannerTheme = value => typeof value === 'string' && Object.hasOwn(themes, value) ? value : 'violet';
+
+  function bannerPreview(text, theme, seconds) {
     const days = Math.floor(seconds / 86400);
-    const time = [Math.floor(seconds / 3600) % 24, Math.floor(seconds / 60) % 60, seconds % 60]
-      .map(n => String(n).padStart(2, '0')).join(':');
-    return el('div', { class: 'go-banner-preview', 'aria-label': '活动开始时的横幅预览' },
-      el('span', { dir: 'auto' }, campaign.banner_text), el('time', {}, `剩余 ${days ? `${days} 天 ` : ''}${time}`));
+    const [hh, mm, ss] = [Math.floor(seconds / 3600) % 24, Math.floor(seconds / 60) % 60, seconds % 60]
+      .map(n => el('b', {}, String(n).padStart(2, '0')));
+    return el('div', { class: 'go-banner-preview', 'data-banner-theme': bannerTheme(theme), 'aria-label': '活动开始时的横幅预览' },
+      el('time', { datetime: `PT${seconds}S` }, el('span', {}, '限时'), days ? `${days} 天` : '', hh, ':', mm, ':', ss),
+      el('span', { dir: 'auto' }, text));
   }
 
-  function campaignInfo(campaign, clock, preview = false) {
+  function campaignInfo(campaign, clock, preview = false, action) {
     const time = value => clock.format(new Date(value));
     return el('div', { class: 'go-info' },
       line(el('strong', {}, campaign.name), preview ? pill('待确认', 'blue') : badge(campaign.status),
-        el('span', { class: 'caption' }, `${campaign.platform} · ${campaign.groups.length} 组 · 倍率减 ${campaign.reduction}`)),
-      caption(`${time(campaign.start_at)} 至 ${time(campaign.end_at)}（站点时区 ${clock.resolvedOptions().timeZone}）`),
-      campaign.banner_text && (preview ? bannerPreview(campaign) : caption(`活动横幅：${campaign.banner_text}`)));
+        el('span', { class: 'caption' }, `${campaign.platform} · ${campaign.groups.length} 组 · 倍率减 ${campaign.reduction}`), action),
+      caption(`开始：${time(campaign.start_at)} · 结束：${time(campaign.end_at)}（站点时区 ${clock.resolvedOptions().timeZone}）`),
+      campaign.banner_text?.trim() && (preview ? bannerPreview(campaign.banner_text, campaign.banner_theme,
+        Math.round((Date.parse(campaign.end_at) - Date.parse(campaign.start_at)) / 1000))
+        : caption(`活动横幅（${themes[bannerTheme(campaign.banner_theme)]}）：${campaign.banner_text}`)));
   }
 
   function targetDiff(target, open) {
@@ -82,10 +87,17 @@
     const name = input('name', '', 'text', { maxlength: 80, placeholder: '留空自动命名' });
     const banner = input('banner_text', '', 'text', { maxlength: 100, placeholder: '留空不展示，最多 100 字' });
     const bannerField = field('活动横幅', banner, '所选分组全部生效后，向原站所有登录用户展示文案和倒计时。需开启页内增强和入口注入，请勿填写内部信息。');
-    bannerField.classList.add('go-banner');
+    const themeChoices = el('fieldset', { class: 'go-themes' }, el('legend', {}, '横幅主题色'),
+      el('div', { class: 'checklist' }, Object.entries(themes).map(([value, label]) =>
+        el('label', { class: 'check-chip', 'data-banner-theme': value },
+          input('banner_theme', value, 'radio', { checked: value === 'violet' }), label))));
+    const theme = () => bannerTheme(themeChoices.querySelector(':checked')?.value);
+    const liveBanner = el('div', {});
+    const bannerEditor = el('div', { class: 'go-banner' }, bannerField, themeChoices, liveBanner);
     const bannerWarning = notice('未开启原生页面增强，横幅暂不展示。活动倍率仍可生效。', 'warning');
     const reduction = input('reduction', '0.1', 'text', { inputmode: 'decimal' });
-    const duration = input('duration_minutes', '60', 'number', { min: 1, max: 525600, step: 1 });
+    const duration = el('select', { name: 'duration_minutes' }, option(720, '半天'), option(1440, '1 天'),
+      option(4320, '3 天'), option(10080, '1 周'), option(20160, '2 周'), option(43200, '1 个月（30 天）'));
     const startMode = el('select', { name: 'start_mode' }, option('now', '立即开始'), option('scheduled', '预约开始'));
     const start = input('start_at', '', 'datetime-local');
     const scheduled = field('预约时间', start, `浏览器本地时间 · ${Intl.DateTimeFormat().resolvedOptions().timeZone}`);
@@ -105,7 +117,10 @@
     function invalidate() {
       version++;
       output.replaceChildren();
-      bannerWarning.hidden = sync || native_ui || !banner.value.trim();
+      const text = sync ? '' : banner.value.trim();
+      bannerWarning.hidden = native_ui || !text;
+      if (text) liveBanner.replaceChildren(bannerPreview(text, theme(), Number(duration.value) * 60));
+      else liveBanner.replaceChildren();
       const n = selected().length;
       count.textContent = `已选 ${n} 组，最多 ${LIMIT} 组`;
       preview.textContent = sync ? '预览同步' : '预览活动';
@@ -173,7 +188,7 @@
       scheduled.hidden = startMode.value !== 'scheduled';
       fields.replaceChildren(field('平台', platform), ...(sync ? [field('来源分组', source), field('同步方式', mode),
         el('label', { class: 'check-row' }, description, '同时同步默认描述')] : [field('活动名称', name),
-        field('倍率减值', reduction), field('持续时间（分钟）', duration), field('开始方式', startMode), scheduled, bannerField]));
+        field('倍率减值', reduction), field('持续时间', duration), field('开始方式', startMode), scheduled, bannerEditor]));
       hint.textContent = sync
         ? '合并会更新同名模型、补齐缺失模型，保留目标独有的价卡。镜像会删除目标独有的价卡。价卡以预览时重新读取的结果为准。'
         : '减的是分组默认倍率，影响余额扣费、订阅额度及跟随默认倍率的图片等项目。用户专属倍率优先。到期自动恢复，停机或上游缓存可能导致延迟。';
@@ -185,10 +200,10 @@
       if (sync) return { ...common, source_id: Number(source.value), mode: mode.value, include_description: description.checked };
       const amount = reduction.value.trim(), minutes = Number(duration.value);
       if (!/^\d+(\.\d{1,4})?$/.test(amount) || !(Number(amount) > 0 && Number(amount) < 1000000)) return '倍率减值须大于 0 且小于 1000000，最多 4 位小数。';
-      if (!Number.isInteger(minutes) || minutes < 1 || minutes > 525600) return '持续时间须为 1 至 525600 的整数分钟。';
+      if (!minutes) return '请选择活动持续时间。';
       const at = startMode.value === 'scheduled' ? new Date(start.value) : null;
       if (at && !Number.isFinite(at.getTime())) return '请选择有效的本地预约时间。';
-      return { ...common, name: name.value.trim(), banner_text: banner.value.trim(), reduction: amount,
+      return { ...common, name: name.value.trim(), banner_text: banner.value.trim(), banner_theme: theme(), reduction: amount,
         duration_minutes: minutes, start_at: at?.toISOString() || null };
     }
 
@@ -207,6 +222,7 @@
         const content = sync ? syncPreview(data, submit) : [campaignInfo(data.preview, clock, true),
           !body.start_at && caption('立即开始的活动以确认创建时为起点，以上为预计时间。'), rates(data.preview.groups),
           button('确认创建', () => submit(false), 'primary', { disabled: !data.token })];
+        liveBanner.replaceChildren();
         output.replaceChildren(caption('请核对以下变更。预览 5 分钟内有效，只能确认一次。'), ...content.flat().filter(Boolean));
       } catch (error) {
         if (request === version) output.replaceChildren(notice(error.status && error.status !== 422 ? error.message
@@ -233,6 +249,7 @@
           description.checked = false;
         } else {
           name.value = banner.value = start.value = '';
+          themeChoices.querySelector('[value="violet"]').checked = true;
           startMode.value = 'now';
           scheduled.hidden = true;
         }
@@ -289,17 +306,31 @@
       } finally { if (directory === controller) directory = null; }
     }
 
-    function paint(items) {
+    function deleteAction(c) {
+      if (c.status !== 'ended' || !c.groups.length || !c.groups.every(g => ['restored', 'cancelled'].includes(g.status))) return;
+      return button('删除', async event => {
+        event.preventDefault(); // Leave the summary collapsed when the operator cancels.
+        if (root.disabled || !confirm(`确认删除已结束的活动「${c.name}」？只删除本站活动记录，保留审计记录，不修改分组倍率。`)) return;
+        try {
+          await write(`/campaigns/${c.id}`, undefined, 'DELETE');
+          if (root.isConnected) paint(campaigns.filter(item => item.id !== c.id), false);
+        } catch (error) {
+          if (root.isConnected) toast(error.status === 409 ? error.message : '无法确认活动是否已删除，请稍后核对活动列表。', true);
+        }
+      }, 'small danger');
+    }
+
+    function paint(items, refresh = true) {
       warning.replaceChildren();
       if (log.childElementCount && JSON.stringify(campaigns) === JSON.stringify(items)) return;
-      if (log.childElementCount) refreshDirectory();
+      if (refresh && log.childElementCount) refreshDirectory();
       campaigns = items;
       const expanded = new Map([...log.querySelectorAll('details')].map(d => [d.dataset.campaignId, d.open]));
       log.replaceChildren(...items.map(c => {
         const open = expanded.get(c.id) ?? !['ended', 'cancelled'].includes(c.status);
         const stop = c.status === 'scheduled' ? '取消预约' : c.status === 'running' ? '提前结束' : '';
         return el('details', { class: 'go-detail', 'data-campaign-id': c.id, open },
-          el('summary', {}, campaignInfo(c, clock)), rates(c.groups),
+          el('summary', {}, campaignInfo(c, clock, false, deleteAction(c))), rates(c.groups),
           stop && button(stop, async () => {
             if (root.disabled || !confirm(`确认${stop}「${c.name}」？已生效的分组将尝试恢复原倍率。`)) return;
             form?.invalidate();
@@ -320,11 +351,11 @@
       } finally { if (reading === controller) reading = null; }
     }
 
-    async function write(path, body) {
+    async function write(path, body, method = 'POST') {
       root.disabled = true;
-      reading?.abort(); // A slow poll must not overwrite a newer stop or create response.
+      reading?.abort(); // Discard polls started before a create, stop or delete, even during JSON parsing.
       try {
-        const result = await requestApi(BASE + path, 'POST', body);
+        const result = await requestApi(BASE + path, method, body);
         if (root.isConnected && result.campaign) paint([result.campaign, ...campaigns.filter(c => c.id !== result.campaign.id)]);
         if (result.results) refreshDirectory();
         return result;

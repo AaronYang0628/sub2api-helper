@@ -20,7 +20,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
-from .schemas import PriceBasis, SubscriptionPlatform
+from .schemas import PaidTime, PriceBasis, SubscriptionPlatform
 from .store import utcnow
 from .subscription_platforms import SUBSCRIPTION_PLATFORMS
 from .upstream import UpstreamError
@@ -48,14 +48,17 @@ CATEGORIES = {'income': INCOME_CATEGORIES, 'expense': EXPENSE_CATEGORIES}
 COST_CATEGORIES = {'subscription': '官方订阅', 'servers': '服务器', 'network': '网络', 'electricity': '电费',
                    'maintenance': '运维', 'refund': '退款', 'fees': '手续费'}
 UNCLASSIFIED = 'unclassified'
+# The member preflight, the grouped total and the partial index must cover exactly the same rows.
+OVERHEAD_FILTER = """state='valid' AND direction='expense' AND source IN ('manual','cost_item','import')
+                     AND category IN ('servers','network','electricity','maintenance','fees')"""
 # Old versions assigned other_expense to every linked receipt without asking. Interpret
 # only those rows as unclassified when reading; don't rewrite receipts or their revisions.
 VIEW_CATEGORY = f"CASE WHEN source='cost_item' AND category='other_expense' THEN '{UNCLASSIFIED}' ELSE category END"
 CUSTOM_ID = re.compile(r'custom_[0-9a-f]{32}\Z')
-# The embedded page gets a whitelist. It names no one: who paid or was paid stays with management,
-# which reads the name it entered as `person` and the masked form it used to publish as `public_person`.
-PUBLIC_FIELDS = ('date', 'direction', 'category', 'amount')
-ADMIN_FIELDS = PUBLIC_FIELDS + ('person', 'public_person', 'id', 'revision', 'source', 'payment_icon', 'payment_method', 'note',
+# The current note (including a cost item's name) is public. The separate payer fields,
+# vouchers and revision history stay with management.
+PUBLIC_FIELDS = ('date', 'paid_time', 'direction', 'category', 'amount', 'note')
+ADMIN_FIELDS = PUBLIC_FIELDS + ('person', 'public_person', 'id', 'revision', 'source', 'payment_icon', 'payment_method',
                                 'reference', 'order_id', 'currency', 'original_amount', 'cny_per_usd', 'discounted_original_amount', 'actual_amount')
 # The payment marks the public book may name: the id payment-icons.js draws and the label it prints.
 # A public row carries both only when its stored icon is exactly one of these ids. The administrator's
@@ -171,11 +174,20 @@ def instant(value):
         return None
     try:
         parsed = datetime.fromisoformat(value.replace('Z', '+00:00'))
-    except ValueError:
+        if parsed.tzinfo is None or parsed.utcoffset() is None:
+            return None
+        return parsed.astimezone(timezone.utc).isoformat()
+    except (ValueError, OverflowError):
         return None
-    if parsed.tzinfo is None or parsed.utcoffset() is None:
-        return None
-    return parsed.astimezone(timezone.utc).isoformat()
+
+
+def _local_payment(paid_at, zone):
+    '''Derive both parts from the same aware instant, never from the entry creation date.'''
+    try:
+        local = datetime.fromisoformat(paid_at).astimezone(zone) if paid_at else None
+    except OverflowError:
+        local = None
+    return (local.date().isoformat(), local.strftime('%H:%M')) if local else (None, None)
 
 
 def payment_icon(payment_type):
@@ -306,6 +318,8 @@ def _fingerprint(value):
     if value.discounted_amount is not None:
         normalized = value.discounted_amount.quantize(CENT)
         parts.append(('discounted_amount', '0.00' if normalized == 0 else str(normalized)))
+    if value.paid_time is not None:  # old requests and explicit null still share the original key
+        parts.append(('paid_time', value.paid_time))
     return hashlib.sha256(json.dumps(parts, ensure_ascii=False, separators=(',', ':')).encode()).hexdigest()
 
 
@@ -335,6 +349,7 @@ class Entry(_Input):
     '''One actual receipt or payment, with amount in the original currency. Manual entries never
     call a recharge or redeem endpoint; `order_id` only links to an order the book knows.'''
     date: str
+    paid_time: PaidTime = None
     direction: Literal['income', 'expense']
     category: str
     subscription_platform: SubscriptionPlatform | None = None
@@ -462,13 +477,33 @@ class Cashbook:
             columns = {row['name'] for row in self._db.execute('PRAGMA table_info(cashbook_entries)')}
             for name, definition in [('currency', "TEXT NOT NULL DEFAULT 'CNY'"), ('original_amount', 'INTEGER'),
                                      ('cny_per_usd', 'TEXT'), ('subscription_platform', 'TEXT'),
-                                     ('discounted_original_amount', 'INTEGER'), ('discounted_amount', 'INTEGER')]:
+                                     ('discounted_original_amount', 'INTEGER'), ('discounted_amount', 'INTEGER'),
+                                     ('paid_time', 'TEXT')]:
                 if name not in columns:
                     self._db.execute(f'ALTER TABLE cashbook_entries ADD COLUMN {name} {definition}')
-            # The member meter can run on a busy book. Skip unrelated income/orders and
-            # site expenses, including when the site has no subscriptions this month.
+            self._restore_order_times()
+            # A busy ledger can contain far more top-ups than operating expenses.
+            self._db.execute(f'CREATE INDEX IF NOT EXISTS idx_cashbook_overhead ON cashbook_entries(scope, date) WHERE {OVERHEAD_FILTER}')
             self._db.execute('''CREATE INDEX IF NOT EXISTS idx_cashbook_subscriptions
                 ON cashbook_entries(scope, date) WHERE state='valid' AND direction='expense' AND category='subscription' ''')
+
+    def _restore_order_times(self):
+        '''Upgrade only this site's linked automatic receipts from its own order snapshot.
+        A database may hold multiple sites with different time zones. Never rewrite history.'''
+        try:
+            site, zone = self._site(), self._zone()
+        except CashbookError:  # an unbound instance has no authoritative local calendar
+            return
+        rows = self._db.execute('''
+            SELECT e.id, e.date, o.paid_at FROM cashbook_entries e JOIN cashbook_orders o
+              ON o.scope=e.scope AND o.order_id=e.order_id AND o.entry_id=e.id
+            WHERE e.scope=? AND e.source='order' AND e.direction='income' AND e.state='valid'
+              AND e.paid_time IS NULL AND e.currency='CNY' AND o.currency='CNY'
+              AND o.state='booked' AND o.order_type='balance' AND o.amount=e.amount AND o.paid_date=e.date''', (site,))
+        for row in rows:
+            day, minute = _local_payment(instant(row['paid_at']), zone)
+            if day == row['date'] and minute:
+                self._db.execute('UPDATE cashbook_entries SET paid_time=? WHERE id=?', (minute, row['id']))
 
     @staticmethod
     def _original_cents(entry):
@@ -650,7 +685,8 @@ class Cashbook:
         if old is not None and old['state'] == 'voided':
             return {'entry_id': old['id'], 'entry_state': 'voided'}
         now = utcnow()
-        fields = {'date': item['paid_at'], 'amount': cents(Decimal(str(item['cny_amount']))),
+        fields = {'date': item['paid_at'], 'paid_time': item.get('paid_time', old['paid_time'] if old else None),
+                  'amount': cents(Decimal(str(item['cny_amount']))),
                   'original_amount': cents(Decimal(str(item['original_amount']))), 'currency': item['currency'],
                   'cny_per_usd': str(item['cny_per_usd']) if item['currency'] == 'USD' else None,
                   'payment_icon': item.get('payment_icon') or '', 'payment_method': item.get('payment_method') or '',
@@ -739,9 +775,28 @@ class Cashbook:
                 'annual_entries': row['all_entries'] if include_annual else 0,
             } for row in rows if row['subscription_platform'] in SUBSCRIPTION_PLATFORMS}
 
+    def has_overhead(self, start, end):
+        with self._lock:
+            return self._db.execute(
+                f'SELECT 1 FROM cashbook_entries WHERE scope=? AND date BETWEEN ? AND ? AND {OVERHEAD_FILTER} LIMIT 1',
+                (self._site(), start, end)).fetchone() is not None
+
+    def overhead_payments(self, site, start, end) -> list[dict]:
+        """Original CNY bookings in the inclusive local window, not discounts or planned posts."""
+        with self._lock:
+            if site != self._site():
+                raise CashbookError('站点已变更，请重新读取分组成本', 409)
+            rows = self._db.execute(f'''
+                SELECT category, COUNT(*) AS entries, SUM(amount) AS total
+                FROM cashbook_entries WHERE scope=? AND date BETWEEN ? AND ? AND {OVERHEAD_FILTER}
+                GROUP BY category''', (site, start, end))
+            paid = {row['category']: row for row in rows}
+            return [{'category': key, 'name': label, 'entries': paid[key]['entries'], 'amount_cny': money(paid[key]['total'])}
+                    for key, label in COST_CATEGORIES.items() if key in paid]
+
     async def view(self, period, page=1, page_size=DEFAULT_PAGE_SIZE, *, public=False, include_voided=False):
-        '''The whole range's totals and one page of entries, read on one snapshot. `public`
-        projects each entry down to date, direction, category, amount and a canonical payment mark.'''
+        '''The whole range's totals and one page of entries, read on one snapshot.
+        Unknown times sort after all known times (including midnight) on their local day.'''
         start, end = _period(period)
         page, page_size = _paging(page, page_size)
         include_voided = bool(include_voided) and not public
@@ -764,9 +819,9 @@ class Cashbook:
                                      (site, start, end)).fetchone()[0]
             rows = self._db.execute(
                 f'''SELECT {VIEW_CATEGORY} AS view_category, * FROM cashbook_entries WHERE {VISIBLE} AND date>=? AND date<? AND {state}
-                    ORDER BY date DESC, id DESC LIMIT ? OFFSET ?''',
+                    ORDER BY date DESC, paid_time DESC, id DESC LIMIT ? OFFSET ?''',
                 (site, start, end, page_size, (page - 1) * page_size)).fetchall()
-            labels = None if public else self._labels(site)  # the public projection names no one
+            labels = None if public else self._labels(site)
             used = set(totals['expense']) | {r['view_category'] for r in rows if r['direction'] == 'expense'}
             category_labels = {c['id']: c['name'] for c in self.categories() if c['id'] in used and c['id'] not in COST_CATEGORIES}
             if UNCLASSIFIED in used:
@@ -832,7 +887,7 @@ class Cashbook:
         '''Record a manual entry once per request key. The key, the entry and its first revision
         are written in one transaction, so a replay returns that entry or conflicts, never a duplicate.'''
         key = _request_key(key)
-        site, now = self._site(), utcnow()
+        site = self._site()
         fingerprint = _fingerprint(value)
         with self._lock, self._db:
             existing = self._db.execute('SELECT * FROM cashbook_entries WHERE request_key=?', (key,)).fetchone()
@@ -844,7 +899,11 @@ class Cashbook:
             if CUSTOM_ID.fullmatch(value.category):
                 self.check_cost_category(site, value.category)
             platform = _entry_platform(value.category, value.subscription_platform)
-            entry = {**self._booked_money(value), 'date': value.date, 'direction': value.direction, 'category': value.category,
+            # Default only the minute, after replay detection; the entered date remains authoritative.
+            now = utcnow()
+            paid_time = value.paid_time or _local_payment(now, self._zone())[1]
+            entry = {**self._booked_money(value), 'date': value.date, 'paid_time': paid_time,
+                     'direction': value.direction, 'category': value.category,
                      'subscription_platform': platform, 'person_raw': value.person, 'payment_icon': value.payment_icon,
                      'payment_method': value.payment_method, 'note': value.note or '', 'reference': value.reference or '',
                      'source': 'manual', 'order_id': value.order_id}
@@ -881,10 +940,11 @@ class Cashbook:
             if value.revision != entry['revision']:
                 raise CashbookError('记录已被其他操作修改，请刷新后重试', 409)
             person = value.person if 'person' in value.model_fields_set else entry['person_raw']
+            paid_time = value.paid_time if 'paid_time' in value.model_fields_set else entry['paid_time']
             if entry['source'] == 'order':
-                if (value.currency != CURRENCY or (value.date, value.direction, cents(value.amount), value.order_id) !=
-                        (entry['date'], entry['direction'], entry['amount'], entry['order_id'])):
-                    raise CashbookError('订单自动入账的金额、日期和关联订单不能直接修改；请作废后按实际金额重新登记', 409)
+                if (value.currency != CURRENCY or (value.date, paid_time, value.direction, cents(value.amount), value.order_id) !=
+                        (entry['date'], entry['paid_time'], entry['direction'], entry['amount'], entry['order_id'])):
+                    raise CashbookError('订单自动入账的金额、日期时间和关联订单不能直接修改；请作废后按实际金额重新登记', 409)
                 person = entry['person_raw']
             if CUSTOM_ID.fullmatch(value.category):
                 self.check_cost_category(site, value.category, entry['category'])
@@ -893,7 +953,8 @@ class Cashbook:
             if same_subscription and 'subscription_platform' not in value.model_fields_set:
                 platform = entry['subscription_platform']
             platform = _entry_platform(value.category, platform, allow_missing=same_subscription and entry['subscription_platform'] is None)
-            new = {**self._booked_money(value, entry), 'date': value.date, 'direction': value.direction, 'category': value.category,
+            new = {**self._booked_money(value, entry), 'date': value.date, 'paid_time': paid_time,
+                   'direction': value.direction, 'category': value.category,
                    'subscription_platform': platform, 'person_raw': person, 'payment_icon': value.payment_icon, 'payment_method': value.payment_method,
                    'note': value.note or '', 'reference': value.reference or '', 'order_id': value.order_id}
             old_row = self._order(site, entry['order_id']) if entry['order_id'] else None
@@ -913,10 +974,10 @@ class Cashbook:
             if kept and self._refunds(site, new['order_id'], entry_id) > new['amount']:
                 raise CashbookError('已登记的退款超过修改后的实收金额', 409)
             self._db.execute(
-                '''UPDATE cashbook_entries SET date=?,direction=?,category=?,amount=?,person_raw=?,payment_icon=?,payment_method=?,
+                '''UPDATE cashbook_entries SET date=?,paid_time=?,direction=?,category=?,amount=?,person_raw=?,payment_icon=?,payment_method=?,
                    note=?,reference=?,order_id=?,currency=?,original_amount=?,cny_per_usd=?,subscription_platform=?,
                    discounted_original_amount=?,discounted_amount=?,revision=revision+1,updated_at=? WHERE id=?''',
-                (new['date'], new['direction'], new['category'], new['amount'], new['person_raw'], new['payment_icon'],
+                (new['date'], new['paid_time'], new['direction'], new['category'], new['amount'], new['person_raw'], new['payment_icon'],
                  new['payment_method'], new['note'], new['reference'], new['order_id'], new['currency'], new['original_amount'],
                  new['cny_per_usd'], new['subscription_platform'], new['discounted_original_amount'], new['discounted_amount'], now, entry_id))
             updated = self._entry(entry_id)
@@ -1052,7 +1113,14 @@ class Cashbook:
         for an order that has none yet; never changes a booked amount. Returns True when booking.'''
         new = not row['updated_at']
         row = dict(row)
-        row.update(self._facts(order, zone))
+        facts = self._facts(order, zone)
+        # Acknowledging a time correction is not acknowledgement of a later change
+        # to the amount or payment date. Ignore seconds, as the book stores minutes.
+        if row['acked'] == 'changed' and (
+                row['amount'] != facts['amount'] or row['paid_date'] != facts['paid_date']
+                or _local_payment(instant(row['paid_at']), zone)[1] != facts['paid_time']):
+            row['acked'] = ''
+        row.update(facts)
         booked = False
         if row['state'] in ('booked', 'manual'):
             entry = self._receipt(row)
@@ -1060,6 +1128,10 @@ class Cashbook:
                 row['state'], code = 'voided', 'voided'
             else:
                 code = self._hint(site, row, entry)
+                if (row['state'] == 'booked' and entry['source'] == 'order' and entry['paid_time'] is None
+                        and row['order_type'] == 'balance' and row['currency'] == entry['currency'] == CURRENCY
+                        and row['amount'] == entry['amount'] and row['paid_date'] == entry['date']):
+                    self._db.execute('UPDATE cashbook_entries SET paid_time=? WHERE id=?', (row['paid_time'], entry['id']))
         elif row['state'] == 'voided':
             code = 'voided'
         else:
@@ -1076,7 +1148,8 @@ class Cashbook:
             if code is None:
                 method = row['payment_type'] or ''
                 entry_id = self._insert(site, {
-                    'date': row['paid_date'], 'direction': 'income', 'category': 'recharge', 'amount': row['amount'],
+                    'date': row['paid_date'], 'paid_time': row['paid_time'],
+                    'direction': 'income', 'category': 'recharge', 'amount': row['amount'],
                     'person_raw': row['user_name'], 'payment_icon': payment_icon(method),
                     'payment_method': method, 'note': '', 'reference': '', 'source': 'order', 'order_id': row['order_id'],
                 }, now)
@@ -1097,6 +1170,7 @@ class Cashbook:
         method, name = order.get('payment_type'), order.get('user_name')
         provider = order.get('provider_key')
         paid_at = instant(order.get('paid_at'))
+        paid_date, paid_time = _local_payment(paid_at, zone)
         pay_amount = order.get('pay_amount')
         if isinstance(pay_amount, str):
             # The adapter also preserves quoted amounts. No float, rounding or locale parsing.
@@ -1107,7 +1181,8 @@ class Cashbook:
             'currency': currency.strip().upper()[:8] if isinstance(currency, str) and currency.strip() else None,
             'amount': cents(pay_amount),
             'paid_at': paid_at,
-            'paid_date': datetime.fromisoformat(paid_at).astimezone(zone).date().isoformat() if paid_at else None,
+            'paid_date': paid_date,
+            'paid_time': paid_time,
             'refund_at': instant(order.get('refund_at')),
             'payment_type': method if isinstance(method, str) and 0 < len(method) <= 40 and method.isprintable() else None,
             'provider_key': provider if isinstance(provider, str) and provider in CNY_PROVIDERS else None,
@@ -1132,7 +1207,15 @@ class Cashbook:
             return 'refunded' if recorded == 0 else 'refund_partial'
         if row['status'] in REFUND_PENDING:
             return 'refund_pending'
-        return 'refund_failed' if row['status'] == REFUND_FAILED else ''
+        if row['status'] == REFUND_FAILED:
+            return 'refund_failed'
+        # A minute-only change must never displace a refund review. After local edits use
+        # the saved instant, not the transient time supplied by the last sync.
+        if row['state'] == 'booked' and entry['paid_time'] is not None:
+            minute = row['paid_time'] if 'paid_time' in row else _local_payment(instant(row['paid_at']), self._zone())[1]
+            if minute != entry['paid_time']:
+                return 'changed'
+        return ''
 
     @staticmethod
     def _apply_ack(row, code):
@@ -1162,7 +1245,7 @@ class Cashbook:
         entry = self._entry(row['entry_id']) if row['entry_id'] else None
         if row['state'] not in ('booked', 'manual') or entry is None or entry['state'] != 'valid':
             return None
-        return entry if entry['direction'] == 'income' and entry['order_id'] == row['order_id'] else None
+        return entry if (entry['scope'] == row['scope'] and entry['direction'] == 'income' and entry['order_id'] == row['order_id']) else None
 
     def _bind(self, site, row, entry, now, previous=None):
         '''Link an entry to its order; only a change to the reconciled amounts reopens a refund.'''
@@ -1231,12 +1314,12 @@ class Cashbook:
             '''INSERT INTO cashbook_entries(
                  scope,date,direction,category,amount,person_raw,payment_icon,payment_method,note,reference,
                  source,order_id,state,revision,request_key,fingerprint,created_at,updated_at,currency,original_amount,cny_per_usd,subscription_platform,
-                 discounted_original_amount,discounted_amount)
-               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,'valid',1,?,?,?,?,?,?,?,?,?,?)''',
+                 discounted_original_amount,discounted_amount,paid_time)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,'valid',1,?,?,?,?,?,?,?,?,?,?,?)''',
             (site, entry['date'], entry['direction'], entry['category'], entry['amount'], entry['person_raw'],
              entry['payment_icon'], entry['payment_method'], entry['note'], entry['reference'], entry['source'], entry['order_id'],
              key, fingerprint, now, now, entry.get('currency', CURRENCY), entry.get('original_amount', entry['amount']), entry.get('cny_per_usd'),
-             entry.get('subscription_platform'), entry.get('discounted_original_amount'), entry.get('discounted_amount')))
+             entry.get('subscription_platform'), entry.get('discounted_original_amount'), entry.get('discounted_amount'), entry.get('paid_time')))
         return cur.lastrowid
 
     def _entry(self, entry_id):
@@ -1290,8 +1373,8 @@ class Cashbook:
         it differs from the stored one (see VIEW_CATEGORY); write results and stored revisions
         read the stored one.'''
         category = row['category'] if category is None else category
-        item = {'date': row['date'], 'direction': row['direction'], 'category': category,
-                'amount': money(row['amount'])}
+        item = {'date': row['date'], 'paid_time': row['paid_time'], 'direction': row['direction'],
+                'category': category, 'amount': money(row['amount']), 'note': row['note']}
         # Never disclose a raw or unrecognised value as a public label, including old/corrupt rows.
         platform = row['subscription_platform']
         if row['category'] == 'subscription' and platform in SUBSCRIPTION_PLATFORMS:
@@ -1325,7 +1408,7 @@ class Cashbook:
         item.update(currency=row['currency'], original_amount=money(self._original_cents(row)), cny_per_usd=row['cny_per_usd'],
                     discounted_original_amount=discounted_original, actual_amount=actual,
                     id=row['id'], revision=row['revision'], source=row['source'], payment_icon=row['payment_icon'],
-                    payment_method=row['payment_method'], note=row['note'], reference=row['reference'], order_id=row['order_id'])
+                    payment_method=row['payment_method'], reference=row['reference'], order_id=row['order_id'])
         if row['state'] != 'valid':
             item['voided'] = True
         return item

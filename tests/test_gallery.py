@@ -1782,6 +1782,36 @@ class GalleryTests(unittest.IsolatedAsyncioTestCase):
         self.store.set_setting("modules", {"benchmark": False})
         self.assertIsNone(self.gallery.feed(allowed={1})["next_at"])
 
+    async def test_portal_roster_precedes_history_budget_and_deadlines_without_changing_solo_jobs(self):
+        self.store.set_setting('modules', {'benchmark': True})
+        self.configure(10)
+        self.configure(20)
+        self.configure(30, enabled=True, interval_minutes=5)
+        old, latest, hidden = await self.complete(1), await self.complete(1), await self.complete(3)
+        self.gallery.configure_comparison({'config_ids': [1, 2], 'enabled': True, 'interval_minutes': 30})
+        before = self.store._db.total_changes
+        pairs = [(3, hidden['id']), (1, latest['id']), (1, old['id'])]
+        with patch('helper.gallery.MAX_PREVIEW_BYTES', 2 * len(self.result['content'].encode())):
+            self.assertFalse(self.gallery.feed(summary=True)['items'][1]['history'][0]['has_preview'])
+            self.assertEqual(self.gallery.feed()['next_at'], (self.clock.now + timedelta(minutes=5)).isoformat())
+            feed = self.gallery.feed(portal=True, summary=True)
+            self.assertEqual(feed['next_at'], (self.clock.now + timedelta(minutes=30)).isoformat())
+            item, = feed['items']
+            self.assertEqual(item['config_id'], 1)
+            self.assertTrue(item['history'][0]['has_preview'])
+            self.assertEqual([w['id'] for w in self.gallery.previews(pairs, portal=True)], [latest['id'], old['id']])
+            self.assertEqual(self.gallery.feed(portal=True, allowed={30}), {'items': [], 'next_at': None})
+        self.assertEqual(self.store._db.total_changes, before)
+        self.gallery.pause_comparison()
+        self.assertIsNone(self.gallery.feed(portal=True)['next_at'])
+        self.clock.advance(minutes=5)
+        await self.gallery.tick()
+        await self.settle()
+        self.assertEqual([job['config_id'] for job in self.calls], [1, 1, 3, 3])
+        self.assertEqual([row['config_id'] for row in self.gallery.feed(portal=True)['items']], [1])
+        self.gallery.clear_comparison()
+        self.assertEqual(self.gallery.feed(portal=True), self.gallery.feed())
+
     async def test_feed_includes_actual_shared_progress_and_failures_without_empty_jobs(self):
         for group_id in (1, 2, 3, 4):
             self.configure(group_id)

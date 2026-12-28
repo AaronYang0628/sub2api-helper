@@ -340,6 +340,7 @@ class Engine:
                 rule_id=rule.get("id"),
                 rule_name=str(rule.get("name") or ""),
                 subject=subject,
+                body=body,
                 at=sent_at,
             )
             self.store.audit("rule.email", user_id, "ok", f"rule={rule['id']}")
