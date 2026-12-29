@@ -437,7 +437,7 @@ const { chromium } = requireDependency(process.env.HELPER_PLAYWRIGHT_PATH || 'pl
     await dialog.waitFor({ state: 'detached' });
     assert.equal(await page.evaluate(() => sessionStorage.getItem('helper_setup_session')), 'keep-standalone-setup', 'native identity change never wipes standalone setup session');
     await actions('users').first().waitFor(); await actions('users').first().click(); await dialog.getByText('fresh7@example.invalid', { exact: true }).waitFor();
-    await dialog.getByText(`邮件服务尚未就绪：请在 Helper 管理台「运行与系统 → 邮件服务」确认 sub2api 的 SMTP 设置并填写 SMTP 密码。${mailProblem}`, { exact: true }).waitFor();
+    await dialog.getByText(`邮件服务尚未就绪：请在 Helper 管理台「用户运营 → 邮件服务」确认 sub2api 的 SMTP 设置并填写 SMTP 密码。${mailProblem}`, { exact: true }).waitFor();
     assert.equal(await dialog.getByRole('button', { name: '发送邮件', exact: true }).isDisabled(), true);
     assert.equal(calls.at(-1).authorization, 'Bearer fixture-admin-two', 'per-request current native JWT'); await close();
     mailProblem = null;
@@ -740,7 +740,8 @@ const { chromium } = requireDependency(process.env.HELPER_PLAYWRIGHT_PATH || 'pl
     await page.locator('tr[data-row-id="21"].helper-native-tone-yellow').waitFor();
     assert.equal(await page.locator('tr[data-row-id="21"]').getAttribute('data-helper-tone'), 'yellow', 'recharging past the mark restores the mail colour underneath');
     await page.evaluate(() => fixture.rows([7, 8])); await frames(); await page.evaluate(() => fixture.rows([21, 7]));
-    await frames();
+    // Leaving the visible set evicts the summary. Re-entry needs a new fetch plus a paint, not just two frames.
+    await page.locator('tr[data-row-id="21"].helper-native-tone-yellow').waitFor();
     assert.equal(await page.locator('tr[data-row-id="21"]').getAttribute('data-helper-tone'), 'yellow', 'a re-render keeps the restored mail colour');
     userMailsMap.delete(21);
     await page.evaluate(() => fixture.rows([7, 8]));

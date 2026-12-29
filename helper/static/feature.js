@@ -242,7 +242,7 @@ function basisStrip(comparison, help) {
         node('span', { class: 'fv-basis-note' }, '折算估算，非个人实付')]
       : [node('span', { class: 'fv-basis-label' }, '未设置完整折算基准，暂无法比较'),
         [credits > 0 ? `每 ¥1 = ${plainNumber(credits)} 额度` : '未设额度兑换率', rate > 0 ? `每 US$1 = ${cny(rate)}` : '未设美元汇率'].join(' · '),
-        node('span', { class: 'fv-basis-note' }, '由管理员在 Helper 管理台「排名与奖励 → 定价设置」设置')]);
+        node('span', { class: 'fv-basis-note' }, '由管理员在 Helper 管理台「站点经营 → 成本与定价」设置')]);
 }
 // The totals over the same comparable rows, exactly as the server summed them: public and supplied prices stay
 // apart, the excluded rows are counted, and nothing is added up from the page on screen. Without a basis the
@@ -682,9 +682,12 @@ function catalogSamples(snapshot) {
 
 function catalogTrends(groups, signal) {
   const plots = new Map();
-  const tip = node('div', { class: 'fv-cat-tooltip', role: 'tooltip', 'aria-live': 'polite', hidden: true });
+  const tip = node('div', { id: 'fv-cat-tooltip', class: 'fv-cat-tooltip', role: 'tooltip', 'aria-live': 'polite', 'aria-atomic': 'true', hidden: true });
   let source, loading, ready = false;
-  function hide() { tip.hidden = true; tip.replaceChildren(); source = null; }
+  function hide() {
+    source?.canvas?.parentElement?.removeAttribute('aria-describedby');
+    tip.hidden = true; tip.replaceChildren(); source = null;
+  }
   function clearCursor() {
     const chart = source;
     if (!chart?.canvas) return;
@@ -696,7 +699,9 @@ function catalogTrends(groups, signal) {
   function tooltip({ chart, tooltip }) {
     if (!tooltip.opacity || !tooltip.body.length) { if (source === chart) hide(); return; }
     // An on-canvas tooltip would be clipped to the sparkline or the table's scrolling container.
+    if (source !== chart) clearCursor();
     source = chart;
+    chart.canvas.parentElement.setAttribute('aria-describedby', tip.id);
     tip.replaceChildren(node('strong', {}, tooltip.title[0]),
       ...tooltip.body[0].lines.map(line => node('span', {}, line)));
     tip.hidden = false;
@@ -713,7 +718,8 @@ function catalogTrends(groups, signal) {
   function unmount(plot, row) {
     if (!row.chart) return;
     if (source === row.chart) hide();
-    row.summary.onkeydown = row.summary.onblur = null;
+    plot.onkeydown = plot.onfocus = plot.onblur = null;
+    plot.onpointerdown = plot.onpointermove = plot.onpointerleave = plot.onpointercancel = null;
     row.chart.destroy(); row.chart = null;
     plot.replaceChildren();
   }
@@ -723,14 +729,13 @@ function catalogTrends(groups, signal) {
         unmount(plot, row);
         if (!plot.isConnected) { viewport.unobserve(plot); plots.delete(plot); }
       } else if (ready && !row.chart) {
-        // The whole inline summary is one focusable control, including the bars.
         const canvas = node('canvas', { 'aria-hidden': 'true' });
         plot.append(canvas);
-        row.chart = helperLatencyTrend.trend(canvas, row.date, row.hours, row.metric, tooltip, row.summary);
+        row.chart = helperLatencyTrend.trend(canvas, row.date, row.hours, row.metric, tooltip, plot);
       }
     }
   }
-  const viewport = window.IntersectionObserver && new IntersectionObserver(entries => {
+  const viewport = new IntersectionObserver(entries => {
     for (const entry of entries) {
       const row = plots.get(entry.target);
       if (!row) continue;
@@ -749,47 +754,34 @@ function catalogTrends(groups, signal) {
     for (const [plot, row] of plots) unmount(plot, row);
     sync();
   });
+  function dismiss(event) {
+    if (event.key === 'Escape' || (event.type === 'pointerdown' && !source?.canvas?.parentElement?.contains(event.target))) clearCursor();
+  }
   function destroy() {
-    viewport?.disconnect(); theme.disconnect();
+    viewport.disconnect(); theme.disconnect();
     for (const [plot, row] of plots) unmount(plot, row);
     plots.clear(); tip.remove();
     window.removeEventListener('scroll', clearCursor, true);
     window.removeEventListener('resize', position);
+    document.removeEventListener('pointerdown', dismiss, true);
+    document.removeEventListener('keydown', dismiss);
   }
   signal.addEventListener('abort', destroy, { once: true });
   window.addEventListener('scroll', clearCursor, true);
   window.addEventListener('resize', position);
-  theme.observe(document.documentElement, { attributes: true, attributeFilter: ['class'] });
+  document.addEventListener('pointerdown', dismiss, true);
+  document.addEventListener('keydown', dismiss);
+  theme.observe(document.documentElement, { attributes: true, attributeFilter: ['class', 'data-accent'] });
   document.body.append(tip);
 
   function cell(name, sample) {
     if (!sample) return null;
-    const { metric, hours } = sample;
-    const label = metric === 'first_token' ? '首字延迟' : '总耗时';
-    const title = `${name} · ${label}`;
-    const latest = hours.filter(hour => hour[metric].p50 != null).at(-1);
-    // The text and table remain usable even while either plot script is unavailable.
-    const seconds = ms => ms < 100 ? `${ms}ms` : `${(ms / 1000).toFixed(ms < 10000 ? 2 : 1)}s`;
-    const plot = viewport ? node('span', { class: 'fv-cat-plot' }) : null;
-    const reading = seconds(latest[metric].p50);
-    const summary = node('summary', {
-      'aria-label': `${title}，${latest.label} 中位数 ${reading}，展开逐小时数据，左右方向键查看各小时数值` },
-      node('span', { title: `${latest.label} · ${label}中位数，展开查看中位数与 P95` },
-        `${metric === 'first_token' ? '首字' : label} ${reading}`), plot);
-    if (plot) {
-      plots.set(plot, { ...sample, summary });
-      viewport.observe(plot);
-    }
-    const details = node('details', { class: 'fv-cat-hours' }, summary);
-    details.addEventListener('toggle', () => {
-      if (!details.open || details.childElementCount > 1) return;
-      const line = (tag, values) => node('tr', {}, values.map(value => node(tag, {}, value)));
-      const exact = ms => ms == null ? '—' : `${ms / 1000}s`;
-      details.append(node('table', { 'aria-label': title },
-        node('thead', {}, line('th', ['时间', '中位数', 'P95'])),
-        node('tbody', {}, hours.map(hour => line('td', [hour.label, exact(hour[metric].p50), exact(hour[metric].p95)])))));
-    });
-    return details;
+    const label = sample.metric === 'first_token' ? '首字延迟' : '总耗时';
+    const plot = node('span', { class: 'fv-cat-plot', role: 'img', tabindex: '0',
+      'aria-label': `${name} · 今日${label}中位数，左右方向键查看各小时的中位数与 P95` });
+    plots.set(plot, { ...sample });
+    viewport.observe(plot);
+    return plot;
   }
   return { cell, sync, destroy };
 }
@@ -848,7 +840,7 @@ function priceCell(model, data) {
 const CATALOG_COLUMNS = [['model', '模型'], ['modalities', '输入 → 输出', '输入与输出模态：优先为公开模型库数据；标「管理员补录」的为管理员补录，未核验'],
   ['reasoning', '思考强度', 'reasoning_effort 的取值：网关另有说明时以网关为准，否则为公开模型库公布的档位；标「补录」的为管理员补录。点击档位可复制'],
   ['tokens', '上下文 / 最大输出', 'Token 上限：优先为公开模型库数据；标「管理员补录」的为管理员补录，未核验'],
-  ['latency', '今日性能', '最近有数据时段的首字延迟中位数；未记录首字时改用总耗时。每根柱代表一小时，展开查看中位数和 P95'],
+  ['latency', '今日性能', '每小时首字延迟中位数；未记录首字时显示总耗时。空白表示无样本，悬停可查看中位数和 P95'],
   ['price', '参考价', '优先为公开模型库的厂商公开价；标「管理员补录」的为管理员补录的参考价，未核验为官方价。USD / 百万 Token，不是本站售价', 'right']];
 // The price column needs the administrator's switch and at least one price to show, public or supplied.
 const catalogHasPrice = data => data.prices && (data.catalog || data.groups?.some(item => item.models?.some(model => model.price)));
@@ -921,7 +913,6 @@ async function catalog() {
     trends?.destroy(); trends = null;
     groups.querySelectorAll('.fv-cat-legend, .fv-cat-latency').forEach(el => el.remove());
     for (const entry of snapshots.values()) entry.key = null;
-    foot.querySelector('.fv-cat-timing-note')?.remove();
   }
   document.addEventListener('visibilitychange', expire, { signal: lifetime.signal });
   lifetime.signal.addEventListener('abort', () => clearTimeout(expiryTimer), { once: true });
@@ -951,7 +942,7 @@ async function catalog() {
     pending = data.groups.some(item => item.status === 'pending');
     const display = [catalogHasPrice(data), catalogHasCapability(data)];
     expiresAt = Date.parse(data.latency?.expires_at);
-    const samples = expiresAt <= Date.now() ? new Map() : catalogSamples(data.latency);
+    const samples = !window.IntersectionObserver || expiresAt <= Date.now() ? new Map() : catalogSamples(data.latency);
     if (samples.size) trends ||= catalogTrends(groups, lifetime.signal);
     data.trends = trends;
     data.live = live;
@@ -991,8 +982,6 @@ async function catalog() {
     if (data.prices && data.catalog) notes.push('参考价优先为公开模型库的厂商公开价（USD / 百万 Token）；标「管理员补录」的为管理员补录的参考价，未核验为官方价。均不是本站售价。');
     else if (catalogHasPrice(data)) notes.push('标「管理员补录」的参考价为管理员补录，未核验为官方价，不是本站售价。');
     foot.textContent = notes.join(' ');
-    if (samples.size) foot.append(node('span', { class: 'fv-cat-timing-note' },
-      ' 今日性能显示最近有数据时段的首字延迟中位数，缺少首字样本时显示总耗时。短柱按小时显示该模型的中位数，空白表示无样本。悬停或展开可查看中位数和 P95。'));
     foot.hidden = false;
     filter();
     expire();

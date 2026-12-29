@@ -135,12 +135,16 @@ class HandbookTests(unittest.TestCase):
         self.upstream.writes.clear()
         for method in ('settings', 'update_menus', 'profile', 'standard_user_mode', 'list_users', 'models'):
             setattr(self.upstream, method, AsyncMock(side_effect=AssertionError('unexpected upstream call: ' + method)))
+        self.assertEqual(self.client.put('/_helper/api/admin/appearance', headers=AUTH,
+                                         json={'accent': 'amber'}).status_code, 200)
+        self.assert_private()
         public = self.publish(True)
         self.assertEqual(public, {**flags, 'guide_public': True})
         self.assertEqual(self.publish(True), public)  # Idempotent even with a drifted or offline upstream.
         page = self.client.get(PAGE)
         self.assertEqual(page.status_code, 200)
         self.assertIn('public-guide.js', page.text)
+        self.assertRegex(page.text, r'<html\b[^>]*\bdata-accent="amber"')
         self.assertNotIn('feature.js', page.text)
         self.assertEqual(self.client.get('/_helper/static/public-guide.html').status_code, 404)
         guest = self.client.get(PUBLIC + '?token=untrusted', headers={**self.reader, **AUTH,

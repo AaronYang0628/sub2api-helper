@@ -11,12 +11,16 @@ import os
 from pathlib import Path
 import re
 import time
+from typing import get_args
 from urllib.parse import parse_qs
 
 from fastapi import Request
 from fastapi.responses import Response
 from starlette.staticfiles import StaticFiles
 
+from .schemas import Accent
+
+DEFAULT_ACCENT: Accent = "teal"
 STATIC = Path(__file__).parent / "static"
 TEXT_SUFFIXES = {".js", ".css", ".svg", ".json", ".html", ".txt"}
 MEDIA_TYPES = {".js": "application/javascript", ".css": "text/css", ".svg": "image/svg+xml",
@@ -56,8 +60,13 @@ def versioned(url: str) -> str:
     return f"{url}?v={version()}"
 
 
-def rewrite(html: str) -> str:
-    """Point script/stylesheet references at content-versioned URLs."""
+def safe_accent(value) -> Accent:
+    return value if value in get_args(Accent) else DEFAULT_ACCENT
+
+
+def rewrite(html: str, accent: Accent = DEFAULT_ACCENT) -> str:
+    """Personalize only the uncached HTML shell; asset URLs depend on shipped bytes alone."""
+    html = html.replace('<html', f'<html data-accent="{safe_accent(accent)}"', 1)
     tag = version()
     return REFERENCE.sub(lambda match: match.group(1) + match.group(2) + "?v=" + tag + match.group(3), html)
 
@@ -152,7 +161,7 @@ FEATURE_ASSETS = {
 _STATIC_LINE = re.compile(r"/_helper/static/([^\"?#]+)")
 
 
-def feature_page(html: str, module: str) -> str:
+def feature_page(html: str, module: str, accent: Accent = DEFAULT_ACCENT) -> str:
     """The feature shell with only the module's assets, referenced by versioned URLs."""
     allowed = FEATURE_CORE | FEATURE_ASSETS.get(module, set())
     kept = []
@@ -161,4 +170,4 @@ def feature_page(html: str, module: str) -> str:
         if match and match.group(1) not in allowed and ("<script" in line or "<link" in line):
             continue
         kept.append(line)
-    return rewrite("".join(kept))
+    return rewrite("".join(kept), accent)

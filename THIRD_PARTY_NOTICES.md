@@ -13,6 +13,8 @@ icon module. `helper/static/native.js` also reuses native control classes and a
 small subset of these SVG paths. Helper-specific layout adapters do not include sub2api's outer app
 header or sidebar. Rebuild instructions and dependency lockfile are in `ui/`.
 
+The console tabs in `ui/adapters.css`, `helper/static/index.html` and `helper/static/app.js` adapt [SettingsView.vue, sub2api v0.2.33](https://github.com/Wei-Shaw/sub2api/blob/efc24fdc0bc22376cb0c5652960c4637269155b9/frontend/src/views/admin/SettingsView.vue) ([LGPL-3.0-or-later](LICENSES/sub2api-LGPL-3.0.txt)) for hash links and a configurable accent.
+
 The generated stylesheet is included in the Docker image with the corresponding
 upstream style source, adapters, build configuration, and license notices so it
 can be regenerated or replaced. Other third-party packages retain their own
@@ -34,9 +36,9 @@ The annotated key, payment, redemption, channel status, usage and error-detail s
 
 Three sidebar icons are recolored from SVG Repo under the [SVG Repo License](https://www.svgrepo.com/page/licensing/#SVG%20Repo): `benchmark.svg` from [Blue Search](https://www.svgrepo.com/svg/547175/blue-search), `catalog.svg` from [Blue Collection](https://www.svgrepo.com/svg/547179/blue-collection), and `ranking.svg` from [Blue VIP Crown](https://www.svgrepo.com/svg/547187/blue-vip-crown). `pricing.svg` and `operations.svg` are original drawings.
 
-## Subscription platform icons
+## Platform badges and subscription icons
 
-`helper/static/subscription-platform.js` adapts the local SVG geometry of [PlatformIcon.vue, sub2api v0.2.28](https://github.com/Wei-Shaw/sub2api/blob/aa5d53fe81509314f371d53e3b3aa6495ac88b00/frontend/src/components/common/PlatformIcon.vue), under [LGPL-3.0-or-later](LICENSES/sub2api-LGPL-3.0.txt). It uses the component's 13 platform-specific marks (including Ollama Cloud) and its generic globe for TypeSafe / Jev, as that version does. The Command Code and Cline marks are credited upstream to `commandcode.ai/favicon/2024/safari-pinned-tab.svg` and `cline.bot/assets/branding/logos/cline-icon-dark.svg`. Platform names and marks identify the recorded subscription only; trademarks belong to their respective owners. No external asset is fetched.
+`helper/static/subscription-platform.js` adapts the SVG geometry of [PlatformIcon.vue, sub2api v0.2.33](https://github.com/Wei-Shaw/sub2api/blob/efc24fdc0bc22376cb0c5652960c4637269155b9/frontend/src/components/common/PlatformIcon.vue) and the platform column of [GroupsView.vue](https://github.com/Wei-Shaw/sub2api/blob/efc24fdc0bc22376cb0c5652960c4637269155b9/frontend/src/views/admin/GroupsView.vue). `helper/static/gallery-admin.js` also uses the key glyph from [Icon.vue](https://github.com/Wei-Shaw/sub2api/blob/efc24fdc0bc22376cb0c5652960c4637269155b9/frontend/src/components/icons/Icon.vue). These components are licensed under [LGPL-3.0-or-later](LICENSES/sub2api-LGPL-3.0.txt). TypeSafe / Jev uses the upstream generic globe. The Command Code and Cline marks are credited upstream to `commandcode.ai/favicon/2024/safari-pinned-tab.svg` and `cline.bot/assets/branding/logos/cline-icon-dark.svg`. Names and marks identify platforms or recorded subscriptions only; trademarks belong to their respective owners. No external asset is fetched.
 
 ## Payment method logos
 

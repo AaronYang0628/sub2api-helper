@@ -95,7 +95,7 @@
     'custom/guide': { title: '使用前必读', description: '', draw: () => embed('guide'),
       note: '这里展示内置图文，截图使用示例数据。试试从「查找可用模型」进入模型页。' },
     'custom/catalog': { title: '可用模型', description: '', draw: () => embed('catalog'),
-      note: '在「团队分组」中复制模型名，再到「API 密钥 → 团队共用 → 使用密钥」查看配置。所有数据均为示例。' },
+      note: '悬停或触摸今日性能的短柱可查看延迟。复制模型名后，可在「API 密钥 → 团队共用 → 使用密钥」查看配置。所有数据均为示例。' },
     'custom/pricing': { title: '模型价格统计', description: '', draw: () => embed('pricing'),
       note: '这一页由 Helper 提供，嵌在原站页面里；分组、用量和价格都是示例。' },
     'custom/benchmark': { title: '智商检测', description: '', draw: () => embed('benchmark'),

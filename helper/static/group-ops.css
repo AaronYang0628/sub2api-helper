@@ -1,13 +1,16 @@
-/* Keep the console's native form fields, tabs and tables; scope layout to this page. */
+/* Keep the console's shared form fields and tables; navigation belongs to the router. */
 .group-ops { min-width: 0; font-size: .875rem; overflow-wrap: anywhere; }
 .group-ops [hidden], .group-ops .go-output:empty { display: none; }
-.group-ops .field, .group-ops .check-row, .group-ops .notice, .group-ops .go-tabs { margin-bottom: 0; }
+.group-ops .field, .group-ops .check-row, .group-ops .notice { margin-bottom: 0; }
 .group-ops .go-stack, .group-ops .go-output, .group-ops .go-selection { display: grid; grid-template-columns: minmax(0, 1fr); gap: 1rem; }
-.group-ops .go-tabs { justify-self: start; max-width: 100%; }
-.group-ops .go-tabs button:focus-visible, .group-ops summary:focus-visible { outline: 2px solid currentColor; outline-offset: -2px; }
+.group-ops summary:focus-visible { outline: 2px solid currentColor; outline-offset: -2px; }
 .group-ops .go-fields { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 12rem), 1fr)); align-items: start; gap: 1rem; }
 .group-ops .field { grid-template-columns: minmax(0, 1fr); }
 .group-ops .go-banner { grid-column: 1 / -1; min-width: 0; }
+.group-ops .go-banner-fields { display: grid; grid-template-columns: minmax(10rem, 1fr) minmax(0, 3fr); gap: 1rem; align-items: start; margin-bottom: .375rem; }
+.group-ops .go-template .button-group { justify-content: space-between; margin-bottom: .375rem; }
+.group-ops .go-template .button { padding: 0; min-height: 0; }
+.group-ops .go-template .caption { line-height: 1.25rem; }
 .group-ops .go-themes { min-width: 0; margin-top: .75rem; }
 .group-ops .go-themes legend { margin-bottom: .375rem; font-weight: 500; }
 .group-ops .go-themes input {
@@ -54,6 +57,10 @@
 @keyframes go-banner-glow { from { opacity: .56; } to { opacity: 1; } }
 @media (prefers-reduced-motion: reduce) { .group-ops .go-banner-preview::before { animation: none; } }
 .group-ops .go-banner-preview > span { min-width: 0; overflow-wrap: anywhere; }
+.group-ops .go-banner-preview > span :is(s, strong) { white-space: nowrap; font-variant-numeric: tabular-nums; }
+.group-ops .go-banner-preview > span s { color: var(--campaign-label); font-weight: 500; }
+.group-ops .go-banner-preview > span strong { color: rgb(var(--campaign-accent)); font-size: 1.0625rem; font-weight: 800; }
+.group-ops .go-banner-preview:has(> span strong) time span { background: var(--campaign-label); color: var(--campaign-ink); }
 .group-ops .go-banner-preview time { display: flex; align-items: center; gap: .1875rem; white-space: nowrap; font-size: .875rem; font-variant-numeric: tabular-nums; }
 .group-ops .go-banner-preview time span { margin-right: .375rem; padding: .0625rem .375rem; border-radius: .3125rem; border: 1px solid rgb(var(--campaign-accent) / .5); background: rgb(var(--campaign-accent) / .12); color: var(--campaign-label); font-size: .75rem; }
 .group-ops .go-banner-preview time b { width: 1.625rem; line-height: 1.625rem; border-radius: .25rem; background: rgb(var(--campaign-accent)); color: var(--campaign-ink); font-weight: 700; }
@@ -87,6 +94,7 @@
 .dark .group-ops :is(.go-output, .go-detail) { border-color: #334155; }
 @media (max-width: 540px) {
   .group-ops .card-body { padding: 1rem; }
+  .group-ops .go-banner-fields { grid-template-columns: minmax(0, 1fr); gap: .75rem; }
   .group-ops .go-fields .check-row { margin-top: 0; min-height: 1.5rem; }
   .group-ops .go-log > .go-detail { padding-inline: 1rem; }
   .group-ops .table :is(th, td) { padding: .625rem; }

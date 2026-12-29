@@ -180,6 +180,16 @@
     return walk(-1) ? path.map(index => flows[index]) : null;
   }
 
+  // Period totals are independent of the page of entries. The overview uses these
+  // same integer-fen parsers, without constructing the cash-flow diagram.
+  function periodTotals(data, detail) {
+    return {
+      income: toFen(data.summary?.income), expense: toFen(data.summary?.expense), net: toSignedFen(data.summary?.net),
+      actualExpense: detail ? toFen(data.summary?.actual_expense) : null,
+      actualNet: detail ? toSignedFen(data.summary?.actual_net) : null,
+    };
+  }
+
   // Everything the diagram and the legend need, in integer fen. Invalid amounts never become zero:
   // they mark the data as not drawable and are reported instead. The discounted `actual` figures are
   // management-only annotations: `detail` is the same gate the ledger rows use, and nothing here ever
@@ -223,9 +233,7 @@
       ? expenseFlows.reduce((total, flow) => total + flow.actualAmount, 0n) : null;
     if (balance < 0n) left.push({ kind: 'balance', side: 'income', label: '资金缺口', amount: -balance });
     if (balance > 0n) right.push({ kind: 'balance', side: 'expense', label: '盈余', amount: balance });
-    const server = { income: toFen(data.summary?.income), expense: toFen(data.summary?.expense), net: toSignedFen(data.summary?.net) };
-    const serverActualExpense = detail ? toFen(data.summary?.actual_expense) : null;
-    const serverActualNet = detail ? toSignedFen(data.summary?.actual_net) : null;
+    const { actualExpense: serverActualExpense, actualNet: serverActualNet, ...server } = periodTotals(data, detail);
     const summary = server.income === null || server.expense === null || server.net === null ? { income: incomeTotal, expense: expenseTotal, net: balance } : server;
     summary.actualExpense = serverActualExpense !== null ? serverActualExpense : localActualTotal;
     summary.actualNet = serverActualNet !== null ? serverActualNet : (summary.actualExpense !== null ? summary.income - summary.actualExpense : null);
@@ -853,6 +861,8 @@
     const ready = load();
     return { refresh, ready, destroy };
   };
+
+  window.helperOperationsView.period = { monthKey, totals: periodTotals, money, signed, basisText };
 
   function visiblePages(page, totalPages) {
     if (totalPages <= 7) return Array.from({ length: totalPages }, (_, index) => index + 1);

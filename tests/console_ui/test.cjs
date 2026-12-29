@@ -13,6 +13,7 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
   const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'helper-console-ui-'));
   let publicOrigin = 'https://api.example.test', syncedOrigin = publicOrigin;
   let skipAutomatic = false;
+  let siteAccent = 'teal', failTheme = false;
   let modules = { benchmark: true, pricing: false, ranking: true, catalog: true, operations: false, guide: false, polls: false, guide_public: false, catalog_prices: true, visibility: { benchmark: 'user', pricing: 'user', ranking: 'user', catalog: 'user', operations: 'admin', guide: 'user', polls: 'user' } };
   let rejectSave = false, rejectSync = false, unverified = false, rejectModules = false, rejectMenuRead = false;
   let legacyMail = true, smtpSaved = false, rejectSmtpSave = false, failSmtpTest = false, noLogin = false;
@@ -103,6 +104,8 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
   let delayPreviewMs = 0, holdMetrics = false, failSettlements = false, holdCompatibility = false, failAudit = false, auditGate = null;
   let metricRows = 12, metricCoverage = 'ok';
   let pricingSettings = { cost_items: [], model_prices: {} }, pricingConflict = false;
+  const groupSnapshot = { groups: [{ id: 1, name: '按量分组' }, { id: 2, name: '公开备用' }], items: [], allocations: [],
+      subscriptions: [{ platform: 'openai', name: 'OpenAI', paid_cny: '300.00', entries: 2 }], start_date: '2026-11-01', end_date: '2026-11-30' };
   const costCategories = [{ id: 'subscription', name: '官方订阅', active: true }, { id: 'servers', name: '服务器', active: true }, { id: 'network', name: '网络', active: true }, { id: 'custom_inactive', name: '旧分类', active: false }];
   let catalogCoverage = 'ok', catalogFailed = false;
   const metricFailure = {}, pendingCompatibility = [];
@@ -179,6 +182,13 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
         assert.equal(typeof body.skip_automatic, 'boolean');
         skipAutomatic = body.skip_automatic; result = { skip_automatic: skipAutomatic };
       }
+      if (route === '/appearance') {
+        if (req.method === 'PUT') {
+          if (failTheme) { code = 503; result = { detail: '模拟保存失败' }; }
+          else siteAccent = body.accent;
+        }
+        if (code === 200) result = { accent: siteAccent };
+      }
       if (route === '/connection') result = { configured: true, upstream_url: 'https://api.example.test', public_url: publicOrigin };
       else if (route === '/status') {
         if (unverified) { code = 401; result = { detail: '未授权' }; }
@@ -204,6 +214,14 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
           const type = bytes[0] === 0xff && bytes[1] === 0xd8 ? 'jpeg' : bytes[0] === 0x52 ? 'webp' : 'png';
           result = { src: `data:image/${type};base64,${bytes.toString('base64')}` };
         }
+      }
+      else if (route === '/group-costs') {
+        if (req.method === 'PUT') {
+          assert.equal(req.headers['if-match'], '"cost-v1"');
+          groupSnapshot.allocations = [body];
+        }
+        extraHeaders.ETag = groupSnapshot.allocations.length ? '"cost-v2"' : '"cost-v1"';
+        result = groupSnapshot;
       }
       else if (route === '/price-comparison') {
         extraHeaders.ETag = '"basis-revision"';
@@ -494,29 +512,53 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
       window.__setHidden = value => { hidden = Boolean(value); document.dispatchEvent(new Event('visibilitychange')); };
     });
     await page.goto(origin + '/_helper/setup#modules');
-    await page.getByText('上游菜单与已保存的配置一致。', { exact: true }).waitFor();
-    assert.deepEqual(await page.locator('#navigation .nav-item').evaluateAll(nodes => nodes.map(n => n.textContent.trim())), ['规则', '功能与菜单', '智商检测', '排名与奖励', '分组运营', '运营流水', '运行与系统'], 'setup navigation includes operations');
-    assert.equal(await page.locator('#connection-summary').isVisible(), true, 'connected setup shows compact connection summary bar');
+    await page.locator('[data-module=benchmark]').waitFor();
+    assert.equal(await page.locator('[name=public_origin], .menu-settings-status').count(), 0);
+    assert(!(await page.locator('#main').innerText()).includes('以下为已保存配置'));
+    assert.deepEqual(await page.locator('#navigation .nav-item').allTextContents(), ['用户运营', '账号与分组', '智商检测', '排名与奖励', '站点经营', '功能与菜单', '外观', '运行与系统']);
+    const nav = page.locator('.settings-tabs-shell');
+    const tabStyle = () => nav.evaluate(shell => {
+      const selected = shell.querySelector('a[aria-current=page]');
+      const rect = selected.getBoundingClientRect(), bar = shell.querySelector('nav').getBoundingClientRect();
+      return { sticky: getComputedStyle(shell).position, underline: getComputedStyle(selected, '::after').height,
+        visible: rect.left >= bar.left - 1 && rect.right <= bar.right + 1,
+        widths: [...shell.querySelectorAll('a')].map(a => a.offsetWidth),
+        clipped: [...shell.querySelectorAll('a')].some(a => a.scrollWidth > a.clientWidth + 1) };
+    });
+    const desktopTabs = await tabStyle();
+    assert.equal(desktopTabs.sticky, 'sticky'); assert.equal(desktopTabs.underline, '2px');
+    assert.equal(new Set(desktopTabs.widths).size, 1, 'evenly spaced settings tabs');
+    await nav.locator('.active').focus();
+    await page.keyboard.press('End'); assert.equal(await nav.locator(':focus').textContent(), '运行与系统');
+    await page.keyboard.press('ArrowRight'); assert.equal(await nav.locator(':focus').textContent(), '用户运营');
+    assert.equal(await nav.locator('.active').textContent(), '功能与菜单', 'moving focus must not navigate or discard a draft');
+    await nav.locator('.active').focus();
+    assert.equal(await page.locator('.connection-card').isVisible(), false, 'verified sessions do not add a second header above settings');
     assert.equal(await page.locator('#connection-form').isVisible(), false, 'connected setup hides credential input form by default');
-    const switches = page.locator('.module-bottom .helper-switch');
+    assert.equal(await page.locator('#connection-key').count(), 1, 'one shared connection form, not a second credential prompt');
+    const switches = page.locator('.module-tools .helper-switch');
     assert.equal(await switches.count(), 7);
     await page.getByRole('button', { name: '管理投票', exact: true }).waitFor();
     const measureSwitches = async () => {
       const measured = await switches.evaluateAll(nodes => nodes.map(node => {
-        const caption = node.lastElementChild;
-        const style = getComputedStyle(caption);
-        return { box: node.getBoundingClientRect().toJSON(), caption: caption.getBoundingClientRect().toJSON(),
-          track: node.querySelector('.switch').getBoundingClientRect().toJSON(), font: style.fontSize,
-          lineHeight: parseFloat(style.lineHeight), writingMode: style.writingMode, whiteSpace: style.whiteSpace };
+        const track = node.querySelector('.switch').getBoundingClientRect();
+        const card = node.closest('.module-card'), heading = card.querySelector('h2').getBoundingClientRect();
+        const icon = card.querySelector('.module-icon svg');
+        return { width: track.width, height: track.height, cardHeight: card.offsetHeight, cardWidth: card.offsetWidth, titleLeft: heading.left,
+          aligned: Math.abs(heading.top + heading.height / 2 - track.top - track.height / 2) < 2,
+          iconSize: icon.getBoundingClientRect().width, color: getComputedStyle(icon).color,
+          label: node.querySelector('input').getAttribute('aria-label') };
       }));
+      assert.equal(measured.length, 7);
+      assert.equal(new Set(measured.map(card => card.cardHeight)).size, 1, 'all seven feature cards have equal height');
+      const widths = measured.map(card => card.cardWidth);
+      assert(Math.max(...widths) - Math.min(...widths) <= 1, 'columns share available width, including the last row');
+      assert(new Set(measured.map(item => item.color)).size >= 5, 'each feature has a distinct accent');
       for (const item of measured) {
-        assert.equal(item.font, '14px');
-        assert.equal(item.writingMode, 'horizontal-tb');
-        assert.equal(item.whiteSpace, 'nowrap');
-        assert(item.caption.width > 0 && item.caption.height <= item.lineHeight + 1, 'switch caption stays on one horizontal line');
-        assert(item.caption.left > item.track.right, 'switch caption is next to the track');
-        assert(Math.abs(item.track.width - 44) < 1 && Math.abs(item.track.height - 24) < 1);
-        assert(item.box.width > item.track.width + item.caption.width);
+        assert.equal(item.iconSize, 16);
+        assert(item.aligned && item.label.startsWith('启用'), 'compact switch beside heading with a meaningful accessible name');
+        assert(Math.abs(item.width - 44) < 1 && Math.abs(item.height - 24) < 1);
+        assert(item.cardHeight < 265, 'short card instead of the old stretched panel');
       }
       return measured;
     };
@@ -524,7 +566,7 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
     assert.equal(await page.locator('img').count(), 0, 'console icons use real local inline SVG, never fake raster assets');
     // The green custom-menu icons belong to sub2api's sidebar, not either surface in the Helper console.
     for (const [selector, names] of [
-      ['#navigation .nav-item', ['clock', 'grid', 'chartBar', 'trophy', 'gift', 'creditCard', 'shield']],
+      ['#navigation .nav-item', ['users', 'database', 'sparkles', 'trophy', 'chartBar', 'grid', 'sun', 'shield']],
       ['.module-icon', ['sparkles', 'chartBar', 'trophy', 'cube', 'creditCard', 'infoCircle', 'checkCircle']],
     ]) {
       const actual = await page.locator(`${selector} svg`).evaluateAll(nodes => nodes.map(n => n.innerHTML));
@@ -681,12 +723,47 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
     const rankingModule = page.locator('.module-card').filter({ has: page.getByRole('heading', { name: '用户用量排名' }) });
     const catalogModule = page.locator('.module-card').filter({ has: page.getByRole('heading', { name: '可用模型' }) });
     const adminSwitch = rankingModule.getByRole('checkbox', { name: '管理员参与排名' });
+    const gotoPage = async hash => { await page.goto(`${origin}/_helper/setup#${hash}`); };
+    const expectTab = async (hash, title) => {
+      await gotoPage(hash); await page.locator('.helper-subtab.active', { hasText: title }).waitFor();
+    };
+    const appearanceReads = requests.length;
+    await gotoPage('appearance');
+    await page.locator('#navigation a[href="#appearance"][aria-current="page"]').waitFor();
+    assert.equal(await originInput.count(), 0);
+    const accentCard = page.locator('#system-accent');
+    const saveAccent = accentCard.getByRole('button', { name: '保存主题色' });
+    const startWrites = writes.length;
+    for (const key of ['blue', 'amber', 'rose', 'indigo', 'teal']) {
+      await accentCard.locator(`input[value="${key}"]`).check();
+      assert.equal(await accentCard.locator('.accent-sample').getAttribute('data-accent'), key);
+      assert.equal(await page.locator('html').getAttribute('data-accent'), 'teal');
+    }
+    assert.equal(writes.length, startWrites, 'a draft is not published');
+    await accentCard.locator('input[value="blue"]').check();
+    failTheme = true; await saveAccent.click(); await accentCard.getByText('模拟保存失败').waitFor();
+    assert.equal(await page.locator('html').getAttribute('data-accent'), 'teal');
+    failTheme = false; await saveAccent.click(); await page.locator('html[data-accent=blue]').waitFor();
+    assert.equal(siteAccent, 'blue');
+    await accentCard.getByRole('button', { name: '恢复默认' }).click(); await saveAccent.click();
+    await page.locator('html[data-accent=teal]').waitFor();
+    assert(writes.slice(startWrites).every(w => w.path === '/_helper/api/admin/appearance' && w.method === 'PUT'));
+    assert(!requests.slice(appearanceReads).some(r => ['/model-latency', '/audit', '/smtp-settings', '/modules', '/menu-settings'].includes(r.path)));
+    const menuReads = requests.length;
+    await expectTab('menu', '菜单管理');
+    await page.getByText('上游菜单与已保存的配置一致。', { exact: true }).waitFor();
+    assert.equal(await page.locator('#navigation .active').textContent(), '功能与菜单');
+    assert.equal(await accentCard.count(), 0);
+    assert(!requests.slice(menuReads).some(r => ['/model-latency', '/appearance'].includes(r.path)));
     await originInput.fill('https://new.example.test/path');
-    await rankingModule.getByText('填写有效访问域名后显示预览地址', { exact: true }).waitFor();
-    assert.equal(await rankingModule.locator('.module-url button').isHidden(), true);
-    assert.equal(await adminSwitch.isDisabled(), true, 'the ranking option cannot save alongside a dirty origin');
+    await page.getByRole('button', { name: '保存域名', exact: true }).click();
+    await page.getByText(/请填写完整源地址/).waitFor();
+    assert.equal(await page.locator('.module-card').count(), 0, 'no module writes with unsaved origin');
     await originInput.fill('https://new.example.test');
-    await page.getByText('https://new.example.test/_helper/features/benchmark', { exact: true }).waitFor();
+    confirmDialogs = false;
+    const leaveDraft = page.waitForEvent('dialog'); await page.locator('#navigation [href="#modules"]').click();
+    assert.match((await leaveDraft).message(), /放弃.*菜单访问地址/);
+    assert.equal(await originInput.inputValue(), 'https://new.example.test'); confirmDialogs = true;
     assert.equal(await page.getByRole('button', { name: '同步菜单', exact: true }).isDisabled(), true);
     rejectSave = true; await page.getByRole('button', { name: '保存域名', exact: true }).click(); await page.getByText('访问域名保存失败：此地址不能供用户访问', { exact: true }).waitFor(); assert.equal(await originInput.inputValue(), 'https://new.example.test');
     rejectSave = false; await page.getByRole('button', { name: '保存域名', exact: true }).click(); await page.getByText('访问域名已保存。点击“同步菜单”后才会更新上游入口。', { exact: true }).waitFor(); assert.equal(syncedOrigin, 'https://api.example.test', 'saving origin never silently syncs');
@@ -694,6 +771,7 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
     rejectSync = false; await page.getByRole('button', { name: '同步菜单', exact: true }).click(); await page.getByText('菜单已同步，并通过上游回读确认。', { exact: true }).waitFor();
     await page.getByRole('button', { name: '使用 sub2api 地址', exact: true }).click(); assert.equal(await originInput.inputValue(), 'https://api.example.test', 'known sub2api public origin wins over the local Helper host'); assert.equal(publicOrigin, 'https://new.example.test', 'autodetect is a draft, not a write');
     await originInput.fill('https://new.example.test');
+    await gotoPage('modules'); await switches.first().waitFor();
     await switches.nth(1).locator('input').check(); await page.getByText('功能状态与上游菜单已确认同步', { exact: true }).waitFor(); assert.equal(modules.pricing, true);
     await page.getByRole('button', { name: '关闭通知', exact: true }).click();
     // Each page chooses where upstream lists it; the reference-price setting rides on the same verified save.
@@ -706,12 +784,11 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
     await placements.nth(2).locator('input[value="admin"]').check(); await page.getByText('「用户用量排名」已移到管理员端，菜单已同步', { exact: true }).waitFor();
     assert.equal(moduleWrite().visibility.ranking, 'admin'); assert.equal(moduleWrite().pricing, true, 'the save states the whole module configuration');
     assert.deepEqual(modules.visibility, { benchmark: 'user', pricing: 'user', ranking: 'admin', catalog: 'user', operations: 'admin', guide: 'user', polls: 'user' });
-    assert((await page.locator('.module-card').nth(2).locator('.module-url').textContent()).endsWith('/_helper/features/ranking（仅管理员侧栏）'), 'the menu preview says where upstream will list the page');
+    assert.equal(await rankingModule.locator('.module-url').count(), 0, 'ordinary link text stays out of the card');
     assert.equal(await page.locator('.module-placement').nth(2).locator('input[value="admin"]').isChecked(), true);
     const address = publicOrigin + '/_helper/features/ranking';
-    assert.equal(await rankingModule.locator('.module-url-text').getAttribute('title'), address + '（仅管理员侧栏）');
     const copyLink = rankingModule.getByRole('button', { name: '复制链接', exact: true });
-    assert.equal(await copyLink.getAttribute('title'), '复制链接');
+    assert.equal(await copyLink.getAttribute('title'), `复制菜单链接：${address}`);
     await copyLink.click(); await page.getByText('已复制链接', { exact: true }).waitFor();
     assert.equal(await page.evaluate(() => window.copiedText), address);
     assert.equal(await adminSwitch.isChecked(), true, 'older settings include administrators by default');
@@ -745,14 +822,19 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
     assert.equal(modules.visibility.benchmark, 'user');
 
     const guideCard = page.locator('.module-card').filter({ has: page.getByRole('heading', { name: '使用前必读' }) });
-    const guideEnabled = guideCard.locator('.module-bottom input');
+    const guideEnabled = guideCard.locator('.module-tools input');
     const publicSwitch = guideCard.getByRole('checkbox', { name: '允许免登录访问' });
+    const guideHint = async text => {
+      await guideCard.getByRole('button', { name: '免登录访问说明' }).click();
+      await guideCard.getByText(text, { exact: true }).waitFor();
+      await page.keyboard.press('Escape');
+    };
     const openPublic = guideCard.getByRole('link', { name: '在新标签页打开公开指南' });
     const publicCopy = guideCard.getByRole('button', { name: '复制公开链接' });
     const guideAdmin = guideCard.getByRole('radio', { name: '管理员端' });
     const guideUser = guideCard.getByRole('radio', { name: '用户端' });
     assert.equal(await publicSwitch.isDisabled(), true, 'a disabled guide cannot be published');
-    await guideEnabled.check(); await guideCard.getByText('功能已启用', { exact: true }).waitFor();
+    await guideEnabled.check(); await page.locator('[data-module=guide] .module-tools input:checked').waitFor(); await page.waitForFunction(() => !document.querySelector('[data-module=guide] .module-option input')?.disabled);
     assert.equal(await publicSwitch.isChecked(), false); assert.equal(await openPublic.count(), 0);
     const beforeConsent = writes.length;
     confirmDialogs = false;
@@ -766,13 +848,12 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
     const beforeGrant = writes.length;
     await publicSwitch.click(); await openPublic.waitFor();
     assert.deepEqual(writes.slice(beforeGrant).map(w => [w.method, w.path, w.body]), [['PUT', '/_helper/api/admin/modules', { guide_public: true }]], 'opt-in never writes an upstream menu');
-    await originInput.fill('https://unsaved.example.test');
+    await measureSwitches();
     const publicAddress = publicOrigin + '/_helper/guide';
     assert.equal(await openPublic.getAttribute('href'), publicAddress); assert.equal(await openPublic.getAttribute('target'), '_blank');
     assert.deepEqual((await openPublic.getAttribute('rel')).split(' ').sort(), ['noopener', 'noreferrer']);
-    await guideCard.getByText('https://unsaved.example.test/_helper/features/guide', { exact: true }).waitFor();
+    assert.equal(await guideCard.getByRole('button', { name: '复制链接', exact: true }).getAttribute('title'), `复制菜单链接：${publicOrigin}/_helper/features/guide`);
     await publicCopy.click(); assert.equal(await page.evaluate(() => window.copiedText), publicAddress);
-    await originInput.fill(publicOrigin);
     await guideButton.click(); await guideEditor.getByText(/免登录访问已开启。保存后/).waitFor();
     await page.keyboard.press('Escape'); await guideEditor.waitFor({ state: 'hidden' });
 
@@ -780,13 +861,13 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
     modules.guide_public = false;
     await catalogModule.locator('.module-option input').check(); await page.getByText('已显示参考价', { exact: true }).waitFor();
     assert(!Object.hasOwn(moduleWrite(), 'guide_public')); assert.equal(modules.guide_public, false);
-    await guideCard.getByText('未开启时，只能从登录后的菜单访问。', { exact: true }).waitFor();
+    await guideHint('未开启时，只能从登录后的菜单访问。');
     await publicSwitch.click(); await openPublic.waitFor();
     const moveGuide = page.waitForEvent('dialog'); await guideAdmin.check();
     assert((await moveGuide).message().includes('免登录公开链接也将关闭')); await openPublic.waitFor({ state: 'hidden' });
-    await guideCard.getByText('先启用本页并将显示位置设为用户端，才能公开。', { exact: true }).waitFor();
+    await guideHint('先启用本页并将显示位置设为用户端，才能公开。');
     assert.equal(await publicSwitch.isDisabled(), true); assert.equal(modules.guide_public, false);
-    await guideUser.check(); await guideCard.getByText('未开启时，只能从登录后的菜单访问。', { exact: true }).waitFor();
+    await guideUser.check(); await guideHint('未开启时，只能从登录后的菜单访问。');
     assert.equal(await publicSwitch.isChecked(), false, 'returning to user placement does not grant access');
     await publicSwitch.click(); await openPublic.waitFor();
     rejectMenuRead = true; await page.reload(); await page.getByText(/菜单状态读取失败：上游菜单暂不可用/).waitFor();
@@ -798,18 +879,31 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
     rejectMenuRead = false; await page.reload(); await publicSwitch.waitFor();
     await publicSwitch.click(); await openPublic.waitFor();
     const disableGuide = page.waitForEvent('dialog'); await guideEnabled.uncheck();
-    assert((await disableGuide).message().includes('免登录公开链接也将关闭')); await guideCard.getByText('功能已关闭', { exact: true }).waitFor();
+    assert((await disableGuide).message().includes('免登录公开链接也将关闭')); await page.waitForFunction(() => document.querySelector('[data-module=guide] .module-option input')?.disabled && !document.querySelector('[data-module=guide] .module-tools input')?.checked && !document.querySelector('[data-module=guide] .module-tools input')?.disabled);
     assert.equal(await publicSwitch.isDisabled(), true); assert.equal(await publicSwitch.isChecked(), false);
     assert.equal(await openPublic.count(), 0); assert(!Object.hasOwn(moduleWrite(), 'guide_public'));
-    for (const width of [390, 320]) { await page.setViewportSize({ width, height: 844 }); await measureSwitches(); assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), 'no page-wide overflow at narrow widths'); await page.locator('.module-card').last().scrollIntoViewIfNeeded(); await page.getByRole('link', { name: '功能与菜单', exact: true }).scrollIntoViewIfNeeded(); assert.equal(await page.getByRole('link', { name: '功能与菜单', exact: true }).getAttribute('aria-current'), 'page'); }
-    await page.evaluate(() => document.documentElement.classList.add('dark')); await page.waitForTimeout(350); assert.equal(await page.locator('.module-card').first().evaluate(node => getComputedStyle(node).backgroundColor), 'rgba(30, 41, 59, 0.5)'); await page.screenshot({ path: path.join(directory, 'modules-mobile-dark.png'), fullPage: true });
+    for (const width of [1024, 768, 390, 320]) {
+      await page.setViewportSize({ width, height: 844 });
+      await measureSwitches();
+      assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), 'no page-wide overflow at narrow widths');
+      await page.locator('.module-card').last().scrollIntoViewIfNeeded();
+      const tabs = await tabStyle();
+      assert(tabs.visible && !tabs.clipped, `current tab stays in the scrollport, no truncated labels at ${width}px`);
+      if (width <= 390) assert((await nav.boundingBox()).y <= 13, 'sticky navigation remains visible below the connection header');
+      assert.equal(await page.getByRole('link', { name: '功能与菜单', exact: true }).getAttribute('aria-current'), 'page');
+    }
+    await page.evaluate(() => document.documentElement.classList.add('dark')); await page.waitForTimeout(350); assert.equal(await page.locator('.module-card').first().evaluate(node => getComputedStyle(node).backgroundColor), 'rgb(30, 41, 59)'); await page.screenshot({ path: path.join(directory, 'modules-mobile-dark.png'), fullPage: true });
     await page.goto(origin + '/_helper/setup#accounts'); await page.locator('#main th').first().waitFor();
     assert.equal(await page.locator('#main').getAttribute('aria-label'), '账号管理', 'fallback page names the main landmark instead of repeating a title row');
+    assert(await page.locator('.helper-subnav .active').evaluate(link => {
+      const rect = link.getBoundingClientRect(), bar = link.parentElement.getBoundingClientRect();
+      return link.hash === '#fallback' && rect.left >= bar.left - 1 && rect.right <= bar.right + 1;
+    }), 'the last subtab remains visible on mobile after a deep link finishes loading');
     const tableStyle = await page.locator('th').first().evaluate(node => { const s = getComputedStyle(node); return { font: s.fontSize, line: s.lineHeight, x: s.paddingLeft, y: s.paddingTop }; });
     assert.deepEqual(tableStyle, { font: '14px', line: '20px', x: '20px', y: '16px' }, 'native TablePageLayout.vue admin cell typography and spacing');
     assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
     // Every tab is named by the navigation only: no title row and no page-level refresh button.
-    for (const [hash, ready] of [['rules', '#rules-schedules'], ['modules', '[name=public_origin]'], ['analytics', '.helper-gallery-admin-catalog'], ['rewards', '#rewards-settlements'], ['operations', '.helper-ops .ov-table'], ['system', '.detail-grid']]) {
+    for (const [hash, ready] of [['rules', '#rules-users'], ['schedules', '#rules-schedules'], ['modules', '.module-grid'], ['menu', '[name=public_origin]'], ['appearance', '#system-accent'], ['latency', '#system-latency'], ['analytics', '.helper-gallery-admin-catalog'], ['rewards', '#main .table'], ['settlements', '#rewards-settlements'], ['operations', '.helper-ops .ov-table'], ['system', '.detail-grid']]) {
       await page.goto(`${origin}/_helper/setup#${hash}`); await page.locator(ready).waitFor();
       if (['rules', 'analytics'].includes(hash)) await checkPhoneWidth(hash);
       const tab = (await page.locator('#navigation .nav-item[aria-current="page"]').textContent()).trim();
@@ -827,6 +921,7 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
       }
       await page.setViewportSize(previous);
     }
+    await gotoPage('compatibility');
     const updatePolicy = page.getByRole('checkbox', { name: '跳过自动检查更新' });
     assert.equal(await updatePolicy.isChecked(), false);
     const beforePolicy = writes.length;
@@ -840,12 +935,11 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
     await page.reload();
     await page.getByText('本次已跳过', { exact: true }).waitFor();
     assert.equal(await updatePolicy.isChecked(), true);
+    await gotoPage('system'); await page.locator('.detail-grid').waitFor();
     assert.equal(await page.locator('.stats-grid .stat-value').first().textContent(), '…');
     assert(!requests.slice(beforeSystem).some(r => r.path === '/modules'));
     releaseCounts();
     await page.waitForFunction(() => document.querySelector('.stats-grid .stat-value')?.textContent === '2');
-    await updatePolicy.uncheck();
-    await page.getByText('已恢复自动检查', { exact: true }).waitFor();
     const facts = page.locator('.detail-grid');
     assert.deepEqual(await facts.locator('dt').allTextContents(), ['服务地址', '默认时区', '邮件服务', '外链域名', '版本', '调度引擎']);
     assert.deepEqual(await facts.locator('dd').allTextContents(), ['https://api.example.test', 'America/New_York', '已配置 使用 Helper 环境变量', publicOrigin, 'fixture', '运行中']);
@@ -859,28 +953,26 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
     assert(narrow.columns === 2 && narrow.height < 260, `runtime facts reflow to two columns on a phone: ${JSON.stringify(narrow)}`);
     assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), 'compact facts never widen the page');
     await page.setViewportSize(viewport);
-    // System tab layout: stats, runtime, the mail and compatibility panels side by side, the fallback
-    // entry above the audit log. On a phone everything stacks without page-wide overflow.
+    // SMTP and audit are separate now. Cancel a tab change without losing the password draft.
     const systemViewport = page.viewportSize();
-    const systemPanels = page.locator('.system-panels');
-    assert.deepEqual(await systemPanels.evaluate(node => [...node.children].map(child => child.id)), ['system-mail', 'system-compatibility'], 'the two panels sit in one grid');
-    const layoutOrder = () => page.evaluate(() => {
-      const main = document.querySelector('#main');
-      const ids = [...main.children].map(child => child.id || child.className);
-      return { ids, mail: document.getElementById('system-mail').getBoundingClientRect(), compat: document.getElementById('system-compatibility').getBoundingClientRect(), scroll: document.documentElement.scrollWidth, width: innerWidth };
-    });
-    await page.setViewportSize({ width: 1280, height: 1000 });
-    let layout = await layoutOrder();
-    assert.deepEqual(layout.ids.slice(0, 5), ['stats-grid', 'card', 'system-latency', 'overview-grid system-panels', 'system-fallback'], 'panels then fallback then audit');
-    assert.equal(layout.ids[5], 'system-audit', 'the audit log closes the page');
-    assert(Math.abs(layout.mail.top - layout.compat.top) < 2 && layout.compat.left - layout.mail.right > 8, `1280px: mail and compatibility share one row, got ${JSON.stringify({ mail: layout.mail, compat: layout.compat })}`);
-    assert(layout.scroll <= layout.width, '1280px: the system panels never widen the page');
-    await page.setViewportSize({ width: 390, height: 844 });
-    layout = await layoutOrder();
-    assert(layout.compat.top >= layout.mail.bottom - 1 && Math.abs(layout.mail.left - layout.compat.left) < 2, '390px: the panels stack, mail above compatibility');
-    assert(layout.scroll <= layout.width, '390px: the system panels never overflow the phone');
-    await page.setViewportSize({ width: 1280, height: 1000 });
-    // The audit log pages inside its own card: no other endpoint is re-read and the unsaved SMTP draft survives.
+    assert.equal(await page.locator('#system-mail,#system-compatibility,#system-audit,#system-latency').count(), 0);
+    assert(!requests.slice(beforeSystem).some(r => r.path === '/model-latency'));
+    assert.deepEqual(await page.locator('main .helper-subtab').allTextContents(), ['运行概况', '今日模型性能', '兼容性与审计', '备用管理']);
+    await gotoPage('smtp');
+    await page.locator('#system-mail').waitFor();
+    assert.equal(await page.locator('#navigation .active').textContent(), '用户运营');
+    assert.deepEqual(await page.locator('main .helper-subtab').allTextContents(), ['邮件管理', '用户自动化', '邮件服务']);
+    const smtpDraft = page.locator('#system-mail').getByLabel('SMTP 密码', { exact: true });
+    await smtpDraft.fill('fixture unsaved draft');
+    confirmDialogs = false;
+    const leaveMail = page.waitForEvent('dialog'); await page.locator('.helper-subtab[href="#automations"]').click();
+    assert.match((await leaveMail).message(), /邮件服务密码/); assert.equal(await smtpDraft.inputValue(), 'fixture unsaved draft');
+    confirmDialogs = true;
+    await gotoPage('compatibility'); await page.locator('#system-audit tbody tr').first().waitFor();
+    await updatePolicy.uncheck(); await page.getByText('已恢复自动检查', { exact: true }).waitFor();
+    await checkPhoneWidth('兼容性与审计');
+    assert.equal(await page.locator('#system-mail, #system-latency').count(), 0);
+    const policyHandle = await updatePolicy.elementHandle();
     const auditSection = page.locator('#system-audit');
     const auditRows = auditSection.locator('tbody tr');
     assert.equal(await auditRows.count(), 20, 'the first audit page shows twenty rows');
@@ -888,8 +980,6 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
     assert.equal(await auditSection.getByRole('button', { name: '上一页', exact: true }).isDisabled(), true);
     assert.equal(await auditSection.locator('.table-page-nav [aria-current="page"]').textContent(), '1');
     assert.equal(await auditSection.locator('.card-header p').textContent(), '共 25 条记录');
-    const smtpDraft = page.locator('#system-mail').getByLabel('SMTP 密码', { exact: true });
-    await smtpDraft.fill('fixture unsaved draft');
     // A new audit entry arrives while the admin is on page 1: page 2 anchors on max_id=25 and never duplicates row 6.
     const page1Targets = await auditRows.locator('td:nth-child(3)').allTextContents();
     auditEntries.unshift({ id: 26, at: '2026-11-02T08:00:00Z', action: 'engine.tick', target: 'live-26', status: 'ok', detail: '并发新增记录' });
@@ -900,7 +990,7 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
     assert.equal(await auditRows.count(), 5, 'the last audit page shows the remaining rows');
     const page2Targets = await auditRows.locator('td:nth-child(3)').allTextContents();
     assert.equal(page2Targets.some(target => page1Targets.includes(target)), false, 'concurrent head inserts never duplicate rows onto page 2');
-    assert.equal(await smtpDraft.inputValue(), 'fixture unsaved draft', 'the unsaved SMTP draft survives an audit page turn');
+    assert(await policyHandle.evaluate(node => node.isConnected), 'audit changes leave the compatibility setting in place');
     // Remove the transient entry so the remaining assertions see the original 25-row fixture cleanly.
     auditEntries.shift();
     // Changing page size resets to page 1; even if another page turn fires before that request finishes,
@@ -918,7 +1008,7 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
     await auditSection.getByText('显示第 1 到 10 条，共 25 条', { exact: true }).waitFor();
     assert.equal(await auditRows.count(), 10);
     assert.equal(await auditSection.locator('.table-page-nav button[data-page]').count(), 3, 'ten rows a page shows three page numbers');
-    assert.equal(await smtpDraft.inputValue(), 'fixture unsaved draft');
+    assert(await policyHandle.evaluate(node => node.isConnected), 'audit changes leave the compatibility setting in place');
     // A failed turn is stated inside the audit card alone with an in-place retry: the pager hides rather
     // than disagreeing with stale rows, and clicking 重试 recovers the page without losing the SMTP draft.
     failAudit = true;
@@ -926,16 +1016,15 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
     await auditSection.getByRole('button', { name: '下一页', exact: true }).click();
     await auditSection.getByText('执行记录读取失败：执行记录暂不可用', { exact: true }).waitFor();
     assert.equal(await auditSection.locator('.table-pagination').count(), 0, 'a failed turn hides the pager');
-    assert.equal(await smtpDraft.inputValue(), 'fixture unsaved draft', 'a failed turn never touches the unsaved SMTP draft');
+    assert(await policyHandle.evaluate(node => node.isConnected), 'audit changes leave the compatibility setting in place');
     failAudit = false;
     requests.length = 0;
     await auditSection.getByRole('button', { name: '重试', exact: true }).click();
     await auditSection.getByText('显示第 11 到 20 条，共 25 条', { exact: true }).waitFor();
     assert.deepEqual(requests.map(item => item.method + ' ' + item.path + item.search), ['GET /audit?page=2&page_size=10&max_id=25'], 'in-place retry replays only the failed audit page');
-    assert.equal(await smtpDraft.inputValue(), 'fixture unsaved draft', 'in-place recovery preserves the unsaved SMTP draft');
+    assert(await policyHandle.evaluate(node => node.isConnected), 'audit changes leave the compatibility setting in place');
     // Archiving moves the confirmed snapshot range into the archived view with exact counts in the
     // dialog; a record written mid-confirmation stays current, and the SMTP draft survives it all.
-    await smtpDraft.fill('fixture unsaved draft');
     auditEntries.unshift({ id: 26, at: '2026-11-02T08:30:00Z', action: 'engine.tick', target: 'live-26', status: 'ok', detail: '归档确认期间新增' });
     const dialogMessages = [];
     const captureDialog = dialog => dialogMessages.push(dialog.message());
@@ -973,14 +1062,13 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
     await auditSection.locator('.table-page-nav button[data-page="3"]').click();
     await auditSection.getByText('显示第 21 到 25 条，共 25 条', { exact: true }).waitFor();
     assert.equal(await auditRows.count(), 5, 'the archived view paginates the full archived range');
-    assert.equal(await smtpDraft.inputValue(), 'fixture unsaved draft', 'the unsaved SMTP draft survives archiving and view switches');
+    assert(await policyHandle.evaluate(node => node.isConnected), 'audit changes leave the compatibility setting in place');
     requests.length = 0;
     await auditSection.getByLabel('记录范围', { exact: true }).selectOption('current');
     await auditSection.getByText('显示第 1 到 1 条，共 1 条', { exact: true }).waitFor();
     assert.deepEqual(requests.map(item => item.method + ' ' + item.path + item.search), ['GET /audit?page=1&page_size=10'], 'switching back reads the current scope fresh');
     auditEntries.shift();
     auditBoundary = 0;
-    await smtpDraft.fill('');
     // Legacy hash anchors still resolve to their sections on the system page.
     for (const [hash, anchor] of [['audit', 'system-audit'], ['compatibility', 'system-compatibility']]) {
       await page.goto(`${origin}/_helper/setup#${hash}`);
@@ -989,7 +1077,7 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
       assert.equal(await page.locator(`#${anchor}`).count(), 1);
     }
     await page.setViewportSize(systemViewport);
-    await page.goto(origin + '/_helper/setup#system');
+    await page.goto(origin + '/_helper/setup#smtp');
     await page.locator('#system-mail .pill').first().waitFor();
     const mail = page.locator('#system-mail');
     const secret = mail.getByLabel('SMTP 密码', { exact: true });
@@ -1004,16 +1092,16 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
     await saveMail.click(); await feedback.getByText('连接成功', { exact: true }).waitFor();
     assert.deepEqual(smtpWrites(), [testOnly], 'an empty input only tests the configuration in effect, even without a saved secret');
     legacyMail = false;
-    for (const hash of ['rules', 'users']) {
+    for (const hash of ['rules', 'automations', 'users']) {
       await page.goto(`${origin}/_helper/setup#${hash}`);
-      const warning = page.locator('.notice.warning').filter({ hasText: `邮件服务尚未就绪：${missingSecret}` });
-      const link = warning.getByRole('link', { name: '去处理', exact: true });
-      await link.waitFor(); assert.equal(await link.getAttribute('href'), '#system');
+      const warning = page.locator('.notice.warning').filter({ hasText: '邮件服务尚未就绪' }).filter({ hasText: missingSecret });
+      const link = warning.getByRole('link', { name: '去配置', exact: true });
+      await link.waitFor(); assert.equal(await link.getAttribute('href'), '#smtp');
       await link.click(); await mail.locator('.pill.amber').waitFor();
     }
     assert.equal(await mail.locator('.pill.amber').textContent(), '未配置');
     await mail.getByText(missingSecret, { exact: true }).waitFor();
-    await facts.getByText(missingSecret, { exact: true }).waitFor();
+    await gotoPage('system'); await facts.getByText(missingSecret, { exact: true }).waitFor(); await gotoPage('smtp'); await secret.waitFor();
     assert.deepEqual(await secret.evaluate(node => [node.type, node.autocomplete, node.spellcheck, node.placeholder]), ['password', 'new-password', false, '输入 sub2api 后台使用的 SMTP 密码']);
     const fixtureSecret = 'fixture-only mail value';
     rejectSmtpSave = true; await secret.fill(fixtureSecret); await saveMail.click();
@@ -1024,7 +1112,7 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
     rejectSmtpSave = false; await saveMail.click(); await feedback.getByText('连接成功', { exact: true }).waitFor();
     assert.deepEqual(smtpWrites(), [testOnly, putSecret, putSecret, testOnly]);
     assert.equal(await secret.inputValue(), ''); assert.equal(await secret.getAttribute('placeholder'), '已保存，留空保持不变');
-    await facts.getByText('跟随 sub2api 的 SMTP 设置', { exact: true }).waitFor();
+    await gotoPage('system'); await facts.getByText('跟随 sub2api 的 SMTP 设置', { exact: true }).waitFor(); await gotoPage('smtp'); await secret.waitFor();
     assert.equal(await mail.locator('.pill.green').textContent(), '已配置');
     await clearMail.waitFor();
     failSmtpTest = true; await saveMail.click(); await feedback.getByText('SMTP 账号或密码不正确', { exact: true }).waitFor();
@@ -1042,9 +1130,9 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
     assert.equal(smtpWrites().at(-1)[0], 'POST', 'a server that needs no login is tested without saving anything');
     noLogin = false;
     // A page that finishes after the user moved on must neither replace nor rename the page on screen.
-    await page.goto(origin + '/_helper/setup#rules'); await page.locator('#rules-schedules').waitFor();
+    await page.goto(origin + '/_helper/setup#rules'); await page.locator('#rules-users').waitFor();
     holdCompatibility = true;
-    await page.goto(origin + '/_helper/setup#system'); await page.locator('#main .loading').waitFor();
+    await page.goto(origin + '/_helper/setup#compatibility'); await page.locator('#main .loading').waitFor();
     for (let tries = 0; !pendingCompatibility.length && tries < 200; tries++) await new Promise(resolve => setTimeout(resolve, 10));
     assert.equal(pendingCompatibility.length, 1, 'the slow page is waiting on its held request');
     await page.goto(origin + '/_helper/setup#analytics'); await page.locator('.helper-gallery-admin-catalog').waitFor();
@@ -1057,7 +1145,10 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
     const schedulesSection = page.locator('#rules-schedules');
     const usersSection = page.locator('#rules-users');
     const automationsSection = page.locator('#rules-automations');
-    await page.goto(origin + '/_helper/setup#schedules'); await schedulesSection.getByRole('button', { name: /新建调度/ }).click();
+    await expectTab('schedules', '启停时段');
+    await schedulesSection.getByRole('heading', { name: '启停时段规则', exact: true }).waitFor();
+    await schedulesSection.getByText('还没有启停时段规则', { exact: true }).waitFor();
+    await schedulesSection.getByRole('button', { name: /新建调度/ }).click();
     const dialog = page.locator('#editor'); await dialog.waitFor(); const modalPadding = await dialog.locator('.dialog-header').evaluate(node => getComputedStyle(node).paddingLeft); assert.equal(modalPadding, '16px'); assert.equal(await dialog.locator('h2').evaluate(node => getComputedStyle(node).fontSize), '18px');
     assert.equal(await dialog.locator('details.more-settings').evaluate(node => node.open), false, 'schedule more-settings collapsed by default');
     await dialog.locator('input[name="account_ids"][value="1"]').check();
@@ -1083,10 +1174,14 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
     await page.getByText('规则已启用', { exact: true }).waitFor();
     assert.equal(schedules[0].enabled, true);
 
-    // The rules-table title shares its name with mail-history rows' rule names; scope to the rules card.
-    const reminderRulesCard = usersSection.locator('.card').filter({ has: page.getByRole('heading', { name: '闲置用户提醒规则', exact: true }) });
-    await page.goto(origin + '/_helper/setup#rules'); await reminderRulesCard.getByText('旧闲置提醒规则', { exact: true }).waitFor();
-    await usersSection.getByRole('button', { name: '编辑', exact: true }).first().click();
+    // Idle reminders and reward/mark rules share a tab, but not a save path.
+    const reminderRulesCard = page.locator('#main .card').filter({ has: page.getByRole('heading', { name: '闲置用户提醒规则', exact: true }) });
+    requests.length = 0;
+    await expectTab('automations', '用户自动化'); await reminderRulesCard.getByText('旧闲置提醒规则', { exact: true }).waitFor();
+    await automationsSection.waitFor();
+    assert.equal(await page.locator('#mail-history-card, #rules-users').count(), 0);
+    assert(!requests.some(r => r.path.startsWith('/mail-history') || r.path === '/email-templates'));
+    await reminderRulesCard.getByRole('button', { name: '编辑', exact: true }).first().click();
     assert.equal(await dialog.locator('details.more-settings').evaluate(node => node.open), false);
     // A plain form checkbox must never borrow the small pill .switch track: it should read as one
     // normal-width line next to its caption, and write nothing to the server until Save is clicked.
@@ -1105,10 +1200,13 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
     await dialog.locator('input[name="disable_after_email"]').check();
     assert.equal(writes.length, writesBeforeToggle, 'a form checkbox writes nothing until Save');
     await dialog.getByRole('button', { name: '保存', exact: true }).click();
-    await usersSection.getByText('超过 45 天未使用', { exact: true }).waitFor();
+    await reminderRulesCard.getByText('超过 45 天未使用', { exact: true }).waitFor();
     assert.equal(rules[0].name, '旧闲置提醒规则');
     assert.equal(rules[0].days, 45);
     assert.equal(rules[0].disable_after_email, true);
+    await expectTab('rules', '邮件管理');
+    await page.locator('#mail-history-card').waitFor();
+    assert.equal(await reminderRulesCard.count(), 0);
     await usersSection.getByRole('button', { name: '新建邮件模板', exact: true }).click();
     await dialog.locator('input[name="name"]').fill('节假日维护模板');
     await dialog.locator('input[name="subject"]').fill('维护通知 · {username}');
@@ -1120,7 +1218,7 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
     await usersSection.getByText('节假日维护模板', { exact: true }).waitFor();
     assert.equal(emailTemplates.length, 2);
     assert.equal(emailTemplates[1].color, 'green');
-    const builtInRow = usersSection.getByRole('row').filter({ has: page.getByText('内置', { exact: true }) });
+    const builtInRow = usersSection.getByRole('listitem').filter({ has: page.getByText('内置', { exact: true }) });
     assert.equal(await builtInRow.getByRole('button', { name: '删除' }).count(), 0);
     await builtInRow.getByRole('button', { name: '编辑', exact: true }).click();
     await dialog.locator('input[name=name]').fill('夜间维护');
@@ -1132,7 +1230,7 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
     await builtInRow.getByText('服务维护通知', { exact: true }).waitFor();
     assert.deepEqual(emailTemplates[0], builtin);
     assert.equal(await usersSection.locator('.tone-swatch[data-tone="green"]').count(), 1, 'the template list shows its colour');
-    assert.equal(await usersSection.getByRole('row').filter({ hasText: '节假日维护模板' }).getByText('绿色', { exact: true }).count(), 1);
+    assert.equal(await usersSection.getByRole('listitem').filter({ hasText: '节假日维护模板' }).getByText('绿色', { exact: true }).count(), 1);
 
     const reminderTitle = dialog.getByRole('heading', { name: '测试提醒', exact: true });
     const reminderSend = dialog.getByRole('button', { name: '发送测试提醒', exact: true });
@@ -1158,7 +1256,7 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
     await page.locator('#main').getByRole('button', { name: '重试', exact: true }).click();
     await page.locator('#main').getByText('共 7 位用户', { exact: true }).waitFor();
     const readsBeforeUsers = combinedReads().length; // the mail-warning detour and the retry opened this page already
-    await page.goto(origin + '/_helper/setup#rules');
+    await page.goto(origin + '/_helper/setup#automations');
     await reminderRulesCard.getByText('旧闲置提醒规则', { exact: true }).waitFor();
     await page.goto(origin + '/_helper/setup#users');
     const firstUser = userRow('first@example.test'), secondUser = userRow('second@example.test');
@@ -1301,9 +1399,11 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
     assert.deepEqual(reminderWrites()[0].body, { rule_id: 2, token: previewToken(2, 2) });
     assert.equal(reminderWrites()[0].path, '/_helper/api/admin/users/2/reminder-test');
 
-    await page.goto(origin + '/_helper/setup#rules');
-    // Mail history card in #rules-users: paginated locally, filterable by kind, never calls render().
-    const mailHistoryCardEl = usersSection.locator('.card').filter({ has: page.getByRole('heading', { name: '邮件发送记录', exact: true }) });
+    await page.goto(origin + '/_helper/setup#mail-history');
+    // The former history hash opens the combined mail tab and targets history.
+    await usersSection.waitFor();
+    assert.equal(await page.locator('.helper-subtab.active').textContent(), '邮件管理');
+    const mailHistoryCardEl = page.locator('.card').filter({ has: page.getByRole('heading', { name: '邮件发送记录', exact: true }) });
     await mailHistoryCardEl.locator('tbody tr').first().waitFor();
     assert.equal(await mailHistoryCardEl.locator('tbody tr').count(), 20, 'mail history page 1 shows 20 rows');
     await mailHistoryCardEl.getByText('显示第 1 到 20 条，共 26 条', { exact: true }).waitFor();
@@ -1344,7 +1444,8 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
     await mailHistoryCardEl.getByText('显示第 21 到 26 条，共 26 条', { exact: true }).waitFor();
     await mailHistoryCardEl.locator('.table-page-nav button[data-page="1"]').click();
     await mailHistoryCardEl.getByText('显示第 1 到 20 条，共 26 条', { exact: true }).waitFor();
-    await usersSection.getByRole('row').filter({ hasText: rules[0].name }).getByRole('button', { name: '测试邮件' }).click();
+    await gotoPage('automations');
+    await reminderRulesCard.getByRole('row').filter({ hasText: rules[0].name }).getByRole('button', { name: '测试邮件' }).click();
     await reminderTitle.waitFor(); assert.equal(await reminderRule.inputValue(), '1');
     assert.match(await reminderRule.locator('option:checked').textContent(), /已暂停/);
     assert.equal(await reminderUser.getByRole('option', { name: '无邮箱 · #3' }).evaluate(option => option.matches(':disabled')), true);
@@ -1365,10 +1466,11 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
     const delayedSend = new Promise(resolve => { finishSend = resolve; });
     const inFlight = new Promise(resolve => { sendStarted = resolve; });
     await page.route('**/users/1/reminder-test', async route => { sendStarted(); await delayedSend; await route.continue(); }, { times: 1 });
-    await usersSection.getByRole('row').filter({ hasText: rules[0].name }).getByRole('button', { name: '测试邮件' }).click();
+    await reminderRulesCard.getByRole('row').filter({ hasText: rules[0].name }).getByRole('button', { name: '测试邮件' }).click();
     await reminderUser.selectOption('1'); await dialog.getByText('您好 first', { exact: true }).waitFor();
     await reminderSend.click(); await inFlight;
     await dialog.getByRole('button', { name: '取消', exact: true }).click();
+    await gotoPage('rules');
     await usersSection.getByRole('button', { name: '新建邮件模板', exact: true }).click();
     const draftName = dialog.locator('input[name="name"]'); await draftName.fill('保留未保存的草稿');
     finishSend(); await page.getByText('测试提醒已发送给 first@example.test', { exact: true }).waitFor();
@@ -1376,7 +1478,7 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
     assert(await dialog.isVisible(), 'late send completion preserves the new editor');
     assert.equal(await draftName.inputValue(), '保留未保存的草稿');
     await dialog.getByRole('button', { name: '取消', exact: true }).click();
-    // Sending a test reminder from #rules refreshed the mail history card in place.
+    await gotoPage('mail-history'); // read the new message, not a stale cached list
     await mailHistoryCardEl.getByText('显示第 1 到 20 条，共 27 条', { exact: true }).waitFor();
 
     await page.goto(origin + '/_helper/setup#automations'); await automationsSection.getByText('旧月度奖励规则', { exact: true }).waitFor();
@@ -1471,10 +1573,12 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
     assert.equal(await customAutomationRow.locator('td:first-child').textContent(), '旧月度奖励规则月度用量排名奖励', 'a custom name keeps the type label underneath it');
     // Rules keep rule configuration only: no settlement history request or card.
     const statisticsRequests = () => requests.map(r => r.path).filter(path => /^\/(analytics|settlements|benchmark)/.test(path));
-    requests.length = 0; await page.goto(origin + '/_helper/setup#rules'); await reminderRulesCard.getByText('旧闲置提醒规则', { exact: true }).waitFor(); await page.waitForLoadState('networkidle');
+    requests.length = 0; await gotoPage('rules'); await usersSection.waitFor(); await mailHistoryCardEl.waitFor(); await page.waitForLoadState('networkidle');
     assert.equal(await page.locator('#main').getByText('月度结算记录', { exact: true }).count(), 0, 'monthly settlement history no longer renders in rules');
     assert.deepEqual(statisticsRequests(), [], 'rules requests no settlement history or metrics');
-    assert.equal(await automationsSection.getByRole('link', { name: '结算记录', exact: true }).getAttribute('href'), '#rewards', 'rules link to the relocated settlement history');
+    assert(!requests.some(r => r.path === '/rules' || r.path === '/automations'));
+    assert.equal(await automationsSection.count(), 0); await gotoPage('automations');
+    assert.equal(await automationsSection.getByRole('link', { name: '结算记录', exact: true }).getAttribute('href'), '#settlements', 'rules link to the relocated settlement history');
 
     // 智商检测 keeps the gallery only: no fixed-question self-test and no statistics.
     requests.length = 0; await page.goto(origin + '/_helper/setup#analytics'); await page.locator('.helper-gallery-admin-catalog').waitFor(); await page.waitForLoadState('networkidle');
@@ -1487,60 +1591,57 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
     assert.equal(await galleryConfigs.count(), 2, 'both model configs appear in the same upstream group');
     await page.screenshot({ path: path.join(directory, 'analytics-gallery-only.png'), fullPage: true });
 
-    // 排名与奖励: settlement records, model costs and user ranking each load and fail on their own.
+    // The split views must not request each other's data, even when an endpoint is unavailable.
     const mainRegion = page.locator('#main'), records = page.locator('#rewards-settlements');
     const rowText = async index => (await records.locator('tbody tr').nth(index).textContent()).replace(/\s+/g, ' ');
-    requests.length = 0; holdMetrics = true;
-    await page.goto(origin + '/_helper/setup#rewards'); await page.locator('#rewards-settlements .card').waitFor();
+    requests.length = 0; await gotoPage('settlements');
     await records.locator('table').waitFor();
-    assert.equal(await mainRegion.getByText('正在读取统计数据…', { exact: true }).count(), 2, 'both metric cards show their own loading state');
+    assert.equal(await mainRegion.getByText('正在读取统计数据…', { exact: true }).count(), 0, 'no metric loads under settlements');
     assert.equal(await records.getByText('正在读取结算记录…', { exact: true }).count(), 0, 'settlement records do not wait for metrics');
     assert.equal(await records.locator('tbody tr').count(), 4, 'settlement history moved out of rules');
-    const pricing = page.locator('#rewards-settlements + #rewards-pricing.rules-section');
-    await pricing.getByRole('heading', { name: '定价设置' }).waitFor();
-    await pricing.getByText('折算基准用于模型价格比较、成本项和外币流水，不改变站点计费。', { exact: true }).waitFor();
-    await pricing.getByRole('button', { name: '编辑折算基准' }).waitFor();
-    assert.equal(await pricing.getByRole('button', { name: '新增成本项' }).count(), 0, 'costs are managed only in operations');
-    await pricing.locator('.empty').getByText('暂无补录模型信息').waitFor();
-    assert.deepEqual([...new Set(requests.map(r => r.path).filter(path => !['/status', '/gallery'].includes(path)))].sort(), ['/analytics/models', '/analytics/ranking', '/automations', '/price-comparison', '/pricing-settings', '/settlements'], 'rewards loads records, pricing settings and both metrics');
+    assert.deepEqual([...new Set(requests.map(r => r.path))].sort(), ['/automations', '/settlements', '/status']);
     assert((await rowText(0)).startsWith('2026-102026-10-01 — 2026-10-311#101$80$245.80已发放旧月度奖励规则'), 'latest month ranks first and resolves the originating rule');
     assert.equal(await records.locator('tbody tr').first().locator('td').last().textContent(), '已核对余额记录');
     assert((await rowText(2)).includes('3#103$10$128.60待人工核对旧月度奖励规则') && (await rowText(2)).includes('fixture：发放结果未知，等待人工核对'), 'uncertain payout keeps its manual-review status and reason');
     assert((await rowText(3)).includes('已跳过') && (await rowText(3)).includes('规则 #removed-rule'), 'records of deleted rules keep the rule ID fallback');
     await records.getByText('存在待核对的发放记录，这些记录不会自动重试。请先在 sub2api 核查余额变更记录，确认结果后再处理，避免重复奖励。', { exact: true }).waitFor();
-    assert.equal(pendingMetrics.length, 2);
-    // Requests are concurrent; the first socket to reach the fixture may be the ranking one.
-    const metricResponse = path => pendingMetrics.find(res => new URL(res.req.url, origin).pathname === '/_helper/api/admin' + path);
-    const modelsResponse = metricResponse('/analytics/models'), rankingResponse = metricResponse('/analytics/ranking');
-    assert(modelsResponse && rankingResponse, 'both distinct metric endpoints are pending');
-    pendingMetrics.length = 0;
-    modelsResponse.writeHead(403, { 'Content-Type': 'application/json' }); modelsResponse.end(JSON.stringify({ detail: '此统计暂不可用' }));
-    rankingResponse.writeHead(200, { 'Content-Type': 'application/json' }); rankingResponse.end(JSON.stringify(metricReply('/analytics/ranking')));
-    holdMetrics = false;
-    await mainRegion.getByText('此统计暂不可用', { exact: true }).waitFor(); await mainRegion.getByText('fixture-user', { exact: true }).waitFor();
-    assert.equal(await mainRegion.getByText('此统计暂不可用', { exact: true }).count(), 1, 'a denied metric reports an error in its own card only');
+    const pricing = page.locator('#business-costs');
+    requests.length = 0; await gotoPage('costs');
+    await pricing.getByRole('heading', { name: '分组月费' }).waitFor();
+    await pricing.getByLabel('选择分组', { exact: true }).waitFor();
+    await pricing.getByRole('button', { name: '编辑折算基准' }).waitFor();
+    assert.equal(await pricing.getByRole('button', { name: '新增成本项' }).count(), 0, 'costs are managed only in operations');
+    await pricing.locator('.empty').getByText('暂无补录模型信息').waitFor();
+    assert.deepEqual([...new Set(requests.map(r => r.path))].sort(), ['/group-costs', '/price-comparison', '/pricing-settings', '/status']);
+    const modelsCard = mainRegion.locator('.card').filter({ has: page.getByRole('heading', { name: '模型维度价格统计' }) });
+    const rankingCard = mainRegion.locator('.card').filter({ has: page.getByRole('heading', { name: '用户用量排名' }) });
+    const openMetric = async card => {
+      await gotoPage(card === modelsCard ? 'pricing' : 'rewards');
+      await card.locator('tbody tr').first().waitFor();
+    };
+    metricFailure['/analytics/models'] = 403;
+    await gotoPage('pricing'); await mainRegion.getByText('此统计暂不可用', { exact: true }).waitFor();
+    assert.equal(await mainRegion.getByText('此统计暂不可用', { exact: true }).count(), 1);
     assert.equal(await mainRegion.getByText('正在读取统计数据…', { exact: true }).count(), 0);
-    assert.equal(await records.locator('tbody tr').count(), 4, 'settlement records remain available when a metric fails');
-    await page.screenshot({ path: path.join(directory, 'rewards-metric-denied.png'), fullPage: true });
+    await page.screenshot({ path: path.join(directory, 'pricing-metric-denied.png'), fullPage: true });
+    delete metricFailure['/analytics/models'];
     failSettlements = true; metricCoverage = 'unavailable';
-    await page.reload(); await records.getByText('结算记录读取失败：结算记录暂不可用', { exact: true }).waitFor();
-    await mainRegion.getByText('fixture-model', { exact: true }).waitFor(); await mainRegion.getByText('fixture-user', { exact: true }).waitFor();
+    await gotoPage('settlements'); await records.getByText('结算记录读取失败：结算记录暂不可用', { exact: true }).waitFor();
     assert.equal(await records.locator('table').count(), 0, 'failed records show an error instead of an empty history');
-    assert.equal(await mainRegion.locator('table').count(), 2, 'metrics still render when the records request fails');
+    await openMetric(rankingCard); await openMetric(modelsCard);
     await mainRegion.getByText('公开价格库暂不可用。', { exact: true }).waitFor();
     const uncoveredModels = mainRegion.locator('.card').filter({ has: page.getByRole('heading', { name: '模型维度价格统计' }) });
     for (const name of ['参考用量价', '价格对比']) assert.equal(await uncoveredModels.getByRole('columnheader', { name, exact: true }).count(), 1, 'all-null prices keep their header');
     assert.equal(await uncoveredModels.getByRole('columnheader', { name: '上游账号记账成本', exact: true }).count(), 0, 'account cost is present only when supplied');
     failSettlements = false; metricCoverage = 'ok';
-    await page.reload(); await records.locator('table').waitFor(); await mainRegion.getByText('fixture-model', { exact: true }).waitFor(); await mainRegion.getByText('fixture-user', { exact: true }).waitFor();
-    assert.equal(await mainRegion.locator('table').count(), 3); assert.equal(await mainRegion.locator('.notice.error').count(), 0);
+    await gotoPage('settlements'); await records.locator('table').waitFor(); await openMetric(rankingCard);
+    assert.equal(await mainRegion.locator('table').count(), 1); assert.equal(await mainRegion.locator('.notice.error').count(), 0);
     assert.equal(await page.getByRole('link', { name: '排名与奖励', exact: true }).getAttribute('aria-current'), 'page');
     // Metric tables: column 0 is pinned, the column order never follows the server's JSON field order, and rows page client-side.
-    const [modelsCard, rankingCard] = [0, 1].map(index => mainRegion.locator('#rewards-pricing + .overview-grid > .card').nth(index));
     assert.equal(await rankingCard.locator('.card-header p').textContent(), '近 30 天：2026 年 11 月 11 日至 12 月 10 日', 'ranking card header subtitle displays exact date range');
-    assert.deepEqual(await modelsCard.locator('thead th').allTextContents(), ['模型', '请求数', '输入 Token', '输出 Token', '缓存读取 Token', '缓存写入 Token', '总 Token', '用量扣费（额度）', '本站折算价', '参考用量价', '价格对比', '站内标准计费', '上游账号记账成本'], 'models lead with the model name, then usage and cost; a field only the last row carries still gets its column');
     assert.deepEqual(await rankingCard.locator('thead th').allTextContents(), ['邮箱', '排名', '用户', '请求数', '输入 Token', '输出 Token', 'Token', '用量扣费（额度）', '用户 ID'], 'ranking leads with the email and closes with the numeric user ID although the server listed user_id first');
     for (const [card, first] of [[modelsCard, 'fixture-model'], [rankingCard, 'fixture-user@example.test']]) {
+      await openMetric(card);
       assert.equal(await card.locator('thead th.sticky-col').count(), 1, 'exactly the first header is pinned');
       assert.equal(await card.locator('thead th').first().evaluate(node => node.classList.contains('sticky-col')), true, 'the first header is the pinned one');
       const pinned = card.locator('tbody td.sticky-col').first();
@@ -1551,6 +1652,8 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
       assert.deepEqual(await card.locator('.table-page-nav button').evaluateAll(nodes => nodes.map(node => node.getAttribute('aria-label') || node.textContent)), ['上一页', '1', '2', '下一页']);
       assert.equal(await card.locator('.table-page-nav [aria-current="page"]').textContent(), '1');
     }
+    await openMetric(modelsCard);
+    assert.deepEqual(await modelsCard.locator('thead th').allTextContents(), ['模型', '请求数', '输入 Token', '输出 Token', '缓存读取 Token', '缓存写入 Token', '总 Token', '用量扣费（额度）', '本站折算价', '参考用量价', '价格对比', '站内标准计费', '上游账号记账成本'], 'models lead with the model name, then usage and cost; a field only the last row carries still gets its column');
     const modelRows = modelsCard.locator('tbody tr');
     const modelGroup = modelsCard.getByRole('combobox', { name: 'API Key 所属分组' });
     const modelHeadline = modelsCard.getByRole('heading', { name: '预计节省 ¥0.80（5.71%）', exact: true });
@@ -1583,6 +1686,7 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
     for (const [index, expected] of ['rgb(236, 253, 245)', 'rgb(254, 242, 242)'].entries()) {
       assert.deepEqual(await modelRows.nth(index).locator('td').evaluateAll(cells => [...new Set(cells.map(c => getComputedStyle(c).backgroundColor))]), [expected]);
     }
+    await openMetric(rankingCard);
     const rankingRows = rankingCard.locator('tbody tr');
     assert.deepEqual(await rankingRows.evaluateAll(rows => rows.slice(0, 4).map(row => row.className)), ['metric-top-1', 'metric-top-2', 'metric-top-3', '']);
     // Each entry is [rest, hover, left accent] in rank order.
@@ -1616,21 +1720,24 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
     const noEmail = rankingCard.locator('tbody tr').nth(1).locator('td.sticky-col');
     assert.equal(await noEmail.textContent(), 'fixture-user-2'); assert.equal(await noEmail.getAttribute('title'), 'fixture-user-2');
     // Each card pages on its own.
+    await openMetric(modelsCard);
     await modelsCard.getByRole('button', { name: '下一页', exact: true }).click();
     await modelsCard.getByText('显示第 11 到 12 条，共 12 条', { exact: true }).waitFor();
     assert.equal(await modelsCard.locator('tbody tr').count(), 2, 'the last page shows the remaining rows');
     assert(await modelHeadline.isVisible(), 'the complete official total remains on page two');
     assert.equal(await modelsCard.getByRole('button', { name: '下一页', exact: true }).isDisabled(), true, 'the last page has nothing after it');
     assert.equal(await modelsCard.locator('tbody td.sticky-col').first().textContent(), 'fixture-model-11');
-    assert.equal(await rankingCard.locator('tbody tr').count(), 10, 'paging one card leaves the other where it was');
+    await openMetric(rankingCard);
+    assert.equal(await rankingCard.locator('tbody tr').count(), 10, 'separate ranking opens on its own first page');
     assert.equal(await rankingCard.locator('.table-pagination-summary').textContent(), '显示第 1 到 10 条，共 12 条');
     await rankingCard.getByRole('button', { name: '下一页', exact: true }).click();
     await rankingCard.getByText('显示第 11 到 12 条，共 12 条', { exact: true }).waitFor();
     assert.equal(await rankingCard.locator('tbody tr').count(), 2);
     assert.deepEqual(await rankingCard.locator('tbody tr td:nth-child(2)').allTextContents(), ['11', '12'], 'an ordered admin list without explicit ranks continues the numbering on page two');
-    assert.equal(await modelsCard.locator('tbody tr').count(), 2);
+    assert.equal(await modelsCard.count(), 0);
     assert.equal(await rankingCard.locator('tbody td.sticky-col').last().getAttribute('title'), 'fixture-user-12@example.test');
     for (const card of [modelsCard, rankingCard]) {
+      await openMetric(card);
       await card.getByRole('combobox', { name: '每页条数' }).selectOption('20');
       await card.getByText('显示第 1 到 12 条，共 12 条', { exact: true }).waitFor();
       assert.equal(await card.locator('tbody tr').count(), 12, 'a larger page shows every row');
@@ -1644,7 +1751,7 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
     assert.equal(await longEmailCell.evaluate(isClipped), false, 'the full address fits the desktop ranking column');
     await page.screenshot({ path: path.join(directory, 'rewards-desktop.png'), fullPage: true });
     const reviewAction = settlements[0].actions[2]; reviewAction.status = 'done';
-    await page.reload(); await records.locator('table').waitFor();
+    await gotoPage('settlements'); await records.locator('table').waitFor();
     assert.equal(await records.locator('.notice.warning').count(), 0, 'completed-only history needs no uncertain-payout warning');
     assert(!(await records.textContent()).includes('null'), 'optional warning never renders a literal null');
     reviewAction.status = 'needs_review';
@@ -1653,9 +1760,11 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
     // Scrolled sideways on a phone, the pinned column stays on the table's left edge, leaves room for the
     // other columns, and the pagination controls wrap inside the card instead of being clipped.
     await page.setViewportSize({ width: 390, height: 844 });
+    await openMetric(rankingCard);
     assert.equal(await longEmailCell.evaluate(isClipped), true, 'the same address still truncates on a phone');
     assert.equal(await longEmailCell.getAttribute('title'), longEmail, 'the truncated address keeps its full title');
     for (const [card, name] of [[modelsCard, 'models'], [rankingCard, 'ranking']]) {
+      await openMetric(card);
       const pinned = await card.evaluate(async node => {
         const wrap = node.querySelector('.table-wrap');
         wrap.scrollLeft = 120;
@@ -1683,6 +1792,7 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
         assert.equal(await rankingRows.nth(1).getAttribute('class'), 'metric-top-1', 'the API rank takes priority over row order');
       }
       for (const card of [modelsCard, rankingCard]) {
+        await openMetric(card);
         for (const target of steps) await card.getByRole('button', { name: target, exact: true }).click();
         const bar = await card.locator('.table-page-nav').evaluate(node => ({ names: [...node.querySelectorAll('button, .table-page-ellipsis')].map(item => item.getAttribute('aria-label') || item.textContent), current: node.querySelector('[aria-current="page"]')?.textContent,
           right: node.getBoundingClientRect().right, cardRight: node.closest('.card').getBoundingClientRect().right, rows: node.closest('.card').querySelectorAll('tbody tr').length }));
@@ -1696,7 +1806,7 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
     const costCard = mainRegion.locator('.card').filter({ has: page.getByRole('heading', { name: '成本项', exact: true }) });
     const priceCard = pricing.locator('.card').filter({ has: page.getByRole('heading', { name: '模型官方信息补录', exact: true }) });
     const openCosts = async () => { await page.goto(origin + '/_helper/setup#operations'); await costCard.getByRole('button', { name: '新增成本项' }).waitFor(); };
-    const openPrices = async () => { await page.goto(origin + '/_helper/setup#rewards'); await priceCard.getByRole('button', { name: '补录模型信息' }).waitFor(); };
+    const openPrices = async () => { await page.goto(origin + '/_helper/setup#costs'); await priceCard.getByRole('button', { name: '补录模型信息' }).waitFor(); };
     await openCosts();
     const lastPricingPut = () => writes.filter(w => w.path.endsWith('/pricing-settings') && w.method === 'PUT').at(-1).body;
     const submitPricing = () => dialog.getByRole('button', { name: '保存', exact: true }).click();
@@ -1906,7 +2016,7 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
       'fixture-gamma': { input: null, output: null, cache_read: null, cache_write: null, context_tokens: 200000 },
       [longModel]: { input: '3.50', output: null, cache_read: null, cache_write: null },
     };
-    // Already on #rewards: a same-fragment navigation would not re-read this fixture.
+    // Already on #costs: a same-fragment navigation would not re-read this fixture.
     await page.reload();
     await priceCard.getByText('显示第 1 到 3 条，共 4 条', { exact: true }).waitFor();
     assert.equal(await priceCard.locator('.supplement-row').count(), 3, 'the first page shows exactly three rows');
@@ -1914,24 +2024,22 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
     assert.deepEqual(await priceCard.locator('.supplement-row details').evaluateAll(nodes => nodes.map(node => node.open)), [false, false, false], 'the detail grids start collapsed');
     assert.equal(await priceCard.getByRole('combobox', { name: '每页条数' }).count(), 0, 'the supplement page size is fixed');
     const groupCosts = pricing.locator('.helper-gc');
-    const groupSnapshot = { groups: [{ id: 1, name: '按量分组' }, { id: 2, name: '公开备用' }], items: [], allocations: [],
-      subscriptions: [{ platform: 'openai', name: 'OpenAI', paid_cny: '300.00', entries: 2 }], start_date: '2026-11-01', end_date: '2026-11-30' };
-    await page.route('**/_helper/api/admin/group-costs', async route => {
-      const request = route.request();
-      if (request.method() === 'PUT') {
-        assert.equal(request.headers()['if-match'], '"cost-v1"');
-        groupSnapshot.allocations = [request.postDataJSON()];
-      }
-      await route.fulfill({ headers: { ETag: groupSnapshot.allocations.length ? '"cost-v2"' : '"cost-v1"' }, json: groupSnapshot });
-    });
-    await groupCosts.getByRole('button', { name: '编辑分组成本' }).click();
+    assert.equal(await groupCosts.getByRole('button', { name: '编辑分组成本' }).count(), 0);
     await groupCosts.getByLabel('选择分组').selectOption('2');
     await groupCosts.getByRole('checkbox', { name: /OpenAI/ }).check();
     await groupCosts.getByLabel(/OpenAI 在本组/).fill('60');
     await groupCosts.getByText('本组折合月费：¥180.00').waitFor();
-    const metricRow = await modelsCard.locator('tbody tr').first().elementHandle();
-    const settlementRow = await records.locator('tbody tr').first().elementHandle();
-    await rankingCard.locator('tbody tr').first().waitFor();
+    const costDraft = await groupCosts.getByLabel(/OpenAI 在本组/).elementHandle();
+    confirmDialogs = false;
+    const leaveCosts = page.waitForEvent('dialog'); await page.locator('.helper-subtab[href="#pricing"]').click();
+    assert.match((await leaveCosts).message(), /未保存/); confirmDialogs = true;
+    requests.length = 0;
+    await pricing.getByRole('button', { name: '编辑折算基准' }).click();
+    await dialog.locator('input[name=credits_per_cny]').fill('11');
+    await dialog.getByRole('button', { name: '保存', exact: true }).click();
+    await pricing.locator('.detail-grid dd').getByText('11', { exact: true }).waitFor();
+    assert.deepEqual(requests.map(r => `${r.method} ${r.path}`), ['PUT /price-comparison', 'GET /price-comparison']);
+    assert.equal(await costDraft.inputValue(), '60', 'editing the basis leaves the allocation draft intact');
     requests.length = 0;
     await supplementRow('fixture-alpha').locator('.supplement-summary').click();
     await priceCard.getByRole('button', { name: '下一页', exact: true }).click();
@@ -1940,8 +2048,7 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
     assert.equal(await priceCard.locator('.table-page-nav [aria-current="page"]').textContent(), '2');
     await page.waitForTimeout(150);
     assert.deepEqual(requests.map(r => r.method + ' ' + r.path), [], 'paging the supplements makes no requests');
-    assert.equal(await metricRow.evaluate(node => node.isConnected), true, 'paging leaves the models card untouched');
-    assert.equal(await settlementRow.evaluate(node => node.isConnected), true, 'paging leaves the settlement records untouched');
+    assert(await costDraft.evaluate(node => node.isConnected), 'paging leaves the cost editor untouched');
     assert.equal(await priceCard.locator('.supplement-row').filter({ hasText: 'fixture-alpha' }).count(), 0, 'paging replaces the rows instead of appending');
     const longRow = supplementRow(longModel);
     await expandSupplement(longRow);
@@ -1987,6 +2094,8 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
     assert.deepEqual(await priceCard.locator('.supplement-row .supplement-name').allTextContents(), ['fixture-alpha'], 'the edited row is appended last');
     assert.equal(await groupCosts.getByLabel(/OpenAI 在本组/).inputValue(), '60', 'paging, creating and editing preserve the cost draft');
     await groupCosts.getByRole('button', { name: '保存', exact: true }).click();
+    await page.waitForFunction(() => document.querySelector('.helper-gc .gc-group') && !document.querySelector('.helper-gc .gc-group').disabled);
+    await pricing.getByRole('link', { name: '查看分组回本' }).click();
     await modelsCard.getByText('比较范围：公开备用 · 2026-11-01 至 2026-11-30 · 全组用户的余额扣费', { exact: true }).waitFor();
     assert.equal(await modelGroup.inputValue(), '2', 'saving group 2 shows group 2 statistics');
     assert.deepEqual(groupSnapshot.allocations[0].platforms, [{ platform: 'openai', percent: '60' }]);
@@ -2033,9 +2142,10 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
     assert.equal(await automationsSection.getByRole('button', { name: '预览 / 执行', exact: true }).count(), monthlyCount, 'automation configuration and preview stay in rules; hidden legacy rows offer none');
     assert.deepEqual(statisticsRequests(), [], 'legacy #automations stays on rule configuration without requesting history or metrics');
     await page.setViewportSize({ width: 1280, height: 1000 }); await page.goto(origin + '/host');
-    const embedded = page.frameLocator('iframe'); await embedded.getByRole('button', { name: '保存域名', exact: true }).waitFor();
+    const embedded = page.frameLocator('iframe'); await embedded.locator('.module-tools').first().waitFor();
     assert.equal(await embedded.locator('.page-head, main h1').count(), 0, 'embedded console has no page-head or duplicate title');
     assert.equal(await embedded.locator('main').getAttribute('aria-label'), '功能与菜单', 'embedded console preserves accessible landmark name');
+    await page.evaluate(() => { document.querySelector('iframe').contentWindow.location.hash = 'menu'; });
     const reference = await page.locator('.native-reference button').evaluate(node => { const s = getComputedStyle(node); return { font: s.fontSize, line: s.lineHeight, family: s.fontFamily, padX: s.paddingLeft, padY: s.paddingTop, radius: s.borderRadius }; });
     const actual = await embedded.getByRole('button', { name: '保存域名', exact: true }).evaluate(node => { const s = getComputedStyle(node); return { font: s.fontSize, line: s.lineHeight, family: s.fontFamily, padX: s.paddingLeft, padY: s.paddingTop, radius: s.borderRadius }; });
     assert.deepEqual(actual, reference, 'embedded buttons exactly match pinned native .btn typography and shape');
@@ -2050,13 +2160,14 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
     const zoomed = await embedded.getByRole('button', { name: '保存域名', exact: true }).evaluate(node => node.getBoundingClientRect().height);
     const nativeZoomed = await page.locator('.native-reference button').evaluate(node => node.getBoundingClientRect().height);
     assert(Math.abs(zoomed - nativeZoomed / 2) < 1, `browser zoom keeps iframe CSS controls at native rem sizes: iframe=${zoomed}, native=${nativeZoomed}`);
+    await page.evaluate(() => { document.querySelector('iframe').contentWindow.location.hash = 'modules'; });
     assert.equal(await embedded.locator('.helper-switch').first().locator('span').last().evaluate(node => getComputedStyle(node).whiteSpace), 'nowrap');
     assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)); await page.screenshot({ path: path.join(directory, 'modules-iframe-zoom.png'), fullPage: true });
     await page.evaluate(() => { document.querySelector('iframe').contentWindow.location.hash = 'rewards'; });
-    await embedded.locator('#rewards-settlements table').waitFor(); await embedded.locator('.overview-grid tbody tr').first().waitFor();
+    await embedded.locator('main tbody tr').first().waitFor(); assert.equal(await embedded.locator('#rewards-settlements').count(), 0);
     assert.equal(await embedded.locator('main').getAttribute('aria-label'), '排名与奖励', 'embedded console names #rewards after its tab without a duplicate heading');
     assert.equal(await embedded.locator('.page-head, main h1').count(), 0);
-    assert.equal(await embedded.locator('#navigation .nav-item').count(), 7, 'embedded console offers the same seven tabs');
+    assert.equal(await embedded.locator('#navigation .nav-item').count(), 8, 'embedded console offers the same eight tabs');
     await page.goto(origin + '/_helper/setup#operations');
     await page.locator('.ov-table').waitFor();
     assert((await page.locator('.helper-ops').textContent()).includes('200.00'));

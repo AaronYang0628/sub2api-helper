@@ -70,12 +70,13 @@
       if (campaigns.items.length && campaigns.bar.parentNode !== document.body) drawCampaign(campaigns);
       return;
     }
-    const text = document.createTextNode(''), days = document.createTextNode('');
+    const text = element('span', { dir: 'auto' }), days = document.createTextNode('');
     const digits = Array.from({ length: 3 }, () => document.createTextNode(''));
     const [hh, mm, ss] = digits.map(node => element('b', {}, node));
-    const time = element('time', { role: 'timer' }, element('span', {}, '限时'), days, hh, ':', mm, ':', ss);
-    const bar = element('div', { class: 'helper-campaign-banner' }, time, element('span', { dir: 'auto' }, text));
-    campaigns = { main, layout, bar, text, time, days, digits, controller: new AbortController(), items: [], start: performance.now() };
+    const label = document.createTextNode('限时');
+    const time = element('time', { role: 'timer' }, element('span', {}, label), days, hh, ':', mm, ':', ss);
+    const bar = element('div', { class: 'helper-campaign-banner' }, time, text);
+    campaigns = { main, layout, bar, text, label, time, days, digits, controller: new AbortController(), items: [], start: performance.now() };
     refreshCampaigns(campaigns);
   }
   function currentCampaigns(view) {
@@ -95,6 +96,7 @@
     view.items = Number.isFinite(server) && Array.isArray(data.items) ? data.items
       .filter(item => typeof item?.text === 'string' && item.text.trim() && typeof item.end_at === 'string')
       .map(item => ({ text: item.text, end: received + (Date.parse(item.end_at) - server),
+        preset: item.banner_template === 'drop' || item.banner_template === 'compare',
         theme: CAMPAIGN_THEMES.includes(item.banner_theme) ? item.banner_theme : 'violet' })) : [];
     drawCampaign(view);
     view.poll = setTimeout(() => refreshCampaigns(view), 30000);
@@ -109,8 +111,20 @@
     const remaining = item.end - now, seconds = Math.ceil(remaining / 1000);
     const days = Math.floor(seconds / 86400);
     const hms = [Math.floor(seconds / 3600) % 24, Math.floor(seconds / 60) % 60, seconds % 60];
-    // Text node edits, unlike replacing children, don't trigger the page-wide row observer.
-    if (view.text.data !== item.text) view.text.data = item.text;
+    // Only rebuild the styled, text-only copy when rotating messages. Timer
+    // ticks must not wake the page-wide row observer with child-list mutations.
+    if (view.copy !== item.text || view.preset !== item.preset) {
+      const parts = item.preset ? item.text.split(/( \d{1,6}(?:\.\d{1,4})?×)/).flatMap((part, i, all) => {
+        if (i % 2 === 0) return part;
+        const before = all[i + 1] === ' →';
+        if (!before && all[i - 1] !== ' →' && i !== all.length - 2) return part;
+        return [' ', element(before ? 's' : 'strong', {}, part.slice(1))];
+      }) : [item.text];
+      view.text.replaceChildren(...parts);
+      view.label.data = item.preset ? '限时特惠' : '限时';
+      view.copy = item.text;
+      view.preset = item.preset;
+    }
     if (view.bar.dataset.bannerTheme !== item.theme) view.bar.dataset.bannerTheme = item.theme;
     view.time.dateTime = `PT${seconds}S`;
     view.days.data = days ? `${days} 天` : '';
@@ -353,7 +367,7 @@
       const updateRulePreview = () => {
         const chosen = availableSchedules.find(item => String(item.id) === ruleSelect.value && item.enabled);
         if (!chosen) {
-          rulePreview.textContent = '暂无已启用的时段规则，请先在 Helper 管理台（/_helper/setup）的「规则」页创建并启用。';
+          rulePreview.textContent = '暂无已启用的时段规则，请先在 Helper 管理台「账号与分组 → 启停时段」创建并启用。';
           return;
         }
         const actionText = chosen.in_window_now ? '开启调度' : '关闭调度';
@@ -368,7 +382,7 @@
         allDayPreview.textContent = `预览：保存后将把 ${accountLabel}（#${id}）设为开启调度${data.managed ? '，并移除本账号的独立定时计划' : ''}。`;
       };
       const ruleFields = element('div', { class: 'helper-native-window' },
-        field('选择已有时段规则', ruleSelect, '规则在助手「规则管理」中统一维护；仅启用状态的规则可直接应用。'),
+        field('选择已有时段规则', ruleSelect, '规则在 Helper 管理台「账号与分组 → 启停时段」中维护，仅可应用已启用的规则。'),
         rulePreview);
       const moreSettings = element('details', { class: 'helper-native-more' },
         element('summary', {}, '更多设置'),
@@ -505,8 +519,8 @@
       const form = element('form', { id: formId, class: 'helper-native-form' },
         element('div', { class: 'helper-native-recipient' }, element('strong', {}, user.email), element('span', {}, `用户 #${id}${user.username ? ` · ${user.username}` : ''}`)),
         message('仅向当前选中的用户发信，不批量发送、不自动修改用户状态。'),
-        !state.status.mail_configured ? message('邮件服务尚未就绪：请在 Helper 管理台「运行与系统 → 邮件服务」确认 sub2api 的 SMTP 设置并填写 SMTP 密码' + (state.status.mail_problem_text ? `。${state.status.mail_problem_text}` : ''), 'warning') : null,
-        field('邮件模板', template, '选择模板发信后，这个用户的行会标成该模板设置的颜色；自定义邮件不标色。模板与颜色可在 Helper 管理台（/_helper/setup）的「规则」页新增或编辑。'),
+        !state.status.mail_configured ? message('邮件服务尚未就绪：请在 Helper 管理台「用户运营 → 邮件服务」确认 sub2api 的 SMTP 设置并填写 SMTP 密码' + (state.status.mail_problem_text ? `。${state.status.mail_problem_text}` : ''), 'warning') : null,
+        field('邮件模板', template, '选择模板发信后，这个用户的行会标成该模板设置的颜色；自定义邮件不标色。模板与颜色可在 Helper 管理台「用户运营 → 邮件管理」中设置。'),
         field('主题', subject),
         field('正文', body, '以纯文本邮件发送。'),
         previewBox,

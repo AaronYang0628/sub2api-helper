@@ -60,8 +60,15 @@ const base = 'https://example.invalid/sub2api-helper/';
     }));
     assert.deepEqual(await spark.evaluate(canvas => {
       const chart = Chart.getChart(canvas);
-      return [chart.config.type, chart.height, parseFloat(getComputedStyle(canvas.closest('summary')).fontSize), chart.data.datasets[0].data[9]];
-    }), ['bar', 13, 13, 1.24]);
+      return [chart.config.type, chart.height, parseFloat(getComputedStyle(canvas.parentElement).fontSize), chart.data.datasets[0].data[9], canvas.closest('td').textContent];
+    }), ['bar', 13, 13, 1.24, '']);
+    const bubble = catalog.getByRole('tooltip');
+    await spark.hover({ position: await spark.evaluate(canvas => ({ x: Chart.getChart(canvas).scales.x.getPixelForValue(9), y: 6 })) });
+    await bubble.waitFor();
+    assert.match(await bubble.textContent(), /09:00.*首字延迟.*中位数: 1.24s.*P95: 2.108s/);
+    await catalogPage.keyboard.press('Escape');
+    await bubble.waitFor({ state: 'hidden' });
+    assert.equal(await team.locator('.fv-cat-latency :is(details,summary,table)').count(), 0);
     assert.equal(await team.locator('tr').filter({ hasText: 'gpt-5-mini' }).locator('canvas').count(), 0);
     assert(requested.has('/sub2api-helper/assets/chart.umd.js'));
     await team.getByRole('button', { name: '复制 gpt-5.2', exact: true }).click();

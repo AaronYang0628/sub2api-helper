@@ -43,7 +43,7 @@ const report = {
     page.setDefaultTimeout(8000);
     await page.addInitScript(() => sessionStorage.setItem('helper_setup_session', 'fixture-only'));
     const errors = [];
-    let replies = [], reads = 0, holdSmtp = null;
+    let replies = [], reads = 0, holdSchedules = null;
     page.on('pageerror', error => errors.push(error.message));
     await page.route('**/*', async route => {
       const request = route.request(), url = new URL(request.url()), key = url.pathname;
@@ -56,11 +56,12 @@ const report = {
       }
       if (key === `${admin}/connection`) return route.fulfill({ json: { configured: true, upstream_url: origin } });
       if (key === `${admin}/status`) return route.fulfill({ json: { timezone: 'Asia/Shanghai', upstream_url: origin, engine: { running: true } } });
+      if (key === `${admin}/modules`) return route.fulfill({ json: {} });
       if (key === `${admin}/model-latency`) {
         reads += 1;
         return route.fulfill(replies.length > 1 ? replies.shift() : replies[0]);
       }
-      if (key === `${admin}/smtp-settings` && holdSmtp) await holdSmtp;
+      if (key === `${admin}/schedules` && holdSchedules) await holdSchedules;
       // The other system panels report their own failures and must not block this one.
       return route.fulfill({ status: 503, json: { detail: '此测试未提供' } });
     });
@@ -68,6 +69,11 @@ const report = {
     const panel = page.locator('#system-latency');
     replies = [{ json: { complete: false, read: 1000, total: 1900 } }, { json: report }];
     await page.goto(`${origin}/_helper/setup#system`);
+    await page.locator('.detail-grid').waitFor();
+    assert.equal(await panel.count(), 0, 'overview does not construct the performance panel');
+    assert.equal(reads, 0, 'overview never starts a usage scan');
+    const openPerformance = () => page.getByRole('link', { name: '今日模型性能', exact: true }).click();
+    await openPerformance();
     await panel.locator('.ml-models tbody tr').first().waitFor();
     assert.equal(replies.length, 1, 'a partial read is continued until complete');
     assert.deepEqual(await panel.locator('.ml-model').allTextContents(), ['deepseek-v4-pro', 'glm-5-batch']);
@@ -176,19 +182,22 @@ const report = {
     await panel.getByText('模型性能读取失败：sub2api 使用记录分页不完整，请重试').waitFor();
     // Leaving before the system page finishes rendering must not cost a day's read.
     let release;
-    holdSmtp = new Promise(resolve => { release = resolve; });
+    holdSchedules = new Promise(resolve => { release = resolve; });
     replies = [{ json: report }];
     await page.goto(`${origin}/_helper/setup#rules`);
     await page.reload();
     await page.locator('#navigation [href="#system"]').waitFor();
     reads = 0;
-    await Promise.all([page.waitForRequest(`${origin}${admin}/smtp-settings`), page.locator('#navigation [href="#system"]').click()]);
+    await Promise.all([page.waitForRequest(`${origin}${admin}/schedules`), page.locator('#navigation [href="#system"]').click()]);
     await page.locator('#navigation [href="#accounts"], #navigation [href="#rules"]').first().click();
     release();
     await page.waitForTimeout(500);
     assert.equal(reads, 0, 'an abandoned system page reads no usage records');
-    holdSmtp = null;
+    holdSchedules = null;
     await page.locator('#navigation [href="#system"]').click();
+    await page.locator('.detail-grid').waitFor();
+    assert.equal(reads, 0);
+    await openPerformance();
     await panel.locator('.ml-models tbody tr').first().waitFor();
     assert.equal(reads, 1);
     assert.equal((await instances()).length, 1);
@@ -198,8 +207,13 @@ const report = {
     await page.route('**/latency-trend.js', route => route.abort(), { times: 1 });
     await page.reload();
     await page.locator('#navigation [href="#system"]').click();
+    await openPerformance();
     await panel.getByText(/图表资源加载失败/).waitFor();
-    await page.locator('#system-mail').waitFor();
+    await page.locator('.helper-subtab[href="#system"]').click();
+    await page.locator('.detail-grid').waitFor();
+    await page.locator('#navigation [href="#modules"]').click();
+    await page.locator('.helper-subtab[href="#menu"]').click();
+    await page.locator('#system-menu').waitFor();
     assert.equal(reads, 1, 'a missing renderer must not start a scan or break the system page');
     assert.deepEqual(errors, []);
     console.log('Model latency panel: batched read, gaps, tooltip, metric and model switching, narrow dark layout, empty and error states, abandoned page');

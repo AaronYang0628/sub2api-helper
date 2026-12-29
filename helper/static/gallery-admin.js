@@ -10,7 +10,7 @@
   const budgetAllowed = value => value === null || (Number.isInteger(value) && value >= 1 && value <= MAX_OUTPUT_TOKENS);
   const BUDGET_UNSPECIFIED = '由网关决定（不传参数）';
   const BUDGET_INVALID = `最大输出 Token 应为 1～${MAX_OUTPUT_TOKENS} 的整数，或留空由网关决定。`;
-  const BUDGET_UNKNOWN = `无法确认该配置的最大输出 Token。请「刷新分组」后再测试；仍未解决时，请在编辑中填写 1～${MAX_OUTPUT_TOKENS} 的整数或留空后保存。`;
+  const BUDGET_UNKNOWN = `无法确认该配置的最大输出 Token。请重新打开智商检测后再测试；仍未解决时，请在编辑中填写 1～${MAX_OUTPUT_TOKENS} 的整数或留空后保存。`;
   // The placeholder of a saved setup whose budget a response did not state.
   const BUDGET_UNCONFIRMED = '未能读取，保存时保持不变';
   // ``none`` is retired: it is no longer offered or submitted. Past runs keep the level they were
@@ -49,7 +49,17 @@
     for (const child of children.flat(Infinity)) if (child !== undefined && child !== null && child !== false) node.append(child instanceof Node ? child : document.createTextNode(String(child)));
     return node;
   }
-  const icon = name => typeof window.helperIcon === 'function' ? window.helperIcon(name, 'helper-gallery-admin-icon') : null;
+  // Additional line glyphs from upstream Icon.vue (see THIRD_PARTY_NOTICES.md).
+  const extraPaths = {
+    key: 'M15.75 5.25a3 3 0 013 3m3 0a6 6 0 01-7.029 5.912c-.563-.097-1.159.026-1.563.43L10.5 17.25H8.25v2.25H6v2.25H2.25v-2.818c0-.597.237-1.17.659-1.591l6.499-6.499c.404-.404.527-1 .43-1.563A6 6 0 1121.75 8.25z',
+    search: 'M21 21l-5.197-5.197m0 0A7.5 7.5 0 105.196 5.196a7.5 7.5 0 0010.607 10.607z',
+    more: 'M6.75 12a.75.75 0 11-1.5 0 .75.75 0 011.5 0zM12.75 12a.75.75 0 11-1.5 0 .75.75 0 011.5 0zM18.75 12a.75.75 0 11-1.5 0 .75.75 0 011.5 0z',
+  };
+  function icon(name) {
+    const svg = window.helperIcon?.(name, 'helper-gallery-admin-icon');
+    if (extraPaths[name]) svg?.querySelector('path')?.setAttribute('d', extraPaths[name]);
+    return svg;
+  }
   const button = (text, action, classes = 'button', symbol) => el('button', { type: 'button', class: classes, onclick: action }, symbol ? icon(symbol) : null, el('span', {}, text));
   const toggleControl = (control, caption) => el('label', { class: 'helper-switch' }, control,
     el('span', { class: 'switch', 'aria-hidden': 'true' }, el('span', { class: 'switch-thumb' })), caption);
@@ -103,8 +113,11 @@
     finally { area.remove(); previous?.focus({ preventScroll: true }); }
   }
 
-  window.helperGalleryAdmin = function helperGalleryAdmin(container, { request } = {}) {
-    if (!(container instanceof Element) || typeof request !== 'function') throw new TypeError('Gallery administration requires a container and request function');
+  window.helperGalleryAdmin = function helperGalleryAdmin(container, { request: send } = {}) {
+    if (!(container instanceof Element) || typeof send !== 'function') throw new TypeError('Gallery administration requires a container and request function');
+    const lifetime = new AbortController();
+    // The viewer supplies a shorter-lived signal for its feed, batches and work modal.
+    const request = (path, method = 'GET', data, options = {}) => send(path, method, data, { signal: lifetime.signal, ...options });
     const state = { keys: [], optionsGroups: [], groups: [], timezone: 'Asia/Shanghai', defaultTimeout: 240, groupID: null, configID: null, saved: null, detail: null,
       catalogLoaded: false, catalogError: null, optionsLoaded: false, groupError: null, keyError: null, editorOpen: false, adding: false,
       dirty: false, busy: false, pendingEnabled: null, epoch: 0, destroyed: false, poll: null, polls: 0, pollConfig: null, viewer: null, controls: null,
@@ -115,7 +128,8 @@
     // a reply that belongs to an earlier Key, group or form is dropped after its await, so it can
     // never overwrite what the administrator selected since.
     const modelCache = new Map(); let modelRead = 0;
-    const comparison = { data: null, loaded: false, dirty: false, busy: false, pendingEnabled: null, revision: 0, poll: null, polls: 0, controls: null };
+    const comparison = { data: null, selected: new Set(), loaded: false, dirty: false, busy: false, pendingEnabled: null, revision: 0, poll: null, polls: 0, controls: null };
+    const view = { tab: 'configs', page: 1, size: 10 };
     // Detail reads are sequenced per configuration. A response that arrives after a newer read or
     // after a pause, save or delete for the same configuration is stale and is dropped, so it
     // cannot restore a schedule the administrator has just switched off.
@@ -133,20 +147,52 @@
     container.classList.add('helper-gallery-admin');
     const feedback = el('p', { class: 'helper-gallery-admin-feedback', role: 'status', 'aria-live': 'polite' });
     const select = el('select', { class: 'input', name: 'gallery_group_id', 'aria-label': '选择要添加的分组', disabled: true });
-    const refresh = button('刷新分组', () => loadCatalog(), 'button', 'refresh');
-    const add = button('新增分组', () => openAdd(), 'button primary', 'plus');
-    const groupCount = el('span', { class: 'caption' });
-    const list = el('div', { class: 'helper-gallery-admin-list', role: 'list', 'aria-label': '已配置分组' });
+    const add = button('新增配置', openAdd, 'button primary', 'plus');
+    const retry = button('重新读取配置', loadCatalog, 'button small', 'refresh'); retry.hidden = true;
+    const list = el('div', { class: 'table-wrapper helper-gallery-admin-list' });
+    // Top-layer menus escape the scroll viewport. Dismiss rather than leaving actions
+    // floating over a different model when the underlying page moves.
+    const dismissMenu = event => {
+      if (!event.target.closest?.('.helper-gallery-more')) list.querySelector('.helper-gallery-more:popover-open')?.hidePopover();
+    };
+    window.addEventListener('scroll', dismissMenu, { capture: true, passive: true, signal: lifetime.signal });
+    window.addEventListener('resize', dismissMenu, { signal: lifetime.signal });
     const optionsFeedback = el('p', { class: 'helper-gallery-admin-options', role: 'status' });
     const editorFeedback = el('p', { class: 'helper-gallery-admin-feedback', role: 'status', 'aria-live': 'polite' });
-    const editorTitle = el('h3', {}, '新增分组');
-    const editorClose = button('关闭编辑', () => closeEditor(), 'button ghost', 'x');
-    const picker = field('上游分组', select, '选择官方分组目录中的分组。没有可用 API Key 时可查看，创建或启用对应分组 Key 后才能保存。');
+    const editorTitle = el('h3', { class: 'modal-title' });
+    const editorClose = button('关闭编辑', () => closeEditor(), 'button ghost small', 'x');
+    const picker = field('上游分组', select, '同一分组可以添加不同的模型配置。没有可用 API Key 时可查看，但不能保存。');
     const configuration = el('div', { class: 'helper-gallery-admin-config' });
-    const editor = el('section', { class: 'card helper-gallery-admin-editor', hidden: true },
-      el('div', { class: 'card-header' }, editorTitle, editorClose), el('div', { class: 'card-body' }, picker, editorFeedback, configuration));
+    const editorBody = el('div', { class: 'modal-body helper-gallery-dialog-body' }, picker, editorFeedback, configuration);
+    const editor = el('dialog', { class: 'modal-content helper-gallery-dialog helper-gallery-admin-editor' },
+      el('div', { class: 'modal-header' }, editorTitle, editorClose), editorBody);
+    editor.addEventListener('cancel', event => { event.preventDefault(); closeEditor(); });
+    const search = input('gallery_search', '', { type: 'search', placeholder: '搜索模型、展示名…', 'aria-label': '搜索模型或展示名', oninput: () => turn(1) });
+    const filter = (label, options) => el('select', { class: 'input', 'aria-label': label, onchange: () => turn(1) },
+      options.map(([value, text]) => el('option', { value }, text)));
+    const groupFilter = filter('筛选分组', [['', '全部分组']]);
+    const formatFilter = filter('筛选接口', [['', '全部接口'], ['chat', 'Chat Completions'], ['responses', 'Responses']]);
+    const testFilter = filter('测试状态', [['', '测试状态'], ['ready', '可用'], ['needed', UNTESTED_LABEL], ['conflict', CONFLICT_LABEL], ['no-key', 'Key 不可用']]);
+    const scheduleFilter = filter('调度方式', [['', '调度方式'], ['on', '独立定时'], ['off', '独立已暂停'], ['comparison', '同题对比'], ['running', '生成中']]);
+    const filters = el('div', { class: 'helper-gallery-filters grid w-full grid-cols-2 gap-3 sm:flex sm:flex-wrap sm:items-center' },
+      el('div', { class: 'helper-gallery-search relative col-span-2 sm:w-52' }, icon('search'), search),
+      [groupFilter, formatFilter, testFilter, scheduleFilter].map(control => el('div', { class: 'helper-gallery-filter relative min-w-0 sm:w-40' }, control, icon('chevronRight'))));
+    const selectedSummary = el('span', { class: 'text-sm font-medium', role: 'status' });
+    const clearSelection = button('清空选择', () => setSelection([]), 'button small link');
+    const revert = button('恢复已保存名单', () => setSelection(savedIDs()), 'button small link');
+    const batch = el('div', { class: 'helper-gallery-bulk flex flex-wrap items-center justify-between gap-2 rounded-lg bg-primary-50 p-3 dark:bg-primary-900/20' },
+      el('div', { class: 'flex flex-wrap items-center gap-2' }, selectedSummary, clearSelection, revert), button('设置同题对比', openComparison, 'button small'));
+    batch.hidden = true;
+    const checkAll = el('input', { type: 'checkbox', 'aria-label': '选择本页可选配置', onchange: () => changeSelection(pageChoices().map(box => id(box.value)), checkAll.checked) });
+    const pageSize = el('select', { 'aria-label': '每页条数', onchange: () => { view.size = Number(pageSize.value); turn(1); } },
+      [10, 20, 50].map(n => el('option', { value: n }, `${n} 条/页`)));
+    const groupCount = el('span', { class: 'table-pagination-summary' });
+    const nav = el('nav', { class: 'table-page-nav', 'aria-label': '测评配置分页' });
+    const pagination = el('div', { class: 'table-pagination', hidden: true }, el('div', { class: 'table-pagination-info' }, groupCount, el('label', { class: 'table-page-size' }, '每页条数', pageSize)), nav);
+    const catalogPanel = el('section', { class: 'helper-gallery-admin-catalog' }, filters, optionsFeedback,
+      el('div', { class: 'card table-scroll-container' }, batch, list, pagination));
     const logs = { items: [], before: null, revision: 0, timezone: state.timezone };
-    const logCount = el('span', { class: 'caption' }, '展开查看最近的生成记录');
+    const logCount = el('span', { class: 'caption' });
     const logConfig = el('select', { class: 'input', 'aria-label': '配置', onchange: invalidateLogs }, el('option', { value: '' }, '全部配置'));
     const logFailures = el('input', { type: 'checkbox', checked: true, onchange: invalidateLogs });
     const logOutput = el('div', { class: 'overflow-x-auto' });
@@ -154,29 +200,50 @@
     const copyFailures = button('复制全部失败', () => copyLogs(logs.items.filter(row => row.status === 'failed')), 'button small', 'clipboard');
     copyFailures.title = '复制当前已加载的所有失败记录'; copyFailures.disabled = true;
     const earlier = button('加载更早记录', () => loadLogs(logs.before), 'button small'); earlier.hidden = true;
-    const logPanel = el('details', { class: 'card helper-gallery-logs' },
-      el('summary', { class: 'card-header' }, el('div', {}, el('h2', {}, '生成日志'), logCount), icon('chevronRight')),
+    const logPanel = el('section', { class: 'card helper-gallery-logs', hidden: true },
       el('div', { class: 'flex flex-wrap items-center justify-between gap-3 border-b border-gray-100 px-4 py-3 dark:border-dark-700/50 sm:px-6' },
-        el('div', { class: 'helper-gallery-log-filters' }, field('配置', logConfig), el('label', { class: 'check-row' }, logFailures, '仅看失败')), copyFailures),
+        el('div', { class: 'helper-gallery-log-filters' }, field('配置', logConfig), el('label', { class: 'check-row' }, logFailures, '仅看失败'), logCount), copyFailures),
       logOutput, logFeedback, earlier);
-    // Every expansion reads the first page again: a scheduled run may have finished while the
-    // panel was closed, without any client-visible running state to invalidate the cache.
-    logPanel.addEventListener('toggle', () => { if (logPanel.open) loadLogs(); });
     const gallery = el('div', { class: 'helper-gallery-admin-gallery' });
     const comparisonSummary = el('span', { class: 'caption' });
-    const comparisonPanel = el('details', { class: 'card helper-gallery-comparison' },
-      el('summary', { class: 'card-header' }, el('div', {}, el('h2', {}, '同题对比'), comparisonSummary), icon('chevronRight')));
-    const comparisonBody = el('div', { class: 'card-body' }); comparisonPanel.append(comparisonBody);
-    const previewPanel = el('details', { class: 'card helper-gallery-admin-preview' },
-      el('summary', { class: 'card-header' }, el('h2', {}, '预览作品'), icon('chevronRight')), el('div', { class: 'card-body' }, gallery));
-    previewPanel.addEventListener('toggle', () => { if (previewPanel.open) ensureViewer(); });
-    container.replaceChildren(el('section', { class: 'card helper-gallery-admin-catalog' },
-      el('div', { class: 'card-header' }, el('div', {}, el('h2', {}, '已配置分组'), groupCount), el('div', { class: 'button-group' }, refresh, add)),
-      el('div', { class: 'card-body' }, feedback, optionsFeedback, list)), editor, logPanel, comparisonPanel, previewPanel);
-    list.append(el('p', { class: 'caption', role: 'status' }, el('span', { class: 'spinner', 'aria-hidden': 'true' }), '正在读取已保存分组…'));
+    const comparisonBody = el('div', { class: 'card-body' });
+    const comparisonPanel = el('section', { class: 'card helper-gallery-comparison', hidden: true },
+      el('div', { class: 'card-header' }, comparisonSummary, button('选择配置', () => switchTab('configs'), 'button small')), comparisonBody);
+    const previewPanel = el('section', { class: 'helper-gallery-admin-preview', hidden: true }, gallery);
+    const panels = { configs: catalogPanel, comparison: comparisonPanel, preview: previewPanel, logs: logPanel };
+    const tabs = el('nav', { class: 'helper-subnav', 'aria-label': '智商检测' },
+      Object.entries({ configs: '测评配置', comparison: '同题对比', preview: '作品预览', logs: '生成日志' }).map(([key, label]) => {
+        panels[key].setAttribute('aria-label', label);
+        return el('button', { type: 'button', class: 'helper-subtab', 'data-gallery-tab': key, onclick: () => switchTab(key) }, label);
+      }));
+    container.replaceChildren(el('div', { class: 'helper-gallery-toolbar flex flex-wrap items-center justify-between gap-3' }, tabs, add),
+      feedback, retry, ...Object.values(panels), editor);
+    list.append(el('p', { class: 'caption', role: 'status' }, el('span', { class: 'spinner', 'aria-hidden': 'true' }), '正在读取测评配置…'));
+    switchTab('configs');
+
+    function switchTab(key, configID) {
+      if (state.destroyed) return;
+      if (view.tab === 'preview' && key !== 'preview') releaseViewer();
+      if (view.tab === 'logs' && key !== 'logs') logs.revision++;
+      view.tab = key;
+      for (const tab of tabs.children) {
+        const active = tab.dataset.galleryTab === key;
+        panels[tab.dataset.galleryTab].hidden = !active;
+        tab.classList.toggle('active', active);
+        if (active) tab.setAttribute('aria-current', 'page'); else tab.removeAttribute('aria-current');
+      }
+      add.hidden = key !== 'configs';
+      const currentTab = tabs.querySelector('.active');
+      if (tabs.scrollWidth > tabs.clientWidth) tabs.scrollLeft = currentTab.offsetLeft - tabs.offsetLeft - (tabs.clientWidth - currentTab.offsetWidth) / 2;
+      if (tabs.getBoundingClientRect().bottom < 0) tabs.scrollIntoView({ block: 'start', behavior: 'instant' });
+      // A timer may finish while logs are hidden. Read again only on entry or on a visible update.
+      if (key === 'logs') loadLogs();
+      if (key === 'preview') ensureViewer(configID);
+    }
 
     function say(text, kind = '', target = state.editorOpen ? editorFeedback : feedback) {
       target.textContent = text; target.className = `helper-gallery-admin-feedback ${kind}`;
+      if (target === editorFeedback && kind === 'error') editorBody.scrollTop = 0;
     }
     function current(epoch) { return !state.destroyed && epoch === state.epoch; }
     function liveKeys(groupID = state.groupID) { return state.keyError ? [] : state.keys.filter(key => id(key.group_id) === groupID); }
@@ -187,7 +254,8 @@
       try { return date.toLocaleString('zh-CN', { timeZone, hour12: false }); }
       catch (_) { return date.toLocaleString('zh-CN', { hour12: false }); }
     }
-    function availableGroups() { return state.optionsGroups.filter(group => !state.groups.some(saved => id(saved.group_id) === id(group.id))); }
+    function groupOption(groupID) { return state.optionsGroups.find(group => id(group.id) === groupID); }
+    function groupName(groupID) { return groupOption(groupID)?.name || `分组 #${groupID}`; }
     async function copyLogs(rows) {
       const copied = await copyLogText(rows.map(logText).join('\n\n'));
       if (!state.destroyed) say(copied ? `已复制 ${rows.length} 条诊断。` : '复制失败，请手动选择并复制日志。', copied ? 'success' : 'error', logFeedback);
@@ -214,7 +282,7 @@
     }
     function invalidateLogs() {
       logs.revision++;
-      if (logPanel.open) loadLogs();
+      if (view.tab === 'logs') loadLogs();
     }
     function syncLogConfigs(changed = false) {
       const selected = logConfig.value;
@@ -258,8 +326,37 @@
       return comparison.loaded ? (comparison.data?.config?.config_ids || []).some(value => id(value) === configID)
         : findConfig(configID)?.comparison_member === true;
     }
-    function openComparison() { comparisonPanel.open = true; comparisonPanel.scrollIntoView({ block: 'start' }); }
-    function cell(label, ...children) { return el('div', { class: 'helper-gallery-admin-cell' }, el('span', { class: 'helper-gallery-admin-cell-label' }, label), ...children); }
+    function openComparison() { switchTab('comparison'); }
+    function turn(page) {
+      view.page = page; renderRows(); list.scrollTop = 0;
+    }
+    function paintPagination(total, pages, from, count) {
+      pagination.hidden = !total;
+      if (!total) return;
+      groupCount.textContent = `显示第 ${from + 1} 到 ${from + count} 条，共 ${total} 条`;
+      nav.hidden = pages <= 1;
+      const step = (text, offset) => el('button', { type: 'button', 'aria-label': text,
+        disabled: offset < 0 ? view.page === 1 : view.page === pages, onclick: () => turn(view.page + offset) }, icon('chevronRight'));
+      nav.replaceChildren(step('上一页', -1), ...Array.from({ length: pages }, (_, index) => el('button', { type: 'button',
+        'aria-current': view.page === index + 1 ? 'page' : null, onclick: () => turn(index + 1) }, index + 1)), step('下一页', 1));
+    }
+    function matches(group) {
+      const term = search.value.trim().toLowerCase();
+      if (term && ![group.model, group.name].some(value => String(value || '').toLowerCase().includes(term))) return false;
+      if (groupFilter.value && id(group.group_id) !== id(groupFilter.value)) return false;
+      if (formatFilter.value && group.api_format !== formatFilter.value) return false;
+      const shared = member(id(group.config_id));
+      const schedule = shared ? 'comparison' : group.enabled ? 'on' : 'off';
+      if (scheduleFilter.value === 'running' ? !group.running : scheduleFilter.value && scheduleFilter.value !== schedule) return false;
+      const key = liveKey(group.key_id, id(group.group_id)), blocked = conflictIDs(group).length > 0;
+      switch (testFilter.value) {
+        case 'ready': return key && !blocked && !needsTest(group);
+        case 'needed': return needsTest(group);
+        case 'conflict': return blocked;
+        case 'no-key': return !key;
+        default: return true;
+      }
+    }
     function renderRows() {
       if (!state.catalogLoaded) return;
       const byGroup = new Map();
@@ -268,61 +365,117 @@
         if (!byGroup.has(groupID)) byGroup.set(groupID, []);
         byGroup.get(groupID).push(config);
       }
-      groupCount.textContent = `${byGroup.size} 个分组 · ${state.groups.length} 个模型配置`;
+      const chosen = groupFilter.value;
+      groupFilter.replaceChildren(el('option', { value: '' }, '全部分组'), ...[...byGroup.keys()].map(value => el('option', { value }, groupName(value))));
+      if (byGroup.has(id(chosen))) groupFilter.value = chosen;
       const messages = [];
       if (state.groupError) messages.push(`分组目录暂不可用：${state.groupError}`);
       if (state.keyError) messages.push(`API Key 目录暂不可用：${state.keyError}。已有配置仍可查看和暂停。`);
+      if (!comparison.loaded) messages.push('同题名单暂不可用，请重新读取配置。');
       optionsFeedback.textContent = messages.join(' ');
+      const rows = [...byGroup.values()].flat().filter(matches), pages = Math.max(1, Math.ceil(rows.length / view.size));
+      view.page = Math.min(pages, Math.max(1, view.page));
+      const from = (view.page - 1) * view.size, page = rows.slice(from, from + view.size);
+      paintPagination(rows.length, pages, from, page.length);
+      filters.hidden = !state.groups.length;
       if (!state.groups.length) {
         const reason = state.groupError ? '上游分组目录暂不可用，请刷新后添加。' : state.keyError ? 'API Key 目录暂不可用，请刷新后确认可用的分组 Key。'
           : state.optionsLoaded && state.optionsGroups.length && !state.keys.length ? `已读取 ${state.optionsGroups.length} 个上游分组，尚无可用的分组 API Key。请在 sub2api 管理员普通用户的 API 密钥页创建或启用对应分组 Key。`
           : state.optionsLoaded && !state.optionsGroups.length ? '上游尚无分组，请先在 sub2api 创建分组。'
-          : '点击“新增分组”，选择上游分组并保存模型设置。';
+          : '点击“新增配置”，选择上游分组并保存模型设置。';
         list.replaceChildren(el('div', { class: 'helper-gallery-admin-empty' }, icon('inbox'), el('strong', {}, '还没有配置模型分组'), el('p', {}, reason)));
-        return;
+      } else if (!page.length) {
+        list.replaceChildren(el('div', { class: 'helper-gallery-admin-empty' }, '没有符合条件的配置', button('清除筛选', () => {
+          for (const control of [search, groupFilter, formatFilter, testFilter, scheduleFilter]) control.value = '';
+          turn(1);
+        }, 'button small')));
+      } else {
+        const table = el('table', { class: 'table helper-gallery-table', 'aria-label': '测评配置' },
+          el('thead', { class: 'table-header bg-gray-50 dark:bg-dark-800' }, el('tr', {},
+            el('th', { scope: 'col' }, el('label', {}, checkAll, el('span', { class: 'helper-gallery-admin-cell-label' }, '本页全选'))),
+            ['模型 / 展示名', '分组 / 平台', '接口 / Key 名', '思考档位', '测试状态', '调度', '操作'].map(text => el('th', { scope: 'col' }, text)))));
+        let body;
+        for (const config of page) {
+          const groupID = id(config.group_id);
+          if (body?.dataset.galleryGroupId !== String(groupID)) {
+            body = el('tbody', { 'data-gallery-group-id': groupID, class: 'table-body bg-white dark:bg-dark-900' });
+            table.append(body);
+          }
+          body.append(renderConfig(config));
+        }
+        list.replaceChildren(table);
       }
-      list.replaceChildren(...[...byGroup].map(([groupID, configs]) => {
-        const official = state.optionsGroups.find(item => id(item.id) === groupID);
-        const addModel = button('添加模型', () => openAdd(groupID), 'button small', 'plus');
-        addModel.dataset.blocked = !canAdd(groupID);
-        return el('article', { class: 'card helper-gallery-admin-group', role: 'listitem', 'data-gallery-group-id': groupID },
-          el('div', { class: 'card-header' }, el('div', {}, el('h3', {}, official?.name || `分组 #${groupID}`), el('span', { class: 'caption' }, `上游分组 #${groupID} · ${configs.length} 个模型配置`)), addModel),
-          el('div', { class: 'card-body' }, el('div', { class: 'helper-gallery-admin-list-head', 'aria-hidden': 'true' }, ['展示名称', '模型', 'API Key', '思考强度', '状态', '操作'].map(text => el('span', {}, text))), configs.map(renderConfig)));
-      }));
-      syncRowButtons();
+      syncRowButtons(); syncSelection();
+    }
+    function rowActions(group, conflictTitle) {
+      const configID = id(group.config_id), shared = member(configID);
+      const action = 'helper-gallery-action flex flex-col items-center gap-0.5 rounded-lg p-1.5 text-gray-500 transition-colors hover:bg-gray-100 hover:text-primary-600 dark:hover:bg-dark-700 dark:hover:text-primary-400';
+      const edit = button('编辑', () => openEditor(group), action, 'edit'); edit.setAttribute('aria-label', `编辑配置 #${configID} ${group.model}`);
+      const test = button('测试', () => openTest(group), action, 'sparkles'); test.dataset.testConfig = configID; test.setAttribute('aria-label', '测试生成');
+      const menu = el('div', { class: 'helper-gallery-more rounded-lg border border-gray-200 bg-white shadow-xl dark:border-dark-700 dark:bg-dark-800', popover: 'auto' });
+      const more = button('更多', null, action, 'more');
+      more.popoverTargetElement = menu;
+      menu.addEventListener('beforetoggle', event => {
+        if (event.newState !== 'open') return;
+        const rect = more.getBoundingClientRect();
+        menu.style.right = `${Math.max(8, innerWidth - rect.right)}px`;
+        const above = rect.bottom + 190 > innerHeight && rect.top > innerHeight / 2;
+        menu.style.top = above ? 'auto' : `${rect.bottom + 4}px`;
+        menu.style.bottom = above ? `${innerHeight - rect.top + 4}px` : 'auto';
+      });
+      menu.addEventListener('click', event => { if (event.target.closest('button') && menu.matches(':popover-open')) menu.hidePopover(); });
+      const view = button('作品', () => switchTab('preview', configID), 'button small ghost', 'grid'); view.setAttribute('aria-label', `查看配置 #${configID} 的作品`);
+      menu.append(view);
+      if (!shared) {
+        const run = button('生成一轮', () => runRow(group), 'button small ghost', 'play');
+        run.dataset.runConfig = configID;
+        if (conflictTitle) run.title = conflictTitle;
+        menu.append(run);
+      }
+      const remove = button('删除', () => deleteConfig(group), 'button small link danger', 'trash');
+      remove.dataset.blocked = !!group.running || shared;
+      if (remove.dataset.blocked === 'true') remove.title = '请等生成结束并退出同题配置后再删除。';
+      menu.append(remove);
+      return el('div', { class: 'helper-gallery-admin-row-actions flex items-center gap-1' }, edit, test, more, menu);
     }
     function renderConfig(group) {
       const configID = id(group.config_id), groupID = id(group.group_id), key = liveKeys(groupID).find(item => id(item.id) === id(group.key_id));
-      const conflicts = conflictIDs(group), conflictTitle = `旧的「关闭」思考强度现按「默认」使用，与配置 ${conflictNames(conflicts)} 重复；请选择不同思考强度后再生成。`;
-      const unavailable = state.optionsLoaded && !state.keyError && !key;
+      const conflictTitle = conflictIDs(group).length ? `旧的「关闭」思考强度现按「默认」使用，与配置 ${conflictNames(conflictIDs(group))} 重复；请选择不同思考强度后再生成。` : '';
+      const checkbox = el('input', { type: 'checkbox', value: configID, 'data-gallery-select': '', 'aria-label': `选择配置 #${configID} ${group.model}`,
+        onchange: () => changeSelection([configID], checkbox.checked) });
       const status = el('div', { class: 'helper-gallery-admin-row-status' });
-      if (group.running) status.append(el('span', { class: 'pill blue' }, '生成中'));
-      if (conflicts.length) status.append(el('span', { class: 'pill amber', title: conflictTitle }, CONFLICT_LABEL));
+      if (conflictTitle) status.append(el('span', { class: 'pill amber', title: conflictTitle }, CONFLICT_LABEL));
       if (needsTest(group)) status.append(el('span', { class: 'pill amber', title: UNTESTED_TITLE }, UNTESTED_LABEL));
-      if (member(configID)) status.append(button(`同题${comparison.data?.config?.enabled ? '运行中' : '已暂停'}`, openComparison, 'button link'));
-      else if (!group.running) status.append(el('span', { class: `pill ${group.enabled ? 'green' : ''}` }, group.enabled ? '独立定时' : '已暂停'));
-      const edit = button('编辑', () => openEditor(group), 'button small', 'edit'); edit.setAttribute('aria-label', `编辑配置 #${configID} ${group.model}`);
-      const view = button('作品', () => showPreview(configID), 'button small ghost', 'grid'); view.setAttribute('aria-label', `查看配置 #${configID} 的作品`);
-      // A test is allowed for any saved setup, including a comparison member or one that still
-      // needs a test: it is how the latter is resolved. Only the shared slot and a dead Key stop it.
-      const test = button('测试生成', () => openTest(group), 'button small ghost', 'sparkles'); test.dataset.testConfig = configID;
-      const actions = el('div', { class: 'helper-gallery-admin-row-actions' }, edit, view, test);
-      if (!member(configID)) {
-        const run = button('生成一轮', () => runRow(group), 'button small ghost', 'play');
-        run.dataset.runConfig = configID;
-        if (conflicts.length) run.title = conflictTitle;
-        actions.append(run);
-        if (group.enabled) actions.append(button('暂停', () => pauseRow(group), 'button small ghost', 'clock'));
+      if (!key) status.append(el('span', { class: 'pill red' }, state.keyError ? 'Key 未知' : 'Key 不可用'));
+      if (!status.childElementCount) status.append(el('span', { class: 'pill green', title: '当前设置可参与定时和同题对比；沿用原计划的旧配置无需补测。' }, '可用'));
+      const schedule = el('div', { class: 'helper-gallery-admin-row-status' });
+      if (member(configID)) {
+        const enabled = comparison.loaded ? comparison.data?.config?.enabled : group.comparison_enabled;
+        const link = button(enabled ? '同题定时' : '同题已暂停', openComparison, 'button link');
+        link.title = `退出同题后恢复独立定时：${group.enabled ? '开启' : '暂停'}`;
+        schedule.append(link);
+      } else {
+        const toggle = el('input', { type: 'checkbox', checked: group.enabled, 'aria-label': `配置 #${configID} 独立定时`, 'data-schedule': configID,
+          onchange: () => toggleRow(group, toggle.checked) });
+        const label = group.enabled ? `每 ${group.interval_minutes} 分钟` : '已暂停';
+        const control = toggleControl(toggle, el('span', { class: 'caption' }, label));
+        control.title = group.enabled ? '暂停独立定时' : conflictTitle || (needsTest(group) ? UNTESTED_TITLE : !key ? '需要可用的 API Key' : '开启独立定时');
+        schedule.append(control);
       }
-      const remove = button('删除', () => deleteConfig(group), 'button small ghost');
-      remove.dataset.blocked = !!group.running || member(configID);
-      if (remove.dataset.blocked === 'true') remove.title = '请等生成结束并退出同题配置后再删除。';
-      actions.append(remove);
-      return el('div', { class: 'helper-gallery-admin-row', 'data-gallery-config-id': configID, 'data-editing': state.editorOpen && configID === state.configID },
-        cell('展示名称', el('strong', {}, group.name || `配置 #${configID}`), el('small', {}, `配置 #${configID}`)),
-        cell('模型', el('span', { class: 'helper-gallery-admin-model' }, group.model || '未设置'), el('small', {}, group.api_format === 'responses' ? 'Responses' : 'Chat Completions')),
-        cell('API Key', el('span', {}, key?.name || `Key #${group.key_id}`), unavailable ? el('small', { class: 'helper-gallery-admin-error' }, '当前不可用') : state.keyError ? el('small', {}, '名称暂不可用') : null),
-        cell('思考强度', el('span', {}, effortLabel(group.reasoning_effort))), cell('状态', status), actions);
+      if (group.running) schedule.append(el('span', { class: 'pill blue' }, '生成中'));
+      const cell = (label, ...children) => el('td', {}, el('span', { class: 'helper-gallery-admin-cell-label' }, label), ...children);
+      const identity = (symbol, label, text) => el('span', { class: 'badge bg-gray-100 dark:bg-dark-700 caption helper-gallery-identity', title: `${label}：${text}` },
+        icon(symbol), el('span', { class: 'sr-only' }, `${label}：`), el('bdi', { class: 'truncate' }, text));
+      // Only the current group directory identifies the platform. Both aliases are user-defined.
+      const official = groupOption(groupID), name = official?.name || `分组 #${groupID}`;
+      const platform = !state.groupError && window.helperPlatformBadge(official?.platform);
+      return el('tr', { class: 'helper-gallery-admin-row', 'data-gallery-config-id': configID }, el('td', {}, checkbox),
+        cell('模型', el('div', { class: 'helper-gallery-model' }, el('strong', { class: 'name truncate', title: `${group.model} · #${configID}` }, group.model || '未设置'),
+          identity('cube', '展示名', group.name || `配置 #${configID}`), el('span', { class: 'caption helper-gallery-draft' }))),
+        cell('分组 / 平台', el('div', { class: 'helper-gallery-group' }, el('span', { class: 'name truncate', title: `${name} · #${groupID}` }, name), platform)),
+        cell('接口 / Key 名', el('div', { class: 'helper-gallery-key' }, el('span', { class: 'pill' }, group.api_format === 'responses' ? 'Responses' : 'Chat'), identity('key', 'Key 名', key?.name || `Key #${group.key_id}`))),
+        cell('思考档位', el('span', {}, effortLabel(group.reasoning_effort))), cell('测试状态', status), cell('调度', schedule),
+        el('td', {}, rowActions(group, conflictTitle)));
     }
     const blockedConfig = configID => conflictIDs(findConfig(configID)).length > 0;
     // The server allows one generation at a time. Besides a standalone run or a comparison round,
@@ -347,43 +500,83 @@
           || (control.dataset.testConfig && !canTest(id(control.dataset.testConfig)));
       }
     }
+    function canLeave() {
+      if (state.destroyed) return true;
+      if (state.test?.phase === 'submitting') return false;
+      const warnings = [];
+      if (state.dirty) warnings.push('测评配置有未保存的修改。');
+      if (comparison.dirty) warnings.push('同题对比有未保存的修改。');
+      if (testLive()) warnings.push('测试仍在进行，离开后不再显示结果，已发出的请求仍会计费。');
+      return !warnings.length || confirm(`${warnings.join('')}确定离开？`);
+    }
     function closeEditor(force = false) {
       if (!force && (state.busy || comparison.busy)) return false;
       if (!force && state.dirty && !confirm('放弃此配置尚未保存的修改？')) return false;
       state.epoch++; state.groupID = null; state.configID = null; state.saved = null; state.detail = null;
       state.editorOpen = false; state.adding = false; state.dirty = false; state.controls = null;
       modelRead++;
-      editor.hidden = true; configuration.replaceChildren(); editorFeedback.textContent = ''; renderRows(); syncControls();
+      if (editor.open) editor.close();
+      configuration.replaceChildren(); editorFeedback.textContent = ''; syncControls();
       return true;
     }
-    function openAdd(groupID = null) {
-      if (state.busy || comparison.busy || !state.catalogLoaded || state.catalogError || state.groupError || !(groupID ? canAdd(groupID) : availableGroups().length) || !closeEditor()) return;
-      state.editorOpen = true; state.adding = true; editor.hidden = false; picker.hidden = false; editorTitle.textContent = '新增分组';
-      const choices = groupID ? state.optionsGroups.filter(group => id(group.id) === groupID) : availableGroups();
-      select.replaceChildren(el('option', { value: '' }, '选择要添加的分组'), ...choices.map(group => el('option', { value: id(group.id) }, `${group.name || `分组 #${group.id}`} · #${group.id}`)));
-      configuration.replaceChildren(el('p', { class: 'caption' }, '选择一个上游分组后，设置该组使用的模型、API Key 与思考强度。'));
-      if (groupID) { select.value = String(groupID); chooseGroup(); picker.hidden = true; editorTitle.textContent = `添加模型 · ${choices[0].name || `分组 #${groupID}`}`; }
-      syncControls(); editor.scrollIntoView({ block: 'start' }); (groupID ? state.controls.model : select).focus();
+    function showEditor(title) {
+      editorTitle.textContent = title; editor.setAttribute('aria-label', title);
+      feedback.textContent = ''; editor.showModal(); editorBody.scrollTop = 0;
+    }
+    function openAdd() {
+      if (add.disabled || !closeEditor()) return;
+      state.editorOpen = true; state.adding = true; picker.hidden = false;
+      const choices = state.optionsGroups.map(group => {
+        const count = state.groups.filter(config => id(config.group_id) === id(group.id)).length;
+        const suffix = count ? ` · 已有 ${count} 个配置` : '';
+        return el('option', { value: id(group.id) }, `${groupName(id(group.id))} · #${group.id}${suffix}`);
+      });
+      select.replaceChildren(el('option', { value: '' }, '选择要添加的分组'), ...choices);
+      syncControls(); showEditor('新增配置'); select.focus();
     }
     async function openEditor(group) {
       const configID = id(group.config_id), groupID = id(group.group_id);
       if (state.busy || comparison.busy) return;
-      if (state.editorOpen && state.configID === configID) { editor.scrollIntoView({ block: 'start' }); return; }
+      if (state.editorOpen && state.configID === configID) return;
       if (!closeEditor()) return;
-      state.editorOpen = true; state.adding = false; state.configID = configID; state.groupID = groupID; editor.hidden = false; picker.hidden = true;
-      editorTitle.textContent = `编辑配置 #${configID} · ${group.model}`;
+      state.editorOpen = true; state.adding = false; state.configID = configID; state.groupID = groupID; picker.hidden = true;
+      showEditor(`编辑配置 #${configID} · ${groupName(groupID)}`);
       configuration.replaceChildren(el('p', { class: 'caption', role: 'status' }, '正在读取已保存的模型设置…'));
-      const epoch = state.epoch; renderRows(); editor.scrollIntoView({ block: 'start' });
+      const epoch = state.epoch;
       try {
         await readDetail(epoch, true);
       } catch (error) { if (current(epoch)) { configuration.replaceChildren(); say(errorText(error), 'error'); } }
     }
-    async function pauseRow(config) {
+    function canEnable(config) {
+      return !!config && !needsTest(config) && !conflictIDs(config).length && liveKey(config.key_id, id(config.group_id));
+    }
+    function confirmSchedule(config) {
+      return confirm(`开启 ${config.model} 的独立定时？智商检测菜单上线后，每 ${config.interval_minutes} 分钟将调用一次模型并消耗分组 Key 的额度。`);
+    }
+    async function toggleRow(config, enabled) {
       const configID = id(config.config_id);
-      if (state.busy || comparison.busy || member(configID)) return;
+      if (state.busy || comparison.busy || member(configID) || (enabled && (!canEnable(config) || !confirmSchedule(config)))) {
+        syncSelection(); return;
+      }
       state.busy = true; syncControls();
       try {
-        const detail = await request(`${configPath(configID)}/pause`, 'POST', {});
+        // Enabling requires a full PUT. Never write a stale table snapshot over another
+        // administrator's changes, or start a different model than the one just confirmed.
+        // Pausing deliberately needs neither that read nor a currently usable Key.
+        if (enabled) {
+          const latest = await readRun(config);
+          if (!latest || state.destroyed) return;
+          if (latest.comparison_member) {
+            await readComparison(comparison.revision);
+            say('此配置已加入同题对比，请在「同题对比」中确认调度。', 'error'); return;
+          }
+          if (!canEnable(latest) || JSON.stringify(configPayload(latest)) !== JSON.stringify(configPayload(config))) {
+            comparisonChoices();
+            say('配置已变更，未开启定时。请核对最新设置后重试。', 'error'); return;
+          }
+        }
+        const detail = enabled ? await request(configPath(configID), 'PUT', { ...configPayload(config), enabled: true })
+          : await request(`${configPath(configID)}/pause`, 'POST', {});
         if (state.destroyed) return;
         const group = detailGroup(detail); if (!group || id(group.config_id) !== configID || id(group.group_id) !== id(config.group_id)) throw new Error('配置响应不兼容，请刷新后查看状态。');
         // Only an applied write outruns earlier reads. A failed pause leaves them valid, so the
@@ -392,7 +585,7 @@
         updateCatalogGroup(group);
         followRun(group, true);
         if (state.configID === configID) { state.saved = group; if (!state.dirty) drawConfiguration(group, true); }
-        say('自动生成已暂停。', 'success');
+        say(enabled ? '自动生成已开启。' : '自动生成已暂停。', 'success');
       } catch (error) { if (!state.destroyed) say(errorText(error), 'error'); }
       finally { if (!state.destroyed) { state.busy = false; syncControls(); } }
     }
@@ -407,29 +600,31 @@
         if (state.destroyed) return;
         state.groups = state.groups.filter(item => id(item.config_id) !== configID);
         syncLogConfigs(true);
-        if (state.configID === configID) closeEditor(true); else renderRows();
+        if (state.configID === configID) closeEditor(true);
+        renderRows();
         comparisonChoices(chosenComparisonConfigs().filter(value => value !== configID));
         try {
           // The comparison is re-read here first; its fresh answer already reflects the deletion.
           await readComparison(comparison.revision, !comparison.dirty); await refreshConflicts(false); await refreshGallery();
           if (!state.destroyed) say('配置和历史作品已删除。', 'success');
         } catch (_) {
-          if (!state.destroyed) say('配置和历史作品已删除，但预览或同题列表未能刷新。请刷新分组。');
+          if (!state.destroyed) say('配置和历史作品已删除，但预览或同题列表未能刷新。请重新打开智商检测。');
         }
       } catch (error) { if (!state.destroyed) say(errorText(error), 'error'); }
       finally { if (!state.destroyed) { state.busy = false; syncControls(); } }
     }
-    async function ensureViewer() {
+    function releaseViewer() {
+      state.viewer?.destroy?.(); state.viewer = null; gallery.replaceChildren();
+    }
+    async function ensureViewer(configID) {
       if (!state.viewer && typeof window.helperGallery === 'function') {
         // ``onTest`` exists only here, in the administration console. The public gallery never
         // receives it, so a visitor has no way to start a paid request.
         state.viewer = window.helperGallery(gallery, { request, timezone: state.timezone, onTest: testFromWork });
       }
-      await state.viewer?.ready;
-    }
-    async function showPreview(configID) {
-      previewPanel.open = true; previewPanel.scrollIntoView({ block: 'start' }); await ensureViewer();
-      if (!state.destroyed) state.viewer?.focusSource?.(configID);
+      const viewer = state.viewer;
+      await viewer?.ready;
+      if (configID && !state.destroyed && state.viewer === viewer) viewer?.focusSource?.(configID);
     }
     function stopPolling() { clearTimeout(state.poll); state.poll = null; state.polls = 0; state.pollConfig = null; }
     function followRun(group, rearm = false) {
@@ -440,7 +635,14 @@
       if (!configID || !group.running || member(configID) || (!rearm && state.pollConfig === configID)) return;
       stopPolling(); pollGeneration(group);
     }
-    function destroy() { state.destroyed = true; state.epoch++; comparison.revision++; modelRead++; stopPolling(); clearTimeout(comparison.poll); clearTimeout(state.testPoll); clearTimeout(state.slotPoll); clearTimeout(attachTimeout); detachObserver.disconnect(); closeTest(true); state.viewer?.destroy?.(); }
+    function destroy() {
+      if (state.destroyed) return;
+      state.destroyed = true; state.epoch++; comparison.revision++; modelRead++; logs.revision++;
+      lifetime.abort(); stopPolling(); clearTimeout(comparison.poll); clearTimeout(state.testPoll); clearTimeout(state.slotPoll);
+      clearTimeout(attachTimeout); detachObserver.disconnect(); closeTest(true); releaseViewer();
+      if (editor.open) editor.close();
+      container.replaceChildren();
+    }
     function comparisonMember() { return member(state.configID); }
     function modelValue(controls = state.controls) { return controls.customMode ? controls.custom.value : controls.model.value; }
     // A number field as a request carries it: ``null`` when left empty, ``undefined`` when it holds
@@ -469,8 +671,10 @@
       const controls = state.controls;
       const busy = state.busy || comparison.busy;
       select.disabled = busy || !select.options.length;
-      refresh.disabled = busy;
-      add.disabled = busy || !state.catalogLoaded || !!state.catalogError || !state.optionsLoaded || !!state.groupError || !availableGroups().length;
+      retry.disabled = busy;
+      retry.hidden = !state.catalogError && !state.keyError && !state.groupError && (!state.catalogLoaded || comparison.loaded);
+      add.disabled = busy || !state.catalogLoaded || !!state.catalogError || !state.optionsLoaded || !!state.groupError || !state.optionsGroups.length || state.groups.length >= 32;
+      add.title = state.groups.length >= 32 ? '最多保存 32 个配置' : '';
       editorClose.disabled = busy;
       syncRowButtons();
       syncComparison();
@@ -481,8 +685,9 @@
       const conflicts = conflictIDs(state.saved), untested = needsTest(state.saved);
       controls.fieldset.disabled = busy;
       controls.save.disabled = busy || !liveKey(controls.key.value) || (state.adding && !canAdd(state.groupID));
+      controls.remove.hidden = !state.saved || member; controls.remove.disabled = busy || !!state.saved?.running;
       controls.run.hidden = member; controls.switch.hidden = member; controls.intervalField.hidden = member; controls.scheduleNote.hidden = member;
-      controls.costNote.textContent = member ? '此处可修改模型、Key、生成超时与最大输出 Token；同题对比沿用各配置已保存的超时与输出上限，提示词和生成间隔请在上方设置。' : '生成会实际调用所选模型并消耗该分组 Key 的额度。单独生成使用「同题对比」已保存的统一提示词，未保存过时用默认提示词。';
+      controls.costNote.textContent = member ? '此处可修改模型、Key、生成超时与最大输出 Token；同题对比沿用各配置已保存的超时与输出上限，提示词和生成间隔请在「同题对比」中设置。' : '生成会实际调用所选模型并消耗该分组 Key 的额度。单独生成使用「同题对比」已保存的统一提示词，未保存过时用默认提示词。';
       // The conflict is read from the saved setup: an unsaved edit may be about to resolve it.
       controls.conflictNote.textContent = conflicts.length ? `旧的「关闭」思考强度现按「默认」使用，与配置 ${conflictNames(conflicts)} 的模型、Key、接口格式和档位重复。此配置不会自动或手动生成，也不会参与同题轮次；请选择不同思考强度后保存。` : '';
       controls.run.disabled = busy || member || !state.saved || state.dirty || slotBusy() || !liveKey(state.saved.key_id) || conflicts.length > 0;
@@ -494,7 +699,7 @@
         el('span', { class: `pill ${state.saved?.running || member ? 'blue' : state.saved?.enabled ? 'green' : ''}` }, state.saved?.running ? '正在生成' : member ? '参与同题对比' : state.saved?.enabled ? '定时已开启' : '已暂停'),
         ...(conflicts.length ? [el('span', { class: 'pill amber', title: controls.conflictNote.textContent }, CONFLICT_LABEL)] : []),
         ...(untested ? [el('span', { class: 'pill amber', title: UNTESTED_TITLE }, UNTESTED_LABEL)] : []),
-        el('span', { class: 'caption' }, conflicts.length ? '此配置不会自动或手动生成，直到保存不同的思考强度。' : member ? '使用上方的统一提示词与定时设置，不再单独生成。' : untested ? '当前设置尚未通过测试生成：开启定时或新加入同题对比前，请先「测试生成」。' : state.saved?.enabled ? `下次生成：${formatDate(state.saved.next_at)} · ${state.timezone}` : '关闭定时后仍可手动生成一轮。'));
+        el('span', { class: 'caption' }, conflicts.length ? '此配置不会自动或手动生成，直到保存不同的思考强度。' : member ? '使用「同题对比」的统一提示词与定时设置，不再单独生成。' : untested ? '当前设置尚未通过测试生成：开启定时或新加入同题对比前，请先「测试生成」。' : state.saved?.enabled ? `下次生成：${formatDate(state.saved.next_at)} · ${state.timezone}` : '关闭定时后仍可手动生成一轮。'));
       // The test uses the draft on screen, so it is offered for an untested or unsaved setup alike.
       // Only the shared generation slot withholds it, and the reason is stated instead of hidden.
       controls.test.disabled = busy || testLive() || generationActive() || state.testing || !testDraft();
@@ -582,13 +787,74 @@
       const group = findConfig(configID);
       return !!group && typeof group.model === 'string' && !!group.model.trim() && liveKey(group.key_id, id(group.group_id));
     }
-    function chosenComparisonConfigs() { return [...(comparison.controls?.choices.querySelectorAll('input:checked') || [])].map(control => id(control.value)).filter(Boolean); }
+    // The saved roster is authoritative for permissions, scheduling and generation. The table
+    // and comparison form share only a draft; neither filtering nor pagination owns selection.
+    function savedIDs() { return (comparison.data?.config?.config_ids || []).map(id).filter(Boolean); }
+    function chosenComparisonConfigs() {
+      // Preserve the comparison form's catalog order regardless of which page was selected first.
+      // A missing selected row remains visible for explicit removal rather than dropping silently.
+      const ordered = state.groups.map(group => id(group.config_id)).filter(value => comparison.selected.has(value));
+      return ordered.concat([...comparison.selected].filter(value => !findConfig(value)));
+    }
+    function pageChoices() { return [...list.querySelectorAll('[data-gallery-select]:not(:disabled)')]; }
+    function disabledChoice(configID) {
+      return !comparison.loaded || comparisonRunning() || state.busy || comparison.busy || (!comparison.selected.has(configID)
+        && (!comparisonEligible(configID) || needsTest(findConfig(configID)) || comparison.selected.size >= 32));
+    }
+    function setSelection(selected) {
+      if (comparison.busy || state.busy || !comparison.loaded || comparisonRunning()) return;
+      comparison.selected = new Set(selected); syncComparison();
+    }
+    function changeSelection(configIDs, checked) {
+      const next = new Set(comparison.selected);
+      for (const configID of configIDs) {
+        if (disabledChoice(configID)) continue;
+        if (!checked) next.delete(configID); else if (next.size < 32) next.add(configID);
+      }
+      setSelection(next);
+    }
+    function syncSelection() {
+      const { selected, controls, loaded } = comparison;
+      if (!controls) return;
+      const saved = new Set(savedIDs()), added = chosenComparisonConfigs().filter(value => !saved.has(value)), removed = [...saved].filter(value => !selected.has(value));
+      const delta = [added.length ? `待加入 ${conflictNames(added)}` : '', removed.length ? `待移出 ${conflictNames(removed)}` : ''].filter(Boolean).join(' · ');
+      const config = comparison.data?.config;
+      comparison.dirty = !!delta || controls.prompt.value !== (config?.prompt || DEFAULT_PROMPT) || Number(controls.interval.value) !== (config?.interval_minutes ?? 30);
+      const summary = `已选 ${selected.size} 项 · 已保存 ${saved.size} 项${delta ? ` · ${delta}（未保存）` : ''}`;
+      selectedSummary.textContent = loaded ? summary : '同题名单暂不可用';
+      batch.hidden = !state.groups.length || !loaded;
+      clearSelection.hidden = !selected.size;
+      revert.hidden = !delta;
+      clearSelection.disabled = revert.disabled = !loaded || state.busy || comparison.busy || comparisonRunning();
+      controls.count.textContent = `${summary}。请选择 2～32 个有可用 Key 的模型配置，可来自同一分组。`;
+      for (const box of controls.choices.querySelectorAll('input')) {
+        const configID = id(box.value);
+        box.checked = selected.has(configID); box.disabled = disabledChoice(configID);
+        box.parentElement.dataset.saved = saved.has(configID);
+      }
+      for (const box of list.querySelectorAll('[data-gallery-select]')) {
+        const configID = id(box.value), row = box.closest('tr');
+        box.checked = selected.has(configID); box.disabled = disabledChoice(configID);
+        row.dataset.selected = loaded && box.checked;
+        row.querySelector('.helper-gallery-draft').textContent = !loaded || box.checked === saved.has(configID) ? '' : box.checked ? '待加入同题' : '待移出同题';
+      }
+      const selectable = pageChoices(), count = selectable.filter(box => box.checked).length;
+      checkAll.checked = count > 0 && count === selectable.length;
+      checkAll.indeterminate = count > 0 && count < selectable.length;
+      checkAll.disabled = !selectable.length;
+      for (const toggle of list.querySelectorAll('[data-schedule]')) {
+        const group = findConfig(id(toggle.dataset.schedule));
+        toggle.checked = !!group?.enabled;
+        toggle.disabled = state.busy || comparison.busy || (!toggle.checked && !canEnable(group));
+      }
+    }
     function comparisonSay(text, kind = '') {
       const target = comparison.controls?.feedback;
       if (target) { target.textContent = text; target.className = `helper-gallery-admin-feedback ${kind}`; }
     }
     function comparisonChoices(selected = chosenComparisonConfigs()) {
       const controls = comparison.controls; if (!controls) return;
+      comparison.selected = new Set(selected);
       const choices = new Map(state.groups.map(group => [id(group.config_id), group]));
       for (const configID of selected) if (!choices.has(configID)) choices.set(configID, { name: `配置 #${configID}` });
       controls.choices.replaceChildren(...[...choices].map(([configID, group]) => {
@@ -605,6 +871,7 @@
     }
     function syncComparison() {
       const controls = comparison.controls; if (!controls) return;
+      syncSelection();
       const groups = chosenComparisonConfigs(), valid = groups.length >= 2 && groups.length <= 32 && groups.every(comparisonEligible);
       const config = comparison.data?.config, busy = comparison.busy || state.busy;
       // The server names the saved participants whose converted legacy ``none`` setup equals a
@@ -617,9 +884,6 @@
       comparisonSummary.textContent = config ? `${(config.config_ids || []).length} 个参与配置 · ${config.enabled ? '定时已开启' : '定时已暂停'}${running ? ' · 本轮正在生成' : ''}${blocked.length ? ` · ${CONFLICT_LABEL}` : ''}${untested.length ? ` · ${UNTESTED_LABEL}` : ''}` : '共用一个提示词比较不同配置的模型；保存后可开启定时。';
       controls.fields.disabled = busy || !comparison.loaded;
       controls.prompt.disabled = controls.interval.disabled = running;
-      // An untested configuration cannot be checked. One already checked, saved or not, stays
-      // enabled so it can be unchecked again.
-      for (const checkbox of controls.choices.querySelectorAll('input')) checkbox.disabled = running || (!comparisonEligible(id(checkbox.value)) && !checkbox.checked) || (needsTest(findConfig(id(checkbox.value))) && !checkbox.checked);
       controls.stop.hidden = round?.status !== 'running' || !id(round.id);
       controls.stop.disabled = busy || !comparison.loaded || controls.stop.hidden;
       controls.save.disabled = busy || running || !comparison.loaded || !valid || joining.length > 0;
@@ -628,7 +892,6 @@
       controls.toggle.disabled = busy || !config || (!config.enabled && (running || comparison.dirty || blocked.length > 0 || untested.length > 0 || joining.length > 0 || !(config.config_ids || []).every(value => comparisonEligible(id(value)))));
       controls.toggle.checked = typeof comparison.pendingEnabled === 'boolean' ? comparison.pendingEnabled : config?.enabled === true;
       controls.toggleLabel.textContent = config?.enabled ? '同题定时已开启' : '同题定时已暂停';
-      controls.count.textContent = `已选 ${groups.length} 个配置 · 至少选择 2 个有可用 Key 的模型配置，可来自同一分组。`;
       controls.conflictHint.textContent = blocked.length ? `配置 ${conflictNames(blocked)} 的旧「关闭」思考强度现按「默认」使用，与同分组另一配置的模型、Key、接口格式和档位重复；本轮不会生成，也不会开启定时。请调整参测配置，或为其选择不同思考强度。` : '';
       // Both can hold at once: saved members waiting for a test, and a chosen setup that may not join.
       controls.untestedHint.textContent = [
@@ -681,8 +944,8 @@
         el('div', { class: 'helper-gallery-admin-actions' }, el('div', { class: 'button-group' }, save, run, stop, clear), toggleControl(toggle, toggleLabel)),
         el('p', { class: 'caption' }, '每轮会调用所选配置的模型并消耗额度。智商检测菜单上线后才执行定时生成；参与配置的单独定时和手动生成会停用。'));
       const form = el('form', { class: 'helper-gallery-comparison-form' }, status, conflictHint, untestedHint, fields, feedback, round);
-      const changed = event => { if (event.target !== toggle) { comparison.dirty = true; syncComparison(); } };
-      form.addEventListener('input', changed); form.addEventListener('change', changed);
+      choices.addEventListener('change', event => changeSelection([id(event.target.value)], event.target.checked));
+      prompt.addEventListener('input', syncComparison); interval.addEventListener('input', syncComparison);
       form.addEventListener('submit', async event => {
         event.preventDefault(); if (comparison.busy || state.busy || !comparison.loaded || comparisonRunning()) return;
         const config_ids = chosenComparisonConfigs(), text = prompt.value.trim(), minutes = Number(interval.value), joining = joiningUntested(config_ids);
@@ -690,6 +953,7 @@
         if (config_ids.length < 2 || config_ids.length > 32 || !config_ids.every(comparisonEligible) || !text || new TextEncoder().encode(text).length > 16000 || !Number.isInteger(minutes) || minutes < 5 || minutes > 1440) {
           comparisonSay('请选择至少两个有效配置，填写提示词，并将间隔设置为 5～1440 的整数分钟。', 'error'); return;
         }
+        if (comparison.data?.config?.enabled && !confirm('同题定时已开启，保存后将按新名单与提示词定期调用模型并消耗额度。继续？')) return;
         await mutateComparison('PUT', '', { config_ids, prompt: text, interval_minutes: minutes, enabled: comparison.data?.config?.enabled === true }, '同题设置已保存。');
       });
       comparison.controls = { choices, count, prompt, interval, save, run, stop, clear, toggle, toggleLabel, feedback, conflictHint, untestedHint, status, round, fields };
@@ -697,8 +961,11 @@
     }
     function acceptComparison(data, replaceForm) {
       if (!data || !Object.hasOwn(data, 'config') || (data.config !== null && !Array.isArray(data.config?.config_ids)) || (data.round !== null && (!id(data.round?.id) || !['running', 'success', 'partial', 'failed', 'interrupted'].includes(data.round?.status)))) throw new Error('同题对比响应不兼容，请刷新后重试。');
+      const previous = comparison.data?.config;
       comparison.data = data; comparison.loaded = true;
-      if (replaceForm || !comparison.controls) drawComparison(); else syncComparison();
+      const configChanged = previous?.prompt !== data.config?.prompt || previous?.interval_minutes !== data.config?.interval_minutes
+        || JSON.stringify(previous?.config_ids) !== JSON.stringify(data.config?.config_ids);
+      if (replaceForm || !comparison.controls || (!comparison.dirty && configChanged)) drawComparison(); else syncComparison();
       renderRows();
       syncControls();
     }
@@ -728,6 +995,7 @@
         if (!enabled) await mutateComparison('POST', '/pause', {}, '同题定时已暂停，当前一轮会继续完成。');
         else if (!comparison.dirty) {
           const config = comparison.data.config;
+          if (!confirm(`开启同题定时？智商检测菜单上线后，每 ${config.interval_minutes} 分钟将调用 ${config.config_ids.length} 个配置的模型并消耗分组 Key 的额度。`)) return;
           await mutateComparison('PUT', '', { config_ids: config.config_ids, prompt: config.prompt, interval_minutes: config.interval_minutes, enabled: true }, '同题定时已开启。');
         }
       } finally { comparison.pendingEnabled = null; syncControls(); }
@@ -766,7 +1034,7 @@
         else comparisonSay(comparisonRunning() ? '当前仍有轮次正在生成，请查看最新进度。' : '本轮已结束，可修改同题设置。');
         if (!comparisonRunning()) await refreshRoundResults();
       } catch (error) {
-        if (!state.destroyed) comparisonSay(`未能刷新生成状态：${errorText(error)} 请刷新分组确认。`, 'error');
+        if (!state.destroyed) comparisonSay(`未能刷新生成状态：${errorText(error)} 请重新打开智商检测确认。`, 'error');
       } finally {
         if (!state.destroyed) { comparison.busy = false; syncControls(); if (comparisonRunning()) pollComparison(revision); }
       }
@@ -781,10 +1049,10 @@
           if (comparisonRunning()) {
             const maximumSeconds = Math.max(1, comparison.data?.config?.config_ids?.length || comparison.data?.round?.items?.length || 1) * 930;
             if (comparison.polls++ < Math.ceil(maximumSeconds / 2)) pollComparison(revision);
-            else comparisonSay('本轮仍在生成，可刷新分组继续查看进度。');
+            else comparisonSay('本轮仍在生成，可重新打开智商检测继续查看进度。');
           } else {
             const status = comparison.data?.round?.status;
-            comparisonSay(status === 'interrupted' ? '本轮已中断，已完成的作品已保留。' : '本轮同题对比已结束，可在下方查看各配置的作品。', status === 'failed' ? 'error' : status === 'success' ? 'success' : '');
+            comparisonSay(status === 'interrupted' ? '本轮已中断，已完成的作品已保留。' : '本轮同题对比已结束，可在「作品预览」查看各配置的作品。', status === 'failed' ? 'error' : status === 'success' ? 'success' : '');
             await refreshRoundResults();
           }
         } catch (error) { if (!state.destroyed && revision === comparison.revision) comparisonSay(errorText(error), 'error'); }
@@ -792,7 +1060,8 @@
     }
     async function runComparison() {
       const config = comparison.data?.config;
-      if (comparison.busy || state.busy || !config || comparison.dirty || slotBusy() || conflictIDs(config).length > 0 || untestedIDs(config).length > 0 || !(config.config_ids || []).every(value => comparisonEligible(id(value)))) return;
+      if (!comparison.loaded || comparison.busy || state.busy || !config || comparison.dirty || slotBusy() || conflictIDs(config).length > 0 || untestedIDs(config).length > 0 || !(config.config_ids || []).every(value => comparisonEligible(id(value)))) return;
+      if (!confirm(`用已保存的 ${config.config_ids.length} 个配置同题生成一轮？每个配置将实际消耗分组 Key 的额度，结果会进入作品列表。`)) return;
       const revision = ++comparison.revision; comparison.polls = 0; comparison.busy = true; comparisonSay('正在提交同题生成任务…'); syncControls();
       try {
         await request('/gallery/comparison/run', 'POST', {});
@@ -807,7 +1076,7 @@
     }
     function defaultGroup(groupID) {
       const key = liveKeys(groupID)[0];
-      const official = state.optionsGroups.find(group => id(group.id) === groupID);
+      const official = groupOption(groupID);
       return { group_id: groupID, name: official?.name || key?.group_name || `分组 #${groupID}`, model: '', key_id: id(key?.id),
         api_format: 'chat', reasoning_effort: 'default', interval_minutes: 30, timeout_seconds: null, max_output_tokens: null, enabled: false };
     }
@@ -846,6 +1115,7 @@
       const budgetUnconfirmed = saved === true && !budgetAllowed(group.max_output_tokens);
       const save = el('button', { type: 'submit', class: 'button primary' }, icon('checkCircle'), el('span', {}, '保存配置'));
       const cancel = button('取消', () => closeEditor(), 'button ghost');
+      const remove = button('删除', () => deleteConfig(state.saved), 'button link danger', 'trash');
       const run = button('生成一轮', () => runRow(state.saved), 'button', 'play');
       // Tests the values on screen, so it is offered for an unsaved draft and for an untested
       // setup alike. It never saves, never switches a timer and never publishes a work.
@@ -868,7 +1138,7 @@
           el('div', { class: 'field' }, el('span', {}, '思考强度'), effort, effortHint),
           field('最大输出 Token', budget, `1～${MAX_OUTPUT_TOKENS} 的整数。留空则不传该参数，由网关或模型决定上限（并非无限制）。作品在长度上限处被截断时可调高；上限较高可能多花额度，网关或模型也可能限制得更低。保存后对新的生成生效，同题对比沿用此设置。`),
           field('生成超时（秒）', timeout, `30～900 秒（最长 15 分钟）；留空使用服务端默认 ${state.defaultTimeout} 秒。同题对比沿用此设置；仅对保存后的新任务生效，超时不自动重试。上游可能有更短时限。`), intervalField), keyHint,
-        el('div', { class: 'helper-gallery-admin-actions' }, el('div', { class: 'button-group' }, save, cancel, run, test), switchControl), testNote, scheduleNote, costNote);
+        el('div', { class: 'helper-gallery-admin-actions' }, el('div', { class: 'button-group' }, save, cancel, run, test, remove), switchControl), testNote, scheduleNote, costNote);
       const form = el('form', { class: 'helper-gallery-admin-form' }, status, lastError, conflictNote, fieldset);
       const changed = event => {
         if (event.target === toggle) return;
@@ -889,7 +1159,7 @@
       form.addEventListener('submit', async event => {
         event.preventDefault();
         if (state.busy || comparison.busy || !liveKey(key.value)) return;
-        if (state.adding && state.catalogError) { say('暂时无法确认已有配置，请刷新后再新增分组。', 'error'); return; }
+        if (state.adding && state.catalogError) { say('暂时无法确认已有配置，请重新读取后再新增配置。', 'error'); return; }
         if (state.adding && !canAdd(state.groupID)) return;
         // The call's setup is read exactly as a test of this same form reads it.
         const setup = formSetup(state.controls);
@@ -913,7 +1183,7 @@
         }
         if (await mutate(state.adding ? 'POST' : 'PUT', '', state.adding ? { ...payload, group_id: state.groupID } : payload, '配置已保存。')) { closeEditor(true); say('配置已保存。', 'success'); }
       });
-      state.controls = { fieldset, name, model, custom, modelHint, key, format, effort, effortHint, interval, timeout, budget, budgetUnconfirmed, save, run, test, testNote, toggle, toggleLabel, status, lastError, conflictNote, keyHint,
+      state.controls = { fieldset, name, model, custom, modelHint, key, format, effort, effortHint, interval, timeout, budget, budgetUnconfirmed, save, remove, run, test, testNote, toggle, toggleLabel, status, lastError, conflictNote, keyHint,
         intervalField, scheduleNote, switch: switchControl, costNote, models: null, modelLoading: false, customMode: false, customPinned: false, seed: group.model || '' };
       paintModels(); paintEfforts();
       configuration.replaceChildren(form); syncControls(); loadModels();
@@ -1053,7 +1323,7 @@
       state.pendingEnabled = enabled;
       try {
         if (!enabled) await mutate('POST', '/pause', {}, '自动生成已暂停。');
-        else if (!state.dirty && liveKey(state.saved.key_id)) await mutate('PUT', '', { ...configPayload(state.saved), enabled: true }, '自动生成已开启。');
+        else if (!state.dirty && canEnable(state.saved) && confirmSchedule(state.saved)) await mutate('PUT', '', { ...configPayload(state.saved), enabled: true }, '自动生成已开启。');
       } finally { state.pendingEnabled = null; syncControls(); }
     }
     async function readRun(config) {
@@ -1077,15 +1347,16 @@
           if (!group) return;
           if (group.running) {
             if (state.polls++ < 465) pollGeneration(group);
-            else say('本轮仍在生成，可点击刷新分组继续查看进度。');
-          } else { say(group.last_error ? `生成失败：${String(group.last_error)}` : '本轮生成已结束，可在下方查看作品。', group.last_error ? 'error' : 'success'); await refreshGallery(); }
-        } catch (error) { if (!state.destroyed) say(`${errorText(error)} 可点击刷新分组查看执行结果。`, 'error'); }
+            else say('本轮仍在生成，可重新打开智商检测继续查看进度。');
+          } else { say(group.last_error ? `生成失败：${String(group.last_error)}` : '本轮生成已结束，可在「作品预览」查看作品。', group.last_error ? 'error' : 'success'); await refreshGallery(); }
+        } catch (error) { if (!state.destroyed) say(`${errorText(error)} 可重新打开智商检测查看执行结果。`, 'error'); }
         finally { if (!state.poll) state.pollConfig = null; }
       }, 2000);
     }
     async function runRow(config) {
       const configID = id(config?.config_id);
       if (state.busy || comparison.busy || !canRun(configID)) return;
+      if (!confirm(`用已保存的配置 #${configID}（${config.model}）生成一轮？将实际消耗该分组 Key 的额度，结果会进入作品列表。`)) return;
       state.busy = true; say('正在提交生成任务…'); syncControls();
       try {
         await request(`${configPath(configID)}/run`, 'POST', {});
@@ -1101,7 +1372,7 @@
     function testFromWork(source) {
       const config = findConfig(id(source?.config_id));
       if (state.destroyed) return;
-      if (!config) { say('该配置已不在列表中，请刷新分组后再测试。', 'error'); return; }
+      if (!config) { say('该配置已不在列表中，请重新打开智商检测后再测试。', 'error'); return; }
       openTest(config);
     }
     // One administration entry for a test. The form passes its draft, a row or the work modal the
@@ -1120,7 +1391,7 @@
         api_format: source?.api_format === 'responses' ? 'responses' : 'chat', reasoning_effort: selectableEffort(source?.reasoning_effort),
         timeout_seconds: Number.isInteger(timeout) && timeout >= 30 && timeout <= 900 ? timeout : null, max_output_tokens: budgetKnown ? budget : undefined };
       const keyName = liveKeys(groupID).find(item => id(item.id) === keyID)?.name || `Key #${keyID}`;
-      const official = state.optionsGroups.find(group => id(group.id) === groupID);
+      const official = groupOption(groupID);
       const reason = !draft.model ? '尚未选择模型。' : !groupID ? '尚未选择分组。' : !liveKey(keyID, groupID) ? '该 Key 当前不可用，请更换后再测试。' : !budgetKnown ? BUDGET_UNKNOWN : '';
       const status = el('div', { class: 'helper-gallery-admin-status', role: 'status', 'aria-live': 'polite' });
       const output = el('div', { class: 'helper-gallery-test-output' });
@@ -1171,12 +1442,12 @@
       else if (phase === 'submitting') line('正在提交测试任务…');
       // A failed status read is said here while the wait goes on; the paid request is not repeated.
       else if (phase === 'running') line(`${message ? `${message} ` : ''}正在生成，已等待 ${Math.max(0, Math.round((Date.now() - test.started) / 1000))} 秒；超时上限 ${draft.timeout_seconds ?? state.defaultTimeout} 秒。关闭对话框不会取消任务。`);
-      else if (phase === 'lost') line(`未能读到测试结果：${test.error} 任务不会被重发；可关闭后点击「刷新分组」确认状态。`, true);
+      else if (phase === 'lost') line(`未能读到测试结果：${test.error} 任务不会被重发；可关闭后重新打开智商检测确认状态。`, true);
       else testResult(test);
     }
     async function startTest() {
       const test = state.test;
-      if (!test || test.phase !== 'ready' || test.reason || state.busy || comparison.busy) return;
+      if (!test || test.phase !== 'ready' || test.reason || state.busy || comparison.busy || slotBusy()) return;
       const { draft, keyName } = test;
       // The confirmation names what is really called, so nobody mistakes this for replaying a work.
       if (!confirm(`测试生成将调用模型 ${draft.model}（Key：${keyName}，思考强度 ${effortLabel(draft.reasoning_effort)}，最大输出 Token ${draft.max_output_tokens === null ? '由网关决定' : draft.max_output_tokens}），实际消耗该分组 Key 的额度。结果不会进入作品列表。继续？`)) return;
@@ -1312,7 +1583,7 @@
         catch (error) { comparison.loaded = false; syncComparison(); comparisonSay(errorText(error), 'error'); }
       } else {
         comparison.loaded = false; syncComparison();
-        comparisonSay(`同题设置读取失败：${errorText(shared.reason)} 请刷新分组重试。`, 'error');
+        comparisonSay(`同题设置读取失败：${errorText(shared.reason)} 请重新读取配置。`, 'error');
       }
       comparisonChoices();
       if (state.editorOpen && state.groupID) {
@@ -1335,6 +1606,6 @@
       followTest();
     }
     loadCatalog().catch(error => { if (!state.destroyed) { state.busy = false; say(errorText(error), 'error'); syncControls(); } });
-    return { refresh: loadCatalog, destroy };
+    return { refresh: loadCatalog, canLeave, destroy };
   };
 })();

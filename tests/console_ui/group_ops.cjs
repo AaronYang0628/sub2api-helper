@@ -1,4 +1,4 @@
-/* Offline #groups regression: serve the real console and allow only the next expected write. */
+/* Offline #groups / #group-sync regression: serve the real console and allow only the next expected write. */
 'use strict';
 const assert = require('node:assert/strict');
 const path = require('node:path');
@@ -12,10 +12,13 @@ const admin = '/_helper/api/admin';
 const api = `${admin}/group-ops`;
 const now = '2026-12-23T00:00:00.000Z';
 const timezone = 'Asia/Shanghai';
-const groups = [11, 12, 13, 21].map(id => ({
-  id, name: `测试组 ${id}`, platform: id === 21 ? 'gemini' : 'openai', status: 'active',
+const groups = [11, 12, 13, 21, 22, 23, 24].map(id => ({
+  id, name: `测试组 ${id}`, platform: id >= 21 ? 'gemini' : 'openai', status: 'active',
   subscription_type: id === 12 ? 'subscription' : 'standard', rate_multiplier: '1.35', is_exclusive: id === 13, model_count: 2,
 }));
+Object.assign(groups[4], { name: '体验 <b>组</b>', rate_multiplier: '0.3001' });
+groups[5].name = '特长名称'.repeat(25);
+delete groups[6].is_exclusive;
 
 (async () => {
   const shots = await fs.mkdtemp(path.join(os.tmpdir(), 'helper-group-ops-'));
@@ -27,7 +30,7 @@ const groups = [11, 12, 13, 21].map(id => ({
     await page.clock.install({ time: new Date(now) });
     await page.addInitScript(() => sessionStorage.setItem('helper_setup_session', 'fixture-only'));
     const errors = [], dialogs = [];
-    let pending, campaigns = [], expired = false, dismiss = false;
+    let pending, campaigns = [], expired = false, dismiss = false, campaignReads = 0, directoryDown = false;
     page.on('pageerror', error => errors.push(error.message));
     page.on('dialog', dialog => { dialogs.push(dialog.type()); return dismiss ? dialog.dismiss() : dialog.accept(); });
     await page.route('**/*', async route => {
@@ -39,8 +42,12 @@ const groups = [11, 12, 13, 21].map(id => ({
         }
         if (key === `${admin}/connection`) return route.fulfill({ json: { configured: true, upstream_url: origin } });
         if (key === `${admin}/status`) return route.fulfill({ json: { timezone, upstream_url: origin, engine: { running: true } } });
-        if (key === api) return route.fulfill({ json: { native_ui: true, groups, timezone, now, campaigns } });
-        if (key === `${api}/campaigns`) return route.fulfill(expired ? { status: 401, json: { detail: '登录过期' } } : { json: { campaigns } });
+        if (key === api) return route.fulfill(directoryDown ? { status: 503, json: { detail: '暂时不可用' } }
+          : { json: { native_ui: true, groups, timezone, now, campaigns } });
+        if (key === `${api}/campaigns`) {
+          campaignReads++;
+          return route.fulfill(expired ? { status: 401, json: { detail: '登录过期' } } : { json: { campaigns } });
+        }
       }
       if (url.origin === origin && request.method() === 'DELETE' && key === pending?.key && pending.remove) {
         const { remove, conflict } = pending;
@@ -84,9 +91,30 @@ const groups = [11, 12, 13, 21].map(id => ({
       const control = button(name);
       assert(!await control.isVisible() || await control.isDisabled(), `${name} must not be actionable`);
     }
+    const tab = hash => page.locator(`a[href="#${hash}"]`);
+    async function expectPage(hash) {
+      const sync = hash === 'group-sync';
+      await page.waitForURL(`${origin}/_helper/setup#${hash}`);
+      await button(sync ? '预览同步' : '预览活动').waitFor();
+      assert.equal((await page.locator('#navigation a[aria-current=page]').innerText()).trim(), '账号与分组');
+      assert.equal((await tab('groups').innerText()).trim(), '营销活动');
+      assert.equal((await tab('group-sync').innerText()).trim(), '分组同步');
+      assert.equal(await ops.getAttribute('aria-label'), sync ? '分组同步' : '营销活动');
+      assert.equal(await ops.locator('.tabs-nav, .nav-item').count(), 0, 'no nested mode switch');
+      assert.equal(await ops.locator('.go-log').count(), sync ? 0 : 1);
+      assert.equal(await ops.getByText('活动列表', { exact: true }).count(), sync ? 0 : 1);
+      assert.equal(await field(sync ? 'reduction' : 'source_id').count(), 0);
+    }
+    async function cancelLeave(from, to) {
+      const before = dialogs.length;
+      dismiss = true;
+      await Promise.all([page.waitForEvent('dialog'), tab(to).click()]);
+      await expectPage(from);
+      dismiss = false;
+      assert.deepEqual(dialogs.slice(before), ['confirm']);
+    }
     await page.goto(`${origin}/_helper/setup#groups`);
-    await page.locator('#navigation a[href="#groups"][aria-current=page]').waitFor();
-    await button('预览活动').waitFor();
+    await expectPage('groups');
     assert.equal(await field('reduction').inputValue(), '0.1');
     const duration = field('duration_minutes');
     assert.equal(await duration.inputValue(), '720');
@@ -107,6 +135,65 @@ const groups = [11, 12, 13, 21].map(id => ({
     await button('清空').click();
 
     const banner = ops.locator('.go-banner-preview');
+    const template = field('banner_template'), copy = banner.locator(':scope > span');
+    assert.equal(await template.inputValue(), 'custom');
+    assert.equal(await banner.count(), 0);
+    await field('platform').selectOption('gemini');
+    await template.selectOption('drop');
+    assert.equal(await banner.count(), 0);
+    await target(21).check();
+    assert.equal(await copy.textContent(), '测试组 21 · 倍率直降 0.1×');
+    assert.equal(await banner.locator('time span').textContent(), '限时特惠');
+    await target(22).check();
+    assert.equal(await copy.textContent(), '测试组 21、体验 <b>组</b> · 倍率直降 0.1×');
+    await template.selectOption('compare');
+    assert.equal(await copy.textContent(), '测试组 21 1.35× → 1.25×，体验 <b>组</b> 0.3001× → 0.2001× · 倍率直降 0.1×');
+    assert.equal(await copy.locator('b, a, button').count(), 0);
+    assert.deepEqual(await copy.locator('s').allTextContents(), ['1.35×', '0.3001×']);
+    assert.deepEqual(await copy.locator('strong').allTextContents(), ['1.25×', '0.2001×', '0.1×']);
+    for (const width of [1280, 320]) {
+      await page.setViewportSize({ width, height: 800 });
+      await template.evaluate(node => node.scrollIntoView({ behavior: 'instant', block: 'center' }));
+      assert(await banner.evaluate(node => node.scrollWidth <= node.clientWidth && document.documentElement.scrollWidth <= innerWidth));
+      await page.screenshot({ path: path.join(shots, `template-${width}.png`), animations: 'disabled' });
+    }
+    await page.setViewportSize({ width: 1280, height: 800 });
+    await field('reduction').fill('0.3001');
+    assert.equal(await banner.count(), 0, 'never show a zero or negative advertised rate');
+    await field('reduction').fill('0.3000');
+    assert.match(await copy.textContent(), /0\.3001× → 0\.0001× · 倍率直降 0\.3×$/);
+    for (const id of [23, 24]) {
+      await target(id).check();
+      assert.equal(await copy.textContent(), '3 个分组 · 倍率直降 0.3×');
+      await target(id).uncheck();
+    }
+    await target(21).uncheck();
+    const body = { platform: 'gemini', group_ids: [22], name: '', reduction: '0.3000', duration_minutes: 720, start_at: null,
+      banner_template: 'compare', banner_theme: 'violet' };
+    const official = '新名称 0.4× → 0.1× · 倍率直降 0.3×';
+    await post(button('预览活动'), '/campaigns/preview', body, { token: 'template-plan',
+      preview: { ...body, banner_text: official, groups: [{ id: 22, name: '新名称', original: '0.4', discounted: '0.1', status: 'pending' }],
+        start_at: now, end_at: '2026-12-23T12:00:00.000Z', name: '限时优惠' } });
+    await button('确认创建').waitFor();
+    assert.equal(await copy.textContent(), official, 'the server preview supersedes stale local figures and names');
+    await button('转为自定义').click();
+    await unavailable('确认创建');
+    assert.equal(await template.inputValue(), 'custom');
+    assert.equal(await field('banner_text').inputValue(), official);
+    await field('banner_text').fill('我的手写文案');
+    await field('platform').selectOption('openai');
+    await field('reduction').fill('0.1');
+    await target(11).check();
+    assert.equal(await copy.textContent(), '我的手写文案');
+    await template.selectOption('drop');
+    for (const id of [12, 13]) {
+      await target(id).check();
+      assert.equal(await copy.textContent(), '2 个分组 · 倍率直降 0.1×');
+      await target(id).uncheck();
+    }
+    await button('恢复自定义草稿').click();
+    assert.equal(await field('banner_text').inputValue(), '我的手写文案');
+    await button('清空').click();
     const themes = ops.getByRole('group', { name: '横幅主题色' });
     const radio = name => themes.getByRole('radio', { name, exact: true });
     assert.deepEqual(await field('banner_theme').evaluateAll(nodes => nodes.map(n => n.value)), ['violet', 'blue', 'teal', 'amber', 'rose']);
@@ -114,6 +201,8 @@ const groups = [11, 12, 13, 21].map(id => ({
     await field('banner_text').fill('   ');
     assert.equal(await banner.count(), 0);
     await field('banner_text').fill('周末限时优惠');
+    await cancelLeave('groups', 'group-sync');
+    assert.equal(await field('banner_text').inputValue(), '周末限时优惠', 'even an incomplete draft survives cancelled navigation');
     await unavailable('预览活动');
     const palette = () => banner.evaluate(node => [getComputedStyle(node).backgroundColor,
       getComputedStyle(node, '::before').backgroundImage, getComputedStyle(node.querySelector('time span')).color,
@@ -131,6 +220,8 @@ const groups = [11, 12, 13, 21].map(id => ({
     for (const index of colors[0].keys()) assert.equal(new Set(colors.map(c => c[index])).size, 5);
     await field('banner_text').fill('');
     assert.equal(await banner.count(), 0);
+    assert(await ops.evaluate(node => node.canLeave()));
+    assert.deepEqual(dialogs, ['confirm'], 'reverting edits restores a clean draft');
 
     for (const scheduled of [false, true]) {
       const name = scheduled ? '晚间特惠' : '午间特惠', banner_text = `${name} · 体验组 & 常用组`;
@@ -255,7 +346,12 @@ const groups = [11, 12, 13, 21].map(id => ({
     assert.equal(await row.count(), 0, 'late poll discarded');
     assert.equal(await ops.locator('[data-campaign-id]').count(), 1);
 
-    await button('分组同步').click();
+    const savedCampaign = dialogs.length, reads = campaignReads;
+    await tab('group-sync').click();
+    await expectPage('group-sync');
+    assert.equal(dialogs.length, savedCampaign, 'a saved campaign needs no discard confirmation');
+    await page.clock.fastForward(31000);
+    assert.equal(campaignReads, reads, 'no activity polls on group sync');
     await field('platform').selectOption('openai');
     assert.equal(await field('source_id').inputValue(), '');
     assert.deepEqual(await selected(), []);
@@ -275,10 +371,16 @@ const groups = [11, 12, 13, 21].map(id => ({
       if (change === 'source') await field('source_id').selectOption('13');
       if (change === 'platform') await field('platform').selectOption('gemini');
       if (change === 'feature') {
-        await button('营销活动').click();
-        await button('预览活动').waitFor();
+        await cancelLeave('group-sync', 'groups');
+        assert.deepEqual(await selected(), [12]);
+        assert(await button('确认同步').isEnabled(), 'cancelling navigation preserves the current preview');
+        const beforeLeave = dialogs.length;
+        await tab('groups').click();
+        await expectPage('groups');
         assert.deepEqual(await selected(), []);
-        await button('分组同步').click();
+        await tab('group-sync').click();
+        await expectPage('group-sync');
+        assert.deepEqual(dialogs.slice(beforeLeave), ['confirm'], 'discard once, no prompt on the untouched campaign form');
       }
       await field('source_id').waitFor();
       assert.deepEqual(await selected(), [], change);
@@ -303,6 +405,22 @@ const groups = [11, 12, 13, 21].map(id => ({
     const result = { id: 12, name: groups[1].name, status: 'updated', message: '已完成测试组变更' };
     await post(button('确认同步'), '/sync/confirm', { token: 'mirror-token', confirm_removals: true }, { results: [result] });
     await ops.getByText(result.message).first().waitFor();
+    const savedSync = dialogs.length;
+    await tab('groups').click();
+    await expectPage('groups');
+    assert.equal(dialogs.length, savedSync, 'a confirmed sync needs no discard confirmation');
+    // Only the campaign page may fall back to the local activity log if the directory is down.
+    const readsBeforeFailure = campaignReads;
+    directoryDown = true;
+    await tab('group-sync').click();
+    await ops.getByText(/分组目录暂时无法读取/).waitFor();
+    assert.equal(await ops.locator('.go-log').count(), 0);
+    assert.equal(campaignReads, readsBeforeFailure);
+    await tab('groups').click();
+    await ops.getByText(/仍可查看和停止已有活动/).waitFor();
+    assert.equal(await ops.locator('[data-campaign-id]').count(), 1);
+    assert.equal(campaignReads, readsBeforeFailure + 1);
+    await page.clock.runFor(100); // Mount this campaign page's poll before jumping across its first interval.
     expired = true;
     await page.clock.fastForward(16000);
     await ops.waitFor({ state: 'detached' });

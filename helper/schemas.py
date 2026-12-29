@@ -129,6 +129,13 @@ class ModuleVisibility(Input):
     polls: Literal["user", "admin"] = "user"
 
 
+Accent = Literal["teal", "blue", "indigo", "amber", "rose"]
+
+
+class Appearance(Input):
+    accent: Accent
+
+
 class UpdatePolicy(Input):
     skip_automatic: bool = Field(strict=True)
 

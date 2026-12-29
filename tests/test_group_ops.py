@@ -177,6 +177,53 @@ class GroupOperationsTests(unittest.TestCase):
         self.assertEqual(self.client.get(ROOT + '/campaigns', headers=self.auth).json()['campaigns'], [campaign])
         self.assertEqual(self.notices(), [{'text': self.sale['banner_text'], 'end_at': campaign['end_at'], 'banner_theme': 'rose'}])
 
+    def test_server_templates_freeze_exact_group_rates_without_accepting_browser_copy(self):
+        self.upstream.groups[1].update(name='体验 <b>组</b>', rate_multiplier=0.3001)
+        self.upstream.groups[4].update(name='常用组', subscription_type='standard', rate_multiplier=1.35)
+        body = self.sale | {'group_ids': [1, 4], 'banner_template': 'compare', 'reduction': '0.1000', 'banner_theme': 'teal'}
+        self.post('/campaigns/preview', body, 422)  # custom copy plus a template
+        body.pop('banner_text')
+        for invalid in ({'banner_template': 'unknown'}, {'banner_template': None}, {'groups': []},
+                        {'banner_parts': ['fake']}, {'_banner_named': True}, {'reduction': '0.3001'}):
+            self.post('/campaigns/preview', body | invalid, 422)
+        brief = self.post('/campaigns/preview', body | {'banner_template': 'drop'})['preview']
+        self.assertEqual(brief['banner_text'], '体验 <b>组</b>、常用组 · 倍率直降 0.1×')
+        draft = self.post('/campaigns/preview', body)
+        copy = '体验 <b>组</b> 0.3001× → 0.2001×，常用组 1.35× → 1.25× · 倍率直降 0.1×'
+        self.assertEqual(draft['preview']['banner_text'], copy)
+        self.assertEqual(draft['preview']['banner_template'], 'compare')
+        self.assertNotIn('_banner_named', draft['preview'])
+        self.assertFalse(self.upstream.writes)
+        token = {'token': draft['token']}
+        for alteration in ({'banner_template': 'drop'}, {'banner_text': 'fake'}, {'group_ids': [1]}):
+            self.post('/campaigns/confirm', token | alteration, 422)
+        sale = self.post('/campaigns/confirm', token)['campaign']
+        self.assertEqual(sale['banner_text'], copy)
+        self.assertEqual(self.notices(), [{'text': copy, 'end_at': sale['end_at'], 'banner_theme': 'teal',
+                                          'banner_template': 'compare'}])
+        self.assertCountEqual(self.upstream.writes, [(1, '0.2001'), (4, '1.25')])
+        self.assertNotIn(copy, str(self.app.state.store.audits()))
+        self.post('/campaigns/confirm', token, 409)
+
+    def test_template_requires_explicit_public_standard_groups_and_never_truncates(self):
+        body = self.sale | {'banner_template': 'compare', 'banner_text': ''}
+        self.upstream.groups[2].update(name='内部专用', subscription_type='standard')
+        for override in ({'is_exclusive': True}, {'is_exclusive': None}, {'is_exclusive': 0},
+                         {'is_exclusive': False, 'subscription_type': 'subscription'},
+                         {'name': '分组\n测试'}, {'name': 'x' * 90}, {'name': ' '}, {'name': 'x\u202ey'}):
+            self.upstream.groups[2].update(is_exclusive=False, subscription_type='standard', name='内部专用')
+            self.upstream.groups[2].update(override)
+            with self.subTest(override=override):
+                self.assertEqual(self.post('/campaigns/preview', body)['preview']['banner_text'], '2 个分组 · 倍率直降 0.1×')
+        self.upstream.groups[2]['name'] = '内部专用'
+        self.upstream.groups[2].pop('is_exclusive')
+        directory = self.client.get(ROOT, headers=self.auth).json()['groups']
+        self.assertIsNone(directory[1]['is_exclusive'])
+        sale = self.create_sale(banner_template='drop', banner_text='')
+        self.assertEqual(sale['banner_text'], '2 个分组 · 倍率直降 0.1×')
+        self.assertEqual(self.notices(), [{'text': sale['banner_text'], 'end_at': sale['end_at'], 'banner_theme': 'violet',
+                                          'banner_template': 'drop'}])
+
     def test_only_admin_can_delete_fully_restored_campaign_without_upstream_io(self):
         sale = self.create_sale()
         url = ROOT + '/campaigns/' + sale['id']

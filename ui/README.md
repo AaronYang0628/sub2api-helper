@@ -4,8 +4,8 @@ The stylesheet uses the exact component definitions and theme from
 
 - `upstream.css` is an unchanged copy of `frontend/src/style.css`.
 - `upstream.tailwind.config.js` is an unchanged copy of `frontend/tailwind.config.js`.
-- `adapters.css` maps the static helper DOM to those components and adds its layout.
-- `tailwind.config.js` changes only the scanned content paths.
+- `adapters.css` maps the static helper DOM to those components and adapts the v0.2.33 `SettingsView.vue` tab bar. The standalone console uses the `AppLayout.vue` mesh and spacing, without the host's sidebar or account controls.
+- `tailwind.config.js` maps the upstream `primary` scale to Helper's CSS variables and sets the scanned content paths. `accents.css` defines the five site presets; teal is the upstream default.
 
 These upstream sources are licensed under LGPL-3.0. See the repository's
 third-party notices and license texts for attribution and license information.

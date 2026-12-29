@@ -23,13 +23,51 @@
   const themes = { violet: '紫色', blue: '蓝色', teal: '青绿', amber: '琥珀', rose: '玫红' };
   const bannerTheme = value => typeof value === 'string' && Object.hasOwn(themes, value) ? value : 'violet';
 
-  function bannerPreview(text, theme, seconds) {
+  // Local estimate only. The confirmation always uses the server's freshly
+  // verified groups and frozen Decimal pairs, never these strings.
+  function rateUnits(value) {
+    if (!/^\d+(\.\d{1,4})?$/.test(value)) return 0;
+    const [whole, fraction = ''] = String(value).split('.');
+    return Number(whole) < 1000000 ? Number(whole + fraction.padEnd(4, '0')) : 0;
+  }
+
+  function templateCopy(template, groups, amount, predecessors) {
+    const cut = rateUnits(amount);
+    if (!groups.length || !cut) return '';
+    const rates = groups.map(g => {
+      const previous = predecessors.get(g.id);
+      const current = rateUnits(g.rate_multiplier);
+      return previous && rateUnits(previous.discounted) === current ? rateUnits(previous.original) : current;
+    });
+    if (rates.some(value => value <= cut)) return '';
+    const suffix = ` · 倍率直降 ${cut / 10000}×`;
+    const names = groups.map(g => g.status === 'active' && g.subscription_type === 'standard' && g.is_exclusive === false &&
+      Array.from(g.name).length <= 100 && !/[^\S ]|\p{C}/u.test(g.name) && g.name.trim());
+    if (names.every(Boolean)) {
+      let title = names.join('、');
+      if (template === 'compare') {
+        const pairs = rates.map(n => `${n / 10000}× → ${(n - cut) / 10000}×`);
+        title = new Set(pairs).size === 1 ? `${title} ${pairs[0]}` : names.map((n, i) => `${n} ${pairs[i]}`).join('，');
+      }
+      if (Array.from(title + suffix).length <= 100) return title + suffix;
+    }
+    return `${groups.length} 个分组${suffix}`;
+  }
+
+  function bannerPreview(text, theme, seconds, template) {
     const days = Math.floor(seconds / 86400);
     const [hh, mm, ss] = [Math.floor(seconds / 3600) % 24, Math.floor(seconds / 60) % 60, seconds % 60]
       .map(n => el('b', {}, String(n).padStart(2, '0')));
+    const preset = template === 'drop' || template === 'compare';
+    const copy = preset ? text.split(/( \d{1,6}(?:\.\d{1,4})?×)/).flatMap((part, i, all) => {
+      if (i % 2 === 0) return part;
+      const before = all[i + 1] === ' →';
+      if (!before && all[i - 1] !== ' →' && i !== all.length - 2) return part;
+      return [' ', el(before ? 's' : 'strong', {}, part.slice(1))];
+    }) : text;
     return el('div', { class: 'go-banner-preview', 'data-banner-theme': bannerTheme(theme), 'aria-label': '活动开始时的横幅预览' },
-      el('time', { datetime: `PT${seconds}S` }, el('span', {}, '限时'), days ? `${days} 天` : '', hh, ':', mm, ':', ss),
-      el('span', { dir: 'auto' }, text));
+      el('time', { datetime: `PT${seconds}S` }, el('span', {}, preset ? '限时特惠' : '限时'), days ? `${days} 天` : '', hh, ':', mm, ':', ss),
+      el('span', { dir: 'auto' }, copy));
   }
 
   function campaignInfo(campaign, clock, preview = false, action) {
@@ -39,7 +77,7 @@
         el('span', { class: 'caption' }, `${campaign.platform} · ${campaign.groups.length} 组 · 倍率减 ${campaign.reduction}`), action),
       caption(`开始：${time(campaign.start_at)} · 结束：${time(campaign.end_at)}（站点时区 ${clock.resolvedOptions().timeZone}）`),
       campaign.banner_text?.trim() && (preview ? bannerPreview(campaign.banner_text, campaign.banner_theme,
-        Math.round((Date.parse(campaign.end_at) - Date.parse(campaign.start_at)) / 1000))
+        Math.round((Date.parse(campaign.end_at) - Date.parse(campaign.start_at)) / 1000), campaign.banner_template)
         : caption(`活动横幅（${themes[bannerTheme(campaign.banner_theme)]}）：${campaign.banner_text}`)));
   }
 
@@ -75,9 +113,7 @@
       ready.length && data.token ? confirmButton : caption('没有可确认的同步变更。')];
   }
 
-  function editor({ groups, native_ui, unavailable_count }, clock, root, write, requestApi) {
-    const tabs = el('div', { class: 'tabs-nav go-tabs', role: 'group', 'aria-label': '分组运营方式' });
-    const fields = el('div', { class: 'go-fields' });
+  function editor({ groups, native_ui, unavailable_count, campaigns }, { sync, clock, root, write, requestApi, signal }) {
     const platforms = new Map(groups.map(g => [g.platform, g.platform_name || g.platform]));
     const platform = el('select', { name: 'platform' }, [...platforms].map(([id, label]) => option(id, label)));
     platform.value = groups.find(g => g.status === 'active')?.platform || groups[0].platform;
@@ -85,15 +121,31 @@
     const mode = el('select', { name: 'mode' }, option('merge', '合并'), option('mirror', '镜像'));
     const description = input('include_description', 'yes', 'checkbox');
     const name = input('name', '', 'text', { maxlength: 80, placeholder: '留空自动命名' });
+    const template = el('select', { name: 'banner_template' }, option('custom', '自定义（可留空）'),
+      option('drop', '倍率直降'), option('compare', '前后对比'));
     const banner = input('banner_text', '', 'text', { maxlength: 100, placeholder: '留空不展示，最多 100 字' });
-    const bannerField = field('活动横幅', banner, '所选分组全部生效后，向原站所有登录用户展示文案和倒计时。需开启页内增强和入口注入，请勿填写内部信息。');
+    const bannerField = field('活动横幅', banner);
+    // A template never writes to the manual draft. Copying is an explicit,
+    // one-way switch to custom mode, after which the text no longer tracks rates.
+    let currentCopy = '';
+    const customize = button('转为自定义', () => {
+      if (!banner.value.trim()) banner.value = currentCopy;
+      template.value = 'custom';
+      invalidate();
+      banner.focus();
+    }, 'link small');
+    const templateHelp = caption('');
+    const templateField = el('div', { class: 'go-template' }, line(el('strong', {}, '活动横幅'), customize), templateHelp);
     const themeChoices = el('fieldset', { class: 'go-themes' }, el('legend', {}, '横幅主题色'),
       el('div', { class: 'checklist' }, Object.entries(themes).map(([value, label]) =>
         el('label', { class: 'check-chip', 'data-banner-theme': value },
           input('banner_theme', value, 'radio', { checked: value === 'violet' }), label))));
     const theme = () => bannerTheme(themeChoices.querySelector(':checked')?.value);
     const liveBanner = el('div', {});
-    const bannerEditor = el('div', { class: 'go-banner' }, bannerField, themeChoices, liveBanner);
+    const bannerEditor = el('div', { class: 'go-banner' },
+      el('div', { class: 'go-banner-fields' }, field('横幅模板', template), bannerField, templateField),
+      caption('分组全部生效后，向原站所有登录用户展示横幅和倒计时。需开启页内增强和入口注入，请勿填写内部信息。'),
+      themeChoices, liveBanner);
     const bannerWarning = notice('未开启原生页面增强，横幅暂不展示。活动倍率仍可生效。', 'warning');
     const reduction = input('reduction', '0.1', 'text', { inputmode: 'decimal' });
     const duration = el('select', { name: 'duration_minutes' }, option(720, '半天'), option(1440, '1 天'),
@@ -103,27 +155,56 @@
     const scheduled = field('预约时间', start, `浏览器本地时间 · ${Intl.DateTimeFormat().resolvedOptions().timeZone}`);
     const selection = el('div', { class: 'go-selection' });
     const count = el('span', { class: 'caption', role: 'status' });
-    const hint = el('div', { class: 'caption' });
-    const preview = button('', requestPreview, 'primary');
+    const fields = el('div', { class: 'go-fields' }, field('平台', platform), sync
+      ? [field('来源分组', source), field('同步方式', mode), el('label', { class: 'check-row' }, description, '同时同步默认描述')]
+      : [field('活动名称', name), field('倍率减值', reduction), field('持续时间', duration), field('开始方式', startMode), scheduled, bannerEditor]);
+    const hint = caption(sync
+      ? '合并会更新同名模型、补齐缺失模型，保留目标独有的价卡。镜像会删除目标独有的价卡。价卡以预览时重新读取的结果为准。'
+      : '减的是分组默认倍率，影响余额扣费、订阅额度及跟随默认倍率的图片等项目。用户专属倍率优先。到期自动恢复，停机或上游缓存可能导致延迟。');
+    const previewLabel = sync ? '预览同步' : '预览活动';
+    const preview = button(previewLabel, requestPreview, 'primary');
     const output = el('div', { class: 'go-output', 'aria-live': 'polite' });
-    const controls = el('div', { class: 'go-stack' }, tabs,
+    const controls = el('div', { class: 'go-stack' },
       unavailable_count > 0 && notice(`${unavailable_count} 个分组配置不完整，未列入可选范围，请在原站核对。`, 'warning'),
-      fields, bannerWarning, selection, hint, line(preview, count));
-    let sync = false, version = 0, checks = [];
+      fields, !sync && bannerWarning, selection, hint, line(preview, count));
+    let version = 0, checks = [];
     const selected = () => checks.filter(box => box.checked);
+    const byId = new Map(groups.map(g => [g.id, g]));
     const samePlatform = () => groups.filter(g => g.platform === platform.value);
+
+    function updateBanner() {
+      const custom = template.value === 'custom';
+      bannerField.hidden = !custom;
+      templateField.hidden = custom;
+      currentCopy = banner.value.trim();
+      if (!custom) {
+        const choices = selected().map(box => byId.get(Number(box.value)));
+        const at = startMode.value === 'scheduled' ? Date.parse(start.value) : NaN;
+        const predecessors = new Map((campaigns || []).filter(c => Date.parse(c.end_at) <= at)
+          .flatMap(c => c.groups.filter(g => g.status === 'active').map(g => [g.id, g])));
+        currentCopy = templateCopy(template.value, choices, reduction.value.trim(), predecessors);
+        customize.textContent = banner.value.trim() ? '恢复自定义草稿' : '转为自定义';
+        customize.disabled = !currentCopy && !banner.value.trim();
+        templateHelp.textContent = !choices.length ? '请先选择参与分组，横幅将自动填入组名和倍率减值。'
+          : !currentCopy ? '请核对分组倍率与减值，减后须大于 0。'
+            : '仅显示公开按量组名称。包含其他分组或文案过长时，改用分组数量。最终文案以活动预览为准。';
+      }
+      bannerWarning.hidden = native_ui || !currentCopy;
+      if (currentCopy) liveBanner.replaceChildren(bannerPreview(currentCopy, theme(), Number(duration.value) * 60, template.value));
+      else liveBanner.replaceChildren();
+    }
+
+    // Compare the actual inputs, not preview validity or the periodically refreshed figures.
+    const draft = () => JSON.stringify([...controls.querySelectorAll('input, select')].map(node => [node.value, node.checked]));
 
     // Only a preview of the current inputs may arm the one-shot confirmation.
     function invalidate() {
       version++;
       output.replaceChildren();
-      const text = sync ? '' : banner.value.trim();
-      bannerWarning.hidden = native_ui || !text;
-      if (text) liveBanner.replaceChildren(bannerPreview(text, theme(), Number(duration.value) * 60));
-      else liveBanner.replaceChildren();
+      if (!sync) updateBanner();
       const n = selected().length;
       count.textContent = `已选 ${n} 组，最多 ${LIMIT} 组`;
-      preview.textContent = sync ? '预览同步' : '预览活动';
+      preview.textContent = previewLabel;
       preview.disabled = !n || n > LIMIT || (sync && !source.value);
       for (const box of checks) box.disabled = !box.checked && n >= LIMIT;
     }
@@ -132,16 +213,24 @@
       if (sync) return g.model_count == null ? '价卡数未知' : `${g.model_count} 条价卡`;
       return g.rate_multiplier == null ? '倍率待核对' : `${g.rate_multiplier}×`;
     }
-    function refreshFigures(rows) {
-      const byId = new Map(rows.map(g => [g.id, g]));
+    function refreshFigures(rows, latest) {
+      const fresh = new Map(rows.map(g => [g.id, g]));
+      const changed = !sync && template.value !== 'custom' && selected().some(box => {
+        const group = byId.get(Number(box.value)), live = fresh.get(group.id);
+        return !live || ['platform', 'subscription_type', 'status', 'name', 'is_exclusive', 'rate_multiplier']
+          .some(key => group[key] !== live[key]);
+      });
+      campaigns = latest;
       for (const group of groups) {
-        const live = byId.get(group.id);
+        const live = fresh.get(group.id);
         const matches = live?.platform === group.platform && live.subscription_type === group.subscription_type;
         group.rate_multiplier = matches ? live.rate_multiplier : null;
         group.model_count = matches ? live.model_count : null;
+        if (!sync) group.is_exclusive = matches && live.name === group.name && live.status === 'active' ? live.is_exclusive : null;
       }
-      const current = new Map(groups.map(g => [g.id, g]));
-      for (const node of selection.querySelectorAll('[data-go-id]')) node.textContent = detail(current.get(Number(node.dataset.goId)));
+      for (const node of selection.querySelectorAll('[data-go-id]')) node.textContent = detail(byId.get(Number(node.dataset.goId)));
+      if (changed) invalidate();
+      else if (!sync && !output.childElementCount) updateBanner();
     }
 
     function showTargets() {
@@ -172,38 +261,21 @@
     }
 
     function showPlatform() {
-      source.replaceChildren(option('', '请选择来源分组'), ...samePlatform().filter(g => g.status === 'active').map(g =>
+      if (sync) source.replaceChildren(option('', '请选择来源分组'), ...samePlatform().filter(g => g.status === 'active').map(g =>
         option(g.id, `${groupName(g)} · ${billing(g)}${g.is_exclusive ? ' · 专属' : ''}`)));
       showTargets();
-    }
-
-    function showMode(isSync) {
-      sync = isSync;
-      mode.value = 'merge';
-      description.checked = false;
-      [...tabs.children].forEach((tab, i) => {
-        tab.classList.toggle('active', Boolean(i) === sync);
-        tab.setAttribute('aria-pressed', String(Boolean(i) === sync));
-      });
-      scheduled.hidden = startMode.value !== 'scheduled';
-      fields.replaceChildren(field('平台', platform), ...(sync ? [field('来源分组', source), field('同步方式', mode),
-        el('label', { class: 'check-row' }, description, '同时同步默认描述')] : [field('活动名称', name),
-        field('倍率减值', reduction), field('持续时间', duration), field('开始方式', startMode), scheduled, bannerEditor]));
-      hint.textContent = sync
-        ? '合并会更新同名模型、补齐缺失模型，保留目标独有的价卡。镜像会删除目标独有的价卡。价卡以预览时重新读取的结果为准。'
-        : '减的是分组默认倍率，影响余额扣费、订阅额度及跟随默认倍率的图片等项目。用户专属倍率优先。到期自动恢复，停机或上游缓存可能导致延迟。';
-      showPlatform();
     }
 
     function payload() {
       const common = { platform: platform.value, group_ids: selected().map(box => Number(box.value)) };
       if (sync) return { ...common, source_id: Number(source.value), mode: mode.value, include_description: description.checked };
       const amount = reduction.value.trim(), minutes = Number(duration.value);
-      if (!/^\d+(\.\d{1,4})?$/.test(amount) || !(Number(amount) > 0 && Number(amount) < 1000000)) return '倍率减值须大于 0 且小于 1000000，最多 4 位小数。';
+      if (!rateUnits(amount)) return '倍率减值须大于 0 且小于 1000000，最多 4 位小数。';
       if (!minutes) return '请选择活动持续时间。';
       const at = startMode.value === 'scheduled' ? new Date(start.value) : null;
       if (at && !Number.isFinite(at.getTime())) return '请选择有效的本地预约时间。';
-      return { ...common, name: name.value.trim(), banner_text: banner.value.trim(), banner_theme: theme(), reduction: amount,
+      const copy = template.value === 'custom' ? { banner_text: banner.value.trim() } : { banner_template: template.value };
+      return { ...common, ...copy, name: name.value.trim(), banner_theme: theme(), reduction: amount,
         duration_minutes: minutes, start_at: at?.toISOString() || null };
     }
 
@@ -216,22 +288,27 @@
       preview.disabled = true;
       preview.textContent = '正在预览…';
       try {
-        const data = await requestApi(`${BASE}${path}/preview`, 'POST', body);
+        const data = await requestApi(`${BASE}${path}/preview`, 'POST', body, { signal });
         if (request !== version || !root.isConnected) return;
         const submit = removals => confirmPreview(request, path, data.token, removals);
         const content = sync ? syncPreview(data, submit) : [campaignInfo(data.preview, clock, true),
           !body.start_at && caption('立即开始的活动以确认创建时为起点，以上为预计时间。'), rates(data.preview.groups),
           button('确认创建', () => submit(false), 'primary', { disabled: !data.token })];
+        if (!sync) {
+          currentCopy = data.preview.banner_text;
+          customize.disabled = !currentCopy && !banner.value.trim();
+          bannerWarning.hidden = native_ui || !currentCopy;
+        }
         liveBanner.replaceChildren();
         output.replaceChildren(caption('请核对以下变更。预览 5 分钟内有效，只能确认一次。'), ...content.flat().filter(Boolean));
       } catch (error) {
-        if (request === version) output.replaceChildren(notice(error.status && error.status !== 422 ? error.message
+        if (request === version && !signal.aborted) output.replaceChildren(notice(error.status && error.status !== 422 ? error.message
           : sync ? '无法预览同步，请检查来源与目标分组的模型定价。'
             : '无法预览活动，请检查开始时间、倍率减值和持续时间。', 'error'));
       } finally {
         if (request === version) {
           preview.disabled = false;
-          preview.textContent = sync ? '预览同步' : '预览活动';
+          preview.textContent = previewLabel;
         }
       }
     }
@@ -249,11 +326,13 @@
           description.checked = false;
         } else {
           name.value = banner.value = start.value = '';
+          template.value = 'custom';
           themeChoices.querySelector('[value="violet"]').checked = true;
           startMode.value = 'now';
           scheduled.hidden = true;
         }
         invalidate();
+        saved = draft();
         if (sync) output.append(el('strong', {}, '同步结果'), table(['目标分组', '状态', '说明'],
           result.results.map(t => row([groupName(t), badge(t.status), t.message || '—']))));
         else toast('活动已创建，请在活动列表核对各组状态。');
@@ -264,27 +343,33 @@
       }
     }
 
-    tabs.append(...['营销活动', '分组同步'].map((label, i) => button(label, () => {
-      if (Boolean(i) !== sync) showMode(Boolean(i));
-    }, '', { class: 'nav-item' })));
     platform.onchange = showPlatform;
     source.onchange = showTargets;
+    scheduled.hidden = true;
     startMode.onchange = () => { scheduled.hidden = startMode.value !== 'scheduled'; };
     controls.addEventListener('input', invalidate);
     controls.addEventListener('change', invalidate);
-    showMode(false);
-    return { node: card('', '', el('div', { class: 'card-body go-stack' }, controls, output)), invalidate, refreshFigures };
+    showPlatform();
+    let saved = draft();
+    const title = sync ? '同步分组定价' : '限时倍率优惠';
+    const descriptionText = sync ? '以同平台分组为来源，先预览每个目标的变更。' : '选择参与分组和倍率减值，预览后再确认活动。';
+    return { node: card(title, descriptionText, el('div', { class: 'card-body go-stack' }, controls, output)), invalidate, refreshFigures,
+      dirty: () => draft() !== saved };
   }
 
-  async function page() {
+  async function page(mode = 'campaign') {
+    const sync = mode === 'sync';
+    const label = sync ? '分组同步' : '营销活动';
     let data;
     try { data = await api(BASE); } catch (_) { /* The local activity log does not require an upstream connection. */ }
-    const root = el('fieldset', { class: 'group-ops', 'aria-label': '分组运营' });
+    const root = el('fieldset', { class: 'group-ops', 'aria-label': label });
     const zone = data?.timezone || state.status.timezone;
-    const clock = new Intl.DateTimeFormat('zh-CN', { timeZone: zone, dateStyle: 'medium', timeStyle: 'medium', hour12: false });
-    const log = el('div', { class: 'go-log' });
-    const warning = el('div', { role: 'status' });
-    const form = data?.groups.length ? editor(data, clock, root, write, requestApi) : null;
+    const clock = !sync && new Intl.DateTimeFormat('zh-CN', { timeZone: zone, dateStyle: 'medium', timeStyle: 'medium', hour12: false });
+    const log = !sync && el('div', { class: 'go-log' });
+    const warning = !sync && el('div', { role: 'status' });
+    const previews = new AbortController();
+    const form = data?.groups.length ? editor(data, { sync, clock, root, write, requestApi, signal: previews.signal }) : null;
+    root.canLeave = () => !form?.dirty() || confirm(`「${label}」有未保存的更改，确认放弃并离开？`);
     let campaigns = [], reading = null, directory = null;
 
     async function requestApi(...args) {
@@ -300,7 +385,7 @@
       const controller = directory = new AbortController();
       try {
         const result = await requestApi(BASE, 'GET', undefined, { signal: controller.signal });
-        if (!controller.signal.aborted) form.refreshFigures(result.groups);
+        if (!controller.signal.aborted) form.refreshFigures(result.groups, result.campaigns);
       } catch (_) {
         if (!controller.signal.aborted) form.refreshFigures([]);
       } finally { if (directory === controller) directory = null; }
@@ -356,20 +441,23 @@
       reading?.abort(); // Discard polls started before a create, stop or delete, even during JSON parsing.
       try {
         const result = await requestApi(BASE + path, method, body);
-        if (root.isConnected && result.campaign) paint([result.campaign, ...campaigns.filter(c => c.id !== result.campaign.id)]);
+        if (!sync && root.isConnected && result.campaign) paint([result.campaign, ...campaigns.filter(c => c.id !== result.campaign.id)]);
         if (result.results) refreshDirectory();
         return result;
       } finally { root.disabled = false; }
     }
 
-    if (data) paint(data.campaigns);
-    else await readCampaigns();
-    root.append(form?.node || (data ? empty('暂无分组') : notice('分组目录暂时无法读取，仍可查看和停止已有活动。', 'warning')),
-      card('活动列表', '各分组独立执行和恢复。遇到冲突或失败时，请在原站核对实际倍率。', [warning, log]));
-    // The router mounts the returned nodes only if this is still the current page.
+    const unavailable = sync ? '分组目录暂时无法读取，请稍后重试。' : '分组目录暂时无法读取，仍可查看和停止已有活动。';
+    root.append(form?.node || (data ? empty('暂无分组') : notice(unavailable, 'warning')));
+    if (!sync) {
+      if (data) paint(data.campaigns);
+      else await readCampaigns();
+      root.append(card('活动列表', '各分组独立执行和恢复。遇到冲突或失败时，请在原站核对实际倍率。', [warning, log]));
+    }
+    // The router may discard a stale response or remove a whole subpage wrapper at once.
     setTimeout(() => {
       if (!root.isConnected) return;
-      const timer = setInterval(() => {
+      const timer = sync ? null : setInterval(() => {
         if (root.isConnected && !document.hidden && !root.disabled && !reading) readCampaigns();
       }, 15000);
       const observer = new MutationObserver(() => {
@@ -377,9 +465,10 @@
         clearInterval(timer);
         reading?.abort();
         directory?.abort();
+        previews.abort();
         observer.disconnect();
       });
-      observer.observe(root.parentNode, { childList: true });
+      observer.observe(main, { childList: true, subtree: true });
     }, 0);
     return [root];
   }

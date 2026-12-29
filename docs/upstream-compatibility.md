@@ -59,7 +59,7 @@
 | 管理员归属 | `GET /api/v1/admin/compliance` | `acknowledgement.admin_user_id` 是当前管理凭证对应身份 |
 | 管理员模型密钥 | `GET /api/v1/admin/users/:id/api-keys` | 分页，包含原始 `key`、`user_id`、`group_id`、状态与额度，只在服务端使用 |
 | 分组列表/详情 | `GET /api/v1/admin/groups`、`GET /api/v1/admin/groups/:id` | 完整分页；`rate_multiplier` 和日/周/月额度上限；可用模型页取 active 分组的 `id,name,platform` |
-| 分组运营 | `PUT /api/v1/admin/groups/:id` | 仅标准模式完整管理权限。营销只写 `rate_multiplier`；同步仅写 `model_pricing`，显式勾选时可附 `description`。不使用用户专属倍率接口。原站按 ID 读改写整行且会规范化部分字段，没有 If-Match；写前复查、写后回读，不能防止原站并发改写。仅有 `groups.models.write` 的受限 Key 只能改白名单。 |
+| 营销活动与分组同步 | `PUT /api/v1/admin/groups/:id` | 仅标准模式完整管理权限。营销只写 `rate_multiplier`；同步仅写 `model_pricing`，显式勾选时可附 `description`。不使用用户专属倍率接口。原站按 ID 读改写整行且会规范化部分字段，没有 If-Match；写前复查、写后回读，不能防止原站并发改写。仅有 `groups.models.write` 的受限 Key 只能改白名单。 |
 | 今日模型性能 | `GET /api/v1/admin/usage` | 今日起止日期、时区，`sort_by=created_at&sort_order=asc&exact_total=true`，每页 1000 条；取 `items[].id,created_at,model,request_type,first_token_ms,duration_ms,output_tokens` 与 `total,page_size,total_is_lower_bound`。以首次返回的精确 `total` 为本轮范围；总数仅为下界、分页短缺、整页重复、日期越界或字段不兼容时整体报错，不展示部分结果。零记录时 `items` 为 `[]`。已核实至 v0.2.33 |
 | 完整用户月消费 | `GET /api/v1/admin/usage/stats?user_id=...` | 显式月起止日期、时区、`nocache=true`；`total_actual_cost,total_requests,total_tokens` |
 | 今日总消耗（标色规则） | `GET /api/v1/settings/public`、`POST /api/v1/admin/dashboard/users-usage` | v0.2.33 原站用户列表的只读查询。无凭据读取 `server_timezone`；完整分页读取普通启用用户，按 `user_ids` 默认每批 100 人，超过 2,000 人时扩大单批，使每轮查询最多 20 批、最多 4 批并发。该只读 POST 也计入上游管理 Key 的重查询限额（默认 60 次/分钟），额外请求或更低的站点限额仍可能触发 429。取 `data.stats[ID].today_actual_cost`（已含钱包与订阅，不再汇总 `by_platform` 或取近 30 天的 `total_actual_cost`）。不传日期或时区；跨原站午夜、缺少时区、用户或金额等异常时不发布新快照。受限管理 Key 需 `users.read`、`users.balance.read`、`dashboard.read` |
@@ -71,13 +71,16 @@
 
 以下接口除明确写出 `/_helper/api/portal/` 的门户只读接口外，均以 `/_helper/api/admin` 为前缀，只供管理会话：
 
+- `GET/PUT /appearance` 读写当前绑定站点的 Helper 主题色 `accent`，未绑定时保存返回 409，改动记入审计。仅接受 `teal`（默认）、`blue`、`indigo`、`amber` 和 `rose`。管理台、功能页和获准公开的指南从 HTML 读取白名单色名，不新增公开设置接口，不改上游设置、原站明暗模式或营销横幅配色。
+- `PUT /menu-settings` 只保存本地菜单地址；`POST /menu-settings/sync` 才按已保存地址核对并同步现有菜单。`PUT /modules` 变更页面开关或显示位置时仍会同步。切换管理台页签或修改主题色不触发同步。
 - `GET/PUT /group-costs` 按站点、分组 ID 选择订阅流水原价 `platforms`、固定月费 `fixed_cny` 或订阅月费模板 `shares`。`platforms[].annual` 严格布尔，省略时沿用本站该平台的周期（默认月付）。月付取近 30 天，年付取付款日起一年内有效的原价合计除以 12 后分摊。保留字段名 `paid_cny`、`annual_paid_cny` 和 `source=paid`，金额均取有效付款的 `amount`（原币按入账汇率折算的人民币分），不取折扣后金额，不计计划。`If-Match` 核对日期窗口、平台周期、原价汇总、运维分摊、模板、历史展示标志等兼容字段和各组占比。旧 `lower_multiplier` / `upper_multiplier` 可成对读写，但不再用于判断状态。只改折扣不改变分组估算或其 ETag，不影响流水实际支出的独立计算。
 - 成员与管理员在「模型价格统计」查看同一分组的近 30 天时均返回完整的 `group_estimate`；其中订阅流水来源的 `cost_breakdown` 按平台列出原价合计、有效笔数、折月金额和各组分摊比例、承担额，只把标记为 `current` 的份额计入本组月费。使用当前访客的分组目录，不读单笔凭证或逐组请求上游。倍率分母为站点近 30 天、`billing_type=0` 的全组 `Σcost`（v0.2.30 `usage_log_repo_trend.go` 以 `SUM(total_cost)` 返回，按模型汇总、无分页），不限定有官方参考价的行。历史平均收费倍率为 `Σactual_cost / Σcost`，`actual_cny` 为全组 `Σactual_cost / credits_per_cny`，不按显示倍率倒推。
 - `break_even_multiplier` 是所需的平均倍率；`suggested_multiplier` 从未舍入的值向上取整至 0.001 步长，超过 999999.999 时为 `null`。`status` 用全组扣费 A = `Σactual_cost` 与月费对应额度 F = `monthly_cny × credits_per_cny` 精确比较：A < F 为 `loss`，F ≤ A ≤ 31F/30 为 `balanced`，再高为 `profit`。`difference_cny` 为 (A − F) ÷ 每元额度，`coverage_percent` 为 100A/F。仅为近 30 天估算，不写上游。
 - `/_helper/api/portal/models` 对两种身份使用相同的 `summary`、`models`、`comparison` 和 `group_estimate` 结构，不再返回精简的 `group_meter`。回本计算复用本次查询的全组用量，不额外查询密钥或用量。旧 `public_meter` 和 `public_details` 字段仅为兼容历史配置，不限制统计展示。价格页不返回管理台原始用量响应、成本模板名称、付款凭证或流水备注。
 - 有运维费时，管理台 `GET /group-costs` 及价格页 `group_estimate` 提供 `overhead`（分类、原价合计、组数和份额），估算中 `base_monthly_cny` 为基础月费，`monthly_cny` 为含运维的总额。近 30 天五类有效已付支出按完整管理目录中启用、非专属的标准组数均摊；成员先授权，再单独读取管理目录计数，不将其作为本人可见组或组名来源。目录不可用或缺本组时不按个人组数回退。运维汇总随编辑器 ETag 校验。
-- `GET /_helper/api/portal/catalog` 两阶段只读 `ModelLatency.catalog_snapshot`，可选的 `latency` 仅含同站当日快照日期、时区、更新时间、次日零点失效时间及授权清单精确同名模型的逐小时 P50/P95（毫秒）。不调用性能统计接口，不等待进行中的统计。
-- `POST /group-ops/campaigns/preview` 的 `banner_theme` 仅接受 `violet`（默认）、`blue`、`teal`、`amber` 和 `rose`。主题随预览令牌确认；原生横幅仅下发活动文案、截止时间和主题 ID，旧活动按默认色显示。
+- `GET /_helper/api/portal/catalog` 两阶段只读 `ModelLatency.catalog_snapshot`，可选的 `latency` 仅含同站当日快照日期、时区、更新时间、次日零点失效时间及授权清单精确同名模型的逐小时 P50/P95（毫秒）。不调用性能统计接口，不等待进行中的统计。目录行内柱使用本站 Helper 主题色，仅在浮层显示数值，不展开明细。管理台的逐小时双折线和明细不受影响。
+- `GET /group-ops` 的 `groups[].is_exclusive` 在上游未明确给出布尔值时为 `null`，不再将未知视为 `false`。自建客户端应以明确的 `false` 判断非专属。
+- `POST /group-ops/campaigns/preview` 的 `banner_theme` 仅接受 `violet`（默认）、`blue`、`teal`、`amber` 和 `rose`。`banner_template` 为 `custom`（默认，允许留空）、`drop` 或 `compare`；后两者不接受非空 `banner_text`。服务端按重新核对的分组、原倍率和减值生成文案，随预览令牌冻结。只有全部为启用、非专属、按量分组且文案不超长时才自动带组名；否则只写组数和减值。复核发现组名或公开条件变化时，隐藏带组名的自动横幅，不改变活动到期恢复逻辑。原生横幅仅下发文案、截止时间、主题 ID，以及自动模板的 `banner_template`。旧活动沿用原主题，缺失或无效时回退到紫色。
 - `DELETE /group-ops/campaigns/{id}` 仅删除本站已结束且所有组已恢复或取消的本地活动，保留审计，不调用分组写接口。时间到期不代表恢复已完成。
 - `PUT /email-templates/{id}` 可覆盖本站内置模板，`POST /email-templates/{id}/reset` 恢复默认。`GET /mail-history` 的 `has_content` 标识是否有快照，`GET /mail-history/{id}` 仅同站管理会话可读完整主题与正文。
 - `PUT /compatibility/update-policy` 只改本站自动检查策略。`GET /compatibility` 中 `skip_automatic` 是策略，`update_skipped` 是最近一次探测结果；`POST /compatibility/check` 始终手动检查。
@@ -85,7 +88,7 @@
 - `GET /analytics/models` 保留上游行，并与门户 `/portal/models` 共用 `comparison`。每行标明参考来源和可比状态；可比时返回 `site_cny`、`reference_usd`、`reference_cny`、`difference_cny` 及 `percent`（参考价为零时为 `null`）。按当前基准用 Decimal 折算同一批用量：`site_cny = actual_cost / credits_per_cny`；`reference_cny = Σ(各类 Token × 对应美元单价 / 10⁶) × cny_per_usd`；价差为前者减后者。`comparison.official` 与 `.custom` 各自先加总可比行，再求百分比，不平均各行百分比；`excluded` 标明未计入的行数。仅当未比价的行非空、属于按量范围且扣费全部有效时，`excluded_usage` 返回这部分的 `actual_cost` 合计和对应的 `site_cny`（缺每元额度时为 `null`），不计入价差；成员与管理员均统计全组。订阅、混合或未知范围不比较，缺计数、无效扣费或已使用的 Token 缺单价整行排除。缺折算基准时保留可计算的额度和美元值。`pricing.coverage` 只说明公开库是否可用；`cost` 和 `account_cost` 不进入价差。门户兼容字段 `summary.net` 对两种身份均固定为 `null`，不再计算或返回旧口径的净盈亏金额。
 - `GET/PUT /price-comparison` 单独读写 `credits_per_cny` 和 `cny_per_usd`。两者默认未设置，提供时必须是有限正数。`effective_at` 为当前数值生效时间；可用 `GET` 返回的 `ETag` 做 `If-Match` 条件更新，过期返回 412。设置只在 Helper 生效，不修改上游历史计费。
 - `GET /pricing-models` 合并近 366 天的全站模型用量、启用分组的网关清单与已有补录项，排除已有公开价的模型。每项只返回 `name,used,priced`，不返回 Key；分组超过 500、部分读取失败或使用旧清单时以 `incomplete,notes` 提示。价格库不可用时 `coverage=unavailable`，仅返回已有补录项。
-- `GET/PUT /pricing-settings` 读写本地文档，不依赖候选清单、不调用上游设置接口，也不改变历史计费。新成本项使用 `currency`/`original_amount` 及服务端折算快照，填写 `paid_at` 后同事务生成或维护唯一关联的现金支出。一次性付款与显式开启的月度或年度计划分别处理；月费按年月、年费按年份认领账期，不覆盖旧付款。运营页是成本项的唯一管理入口，排名页补录模型价格时仍须保留同一文档中的成本项和计划。两者都不调用支付平台。旧额度预算不会自动入账；管理端可在 `/operations/cost-items` 核对并补记原币实付。
+- `GET/PUT /pricing-settings` 读写本地文档，不依赖候选清单、不调用上游设置接口，也不改变历史计费。新成本项使用 `currency`/`original_amount` 及服务端折算快照，填写 `paid_at` 后同事务生成或维护唯一关联的现金支出。一次性付款与显式开启的月度或年度计划分别处理；月费按年月、年费按年份认领账期，不覆盖旧付款。「站点经营 → 运营流水」是成本项的唯一管理入口，在「站点经营 → 成本与定价」补录模型价格时仍须保留同一文档中的成本项和计划。两者都不调用支付平台。旧额度预算不会自动入账；管理端可在 `/operations/cost-items` 核对并补记原币实付。
 - `GET /users/{id}/reminder-preview?rule_id=N` 用已保存规则和新读的用户资料渲染，不发信、不写审计或台账；`POST /users/{id}/reminder-test` 提交 `rule_id,token`，重读资料并校验收件人及正文、主题，变化返回 409，需重新预览。停用规则、未闲置用户及管理员均可测试。仅 SMTP 确认发送后写入 `mail_history` 和用户标记，`GET /reminder-marks` 提供各用户最后一次成功标记。测试不读写 `rule:` 台账、不修改用户状态；自动提醒不会因测试而取消或触发。
 
 官方订阅的公开平台选项对应本次跟版上游 `backend/internal/domain/platforms.go` 的具体平台清单，跟版时须同步核对 ID 与展示名。`composite` 是分组而非账号平台，OAuth/API Key 是凭证类型，两者都不列作订阅平台。Helper 在上游清单末尾补充 Ollama、Devin、OpenDesign、OpenScale 四个订阅产品名，仅用于记账。流水只存管理员明确选定的平台，不扫描上游账号，不从流水备注猜测。
@@ -123,7 +126,7 @@ Helper 仅从上游读取管理设置和订单列表，不请求支付凭证、�
 - 可用模型页只给当前可见模型展示 USD/百万 Token 的四类单价：已验证的公开参考价整组优先，未读到公开价才使用该模型的管理员补录价，即使首次加载公开库失败也注明来源 `custom`，不把补录标为官方价。两种来源不逐列拼接；补录也不提供模态或思考能力。`catalog_prices=false` 时省略 `price` 和 `price_source`，不泄露价格设置或渠道费率。
 - 授权不进缓存：每次请求先以当前 JWT 计算访客可见的 active 分组，只读取或刷新这些分组的清单；清单按分组惰性缓存 5 分钟并与产生它的管理员 Key 绑定，Key 失效、分组停用或重新绑定上游后不再沿用。
 - 当前设置更新实现有 `omittedSettingKeys(sentFields)`：省略字段保持原值，因此菜单提交只写 `custom_menu_items`。更旧版本可能是整文档替换，助手不得声称任意旧版安全兼容。
-- 菜单列表最多 20 项，ID 最多 32 字符（字母、数字、`-`、`_`），`visibility` 为 `user` 或 `admin`（单值：`user` 项出现在普通用户侧栏和管理员「我的账户」区，`admin` 项只出现在管理员侧栏）。助手只管理 ID 为 `sub2api-helper-<key>` 的已知模块，保留其他菜单。已有项就地更新，保留数组位置、`sort_order`（包括缺省）与未知字段；新增项排在末尾，下线项与重复项删除，不重新编号。只调整上游菜单顺序不会触发写入。每个功能页的显示位置写入对应项的 `visibility`，菜单 ID 不变，切换位置后需重新同步菜单。服务端对全部 portal 数据路由按当前会话强制该位置，不只依赖菜单隐藏。上游没有 ETag 条件写入，两个管理员同时修改菜单存在最后写入覆盖的竞争窗口。
+- 菜单列表最多 20 项，ID 最多 32 字符（字母、数字、`-`、`_`），`visibility` 为 `user` 或 `admin`（单值：`user` 项出现在普通用户侧栏和管理员「我的账户」区，`admin` 项只出现在管理员侧栏）。助手只管理 ID 为 `sub2api-helper-<key>` 的已知模块，保留其他菜单。已有项就地更新，保留数组位置、`sort_order`（包括缺省）与未知字段；新增项排在末尾，下线项与重复项删除，不重新编号。只调整上游菜单顺序不会触发写入。每个功能页的显示位置写入对应项的 `visibility`，菜单 ID 不变，确认切换位置时由 Helper 同步菜单。服务端对全部 portal 数据路由按当前会话强制该位置，不只依赖菜单隐藏。上游没有 ETag 条件写入，两个管理员同时修改菜单存在最后写入覆盖的竞争窗口。
 - 上游 iframe URL 会自动附带 `token`（用户 JWT）、`user_id`、主题和语言等参数。助手必须通过用户 profile 验证，不能信任 URL 中的用户 ID。立即移除 URL 敏感参数，不在日志、页面外链或 Referer 中传播它们；反向代理也应对查询参数脱敏。
 - 上游启用 `session_binding_enabled` 后，服务器代理校验用户 JWT 若改变 IP 或 User-Agent，可能撤销原会话。未配置可信代理转发前应阻止这种校验并给出提示，不能随意信任客户端传来的 X-Forwarded-For。
 - 管理员 Key 不应发送给浏览器、用户接口、模型接口或重定向目的地。适配器关闭重定向并去除注入 HTTP 客户端的默认认证头和 Cookie。
@@ -132,7 +135,7 @@ Helper 仅从上游读取管理设置和订单列表，不请求支付凭证、�
 
 ## 月度奖励与不能重复入账的边界
 
-上游 `dashboard/users-ranking` 将 `limit` 强制限制为 50，也没有分页；它按 `actual_cost DESC, tokens DESC, user_id ASC` 排序。月度奖励不能将这个接口称为“完整普通用户排行榜”。
+管理台「排名与奖励」展示近 30 天的用量，不能用于月结。上游 `dashboard/users-ranking` 将 `limit` 强制限制为 50，也没有分页；它按 `actual_cost DESC, tokens DESC, user_id ASC` 排序。月度奖励不能将这个接口称为“完整普通用户排行榜”。
 
 门户排名页读取的是 `dashboard/user-breakdown`（`limit` 上限 200，含输入、输出、缓存 token 拆分）：取规则时区的本自然月至今数据，日界使用同一时区；Helper 仅保留符合当前 `ranking_admins` 开关的启用用户（默认包括管理员）。普通访客看到的行不含用户 ID 或角色，掩码避免与整个目录中的完整邮箱或用户名重合；管理员查看本人行时仍有 `is_me=true`。榜单按与结算相同的顺序（`actual_cost DESC, total_tokens DESC, user_id ASC`）在服务端固定名次，浏览器只能改变展示的排序。行内奖励是按当前名次与规则金额给出的预计值（零消费行与金额为零的名次没有奖励；金额按规则原值显示，至少两位、最多六位小数，不做四舍五入），响应中的 `settlement_at`（月末 23:59:59）只是统计截止时间，不是保证到账的时刻。上游结果达到 200 行时接口返回 `truncated=true`（按过滤前的上游行数判断），页面改为提示“已列出 N 位用户，榜单可能不完整”，即使截断出的行里没有可评奖用户也照常提示。上游只按 `actual_cost DESC` 截断、没有并列次序，因此被截断时与末行费用相同的行名次无法确定：接口对这些行返回 `tentative=true` 且不给奖励，页面不显示名次徽章，奖励一栏显示“暂定”。`user_id` 为 0 的无归属用量行（上游 `COALESCE(ul.user_id, 0)`）是合法数据，由资格过滤丢弃。该榜单只用于展示，不用于入账。
 

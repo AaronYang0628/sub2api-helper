@@ -57,7 +57,7 @@ from .operations_api import install_operations_api
 from .polls import install_polls
 from .pricing_catalog import CustomPrices, PriceCatalog, PriceComparison, admin_models, console_analytics
 from .email_templates import builtin_templates, resolve_template, set_builtin, template_color
-from .schemas import AUTOMATION_FIELDS, Automation, Benchmark, BenchmarkSelection, Connection, Email, EmailTemplate, ModelSyncRequest, Modules, PriceBasis, PricingSettings, ReminderTest, Rule, Schedule, Session, SmtpPassword, Toggle, UpdatePolicy, UserStatus
+from .schemas import AUTOMATION_FIELDS, Appearance, Automation, Benchmark, BenchmarkSelection, Connection, Email, EmailTemplate, ModelSyncRequest, Modules, PriceBasis, PricingSettings, ReminderTest, Rule, Schedule, Session, SmtpPassword, Toggle, UpdatePolicy, UserStatus
 from .store import Store
 from .upstream import Upstream, UpstreamError, USER_BREAKDOWN_LIMIT, localized_group_name, safe_locale
 
@@ -67,7 +67,7 @@ MODULE_NAMES = {"benchmark": "智商检测", "pricing": "模型价格统计", "r
                 "operations": "站点收支公开", "guide": "使用前必读", "polls": "公告投票"}
 ACCOUNT_FIELDS = {"id", "name", "platform", "type", "status", "schedulable", "group_ids"}
 USER_FIELDS = {"id", "username", "email", "role", "status", "last_used_at", "last_active_at", "created_at"}
-HELPER_API_ROOTS = {"status", "connection", "accounts", "schedules", "users", "rules", "reminder-marks", "mail-history", "mail-summaries", "email-templates", "modules", "audit", "groups",
+HELPER_API_ROOTS = {"status", "appearance", "connection", "accounts", "schedules", "users", "rules", "reminder-marks", "mail-history", "mail-summaries", "email-templates", "modules", "audit", "groups",
                     "automations", "settlements", "analytics", "benchmark", "gallery", "portal", "compatibility", "menu-settings", "smtp-settings", "pricing-settings", "pricing-models", "price-comparison", "operations", "guide",
                     "polls", "group-costs", "group-ops"}
 ADMIN_SESSION_COOKIE = "helper_admin_session"
@@ -717,13 +717,21 @@ def create_app(config=None, upstream=None, store=None, mailer=None, background=T
         # Liveness only; detailed upstream/worker state remains authenticated.
         return {"status": "ok", "version": __version__}
 
+    def site_setting_key(name):
+        site = (config.sub2api_url or '').strip().rstrip('/')
+        return name + ':' + hashlib.sha256(site.encode()).hexdigest() if site else None
+
+    def current_accent():
+        key = site_setting_key("appearance")
+        return assets.safe_accent(store.get_setting(key) if key else None)
+
     @app.get("/_helper/setup")
     async def native_setup():
-        return HTMLResponse(assets.rewrite((STATIC / "index.html").read_text()))
+        return HTMLResponse(assets.rewrite((STATIC / "index.html").read_text(), current_accent()))
 
     @app.get("/_helper/console")
     async def native_console():
-        html = assets.rewrite((STATIC / "index.html").read_text())
+        html = assets.rewrite((STATIC / "index.html").read_text(), current_accent())
         html = html.replace('</head>', '<link rel="stylesheet" href="/_helper/console.css"></head>')
         return HTMLResponse(html)
 
@@ -784,7 +792,23 @@ def create_app(config=None, upstream=None, store=None, mailer=None, background=T
         if module not in MODULE_NAMES:
             raise HTTPException(404)
         enabled(module)
-        return HTMLResponse(assets.feature_page((STATIC / "feature.html").read_text(), module))
+        return HTMLResponse(assets.feature_page((STATIC / "feature.html").read_text(), module, current_accent()))
+
+    @admin_api.get("/appearance", dependencies=[Depends(admin)])
+    async def appearance():
+        return {"accent": current_accent()}
+
+    @admin_api.put("/appearance", dependencies=[Depends(admin)])
+    async def save_appearance(value: Appearance, request: Request):
+        limit(request, "appearance.save", 20)
+        async with mutations:
+            key = site_setting_key("appearance")
+            if not key:
+                raise HTTPException(409, "请先连接 sub2api")
+            if value.accent != store.get_setting(key, assets.DEFAULT_ACCENT):
+                store.set_setting(key, value.accent)
+                store.audit("appearance.save", "accent", detail=value.accent)
+            return value
 
     @admin_api.get("/status", dependencies=[Depends(admin)])
     async def status(request: Request):
@@ -885,7 +909,7 @@ def create_app(config=None, upstream=None, store=None, mailer=None, background=T
                         newconfig = replace(newconfig, public_url=origin)
                         discovered = True
                     except ValueError:
-                        warning = "；".join(filter(None, (warning, "管理员 Key 已验证，请在功能菜单填写用户可访问的公开根地址")))
+                        warning = "；".join(filter(None, (warning, "管理员 Key 已验证，请在「功能与菜单 → 菜单管理」填写用户可访问的公开根地址")))
                 if not newconfig.public_url:
                     newconfig = replace(newconfig, public_url=_default_public_origin(newconfig))
                 vault.write(value.url, value.admin_key)
@@ -1990,19 +2014,15 @@ def create_app(config=None, upstream=None, store=None, mailer=None, background=T
                 **({"catalog_bundled": True} if has_catalog and price_catalog.bundled else {}),
                 "updated_at": max(updated) if updated else None}
 
-    def update_policy_key():
-        site = (config.sub2api_url or '').strip().rstrip('/')
-        return 'skip_auto_update:' + hashlib.sha256(site.encode()).hexdigest() if site else None
-
     def skip_auto_update():
-        key = update_policy_key()
+        key = site_setting_key('skip_auto_update')
         return bool(key and store.get_setting(key) is True)
 
     @admin_api.put('/compatibility/update-policy', dependencies=[Depends(admin)])
     async def update_policy(value: UpdatePolicy, request: Request):
         limit(request, 'compatibility.policy', 20)
         async with mutations:
-            key = update_policy_key()
+            key = site_setting_key('skip_auto_update')
             if not key:
                 raise HTTPException(409, '请先连接 sub2api')
             if value.skip_automatic != skip_auto_update():
@@ -2104,7 +2124,7 @@ def create_app(config=None, upstream=None, store=None, mailer=None, background=T
     install_key_guide_api(app, store, upstream, lambda: config.sub2api_url, native_admin, native_user, limit,
                           images=guide_images, generation=lambda: binding_generation[0])
     install_onboarding_api(app, admin_api, portal_api, store, guide_images, upstream, lambda: config.sub2api_url,
-                           menu_parent_origin, admin, portal, module_access, current_modules, limit)
+                           menu_parent_origin, admin, portal, module_access, current_modules, limit, current_accent)
 
     rebinded = "上游连接已变更，请刷新后重试"
 
@@ -2165,7 +2185,7 @@ def create_app(config=None, upstream=None, store=None, mailer=None, background=T
         async def legacy_index(request: Request):
             if config.native_ui and config.sub2api_url and is_document_request(request, ""):
                 return await native_proxy.forward_document(request, "")
-            return FileResponse(STATIC / "index.html")
+            return await native_setup()
 
     @app.get("/{path:path}")
     async def native_document(request: Request, path: str):

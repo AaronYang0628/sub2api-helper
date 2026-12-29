@@ -141,7 +141,7 @@ def guide_options(settings, role):
 
 
 def install_onboarding_api(app, admin_api, portal_api, store, images, upstream, site, origin,
-                           admin, portal, module_access, current_modules, limit):
+                           admin, portal, module_access, current_modules, limit, current_accent):
     def scope():
         key = handbook_scope(site())
         if not key:
@@ -167,7 +167,7 @@ def install_onboarding_api(app, admin_api, portal_api, store, images, upstream, 
     @app.get('/_helper/guide')
     async def public_page():
         public_scope()
-        return HTMLResponse(assets.rewrite(Path(__file__).with_name('public-guide.html').read_text()))
+        return HTMLResponse(assets.rewrite(Path(__file__).with_name('public-guide.html').read_text(), current_accent()))
 
     @app.get('/_helper/api/public/guide')
     async def public_guide(request: Request):

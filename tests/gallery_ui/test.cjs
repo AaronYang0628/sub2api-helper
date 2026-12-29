@@ -338,7 +338,8 @@ async function checkPublicGuide(browser, backendOrigin, siteOrigin, guideAuth, h
 (async () => {
   const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'helper-gallery-ui-'));
   const cssInput = path.join(directory, 'input.css'), cssFile = path.join(directory, 'native.css');
-  await fs.writeFile(cssInput, await fs.readFile(path.join(root, 'ui/upstream.css'), 'utf8') + '\n' + await fs.readFile(path.join(root, 'ui/adapters.css'), 'utf8'));
+  const sources = await Promise.all(['upstream.css', 'adapters.css', 'accents.css'].map(name => fs.readFile(path.join(root, 'ui', name), 'utf8')));
+  await fs.writeFile(cssInput, sources.join('\n'));
   const compiled = spawnSync(process.execPath, [path.join(root, 'ui/node_modules/tailwindcss/lib/cli.js'), '-i', cssInput, '-c', path.join(root, 'ui/tailwind.config.js'), '-o', cssFile, '--minify'], { encoding: 'utf8' });
   assert.equal(compiled.status, 0, compiled.stderr);
   let empty = false, noWorks = false, fail = false, onlyFirst = false, rankingCutoff = 0, leaks = 0;
@@ -1374,7 +1375,7 @@ async function checkPublicGuide(browser, backendOrigin, siteOrigin, guideAuth, h
     pricingMode = 'no-basis';
     await groupSelect().selectOption('1');
     await page.waitForFunction(() => document.querySelector('.fv-basis')?.textContent.includes('未设置完整折算基准') && document.querySelectorAll('.fv-pricing-row').length === 20);
-    assert.match(await basisText(), /^未设置完整折算基准，暂无法比较 未设额度兑换率 · 未设美元汇率/);
+    assert.match(await basisText(), /^未设置完整折算基准，暂无法比较 未设额度兑换率 · 未设美元汇率.*站点经营 → 成本与定价/);
     await checkHead();
     await nothingPaid();
     assert.deepEqual(await moneyCells(pricingRows.nth(0)), ['未设额度兑换率', '未设置折算基准，暂无法比较', 'US$1.2500（未设美元汇率）']);
@@ -1761,32 +1762,38 @@ async function checkPublicGuide(browser, backendOrigin, siteOrigin, guideAuth, h
     releaseScript();
     await chartCount(1);
     const inlineStrip = () => firstPlot.evaluate(canvas => {
-      const value = canvas.closest('summary').firstElementChild;
-      const chart = canvas.getBoundingClientRect(), text = value.getBoundingClientRect();
-      return chart.height === parseFloat(getComputedStyle(value).fontSize) && chart.width <= 8 * chart.height &&
-        chart.left > text.right && Math.abs(chart.top + chart.height / 2 - text.top - text.height / 2) < 1;
+      const chart = canvas.getBoundingClientRect(), plot = canvas.parentElement;
+      return chart.height === parseFloat(getComputedStyle(plot).fontSize) && chart.width <= 8 * chart.height &&
+        plot.getBoundingClientRect().height >= 24 && !canvas.closest('td').textContent;
     });
-    assert(await inlineStrip(), 'one font-high strip sits next to, not above, the reading');
+    assert(await inlineStrip(), 'only a font-high strip in the cell, with a larger touch target');
     assert.deepEqual(await firstPlot.evaluate(canvas => {
       const c = Chart.getChart(canvas), bars = c.getDatasetMeta(0).data;
       return [c.config.type, c.options.animation, c.options.plugins.legend.display, c.options.plugins.tooltip.enabled,
         c.data.datasets.length, c.data.datasets[0].data, bars[0].height > 0, bars[10].height > 0,
         bars[1].options.backgroundColor, bars.at(-1).options.backgroundColor];
     }), ['bar', false, false, false, 1, hours.map(h => h.first_token.p50 == null ? null : h.first_token.p50 / 1000),
-      true, false, '#afb2bb', '#898d99']);
+      true, false, 'rgb(13 148 136)', 'rgb(17 94 89)']);
     await search.fill('');
     await chartCount(2);
-    const reading = row.locator('summary');
-    assert.equal(await reading.textContent(), '首字 0.72s');
-    assert.equal(await rows.nth(1).locator('summary').textContent(), '总耗时 4.00s');
+    const reading = row.getByRole('img', { name: /gpt-5.2 · 今日首字延迟中位数，左右方向键/ });
+    assert.equal(await models.locator('.fv-cat-latency :is(details,summary,table), .fv-cat-timing-note').count(), 0);
+    assert.equal(await rows.nth(1).locator('.fv-cat-latency').textContent(), '', 'duration-only models also omit the reading');
+    assert.match(await rows.nth(1).locator('.fv-cat-plot').getAttribute('aria-label'), /今日总耗时/);
     assert(await rows.nth(1).locator('canvas').evaluate(canvas => Chart.getChart(canvas).getDatasetMeta(0).data[8].height > 0));
     assert.equal(await rows.nth(2).locator('.fv-cat-latency').textContent(), '—');
     await models.mouse.move(0, 0);
     await models.screenshot({ path: path.join(directory, 'catalog-inline.png'), animations: 'disabled' });
-    await reading.focus();
+    await row.locator('.fv-cat-effort').last().focus();
+    await models.keyboard.press('Tab');
+    await tooltip.waitFor();
+    assert.equal(await reading.getAttribute('aria-describedby'), await tooltip.getAttribute('id'));
+    assert.match(await text(tooltip), /15:00.*首字延迟.*中位数: 0.721s.*P95: 1.621s/);
+    await models.keyboard.press('Escape');
+    await tooltip.waitFor({ state: 'hidden' });
     await models.keyboard.press('ArrowRight');
     await tooltip.waitFor();
-    assert.match(await text(tooltip), /00:00.*中位数: 0.00s.*P95: 0.90s/);
+    assert.match(await text(tooltip), /00:00.*首字延迟.*中位数: 0.00s.*P95: 0.90s/);
     const hoverHour = async index => firstPlot.hover({ position: await firstPlot.evaluate((canvas, i) =>
       ({ x: Chart.getChart(canvas).scales.x.getPixelForValue(i), y: 6 }), index) });
     await hoverHour(9);
@@ -1806,11 +1813,37 @@ async function checkPublicGuide(browser, backendOrigin, siteOrigin, guideAuth, h
     await models.screenshot({ path: path.join(directory, 'catalog-latency.png') });
     await models.keyboard.press('Escape');
     await tooltip.waitFor({ state: 'hidden' });
-    await row.locator('summary').click();
-    assert.match(await row.locator('.fv-cat-hours tbody tr').nth(10).textContent(), /10:00——/);
-    await row.locator('summary').click();
-    await models.evaluate(() => document.documentElement.classList.add('dark'));
-    await models.waitForFunction(() => Chart.getChart(document.querySelector('.fv-cat-plot canvas'))?.getDatasetMeta(0).data.at(-1).options.backgroundColor === '#aeb4c0');
+    await firstPlot.click();
+    assert.equal(await row.locator('.fv-cat-latency :is(summary,details,table)').count(), 0, 'click never opens a detail row');
+    await models.mouse.move(0, 0);
+    await tooltip.waitFor({ state: 'hidden' });
+    const durationPlot = rows.nth(1).locator('canvas');
+    await durationPlot.hover({ position: await durationPlot.evaluate(canvas => ({ x: Chart.getChart(canvas).scales.x.getPixelForValue(8), y: 6 })) });
+    await tooltip.waitFor();
+    assert.match(await text(tooltip), /08:00.*总耗时.*中位数: 4.00s.*P95: 9.00s/);
+    await search.focus();
+    await models.keyboard.press('Escape');
+    await tooltip.waitFor({ state: 'hidden' });
+    await models.mouse.move(0, 0);
+    const chartReads = catalogViews.length;
+    for (const dark of [false, true]) {
+      const palettes = new Set();
+      for (const accent of ['blue', 'indigo', 'amber', 'rose', 'teal']) {
+        await models.evaluate(({ dark, accent }) => {
+          document.documentElement.classList.toggle('dark', dark);
+          document.documentElement.dataset.accent = accent;
+        }, { dark, accent });
+        const palette = await firstPlot.evaluate((canvas, dark) => {
+          const style = getComputedStyle(document.documentElement), dataset = Chart.getChart(canvas).data.datasets[0];
+          return { actual: [dataset.backgroundColor[0], dataset.backgroundColor.at(-1), dataset.hoverBackgroundColor],
+            expected: (dark ? [500, 300, 100] : [600, 800, 950]).map(step => `rgb(${style.getPropertyValue(`--helper-primary-${step}`).trim()})`) };
+        }, dark);
+        assert.deepEqual(palette.actual, palette.expected, `chart uses ${accent} ramp in ${dark ? 'dark' : 'light'} mode`);
+        palettes.add(palette.actual.join(','));
+      }
+      assert.equal(palettes.size, 5);
+    }
+    assert.equal(catalogViews.length, chartReads, 'repainting the theme must not request another snapshot');
     for (const width of [390, 320]) {
       await models.mouse.move(0, 0);
       await models.setViewportSize({ width, height: 844 });
@@ -1820,8 +1853,9 @@ async function checkPublicGuide(browser, backendOrigin, siteOrigin, guideAuth, h
       });
       assert(await inlineStrip(), `inline strip fits ${width}px at one em`);
       await reading.focus();
+      await models.keyboard.press('Escape');
       await models.keyboard.press('ArrowLeft');
-      await tooltip.waitFor();
+      await tooltip.filter({ hasText: '15:00' }).waitFor();
       assert(await tooltip.evaluate(node => {
         const r = node.getBoundingClientRect();
         return r.left >= 7 && r.right <= innerWidth - 7 && r.top >= 0 && r.bottom <= innerHeight &&
@@ -1848,9 +1882,20 @@ async function checkPublicGuide(browser, backendOrigin, siteOrigin, guideAuth, h
     await openCatalog(catalogContract({ latency }));
     await models.locator('.fv-cat-data-only').waitFor();
     await search.fill('gpt');
-    await row.locator('summary').click();
-    await row.locator('.fv-cat-hours tbody tr').first().waitFor();
-    assert.equal(await row.locator('.fv-cat-hours tbody tr').count(), hours.length);
+    assert.equal(await rows.locator('canvas, details, .fv-cat-latency:visible').count(), 0, 'no empty chart column or detail fallback when loading fails');
+    assert.equal(await models.locator('.fv-cat-row:visible').count(), 1);
+    const touch = await browser.newPage({ viewport: { width: 320, height: 700 }, hasTouch: true });
+    try {
+      await touch.goto(origin + '/_helper/features/catalog?token=fixture-jwt&theme=light');
+      const strip = touch.locator('.fv-cat-plot').first(), bubble = touch.getByRole('tooltip');
+      const x = await strip.locator('canvas').evaluate(canvas => Chart.getChart(canvas).scales.x.getPixelForValue(9));
+      await strip.tap({ position: { x, y: 3 } }); // Touch the padding, not the tiny bar.
+      await bubble.waitFor();
+      assert.match(await text(bubble), /09:00.*首字延迟.*中位数: 0.83s.*P95: 1.73s/);
+      await touch.locator('.fv-cat-count').first().tap();
+      await bubble.waitFor({ state: 'hidden' });
+      assert.equal(await touch.locator('.fv-cat-latency :is(details,table)').count(), 0);
+    } finally { await touch.close(); }
     const midnight = await browser.newPage();
     try {
       const now = new Date('2026-12-23T23:59:55+08:00');
@@ -1870,11 +1915,9 @@ async function checkPublicGuide(browser, backendOrigin, siteOrigin, guideAuth, h
     try {
       await dataOnly.addInitScript(() => { window.IntersectionObserver = undefined; });
       await dataOnly.goto(origin + '/_helper/features/catalog?token=fixture-jwt&theme=light');
-      await dataOnly.locator('.fv-cat-hours summary').first().click({ timeout: 5000 });
-      const readings = dataOnly.locator('.fv-cat-hours[open] tbody tr');
-      await readings.first().waitFor({ timeout: 5000 }); // <details> schedules its toggle after the click.
-      assert.equal(await readings.count(), hours.length);
-      assert.equal(await dataOnly.locator('.fv-cat-plot').count(), 0);
+      await dataOnly.getByRole('searchbox').fill('gpt');
+      assert.equal(await dataOnly.locator('.fv-cat-row:visible').count(), 1, 'search still works without IntersectionObserver');
+      assert.equal(await dataOnly.locator('.fv-cat-latency, .fv-cat-legend, .fv-cat-plot, details').count(), 0);
     } finally { await dataOnly.close(); }
     await models.evaluate(() => { navigator.clipboard.writeText = async value => { window.__copied = value; }; });
     await copy.click();

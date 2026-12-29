@@ -66,14 +66,14 @@ class CampaignTests(unittest.IsolatedAsyncioTestCase):
         self.store = Store(self.path)
         self.campaigns = Campaigns(self.store, self.upstream, lambda: self.site)
 
-    def preview(self, *ids, reduction='0.1', start=None, minutes=5, now=NOW):
+    def preview(self, *ids, reduction='0.1', start=None, minutes=5, now=NOW, template='custom'):
         rows = []
         for gid in ids or (1,):
             row = self.upstream.groups[gid].copy()
             row['rate_multiplier'] = str(row['rate_multiplier'])
             row['model_count'] = len(row.pop('model_pricing') or [])
             rows.append(row)
-        return self.campaigns.preview(rows, '', Decimal(reduction), start, minutes, now)
+        return self.campaigns.preview(rows, '', Decimal(reduction), start, minutes, now, banner_template=template)
 
     def state(self, index=0):
         return self.campaigns.list()[0]['groups'][index]['status']
@@ -109,8 +109,13 @@ class CampaignTests(unittest.IsolatedAsyncioTestCase):
     async def test_native_banner_reloads_theme_and_defaults_legacy_or_unknown_values(self):
         for gid, theme in enumerate((None, 'blue', 'unsafe', 'teal'), 1):
             preview = self.preview(gid)
+            # Records written before automatic copy had no template field;
+            # the oldest records also predate the theme selector.
+            preview.pop('banner_template')
             preview['banner_text'] = f'活动 {gid}'
-            if theme is not None:
+            if theme is None:
+                preview.pop('banner_theme')
+            else:
                 preview['banner_theme'] = theme
             await self.campaigns.confirm(preview, NOW)
         self.restart()
@@ -119,6 +124,40 @@ class CampaignTests(unittest.IsolatedAsyncioTestCase):
         expected = {'活动 1': 'violet', '活动 2': 'blue', '活动 3': 'violet', '活动 4': 'teal'}
         self.assertEqual({c['banner_text']: c['banner_theme'] for c in self.campaigns.list()}, expected)
         self.assertEqual({n['text']: n['banner_theme'] for n in self.campaigns.notices(NOW)}, expected)
+
+    async def test_template_names_must_still_be_public_on_start_and_every_verification(self):
+        preview = self.preview(1, 3, template='compare')
+        text = '分组 1、分组 3 1.2× → 1.1× · 倍率直降 0.1×'
+        self.assertEqual(preview['banner_text'], text)
+        self.upstream.groups[1]['is_exclusive'] = True
+        campaign = await self.campaigns.confirm(preview, NOW)
+        self.assertEqual(campaign['banner_text'], text)
+        self.assertEqual(self.state(), 'active')
+        self.assertEqual(self.campaigns.notices(NOW), [])
+        self.upstream.groups[1]['is_exclusive'] = False
+        await self.campaigns.verify_notices()
+        self.assertEqual(self.campaigns.notices(NOW)[0]['text'], text)
+        self.upstream.groups[3]['name'] = '新名称'
+        await self.campaigns.verify_notices()
+        self.assertEqual(self.campaigns.notices(NOW), [])
+        self.restart()
+        self.upstream.groups[3]['name'] = '分组 3'
+        await self.campaigns.verify_notices()
+        self.assertEqual(self.campaigns.notices(NOW)[0]['banner_template'], 'compare')
+        self.upstream.groups[3].pop('is_exclusive')
+        await self.campaigns.verify_notices()
+        self.assertEqual(self.campaigns.notices(NOW), [])
+        await self.campaigns.tick(NOW + 5 * MINUTE)
+        self.assertCountEqual(self.upstream.writes[2:], [(1, '1.2'), (3, '1.2')])
+
+    async def test_anonymous_template_stays_anonymous_when_group_becomes_public(self):
+        self.upstream.groups[1]['is_exclusive'] = True
+        preview = self.preview(template='drop', start=NOW + MINUTE, reduction='0.0001')
+        await self.campaigns.confirm(preview, NOW)
+        self.upstream.groups[1]['is_exclusive'] = False
+        await self.campaigns.tick(NOW + MINUTE)
+        await self.campaigns.verify_notices()
+        self.assertEqual(self.campaigns.notices(NOW + MINUTE)[0]['text'], '1 个分组 · 倍率直降 0.0001×')
 
     def test_business_validation(self):
         for value in ('0', '-0.01', '1.2', '1.3', '0.00001', 'NaN', 'Infinity'):
@@ -167,7 +206,8 @@ class CampaignTests(unittest.IsolatedAsyncioTestCase):
     async def test_future_booking_uses_restored_rate_while_the_first_campaign_is_live(self):
         await self.campaigns.confirm(self.preview(), NOW)
         self.assertEqual(self.upstream.groups[1]['rate_multiplier'], 1.1)
-        next_offer = self.preview(start=NOW + 5 * MINUTE, reduction='0.2')
+        next_offer = self.preview(start=NOW + 5 * MINUTE, reduction='0.2', template='compare')
+        self.assertEqual(next_offer['banner_text'], '分组 1 1.2× → 1× · 倍率直降 0.2×')
         self.assertEqual(next_offer['groups'][0]['original'], '1.2')
         self.assertEqual(next_offer['groups'][0]['discounted'], '1')
         await self.campaigns.confirm(next_offer, NOW)

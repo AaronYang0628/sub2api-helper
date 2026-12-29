@@ -1,0 +1,41 @@
+/* The cards use the upstream Ops layout. Respond to the available content
+ * width, including a narrow console embedded inside a desktop window. */
+.business-panel {
+  container-type: inline-size;
+  overflow-wrap: anywhere;
+}
+.business-panel + .business-panel { margin-top: 1.5rem; }
+.business-panel .business-icon { color: rgb(var(--helper-primary-600, 13 148 136)); }
+#business-cash .business-icon { color: #3b82f6; }
+.business-panel .business-link { color: rgb(var(--helper-primary-700, 15 118 110)); }
+.dark .business-panel :is(.business-link, .business-icon) { color: rgb(var(--helper-primary-300, 94 234 212)); }
+.business-panel .business-link:hover { text-decoration: underline; }
+.business-panel .business-picker {
+  width: 12rem;
+  min-width: 0;
+  max-width: 100%;
+  padding: .375rem .625rem;
+  font-size: .75rem;
+  text-overflow: ellipsis;
+}
+.business-tiles { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+@container (max-width: 35rem) {
+  .business-tiles { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  #business-cash .business-tiles { grid-template-columns: minmax(0, 1fr); }
+  #business-cash .business-tiles > div {
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr);
+    align-items: center;
+    column-gap: .5rem;
+  }
+  #business-cash .business-tiles dd { margin: 0; text-align: right; }
+  #business-cash .business-tiles dd + dd { grid-column: 1 / -1; }
+  #business-cash .business-heading { flex: 1 1 9rem; }
+  #business-group .business-actions { width: 100%; }
+  #business-group .business-picker { flex: 1 1 7rem; }
+  .business-tiles dd:first-of-type { font-size: 1rem; }
+}
+@media (max-width: 639px) {
+  .business-panel { padding: 1rem; }
+  .business-panel + .business-panel { margin-top: 1rem; }
+}

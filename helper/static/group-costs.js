@@ -1,7 +1,7 @@
 /* 分组成本分摊与回本倍率. Self-contained component: the host passes its own authenticated `api`
  * (which prepends the admin prefix and answers {data, etag} when asked) and owns every request —
- * the shared portal summary renders only the estimate it receives. The editor stays collapsed
- * until the administrator explicitly opens it; only then is GET /group-costs read once.
+ * the shared portal summary renders only the estimate it receives. Mounting the admin editor
+ * reads GET /group-costs once; changing groups only switches the local draft.
  *
  * Money and percent values are decimal strings end to end; cross-group share sums use scaled integer
  * arithmetic, never floats. All server-provided names become text nodes only: nothing here is markup,
@@ -67,9 +67,12 @@
   }
 
   const knownCount = overhead => Number.isSafeInteger(overhead.group_count) && overhead.group_count > 0;
+  function baseLabel(source) {
+    return source === 'paid' ? '本组订阅小计' : source === 'template' ? '本组订阅预算' : source === 'fixed' ? '固定月费' : '基础月费';
+  }
   function overheadBreakdown(overhead, source, base, monthly, editing = false) {
     const row = (label, value, cls = '') => el('div', { class: `gc-expense-row ${cls}` }, el('span', {}, label), el('span', {}, value));
-    const label = source === 'paid' ? '本组订阅小计' : source === 'template' ? '本组订阅预算' : source === 'fixed' ? '固定月费' : '基础月费';
+    const label = baseLabel(source);
     const count = Number.isSafeInteger(overhead.group_count) ? `${overhead.group_count} 个` : '数量待确认';
     const split = knownCount(overhead) && present(overhead.share_cny)
       ? `${money(overhead.total_cny)} ÷ ${overhead.group_count} ≈ ${money(overhead.share_cny)}` : '—';
@@ -86,11 +89,11 @@
         : !present(base) ? el('small', {}, '基础月费未确定，不能只用运维份额估算回本倍率。') : null);
   }
 
-  function editor(container, api, onSaved) {
+  function editor(container, api, onSaved, selected = null) {
     const state = {
-      phase: 'collapsed', // collapsed | loading | ready | error
+      phase: 'idle', // idle | loading | ready | error
       groups: [], items: [], subscriptions: [], overhead: null, period: '', annualPeriod: '', allocations: [], etag: '',
-      groupId: null, draft: null, dirty: false, saving: false, error: '', loadError: '',
+      groupId: selected ? Number(selected) : null, draft: null, dirty: false, saving: false, error: '',
     };
     const root = el('div', { class: 'helper-gc' });
     container.append(root);
@@ -156,7 +159,12 @@
         if (!amount || amount > 1000000000n * SCALE) return { ok: false, message: '固定月费需大于 0 且不超过 10 亿元，最多两位小数' };
       } else {
         const selected = paid ? draft.platforms : draft.shares;
-        if (!selected.size) return { ok: false, message: paid ? '请选择要分摊的订阅平台。' : '请选择月费预算。' };
+        if (!selected.size) {
+          if (!(paid ? state.subscriptions : state.items).length) {
+            return { ok: false, message: `暂无可选的${paid ? '订阅平台' : '月费预算'}，请改用其他成本来源。` };
+          }
+          return { ok: false, message: paid ? '请选择要分摊的订阅平台。' : '请选择月费预算。' };
+        }
         for (const [id, share] of selected) {
           if (share.invalid) return { ok: false, message: '请先解除失效关联，再选择有效订阅月费。' };
           const value = share.percent.trim();
@@ -181,17 +189,22 @@
       } catch (error) {
         failure = error;
       }
-      state.saving = false;
       if (failure) {
-        state.error = failure?.status === 412
-          ? `${failure.message || '分组成本配置已被其他管理员修改'}。请点「重新读取配置与流水」核对后再保存，当前填写内容已保留。`
-          : `保存失败：${failure?.message || failure}`;
+        state.saving = false;
+        if (failure.status === 412) {
+          state.error = `${failure.message || '分组成本配置已被其他管理员修改'}。请点「重新读取配置与流水」核对后再保存，当前填写内容已保留。`;
+        } else if (failure.status === 403) {
+          state.error = `无法保存，请核对管理权限和分组状态。${failure.message || ''}`;
+        } else {
+          state.error = `保存失败：${failure.message || failure}`;
+        }
         paint();
         return;
       }
       applySnapshot(result);
-      // A write answer without a version header cannot arm the next write: read it back once.
+      // Keep the draft locked until a missing write version has been read back once.
       if (!state.etag) await refreshEtag();
+      state.saving = false;
       // A save of the group on screen replaces its draft with the server's truth; a write for
       // another group (unlinking a decommissioned one) must not discard unsaved edits here.
       if (Number(groupId) === Number(state.groupId)) {
@@ -212,8 +225,8 @@
         state.annualPeriod = data.annual_start_date ? `${data.annual_start_date} 至 ${data.end_date}` : '';
         if (Array.isArray(data.allocations)) state.allocations = data.allocations;
       }
-      // A write answer without a version header cannot arm the next write: read it back once.
-      if (result && typeof result === 'object' && 'etag' in result) state.etag = result.etag || '';
+      // Never reuse a previous snapshot's version when the response lacks an ETag.
+      state.etag = result?.etag || '';
     }
     async function refreshEtag() {
       try {
@@ -222,10 +235,12 @@
       } catch (_) { /* The next save states the missing version instead of guessing. */ }
     }
 
-    async function open() {
-      if (state.phase === 'loading' || state.saving) return;
+    async function reload() {
+      if (state.phase === 'loading' || state.saving) return false;
+      if (state.dirty && !window.confirm('重新读取将丢弃未保存的修改。确认重新读取？')) return false;
       state.phase = 'loading';
-      state.error = state.loadError = '';
+      state.dirty = false;
+      state.error = '';
       paint();
       try {
         const result = await api('/group-costs', 'GET', undefined, { etag: true });
@@ -234,13 +249,15 @@
         applySnapshot(result);
         if (!groupIds().has(state.groupId)) state.groupId = state.groups.length ? Number(state.groups[0].id) : null;
         state.draft = state.groupId != null ? freshDraft(state.groupId) : null;
-        state.dirty = false;
         state.phase = 'ready';
       } catch (failure) {
         state.phase = 'error';
-        state.loadError = failure?.message || String(failure);
+        state.error = failure?.status === 403
+          ? `无权读取分组成本配置，请核对管理权限。${failure.message || ''}`
+          : `分组成本配置读取失败：${failure?.message || failure}`;
       }
       paint();
+      return state.phase === 'ready';
     }
 
     function switchGroup(value) {
@@ -388,7 +405,6 @@
       saveButton.disabled = state.saving || !verdict.ok || !state.etag;
       // A write error must surface even when no group is selectable (no draft exists then).
       if (state.error) { feedback.textContent = state.error; feedback.className = 'gc-feedback gc-error'; return; }
-      if (!state.draft) return;
       if (!state.etag) { feedback.textContent = '缺少配置版本号，无法保存；请重新读取。'; feedback.className = 'gc-feedback gc-error'; }
       else if (!verdict.ok) { feedback.textContent = verdict.message; feedback.className = state.dirty ? 'gc-feedback gc-error' : 'gc-feedback'; }
       else {
@@ -399,22 +415,14 @@
 
     function paint() {
       footNodes = null;
-      if (state.phase === 'collapsed') {
-        root.replaceChildren(
-          el('button', { type: 'button', class: 'button small gc-open', onclick: open }, '编辑分组成本'),
-          el('p', { class: 'caption gc-caption' }, '订阅按流水原价分摊。近 30 天的运维费另按全站公开按量分组平摊，固定月费请勿重复计入。'));
-        return;
-      }
       if (state.phase === 'loading') {
-        root.replaceChildren(el('div', { class: 'loading gc-loading' }, el('span', { class: 'spinner' }), '正在读取分组成本配置…'));
+        root.replaceChildren(el('div', { class: 'loading gc-loading', role: 'status' }, el('span', { class: 'spinner' }), '正在读取分组成本配置…'));
         return;
       }
       if (state.phase === 'error') {
         root.replaceChildren(
-          el('div', { class: 'notice error' }, el('span', {}, `分组成本配置读取失败：${state.loadError}`)),
-          el('div', { class: 'button-group' },
-            el('button', { type: 'button', class: 'button small', onclick: () => { state.phase = 'collapsed'; paint(); open(); } }, '重试'),
-            el('button', { type: 'button', class: 'button ghost small', onclick: () => { state.phase = 'collapsed'; paint(); } }, '收起')));
+          el('div', { class: 'notice error', role: 'alert' }, el('span', {}, state.error)),
+          el('div', { class: 'gc-actions' }, el('button', { type: 'button', class: 'button small', onclick: reload }, '重试')));
         return;
       }
 
@@ -430,22 +438,19 @@
         [['paid', '官方订阅原价（按流水）'], ['fixed', '固定人民币月费'], ['template', '官方订阅月费预算'],
           ...(allocationFor(state.groupId) ? [['clear', '解除本组配置']] : [])].map(([value, label]) => el('option', { value }, label)));
       source.value = draft?.source || 'paid';
-      function numeric(key, label, placeholder) {
-        return el('label', { class: `field gc-field-${key}` }, el('span', {}, label),
-          el('input', { class: `input gc-${key}`, type: 'text', inputmode: 'decimal', 'aria-label': label,
-            maxlength: 20, placeholder, disabled: state.saving, value: draft[key],
-            oninput: event => { draft[key] = event.target.value; changed(); } }));
-      }
       function sourceFields() {
         if (draft.source === 'paid') return paymentFields();
-        if (draft.source === 'fixed') return numeric('fixed', '固定人民币月费', '元 / 月');
+        if (draft.source === 'fixed') return el('label', { class: 'field gc-field-fixed' }, el('span', {}, '固定人民币月费'),
+          el('input', { class: 'input gc-fixed', type: 'text', inputmode: 'decimal', 'aria-label': '固定人民币月费',
+            maxlength: 20, placeholder: '元 / 月', disabled: state.saving, value: draft.fixed,
+            oninput: event => { draft.fixed = event.target.value; changed(); } }),
+          el('small', {}, '运维费另行分摊，请勿重复计入固定月费。'));
         if (draft.source !== 'template') return null;
         const invalid = [...draft.shares].filter(([, share]) => share.invalid);
         return el('div', { class: 'field' }, el('span', {}, '官方订阅月费预算'),
           el('small', {}, '按月费模板的金额分摊，不代表已付款。只列官方订阅，不含电费等公共开支。'),
           el('ul', { class: 'gc-shares' }, state.items.filter(item => !draft.shares.get(item.cost_id)?.invalid).map(item => shareRow(item)),
-            invalid.map(([id, share]) => invalidRow(id, share))),
-          !state.items.length && !invalid.length ? el('small', {}, '暂无可关联的官方订阅月费模板。') : null);
+            invalid.map(([id, share]) => invalidRow(id, share))));
       }
       const referenceEntries = state.allocations.filter(entry => Number(entry?.group_id) !== Number(state.groupId));
       const reference = referenceEntries.length ? el('ul', { class: 'gc-ref-list' }, referenceEntries.map(entry => {
@@ -477,9 +482,7 @@
         save(state.groupId, payload);
       } }, state.saving ? '正在保存…' : '保存');
       const reloadButton = el('button', { type: 'button', class: 'button ghost small', disabled: state.saving, onclick: async () => {
-        if (state.dirty && !window.confirm('重新读取将丢弃未保存的修改。确认重新读取？')) return;
-        await open();
-        if (state.phase === 'ready') onSaved?.(state.groupId);
+        if (await reload()) onSaved?.(state.groupId);
       } }, '重新读取配置与流水');
       const feedback = el('p', { class: 'gc-feedback', role: 'status' });
       const entry = allocationFor(state.groupId);
@@ -507,16 +510,16 @@
       root.replaceChildren(
         el('div', { class: 'gc-editor' },
           ...body,
-          el('div', { class: 'gc-actions' },
-            state.groups.length ? saveButton : null,
-            reloadButton,
-            el('button', { type: 'button', class: 'button ghost small', disabled: state.saving, onclick: () => { if (!state.dirty || window.confirm('收起将丢弃未保存的修改。确认收起？')) { state.phase = 'collapsed'; state.dirty = false; paint(); } } }, '收起')),
+          el('div', { class: 'gc-actions' }, state.groups.length ? saveButton : null, reloadButton),
           feedback));
       refreshFoot();
     }
 
-    paint();
-    return { reload: () => { if (state.phase === 'ready' || state.phase === 'error') { state.phase = 'collapsed'; paint(); } }, root };
+    reload();
+    return {
+      root, reload,
+      canLeave: () => !state.saving && (!state.dirty || window.confirm('放弃尚未保存的分组成本修改？')),
+    };
   }
 
   const statuses = {
@@ -598,14 +601,19 @@
 
   // Use original prices for the ceiling step: even 200 / 12 rounded to eight
   // places would turn an exact 0.500 into a suggested 0.501 in some groups.
+  function subscriptionTerm(row) {
+    const share = row.allocations?.find(item => item.current);
+    if (!present(row.paid_cny) || !present(share?.percent)) return null;
+    return `${row.paid_cny}${row.annual ? ' ÷ 12' : ''} × ${share.percent}%`;
+  }
   function feeExpression(v, breakdown) {
     const terms = [];
     if (v.source === 'paid') {
       if (!breakdown.length) return null;
       for (const row of breakdown) {
-        const share = row.allocations.find(item => item.current);
-        if (!present(row.paid_cny) || !present(share?.percent)) return null;
-        terms.push(`${row.paid_cny}${row.annual ? ' ÷ 12' : ''} × ${share.percent}%`);
+        const term = subscriptionTerm(row);
+        if (!term) return null;
+        terms.push(term);
       }
     } else {
       if (!v.overhead) return v.monthly_cny;
@@ -651,21 +659,29 @@
         `本组差额 ${difference}，${status[1]}。`) : null);
   }
 
-  function summary(data) {
-    const v = data || {}, status = Object.hasOwn(statuses, v.status) ? statuses[v.status] : null;
+  // Both the compact console overview and the full calculation use the server's
+  // decimal answers. Never derive the suggestion from a rounded displayed fee.
+  function summaryFigures(v) {
     const paid = v.source === 'paid';
     const breakdown = paid && Array.isArray(v.cost_breakdown) ? v.cost_breakdown : [];
     const base = v.overhead ? v.base_monthly_cny : v.monthly_cny;
+    const suggestion = present(v.suggested_multiplier) ? `建议设置 ${times(v.suggested_multiplier)}`
+      : present(v.break_even_multiplier) ? '超出可设置范围' : '—';
+    return { paid, breakdown, base, suggestion, difference: differenceMoney(v.difference_cny),
+      coverage: present(v.coverage_percent) ? `${v.coverage_percent}%` : '—' };
+  }
+
+  function summary(data) {
+    const v = data || {}, status = Object.hasOwn(statuses, v.status) ? statuses[v.status] : null;
+    const { paid, breakdown, base, suggestion, difference, coverage } = summaryFigures(v);
     const costLabel = v.overhead ? '本组总月费' : paid ? '本组折合月费' : v.source === 'template' ? '月费预算' : '分组月费';
     const figures = [
       ['近 30 天平均收费倍率', times(v.effective_multiplier)],
       [costLabel, present(v.monthly_cny) ? money(v.monthly_cny) + (paid ? '' : '/月') : '—'],
-      ['折算差额', differenceMoney(v.difference_cny)],
-      ['月费覆盖率', present(v.coverage_percent) ? `${v.coverage_percent}%` : '—'],
+      ['折算差额', difference],
+      ['月费覆盖率', coverage],
       ['全组用量（乘倍率前）', present(v.standard_credits) ? `${compactAmount(v.standard_credits)} 额度` : '—'],
     ];
-    const suggestion = present(v.suggested_multiplier) ? `建议设置 ${times(v.suggested_multiplier)}`
-      : present(v.break_even_multiplier) ? '超出可设置范围' : '—';
     const term = (label, figure) => el('div', { class: 'gc-sum-item' }, el('dt', {}, label), el('dd', {}, figure));
     return el('section', { class: 'helper-gc-summary', 'aria-label': '分组回本估算' },
       el('div', { class: 'gc-heading' },
@@ -679,5 +695,6 @@
       el('div', { class: 'gc-foot' }, el('p', { class: 'gc-caption' }, '建议倍率不是你的扣费倍率。状态反映近 30 天的月费覆盖情况，不代表实际利润。'), calculation(v, status, breakdown)));
   }
 
-  window.helperGroupCosts = { editor, summary };
+  window.helperGroupCosts = { editor, summary,
+    estimate: { summaryFigures, baseLabel, subscriptionTerm, present, money, times, knownCount } };
 })();

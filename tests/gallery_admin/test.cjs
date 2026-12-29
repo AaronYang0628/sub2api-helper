@@ -24,7 +24,7 @@ const configs = new Map([
 ]);
 // Like the real API: a setup saved before the output budget existed reports the one it was created with.
 for (const config of configs.values()) config.max_output_tokens = 8192;
-const upstreamGroups = [1, 2, 3, 4].map(id => ({ id, name: `官方分组 ${id}`, platform: 'openai', status: 'active' }));
+const upstreamGroups = [1, 2, 3, 4].map(id => ({ id, name: `官方分组 ${id}`, platform: ['zhipu', null, 'openai', 'gemini'][id - 1], status: 'active' }));
 let keys = [{ id: 10, name: 'Primary team key', group_id: 1, group_name: '第一组' }, { id: 30, name: 'New group key', group_id: 3, group_name: '第三组' }];
 const writes = [], errors = [], logRequests = [];
 const CONFLICT = others => `旧的「关闭」思考强度现按「默认」使用，与同分组配置 ${others.map(value => `#${value}`).join('、')} 的模型、Key、接口格式和档位重复；请为其中一个配置选择不同思考强度后再生成`;
@@ -247,7 +247,7 @@ window.controller=helperGalleryAdmin(document.getElementById('admin'),{request})
       res.writeHead(200, { 'Content-Type': file.endsWith('.js') ? 'text/javascript' : 'text/css' }); res.end(await fs.readFile(file)); return;
     }
     res.writeHead(200, { 'Content-Type': 'text/html', 'Content-Security-Policy': "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; object-src 'none'" });
-    res.end('<!doctype html><html><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1"><link rel="icon" href="data:,"><link rel="stylesheet" href="/_helper/static/style.css"><link rel="stylesheet" href="/_helper/static/gallery-admin.css"><script src="/_helper/static/icons.js" defer></script><script src="/_helper/static/gallery-view.js" defer></script><script src="/_helper/static/gallery-admin.js" defer></script><script src="/fixture.js" defer></script></head><body class="embedded"><main id="admin" class="embed-shell"></main></body></html>');
+    res.end('<!doctype html><html><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1"><link rel="icon" href="data:,"><link rel="stylesheet" href="/_helper/static/style.css"><link rel="stylesheet" href="/_helper/static/gallery-view.css"><link rel="stylesheet" href="/_helper/static/gallery-admin.css"><script src="/_helper/static/icons.js" defer></script><script src="/_helper/static/gallery-view.js" defer></script><script src="/_helper/static/gallery-admin.js" defer></script><script src="/_helper/static/subscription-platform.js" defer></script><script src="/fixture.js" defer></script></head><body class="embedded"><main id="admin" class="embed-shell"></main></body></html>');
   });
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
   const browser = await chromium.launch({ executablePath: process.env.HELPER_CHROMIUM_PATH || '/usr/bin/chromium', headless: true, args: ['--no-sandbox', '--disable-dev-shm-usage'] });
@@ -257,7 +257,15 @@ window.controller=helperGalleryAdmin(document.getElementById('admin'),{request})
     page.on('dialog', dialog => { lastDialog = dialog.message(); return acceptDialog ? dialog.accept() : dialog.dismiss(); });
     const card = groupID => page.locator(`[data-gallery-group-id="${groupID}"]`);
     const row = configID => page.locator(`[data-gallery-config-id="${configID}"]`);
-    const edit = async configID => { await row(configID).getByRole('button', { name: /^编辑配置 / }).click(); await page.locator('[name=gallery_model]').waitFor(); };
+    const tab = key => page.locator(`[data-gallery-tab="${key}"]`).click();
+    const more = async value => { await row(value).getByRole('button', { name: '更多' }).click(); await row(value).locator('.helper-gallery-more').waitFor(); };
+    const edit = async configID => {
+      if (await page.locator('dialog.helper-gallery-admin-editor[open]').count()) await close();
+      await tab('configs'); await row(configID).getByRole('button', { name: /^编辑配置 / }).click();
+      await page.getByRole('dialog', { name: /^编辑配置 / }).waitFor(); await page.locator('[name=gallery_model]').waitFor();
+    };
+    const refresh = () => page.evaluate(() => window.controller.refresh());
+    const retry = () => page.getByRole('button', { name: '重新读取配置', exact: true }).click();
     const close = async () => page.getByRole('button', { name: '关闭编辑', exact: true }).click();
     const budgetControl = page.locator('[name=gallery_max_output_tokens]');
     await page.goto(`http://127.0.0.1:${server.address().port}/_helper/setup`);
@@ -266,11 +274,123 @@ window.controller=helperGalleryAdmin(document.getElementById('admin'),{request})
     assert.equal(await page.evaluate(() => window.VIEW_CREATED), undefined, 'work grid stays collapsed until requested');
     assert.match(await row(1).innerText(), /old-model/); assert.match(await row(1).innerText(), /Primary team key/); assert.match(await row(1).innerText(), /不传参数/);
     assert.match(await row(2).innerText(), /high/); assert.equal(await page.evaluate(() => window.PWNED), undefined); assert.equal(await page.locator('#admin img').count(), 0);
+    // The platform is selected by group ID, never by the display name, model or Key alias.
+    const badge = row(1).locator('[data-platform]');
+    assert.equal(await badge.count(), 1);
+    assert.equal(await badge.textContent(), 'Zhipu GLM');
+    assert.equal(await badge.getAttribute('class'), 'inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 text-xs font-medium bg-indigo-100 text-indigo-700 dark:bg-indigo-900/30 dark:text-indigo-400');
+    const logo = badge.locator('svg');
+    assert.deepEqual(await logo.evaluate(svg => [svg.namespaceURI, svg.getAttribute('viewBox'), svg.getAttribute('fill'), svg.getAttribute('aria-hidden'), svg.firstElementChild.getAttribute('fill-rule')]),
+      ['http://www.w3.org/2000/svg', '0 0 24 24', 'currentColor', 'true', 'evenodd']);
+    assert.equal(createHash('sha256').update(await logo.locator('path').getAttribute('d')).digest('hex'),
+      '565b851640f14d4b2baa88d47ad1d87cd7bfbb10dcc3d560699e5e67b15cb60b', 'v0.2.33 PlatformIcon.vue Zhipu path');
+    assert.deepEqual(await badge.evaluate(node => {
+      const css = getComputedStyle(node), rect = node.querySelector('svg').getBoundingClientRect();
+      return [css.display.endsWith('flex'), css.alignItems, css.columnGap, css.fontSize, css.padding, rect.width, rect.height];
+    }), [true, 'center', '6px', '12px', '2px 10px', 12, 12]);
+    const badgeColors = () => badge.evaluate(node => [getComputedStyle(node).backgroundColor, getComputedStyle(node).color]);
+    assert.deepEqual(await badgeColors(), ['rgb(224, 231, 255)', 'rgb(67, 56, 202)'], 'compiled indigo-100/700 colors');
+    assert.equal(await row(1).locator('.helper-gallery-group .name').textContent(), '官方分组 1');
+    assert.equal(await row(1).locator('.helper-gallery-model bdi').textContent(), malicious);
+    assert.equal(await row(2).locator('[data-platform]').count(), 0, 'a missing platform leaves the group and Key fallback intact');
+    assert.match(await row(2).innerText(), /官方分组 2[\s\S]*Key #20/);
+    assert.deepEqual(await page.evaluate(() => {
+      const ledger = helperSubscriptionPlatform('composite', '未收录'), missing = helperSubscriptionPlatform('zhipu', '');
+      const unknown = helperPlatformBadge('devin'); // ledger-only: generic upstream globe, not the subscription mark
+      return [helperPlatformBadge('  '), helperPlatformBadge('composite').querySelectorAll('circle').length,
+        unknown.textContent, unknown.querySelector('path').getAttribute('d') === helperPlatformBadge('typesafe').querySelector('path').getAttribute('d'),
+        ledger.querySelectorAll('svg').length, missing.textContent, missing.querySelectorAll('svg').length];
+    }), [null, 3, 'devin', true, 0, '平台未记录', 0]);
     await capture(page, 'saved-groups.png');
+    // A single set of controls follows config IDs across pages, filters and tabs. No selection
+    // changes the saved roster, posts a job or resolves a model list just to populate the table.
+    assert.deepEqual(await page.locator('[data-gallery-tab]').allTextContents(), ['测评配置', '同题对比', '作品预览', '生成日志']);
+    assert.deepEqual((await page.locator('.helper-gallery-table th').allTextContents()).slice(1), ['模型 / 展示名', '分组 / 平台', '接口 / Key 名', '思考档位', '测试状态', '调度', '操作']);
+    assert.equal(await page.locator('.helper-gallery-table thead th').first().evaluate(cell => getComputedStyle(cell).position), 'sticky');
+    const selected = value => row(value).locator('[data-gallery-select]');
+    const bulk = page.locator('.helper-gallery-bulk');
+    const search = page.getByRole('searchbox', { name: '搜索模型或展示名' });
+    const chooseFilter = (name, value) => page.getByRole('combobox', { name, exact: true }).selectOption(value);
+    const rowCount = () => page.locator('tr[data-gallery-config-id]').count();
+    const savedName = configs.get(1).name, savedKeyName = keys[0].name;
+    configs.get(1).name = keys[0].name = 'gpt';
+    for (let index = 0; index < 24; index++) {
+      configs.set(100 + index, { ...configs.get(1), config_id: 100 + index, group_id: 3, name: `第三组示例 ${index}`, model: `sample-${index}`, key_id: 30, test_required: index === 3 });
+    }
+    await refresh();
+    assert.equal(await rowCount(), 10); assert.equal(await page.getByRole('button', { name: '新增配置' }).isDisabled(), true, '32 saved configs is the server limit');
+    assert.equal(await badge.textContent(), 'Zhipu GLM');
+    assert.equal(await row(100).locator('[data-platform]').textContent(), 'OpenAI');
+    const identities = row(1).locator('.helper-gallery-identity');
+    assert.deepEqual(await identities.evaluateAll(nodes => nodes.map(node => [node.title, node.querySelector('bdi').innerText,
+      node.querySelector('svg').getBoundingClientRect().width, getComputedStyle(node).fontSize])),
+      [['展示名：gpt', 'gpt', 12, '12px'], ['Key 名：gpt', 'gpt', 12, '12px']]);
+    assert.equal(await row(1).locator(':is(.helper-gallery-model, .helper-gallery-key) > .secondary').count(), 0);
+    assert.equal(await page.evaluate(() => window.controller.canLeave()), true);
+    assert.equal(await selected(2).isDisabled(), true); assert.equal(await row(63).locator('[data-schedule]').isDisabled(), true);
+    await selected(1).check(); await capture(page, 'config-table-draft.png');
+    await page.getByRole('button', { name: '下一页' }).click();
+    await selected(105).check(); assert.equal(await selected(103).isDisabled(), true);
+    await chooseFilter('筛选分组', '3'); await chooseFilter('测试状态', 'needed');
+    assert.equal(await rowCount(), 1); assert.equal(await selected(103).isDisabled(), true); assert.equal(await row(103).locator('[data-schedule]').isDisabled(), true);
+    await chooseFilter('测试状态', ''); await search.fill('第三组示例 5');
+    assert.equal(await rowCount(), 1); assert.equal(await selected(105).isChecked(), true);
+    await search.fill('SAMPLE-5'); assert.equal(await selected(105).isChecked(), true, 'search matches model and display name');
+    await chooseFilter('筛选接口', 'responses'); await page.getByText('没有符合条件的配置', { exact: false }).first().waitFor();
+    await page.getByRole('button', { name: '清除筛选' }).click(); await chooseFilter('调度方式', 'on');
+    assert.equal(await rowCount(), 3); await chooseFilter('调度方式', '');
+    await chooseFilter('每页条数', '50'); assert.equal(await rowCount(), 32);
+    assert.equal(await selected(1).isChecked(), true); assert.equal(await selected(105).isChecked(), true);
+    await chooseFilter('每页条数', '10'); assert.match(await bulk.innerText(), /已选 2 项 · 已保存 0 项.*待加入 #1、#105/);
+    await bulk.getByRole('button', { name: '设置同题对比' }).click();
+    assert.equal(await page.locator('[name=gallery_comparison_config_ids]:checked').count(), 2);
+    const comparisonStatus = page.locator('.helper-gallery-comparison-form > .helper-gallery-admin-status');
+    assert.equal(await comparisonStatus.locator('.pill').innerText(), '同题定时已暂停');
+    assert.equal(await comparisonStatus.evaluate(node => {
+      const pill = node.querySelector('.pill').getBoundingClientRect(), caption = node.querySelector('.caption');
+      const text = caption.getBoundingClientRect();
+      return getComputedStyle(caption).fontSize === '12px' && text.left >= pill.right && Math.abs(text.top + text.height / 2 - pill.top - pill.height / 2) < 1;
+    }), true, 'paused status and its caption share a center line on desktop');
+    await page.setViewportSize({ width: 320, height: 710 });
+    assert.equal(await comparisonStatus.evaluate(node => {
+      const pill = node.querySelector('.pill').getBoundingClientRect(), text = node.querySelector('.caption').getBoundingClientRect();
+      return text.top >= pill.bottom && text.right <= node.getBoundingClientRect().right && node.scrollWidth <= node.clientWidth;
+    }), true, 'the caption wraps below the pill without overflow on mobile');
+    await page.setViewportSize({ width: 1440, height: 1100 });
+    await page.locator('[name=gallery_comparison_config_ids][value="105"]').uncheck();
+    assert.equal(await page.getByRole('button', { name: '保存同题设置' }).isDisabled(), true, 'a one-member draft cannot be published');
+    await tab('configs'); acceptDialog = false;
+    assert.equal(await page.evaluate(() => window.controller.canLeave()), false); assert.match(lastDialog, /同题对比有未保存/);
+    assert.equal(await selected(1).isChecked(), true, 'cancelling navigation leaves the draft intact');
+    await row(1).locator('[data-schedule]').click(); assert.match(lastDialog, /消耗分组 Key/); assert.equal(await row(1).locator('[data-schedule]').isChecked(), false);
+    await page.getByRole('checkbox', { name: '选择本页可选配置' }).check();
+    assert.equal(await page.locator('[data-gallery-select]:checked').count(), 9, 'page selection skips the revoked Key');
+    await bulk.getByRole('button', { name: '清空选择' }).click();
+    assert.equal(await page.evaluate(() => window.controller.canLeave()), true);
+    assert.equal(comparisonConfig, null); assert.equal(writes.length, 0); assert.equal(modelRequests.length, 0);
+    assert.equal(new URL(page.url()).hash, '', 'gallery subnavigation does not change the external route');
+    acceptDialog = true;
+    for (let index = 0; index < 24; index++) configs.delete(100 + index);
+    configs.get(1).name = savedName; keys[0].name = savedKeyName; await refresh();
+    // Row enable must not overwrite another administrator's settings with the earlier table snapshot.
+    configs.get(1).max_output_tokens = 2048;
+    await row(1).locator('[data-schedule]').click();
+    await page.getByText('配置已变更，未开启定时。请核对最新设置后重试。', { exact: true }).waitFor();
+    assert.equal(writes.length, 0); assert.equal(configs.get(1).enabled, false);
+    assert.equal(configs.get(1).max_output_tokens, 2048); assert.equal(await row(1).locator('[data-schedule]').isChecked(), false);
+    configs.get(1).max_output_tokens = 8192; await refresh();
+    rejectSave = true;
+    await row(1).locator('[data-schedule]').click(); await page.getByText('所选 Key 已失效，请刷新后重试。', { exact: true }).waitFor();
+    assert.equal(await row(1).locator('[data-schedule]').isChecked(), false, 'a rejected inline toggle returns to its saved value');
+    assert.equal(writes.at(-1).body.max_output_tokens, 8192); assert.equal(writes.at(-1).body.enabled, true);
+    assert.equal(configs.get(1).enabled, false); rejectSave = false;
+    assert.equal(writes.length, 1, 'the failed inline toggle was not retried');
+    writes.pop(); // isolate this refused PUT from the subsequent first successful editor PUT
+    await refresh();
     // ``none`` is retired: never offered, never submitted. A stored legacy ``none`` is shown and used as
     // the default. One whose converted setup equals a sibling's is kept with its history but never run.
     const effortOptions = () => page.locator('[name=gallery_reasoning_effort] option').evaluateAll(nodes => nodes.map(node => [node.value, node.textContent]));
-    const runButton = configID => row(configID).getByRole('button', { name: '生成一轮', exact: true });
+    const runButton = configID => row(configID).locator('[data-run-config]');
     const formRun = () => page.locator('.helper-gallery-admin-form').getByRole('button', { name: '生成一轮', exact: true });
     assert.match(await row(61).innerText(), /不传参数/); assert.doesNotMatch(await row(61).innerText(), /无/); assert.match(await row(61).innerText(), /档位重复/);
     assert.equal(await runButton(61).isDisabled(), true, 'a converted legacy setup equal to a sibling is never run');
@@ -294,12 +414,11 @@ window.controller=helperGalleryAdmin(document.getElementById('admin'),{request})
     assert.equal(await runButton(61).isDisabled(), false);
     await edit(63); assert.equal(await formRun().isDisabled(), true); assert.equal(await page.locator('[name=gallery_enabled]').isDisabled(), true, 'a blocked config cannot switch its timer on'); await close();
     // The list-area success message of this block must not linger for the later save checks: a refresh clears it.
-    await page.getByRole('button', { name: '刷新分组', exact: true }).click();
-    await page.waitForFunction(() => [...document.querySelectorAll('button')].some(node => node.textContent.includes('刷新分组') && !node.disabled));
-    const logs = page.locator('details.helper-gallery-logs'), failures = logs.getByLabel('仅看失败'), filter = logs.getByLabel('配置', { exact: true });
+    await refresh();
+    const logs = page.locator('.helper-gallery-logs'), failures = logs.getByLabel('仅看失败'), filter = logs.getByLabel('配置', { exact: true });
     const earlier = logs.getByRole('button', { name: '加载更早记录' });
     assert.equal(logRequests.length, 0, 'a closed log panel never queries history');
-    await logs.locator('summary').click();
+    await tab('logs');
     const failedRow = logs.getByRole('row').filter({ hasText: '保留配置' });
     await failedRow.waitFor(); assert.equal(await failures.isChecked(), true);
     assert.equal(logRequests.at(-1).failures, 'true');
@@ -378,10 +497,11 @@ window.controller=helperGalleryAdmin(document.getElementById('admin'),{request})
     assert(geometry.width >= 40 && geometry.left >= geometry.right, 'switch track and label must not overlap');
     await page.locator('[name=gallery_enabled]').uncheck(); await page.getByText('自动生成已暂停。', { exact: true }).waitFor();
     const priorLogReads = logRequests.length;
-    await page.locator('.helper-gallery-admin-form').getByRole('button', { name: '生成一轮', exact: true }).click(); await page.getByText('本轮生成已结束，可在下方查看作品。', { exact: true }).waitFor({ timeout: 8000 });
-    await failedRow.waitFor(); assert.equal(logRequests.length, priorLogReads + 1, 'the poll reloads open logs once when a config stops running');
-    await logs.locator('summary').click();
-    assert.equal(writes.filter(value => value.path.endsWith('/run')).length, 1); await close();
+    await page.locator('.helper-gallery-admin-form').getByRole('button', { name: '生成一轮', exact: true }).click(); await page.getByText('本轮生成已结束，可在「作品预览」查看作品。', { exact: true }).waitFor({ timeout: 8000 });
+    assert.equal(logRequests.length, priorLogReads, 'the poll does not read a hidden log tab');
+    await close(); await tab('logs'); await failedRow.waitFor();
+    assert.equal(logRequests.length, priorLogReads + 1, 'logs reload once when reopened after a config stops running');
+    await tab('configs'); assert.equal(writes.filter(value => value.path.endsWith('/run')).length, 1);
     const runsBeforeReset = writes.filter(value => value.path.endsWith('/run')).length;
     await edit(1); await timeoutControl.fill(''); await page.getByRole('button', { name: '保存配置', exact: true }).click();
     await page.getByText('配置已保存。', { exact: true }).waitFor();
@@ -400,17 +520,19 @@ window.controller=helperGalleryAdmin(document.getElementById('admin'),{request})
     await model.fill('kept-model'); await page.locator('[name=gallery_api_format]').selectOption('chat');
     assert.doesNotMatch(await advice.innerText(), /网关列出/); await close();
     failedLog.api_format = 'chat'; // the joined current config changed; the request snapshot did not
-    await logs.locator('summary').click(); await failedRow.getByText(/本次请求接口 Responses/).waitFor();
+    await tab('logs'); await failedRow.getByText(/本次请求接口 Responses/).waitFor();
     await failedRow.getByRole('button', { name: '复制该条诊断' }).click();
     assert.match(await page.evaluate(() => window.COPIED), /本次请求接口 responses/);
-    await logs.locator('summary').click();
+    await tab('configs');
     delete failedLog.effort_hint; Object.assign(failedLog, originalFailure);
-    await row(2).getByRole('button', { name: '暂停', exact: true }).click(); await page.getByText('自动生成已暂停。', { exact: true }).waitFor(); assert.equal(configs.get(2).enabled, false);
-    await page.getByRole('button', { name: '新增分组', exact: true }).click(); const picker = page.getByRole('combobox', { name: '选择要添加的分组', exact: true });
-    assert.equal(await picker.locator('option[value="1"]').count(), 0, 'saved groups cannot be accidentally re-added'); await picker.selectOption('4');
+    await row(2).locator('[data-schedule]').click(); await page.getByText('自动生成已暂停。', { exact: true }).waitFor(); assert.equal(configs.get(2).enabled, false);
+    await page.getByRole('button', { name: '新增配置', exact: true }).click(); const picker = page.getByRole('combobox', { name: '选择要添加的分组', exact: true });
+    assert.equal(await picker.locator('option[value="1"]').count(), 1, 'existing groups are available exactly once');
+    assert.match(await picker.locator('option[value="1"]').textContent(), /已有 7 个配置/, 'existing groups are explicitly marked, not silently re-added');
+    assert.equal(await picker.inputValue(), ''); await picker.selectOption('4');
     await page.locator('[name=gallery_model]').waitFor(); assert.equal(await page.locator('[name=gallery_name]').inputValue(), '官方分组 4'); assert.equal(await page.getByRole('button', { name: '保存配置', exact: true }).isDisabled(), true);
     await page.getByText('此分组尚无可用 API Key。', { exact: false }).waitFor(); await close(); assert.equal(configs.has(4), false);
-    await page.getByRole('button', { name: '新增分组', exact: true }).click(); await picker.selectOption('3'); await modelSelect().locator('option[value="new-group-model"]').waitFor({ state: 'attached' }); await modelSelect().selectOption('new-group-model');
+    await page.getByRole('button', { name: '新增配置', exact: true }).click(); await picker.selectOption('3'); await modelSelect().locator('option[value="new-group-model"]').waitFor({ state: 'attached' }); await modelSelect().selectOption('new-group-model');
     assert.equal(await budgetControl.inputValue(), '', 'a new setup leaves the output budget to the gateway'); assert.equal(await budgetControl.getAttribute('placeholder'), '由网关决定（不传参数）');
     assert.deepEqual(await effortOptions(), [['default', '不传参数'], ['minimal', 'minimal'], ['low', 'low（网关列出）'], ['medium', 'medium（网关列出）'], ['high', 'high（网关列出）'], ['xhigh', 'xhigh'], ['max', 'max']], 'the levels the model lists are marked where they are');
     await page.locator('[name=gallery_reasoning_effort]').selectOption('medium');
@@ -418,7 +540,7 @@ window.controller=helperGalleryAdmin(document.getElementById('admin'),{request})
     await page.getByRole('button', { name: '保存配置', exact: true }).click(); await page.getByText('配置已保存。', { exact: true }).waitFor(); assert.equal(configs.get(51).reasoning_effort, 'medium'); assert.equal(configs.get(51).enabled, false); assert.equal(await page.locator('[data-gallery-group-id]').count(), 3);
     assert.deepEqual([writes.at(-1).path, writes.at(-1).method, writes.at(-1).body.group_id], ['/_helper/api/admin/gallery/configs', 'POST', 3]);
     assert.equal(writes.at(-1).body.max_output_tokens, null, 'a new setup saves its empty budget as null'); assert.equal(configs.get(51).max_output_tokens, null);
-    await card(1).getByRole('button', { name: '添加模型' }).click();
+    await page.getByRole('button', { name: '新增配置', exact: true }).click(); await picker.selectOption('1');
     assert.equal(await page.locator('[name=gallery_key_id]').inputValue(), '10');
     assert.equal(await page.locator('[name=gallery_key_id] option[value="30"]').count(), 0);
     await model.fill('same-group-model'); await budgetControl.fill('4096'); await page.getByRole('button', { name: '保存配置', exact: true }).click(); await row(52).waitFor();
@@ -434,45 +556,66 @@ window.controller=helperGalleryAdmin(document.getElementById('admin'),{request})
     assert.equal(await model.inputValue(), 'same-group-model', 'late details cannot select a sibling config');
     await page.locator('[name=gallery_enabled]').check(); await page.getByText('自动生成已开启。', { exact: true }).waitFor();
     assert.equal(configs.get(1).enabled, false); assert.equal(configs.get(52).enabled, true);
-    await row(52).getByRole('button', { name: '暂停', exact: true }).click(); await page.getByText('自动生成已暂停。', { exact: true }).waitFor();
+    await close(); await row(52).locator('[data-schedule]').click(); await page.getByText('自动生成已暂停。', { exact: true }).waitFor();
     assert.equal(writes.at(-1).path, '/_helper/api/admin/gallery/configs/52/pause'); assert.equal(configs.get(52).enabled, false);
-    await edit(52); await model.fill('draft'); acceptDialog = false; await row(1).getByRole('button', { name: /^编辑配置 / }).click();
+    await edit(52); await model.fill('draft'); acceptDialog = false; await page.keyboard.press('Escape');
+    assert.equal(await page.evaluate(() => window.controller.canLeave()), false, 'a dirty editor guards navigation');
     assert.equal(await model.inputValue(), 'draft'); acceptDialog = true; await close();
     let releaseRun; holdRun = new Promise(resolve => { releaseRun = resolve; });
-    await row(52).getByRole('button', { name: '生成一轮' }).click();
-    assert.equal(await row(1).getByRole('button', { name: '生成一轮' }).isDisabled(), true);
-    assert.equal(await row(52).getByRole('button', { name: '删除' }).isDisabled(), true);
+    const beforeRun = writes.length; acceptDialog = false;
+    await more(52); await runButton(52).click(); assert.match(lastDialog, /实际消耗/); assert.equal(writes.length, beforeRun);
+    acceptDialog = true; await more(52); await runButton(52).click();
+    assert.equal(await runButton(1).isDisabled(), true);
+    assert.equal(await row(52).getByRole('button', { name: '删除', includeHidden: true }).isDisabled(), true);
     releaseRun(); holdRun = null;
     await row(52).getByText('生成中', { exact: true }).waitFor();
     assert.equal(await page.locator('button').filter({ hasText: '终止本轮' }).evaluate(node => node.hidden), true, 'a standalone job has no round to stop');
-    assert.equal(await row(1).getByRole('button', { name: '生成一轮' }).isDisabled(), true);
-    await page.getByText('本轮生成已结束，可在下方查看作品。', { exact: true }).waitFor();
+    assert.equal(await runButton(1).isDisabled(), true);
+    await page.getByText('本轮生成已结束，可在「作品预览」查看作品。', { exact: true }).waitFor();
     assert.equal(writes.at(-1).path, '/_helper/api/admin/gallery/configs/52/run');
-    const sharedPanel = page.locator('details.helper-gallery-comparison'); assert.equal(await sharedPanel.getAttribute('open'), null); await sharedPanel.locator(':scope > summary').click();
+    const sharedPanel = page.locator('.helper-gallery-comparison'); assert.equal(await sharedPanel.isVisible(), false); await tab('comparison');
     await page.locator('[name=gallery_comparison_config_ids][value="1"]').check(); await page.locator('[name=gallery_comparison_config_ids][value="52"]').check(); assert.equal(await page.locator('[name=gallery_comparison_config_ids][value="2"]').isDisabled(), true);
     assert.match(await sharedPanel.innerText(), /门户只展示已勾选配置的作品，暂停同题定时不改变名单/);
     const commonPrompt = '所有分组请用 SVG 创作相同主题：海边落日。';
     assert.equal(await page.locator('[name=gallery_comparison_prompt]').inputValue(), '请生成一个精美、有创意、可交互的独立 HTML 或 SVG 作品。只输出完整代码，不使用外部资源。');
     await page.locator('[name=gallery_comparison_prompt]').fill(commonPrompt); await page.getByRole('button', { name: '保存同题设置', exact: true }).click(); await page.getByText('同题设置已保存。', { exact: true }).waitFor();
     assert.deepEqual(writes.find(value=>value.path.endsWith('/comparison')&&value.method==='PUT').body, { config_ids: [1,52], prompt: commonPrompt, interval_minutes: 30, enabled: false });
-    await sharedPanel.locator(':scope > summary').click(); await row(1).getByRole('button', { name: '同题已暂停', exact: true }).click(); assert.notEqual(await sharedPanel.getAttribute('open'), null, 'membership link opens shared settings');
+    await tab('configs');
+    assert.equal(await row(1).locator('[data-schedule],[data-run-config]').count(), 0, 'pausing a saved round never enables independent generation');
+    const rosterWrites = writes.length;
+    await selected(1).uncheck(); await selected(51).check();
+    assert.match(await bulk.innerText(), /待加入 #51.*待移出 #1/);
+    assert.equal(await row(1).locator('[data-run-config]').count(), 0, 'a draft removal is not an exit');
+    assert.equal(await selected(52).isChecked(), true, 'selection is per configuration rather than per group');
+    assert.deepEqual(comparisonConfig.config_ids, [1, 52]); assert.equal(writes.length, rosterWrites);
+    await bulk.getByRole('button', { name: '恢复已保存名单' }).click();
+    assert.equal(await selected(1).isChecked(), true); assert.equal(await selected(51).isChecked(), false);
+    await row(1).getByRole('button', { name: '同题已暂停', exact: true }).click(); assert.equal(await sharedPanel.isVisible(), true, 'membership link opens shared settings');
     await edit(52); assert.equal(await page.locator('[name=gallery_prompt]').count(), 0); assert.equal(await page.locator('[name=gallery_reasoning_effort]').inputValue(), 'default');
     assert.equal(await timeoutControl.isVisible(), true, 'shared participants keep per-group timeout setting');
     await timeoutControl.fill('900'); await page.getByRole('button', { name: '保存配置', exact: true }).click(); await page.getByText('配置已保存。', { exact: true }).waitFor();
     assert.equal(configs.get(52).timeout_seconds, 900);
     assert.equal(writes.at(-1).body.max_output_tokens, 4096, 'changing the timeout of a shared participant keeps its saved budget');
     assert.equal('prompt' in writes.at(-1).body, false);
-    await page.locator('[name=gallery_comparison_enabled]').check(); await page.getByText('同题定时已开启。', { exact: true }).waitFor(); await page.locator('[name=gallery_comparison_enabled]').uncheck(); await page.getByText('同题定时已暂停，当前一轮会继续完成。', { exact: true }).waitFor();
+    await tab('comparison'); await page.locator('[name=gallery_comparison_enabled]').check(); await page.getByText('同题定时已开启。', { exact: true }).waitFor(); await page.locator('[name=gallery_comparison_enabled]').uncheck(); await page.getByText('同题定时已暂停，当前一轮会继续完成。', { exact: true }).waitFor();
     // A run that finished while the panel was closed, with no client-visible running state to
     // invalidate the cache, must still appear on the next expansion.
     logItems.unshift({ ...failedLog, id: 6, config_name: '关闭期间完成的配置', summary: null, diagnostic: null, error: '模型网关限流或额度受限（HTTP 429），本次不会自动重试' });
     // Opening after a completed standalone run refreshes the cached rows. Wait for that
     // request (not a still-visible cached row) before counting the shared round's reload.
-    await Promise.all([page.waitForResponse(response => response.url().includes('/gallery/logs?')), logs.locator('summary').click()]);
+    await Promise.all([page.waitForResponse(response => response.url().includes('/gallery/logs?')), tab('logs')]);
     await logs.getByText('关闭期间完成的配置').waitFor(); logItems.shift();
     await failedRow.waitFor(); const beforeComparisonLogReads = logRequests.length;
-    await page.getByRole('button', { name: '同题生成一轮', exact: true }).click(); await page.getByText('本轮同题对比已结束，可在下方查看各配置的作品。', { exact: true }).waitFor({ timeout: 8000 }); assert.equal(comparisonRound.status, 'partial');
-    await failedRow.waitFor(); assert.equal(logRequests.length, beforeComparisonLogReads + 1); await logs.locator('summary').click();
+    await tab('comparison');
+    const beforeRound = writes.length; acceptDialog = false;
+    await sharedPanel.getByRole('button', { name: '同题生成一轮', exact: true }).click();
+    assert.match(lastDialog, /实际消耗/); assert.equal(writes.length, beforeRound); acceptDialog = true;
+    await sharedPanel.getByRole('button', { name: '同题生成一轮', exact: true }).click();
+    await sharedPanel.getByRole('button', { name: '终止本轮' }).waitFor();
+    await tab('logs'); await failedRow.waitFor(); const openLogReads = logRequests.length;
+    assert.equal(openLogReads, beforeComparisonLogReads + 1);
+    await sharedPanel.getByText('本轮同题对比已结束，可在「作品预览」查看各配置的作品。', { exact: true }).waitFor({ state: 'attached', timeout: 8000 }); assert.equal(comparisonRound.status, 'partial');
+    await failedRow.waitFor(); assert.equal(logRequests.length, openLogReads + 1, 'a round refreshes the open log tab once'); await tab('comparison');
     // Every round here is simulated locally. Distinguish a stale tab's stop from a
     // subsequent explicit stop, and keep the form locked through the status read-back.
     const sharedRun = sharedPanel.getByRole('button', { name: '同题生成一轮', exact: true });
@@ -497,7 +640,7 @@ window.controller=helperGalleryAdmin(document.getElementById('admin'),{request})
     // Loading the catalog during a round can leave a participant's row marked as running.
     const currentID = comparisonRound.id, [first, active] = comparisonRound.items;
     first.status = 'success'; active.status = 'running'; configs.get(active.config_id).running = true;
-    await page.getByRole('button', { name: '刷新分组', exact: true }).click(); await row(active.config_id).getByText('生成中', { exact: true }).waitFor();
+    await refresh(); await row(active.config_id).getByText('生成中', { exact: true }).waitFor({ state: 'attached' });
     holdStop = new Promise(resolve => { releaseStop = resolve; });
     await Promise.all([stopRequest(), stop.click()]); assert.match(lastDialog, new RegExp(`第 ${currentID} 轮`));
     assert.equal(await stop.isDisabled(), true); assert.equal(await saveShared.isDisabled(), true);
@@ -506,11 +649,11 @@ window.controller=helperGalleryAdmin(document.getElementById('admin'),{request})
     await page.route('**/_helper/api/admin/gallery/comparison', route => { returnStatus = () => route.fulfill({ status: 503, json: { detail: '状态暂不可用' } }); readStarted(); }, { times: 1 });
     releaseStop(); holdStop = null; await reading;
     assert.equal(await prompt.isDisabled(), true, 'the POST alone does not unlock the form');
-    await returnStatus(); await sharedPanel.getByText('未能刷新生成状态：状态暂不可用 请刷新分组确认。', { exact: true }).waitFor();
+    await returnStatus(); await sharedPanel.getByText('未能刷新生成状态：状态暂不可用 请重新打开智商检测确认。', { exact: true }).waitFor();
     assert.equal(await participant(51).isDisabled(), true, 'a failed read-back leaves the form locked');
     await sharedPanel.getByText('本轮已中断，已完成的作品已保留。', { exact: true }).waitFor();
     assert.deepEqual(writes.slice(beforeStops).map(w => w.path), [staleID, currentID].map(value => `/_helper/api/admin/gallery/comparison/rounds/${value}/stop`), 'only reads are retried');
-    await stop.waitFor({ state: 'hidden' }); await row(active.config_id).getByText('生成中', { exact: true }).waitFor({ state: 'hidden' });
+    await stop.waitFor({ state: 'hidden' }); await row(active.config_id).getByText('生成中', { exact: true }).waitFor({ state: 'detached' });
     const result = sharedPanel.locator('.helper-gallery-admin-round-details'); await result.locator('summary').click();
     assert.match(await result.innerText(), /已中断 2 项 · 成功 1 \/ 3/);
     assert.equal(await result.getByText('已中断', { exact: true }).count(), 2);
@@ -526,25 +669,45 @@ window.controller=helperGalleryAdmin(document.getElementById('admin'),{request})
     await page.locator('[name=gallery_comparison_prompt]').fill(commonPrompt+' 保留编辑。'); rejectComparison=true; await page.getByRole('button',{name:'保存同题设置',exact:true}).click(); await page.getByText('同题设置暂时无法保存，请重试。',{exact:true}).waitFor(); assert.equal(await page.locator('[name=gallery_comparison_prompt]').inputValue(),commonPrompt+' 保留编辑。'); rejectComparison=false;
     await page.getByRole('button',{name:'退出同题配置',exact:true}).click(); await page.getByText('已退出同题配置，作品已保留。',{exact:true}).waitFor(); assert.equal(comparisonConfig,null); assert.equal(comparisonRound.items.length,3); assert.match(await row(1).innerText(),/已暂停/);
     assert.match(lastDialog, /门户将按分组权限展示所有配置的保留作品/);
-    await row(52).getByRole('button',{name:/^查看配置 /}).click(); await page.waitForFunction(()=>window.VIEW_CREATED===true && window.VIEW_SOURCE===52);
-    const remove = row(52).getByRole('button', { name: '删除' }), beforeDelete = writes.length;
+    await tab('configs'); await more(52); await row(52).getByRole('button',{name:/^查看配置 /}).click(); await page.waitForFunction(()=>window.VIEW_CREATED===true && window.VIEW_SOURCE===52);
+    await tab('configs'); await more(52);
+    const remove = page.getByRole('button', { name: '删除', exact: true }), beforeDelete = writes.length;
     acceptDialog = false; await remove.click(); assert.match(lastDialog, /将同时删除该配置下的全部历史作品，且不可恢复/); assert.equal(writes.length, beforeDelete);
     acceptDialog = true; rejectDelete = true; await edit(52); await model.fill('pending'); await remove.click(); await page.getByText('正在生成，不能删除此配置。', { exact: true }).waitFor(); assert.equal(await model.inputValue(), 'pending');
     rejectDelete = false;
     await page.route('**/_helper/api/admin/gallery/comparison', route => route.fulfill({ status: 503, json: { detail: '读取失败' } }), { times: 1 });
-    await remove.click(); await page.getByText('配置和历史作品已删除，但预览或同题列表未能刷新。请刷新分组。', { exact: true }).waitFor();
+    await remove.click(); await page.getByText('配置和历史作品已删除，但预览或同题列表未能刷新。请重新打开智商检测。', { exact: true }).waitFor();
     assert.equal(writes.at(-1).path, '/_helper/api/admin/gallery/configs/52'); assert.equal(writes.at(-1).method, 'DELETE'); assert.equal(configs.has(52), false); assert.equal(configs.get(1).model, 'new-model');
     assert.equal(await card(1).locator('[data-gallery-config-id]').count(), 7);
-    await edit(1); await typeModel('unsaved model retained'); await page.getByRole('button',{name:'刷新分组',exact:true}).click(); assert.equal(await customModel().inputValue(),'unsaved model retained'); assert.equal(await modelSelect().inputValue(),'__custom__'); await close();
-    configs.get(2).enabled=true; failOptions=true; await page.getByRole('button',{name:'刷新分组',exact:true}).click(); await page.getByText('分组目录暂不可用：',{exact:false}).waitFor(); assert.equal(await page.locator('[data-gallery-group-id]').count(),3); assert.equal(await page.getByRole('button',{name:'新增分组',exact:true}).isDisabled(),true);
-    await row(2).getByRole('button',{name:'暂停',exact:true}).click(); await page.getByText('自动生成已暂停。',{exact:true}).waitFor(); assert.equal(configs.get(2).enabled,false,'options failure cannot prevent stopping an existing job');
-    failOptions=false; failCatalog=true; await page.getByRole('button',{name:'刷新分组',exact:true}).click(); await page.getByText('已保存分组目录暂不可用，请稍后刷新。',{exact:true}).waitFor(); assert.equal(await page.locator('[data-gallery-group-id]').count(),3,'cached records remain visible'); assert.equal(await page.getByRole('button',{name:'新增分组',exact:true}).isDisabled(),true,'unconfirmed saved catalog cannot create over an unknown job'); await page.reload(); await page.getByText('无法确认已有配置，请刷新后重试。',{exact:true}).waitFor(); assert.equal(await page.locator('[name=gallery_model]').count(),0); assert.equal(await page.getByRole('button',{name:'新增分组',exact:true}).isDisabled(),true);
-    failCatalog=false; await page.getByRole('button',{name:'刷新分组',exact:true}).click(); await row(1).waitFor(); assert.match(await row(1).innerText(),/new-model/); assert.match(await row(1).innerText(),/xhigh/);
+    await edit(1); await typeModel('unsaved model retained'); await refresh(); assert.equal(await customModel().inputValue(),'unsaved model retained'); assert.equal(await modelSelect().inputValue(),'__custom__'); await close();
+    configs.get(2).enabled=true; failOptions=true; await refresh(); await page.getByText('分组目录暂不可用：',{exact:false}).waitFor(); assert.equal(await page.locator('[data-gallery-group-id]').count(),3); assert.equal(await page.getByRole('button',{name:'新增配置',exact:true}).isDisabled(),true);
+    assert.equal(await badge.count(), 0, 'a failed directory refresh does not show a stale platform');
+    await row(2).locator('[data-schedule]').click(); await page.getByText('自动生成已暂停。',{exact:true}).waitFor(); assert.equal(configs.get(2).enabled,false,'options failure cannot prevent stopping an existing job');
+    failOptions=false; failCatalog=true; await refresh(); await page.getByText('已保存分组目录暂不可用，请稍后刷新。',{exact:true}).waitFor(); assert.equal(await page.locator('[data-gallery-group-id]').count(),3,'cached records remain visible'); assert.equal(await page.getByRole('button',{name:'新增配置',exact:true}).isDisabled(),true,'unconfirmed saved catalog cannot create over an unknown job'); await page.reload(); await page.getByText('无法确认已有配置，请刷新后重试。',{exact:true}).waitFor(); assert.equal(await page.locator('[name=gallery_model]').count(),0); assert.equal(await page.getByRole('button',{name:'新增配置',exact:true}).isDisabled(),true);
+    failCatalog=false; await retry(); await row(1).waitFor(); assert.match(await row(1).innerText(),/new-model/); assert.match(await row(1).innerText(),/xhigh/);
     await page.setViewportSize({width:390,height:844}); await page.evaluate(()=>document.documentElement.classList.add('dark')); await page.waitForTimeout(350); assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth),true); await capture(page, 'saved-groups-mobile-dark.png');
     await edit(1); await capture(page, 'single-group-editor-mobile.png'); assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth),true); await close();
+    await page.setViewportSize({ width: 320, height: 710 });
+    assert.equal(await badge.isVisible(), true);
+    assert.deepEqual(await badgeColors(), ['rgba(49, 46, 129, 0.3)', 'rgb(129, 140, 248)'], 'compiled dark indigo-900/30 and indigo-400 colors');
+    assert.equal(await row(1).locator('[data-platform], .helper-gallery-identity').evaluateAll(nodes => nodes.length === 3 && nodes.every(node => {
+      const cell = node.closest('td').getBoundingClientRect(), rect = node.getBoundingClientRect();
+      return rect.left >= cell.left && rect.right <= cell.right && node.scrollWidth <= node.clientWidth;
+    })), true, 'platform and aliases fit the dark, narrow card');
+    for (const key of ['configs', 'comparison', 'logs', 'preview']) {
+      await tab(key);
+      if (key === 'logs') await failedRow.waitFor();
+      assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true, `320px ${key} tab does not overflow`);
+    }
+    await tab('configs'); assert.equal(await page.evaluate(() => window.VIEW_DESTROYED), true, 'leaving preview tears down its feed');
+    await more(1);
+    assert.equal(await row(1).locator('.helper-gallery-more').evaluate(node => { const rect = node.getBoundingClientRect(); return rect.left >= 0 && rect.right <= innerWidth && rect.top >= 0 && rect.bottom <= innerHeight; }), true, 'mobile menu fits the viewport');
+    await page.keyboard.press('Escape'); await edit(1);
+    assert.equal(await page.locator('dialog.helper-gallery-admin-editor').evaluate(node => node.scrollWidth <= node.clientWidth && node.querySelector('.modal-body').scrollWidth <= node.querySelector('.modal-body').clientWidth), true);
+    await close();
     await page.setViewportSize({ width: 1440, height: 1100 }); await page.evaluate(() => document.documentElement.classList.remove('dark'));
     // An opened last-round list must survive the run polling below: it is re-rendered for shared data only.
-    await page.locator('details.helper-gallery-comparison').evaluate(node => { node.open = true; });
+    await tab('comparison');
     const roundDetails = page.locator('details.helper-gallery-admin-round-details');
     if (await roundDetails.getAttribute('open') === null) await roundDetails.locator(':scope > summary').click();
     assert.notEqual(await roundDetails.getAttribute('open'), null, 'the last round starts expanded');
@@ -556,9 +719,9 @@ window.controller=helperGalleryAdmin(document.getElementById('admin'),{request})
       configs.get(1).running = true; runReads = 0;
       await edit(1);
       assert.equal(await editorRun.isDisabled(), true, 'the editor opens on the active scheduled run');
-      assert.equal(await row(51).getByRole('button', { name: '生成一轮', exact: true }).isDisabled(), true, 'the single slot stays taken');
+      assert.equal(await runButton(51).isDisabled(), true, 'the single slot stays taken');
       await page.waitForFunction(() => [...document.querySelectorAll('.helper-gallery-admin-form button')].some(node => node.textContent.includes('生成一轮') && !node.disabled), null, { timeout: 8000 });
-      assert.equal(await row(51).getByRole('button', { name: '生成一轮', exact: true }).isEnabled(), true, 'the finished run releases the slot without a manual refresh');
+      assert.equal(await runButton(51).isEnabled(), true, 'the finished run releases the slot without a manual refresh');
       if (!cycle) {
         assert.notEqual(await roundDetails.getAttribute('open'), null, 'run polling leaves the opened round expanded');
         configs.get(1).running = false; runReads = 0; await close();
@@ -567,7 +730,7 @@ window.controller=helperGalleryAdmin(document.getElementById('admin'),{request})
     configs.get(1).running = false; runReads = 0;
     // A poll response that arrives after a pause is stale: it must not switch the saved schedule back on,
     // or the next save would restart the timer.
-    configs.get(1).enabled = true; await page.getByRole('button', { name: '刷新分组', exact: true }).click(); await page.waitForFunction(() => document.querySelector('[name=gallery_enabled]')?.checked === true);
+    configs.get(1).enabled = true; await refresh(); await page.waitForFunction(() => document.querySelector('[name=gallery_enabled]')?.checked === true);
     const toggle = page.locator('[name=gallery_enabled]');
     const firstRead = page.waitForResponse(response => response.url().endsWith('/gallery/configs/1') && response.request().method() === 'GET'); firstRead.catch(() => {}); // keep a later failure from being masked by this pending wait
     await editorRun.click(); await page.getByText('任务已提交，正在等待生成结果…', { exact: true }).waitFor(); await firstRead;
@@ -580,7 +743,7 @@ window.controller=helperGalleryAdmin(document.getElementById('admin'),{request})
     releaseRead();
     await staleArrived; await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
     assert.equal(await page.locator('[name=gallery_enabled]').isChecked(), false, 'a stale poll read cannot restore a paused schedule');
-    await page.getByText('本轮生成已结束，可在下方查看作品。', { exact: true }).waitFor({ timeout: 8000 });
+    await page.getByText('本轮生成已结束，可在「作品预览」查看作品。', { exact: true }).waitFor({ timeout: 8000 });
     assert.equal(await page.locator('[name=gallery_enabled]').isChecked(), false, 'the finished run leaves the schedule paused');
     await close(); configs.get(1).running = false; runReads = 0;
     // A pause that fails invalidates nothing: the poll read already in flight still applies and the
@@ -604,13 +767,13 @@ window.controller=helperGalleryAdmin(document.getElementById('admin'),{request})
     assert.equal(await toggle.isChecked(), true, 'a failed pause restores the switch before the next poll');
     rejectPause = false;
     releaseAgain();
-    await page.getByText('本轮生成已结束，可在下方查看作品。', { exact: true }).waitFor({ timeout: 8000 });
+    await page.getByText('本轮生成已结束，可在「作品预览」查看作品。', { exact: true }).waitFor({ timeout: 8000 });
     assert.equal(await toggle.isChecked(), true, 'the failed pause leaves the schedule as it was');
     await close(); configs.get(1).running = false; runReads = 0;
     // A round holding a blocked legacy config is never requested, by hand or when its timer is
     // switched on. The panel names the configuration; adjusting the participants restores the round.
-    const sharedForm = page.locator('form.helper-gallery-comparison-form'), comparisonSummary = sharedPanel.locator(':scope > summary .caption');
-    if (await sharedPanel.getAttribute('open') === null) await sharedPanel.locator(':scope > summary').click();
+    const sharedForm = page.locator('form.helper-gallery-comparison-form'), comparisonSummary = sharedPanel.locator(':scope > .card-header .caption');
+    await tab('comparison');
     await page.locator('[name=gallery_comparison_config_ids][value="63"]').check(); await page.locator('[name=gallery_comparison_config_ids][value="64"]').check();
     assert.match(await page.locator('label.check-chip').filter({ has: page.locator('[name=gallery_comparison_config_ids][value="63"]') }).innerText(), /#63（档位重复）/);
     await page.getByRole('button', { name: '保存同题设置', exact: true }).click(); await page.getByText('同题设置已保存。', { exact: true }).waitFor();
@@ -630,7 +793,7 @@ window.controller=helperGalleryAdmin(document.getElementById('admin'),{request})
     await edit(64); await page.locator('[name=gallery_reasoning_effort]').selectOption('high');
     // The editor closes only after the save and the conflict refresh have both completed.
     await page.getByRole('button', { name: '保存配置', exact: true }).click(); await page.locator('[name=gallery_model]').waitFor({ state: 'hidden', timeout: 8000 });
-    assert.equal(await sharedForm.locator('.helper-gallery-admin-conflict').innerText(), '');
+    await tab('comparison'); assert.equal(await sharedForm.locator('.helper-gallery-admin-conflict').innerText(), '');
     assert.equal(await sharedForm.getByText('参测配置的旧「关闭」档位与同分组另一配置重复，本轮不会按定时生成；请调整参测配置或为其选择不同档位。', { exact: true }).count(), 0);
     assert.doesNotMatch(await comparisonSummary.innerText(), /档位重复/);
     assert.doesNotMatch(await row(63).innerText(), /档位重复/);
@@ -641,26 +804,25 @@ window.controller=helperGalleryAdmin(document.getElementById('admin'),{request})
     assert.deepEqual(comparisonConfig.config_ids, [63, 64]);
     await page.getByRole('button', { name: '退出同题配置', exact: true }).click(); await page.getByText('已退出同题配置，作品已保留。', { exact: true }).waitFor(); assert.equal(comparisonConfig, null);
     // Outside a comparison, deleting the other setup recovers the blocked row the same way.
-    assert.match(await row(65).innerText(), /档位重复/); assert.equal(await runButton(65).isDisabled(), true);
-    await row(66).getByRole('button', { name: '删除', exact: true }).click(); await page.getByText('配置和历史作品已删除。', { exact: true }).waitFor();
+    await tab('configs'); assert.match(await row(65).innerText(), /档位重复/); assert.equal(await runButton(65).isDisabled(), true);
+    await more(66); await row(66).getByRole('button', { name: '删除', exact: true }).click(); await page.getByText('配置和历史作品已删除。', { exact: true }).waitFor();
     assert.equal(configs.has(66), false); assert.doesNotMatch(await row(65).innerText(), /档位重复/); assert.equal(await runButton(65).isDisabled(), false, 'the row blocked by the deleted setup recovers on its own');
     assert.equal(writes.filter(value => value.path.endsWith('/comparison/run')).length, comparisonRunsBefore, 'no round was requested while a conflict was being resolved');
     // Past runs keep the level they were sent with, including the retired one, in the row and in the copy.
     const noneLog = { ...otherLog, id: 7, config_id: 61, config_name: '旧关闭档位', model: 'legacy-model', api_format: 'chat', reasoning_effort: 'none', status: 'failed', error: '模型输出在到达长度上限时被截断，未得到可展示的作品；可降低思考强度、缩短提示词或更换模型，本次不会自动重试', diagnostic: 'chat items=message parts=text thought=0 status=length reason=-', summary: null };
     logItems.unshift(noneLog);
     try {
-      await Promise.all([page.waitForResponse(response => response.url().includes('/gallery/logs?')), logs.locator('summary').click()]);
+      await Promise.all([page.waitForResponse(response => response.url().includes('/gallery/logs?')), tab('logs')]);
       const historyRow = logs.getByRole('row').filter({ hasText: '旧关闭档位' }); await historyRow.waitFor();
       assert.match(await historyRow.innerText(), /legacy-model · none · 当前接口 Chat Completions/);
       await historyRow.getByRole('button', { name: '复制该条诊断' }).click();
       assert.match(await page.evaluate(() => window.COPIED), /配置「旧关闭档位」#61（[\s\S]*思考强度 none[\s\S]*诊断：chat items=message parts=text thought=0 status=length reason=-$/);
-    } finally { logItems.shift(); if (await logs.getAttribute('open') !== null) await logs.locator('summary').click(); }
+    } finally { logItems.shift(); await tab('configs'); }
     // ---- Model modelPicker -------------------------------------------------------
     // The modelPicker reads what each Key really lists. A reply for a Key left meanwhile arrives late
     // and is dropped; the name on screen is kept, never swapped for a listed one.
     keys.push({ id: 11, name: 'Secondary team key', group_id: 1, group_name: '第一组' });
-    const refreshed = () => page.waitForFunction(() => [...document.querySelectorAll('button')].some(node => node.textContent.includes('刷新分组') && !node.disabled));
-    await page.getByRole('button', { name: '刷新分组', exact: true }).click(); await refreshed();
+    await refresh();
     await edit(1);
     const modelPicker = modelSelect(), keyControl = page.locator('[name=gallery_key_id]'), effortControl = page.locator('[name=gallery_reasoning_effort]');
     const modelHints = page.locator('.helper-gallery-admin-form .helper-gallery-admin-model-hint');
@@ -693,7 +855,7 @@ window.controller=helperGalleryAdmin(document.getElementById('admin'),{request})
     assert.deepEqual(await modelPicker.locator('option').evaluateAll(nodes => nodes.map(node => node.value)), ['', 'legacy-model', 'gpt-sample', '__custom__'], 'a late reply for the Key left meanwhile cannot overwrite the current list');
     assert.equal(await modelPicker.inputValue(), 'legacy-model');
     // The same reply for the Key still chosen is applied, and keeps a name typed after it was requested.
-    await page.getByRole('button', { name: '刷新分组', exact: true }).click(); await refreshed();
+    await refresh();
     const heldListAgain = new Promise(resolve => { releaseModels = resolve; });
     await page.route(modelsPath, async route => { await heldListAgain; await route.fulfill({ json: { models: modelLists.get('1:11') } }); }, { times: 1 });
     await keyControl.selectOption('11'); await modelHints.first().filter({ hasText: '正在读取模型清单' }).waitFor();
@@ -721,7 +883,7 @@ window.controller=helperGalleryAdmin(document.getElementById('admin'),{request})
     // A setup without a matching test cannot switch its timer on or newly join a comparison. It
     // still runs by hand, and testing it is what clears the flag.
     configs.get(1).test_required = true; configs.get(51).test_required = true;
-    await page.getByRole('button', { name: '刷新分组', exact: true }).click(); await refreshed();
+    await refresh();
     await row(1).getByText('需测试', { exact: true }).waitFor();
     assert.equal(await runButton(65).isDisabled(), false, 'an untested setup may still run by hand');
     await edit(1);
@@ -732,9 +894,10 @@ window.controller=helperGalleryAdmin(document.getElementById('admin'),{request})
     assert.equal(await scheduleSwitch.isDisabled(), true, 'an untested setup cannot switch its timer on');
     assert.equal(await formRun().isDisabled(), false, 'a deliberate single round is not gated by the test');
     await page.getByText('当前设置尚未通过测试生成：开启定时或新加入同题对比前，请先「测试生成」。', { exact: true }).waitFor();
-    if (await sharedPanel.getAttribute('open') === null) await sharedPanel.locator(':scope > summary').click();
+    await close(); await tab('comparison');
     assert.equal(await participant(1).isDisabled(), true, 'an untested setup cannot be newly checked');
     assert.match(await page.locator('label.check-chip').filter({ has: page.locator('[name=gallery_comparison_config_ids][value="1"]') }).innerText(), /#1（需测试）$/);
+    await edit(1);
     // ---- Test generation ----------------------------------------------------
     const testDialog = page.getByRole('dialog', { name: '测试生成', exact: true });
     const startTest = () => testDialog.getByRole('button', { name: '开始测试', exact: true });
@@ -762,7 +925,7 @@ window.controller=helperGalleryAdmin(document.getElementById('admin'),{request})
     assert.deepEqual(writes.at(-1).body, { group_id: 1, model: 'new-model', key_id: 10, api_format: 'responses', reasoning_effort: 'xhigh', timeout_seconds: null, max_output_tokens: 8192 }, 'the draft on screen is what gets tested, the saved budget included');
     // The server has one generation slot: while a test runs nothing else starts, from any button.
     assert.equal(await startTest().isDisabled(), true); assert.equal(await formRun().isDisabled(), true);
-    assert.equal(await row(51).getByRole('button', { name: '测试生成', exact: true }).isDisabled(), true); assert.equal(await row(65).getByRole('button', { name: '生成一轮', exact: true }).isDisabled(), true);
+    assert.equal(await row(51).locator('[data-test-config]').isDisabled(), true); assert.equal(await runButton(65).isDisabled(), true);
     await testDialog.getByText('测试通过', { exact: true }).waitFor({ timeout: 8000 });
     assert.equal(await testDialog.getByText('生成成功', { exact: true }).count(), 1);
     const preview = testDialog.locator('iframe.helper-gallery-artwork');
@@ -825,7 +988,7 @@ window.controller=helperGalleryAdmin(document.getElementById('admin'),{request})
     await closeTest();
     // The management preview's work modal offers the same dialog for the configuration as saved now.
     // The page was reloaded above, so the management preview is created again first.
-    await row(1).getByRole('button', { name: /^查看配置 / }).click(); await page.waitForFunction(() => !!window.VIEW_OPTIONS);
+    await more(1); await row(1).getByRole('button', { name: /^查看配置 / }).click(); await page.waitForFunction(() => !!window.VIEW_OPTIONS);
     await page.evaluate(() => { const node = document.createElement('div'); node.id = 'real-feed'; document.body.append(node); window.realFeed = window.realHelperGallery(node, window.VIEW_OPTIONS); });
     const realFeed = page.locator('#real-feed');
     await realFeed.getByRole('button', { name: '查看作品：最近作品', exact: true }).click();
@@ -879,8 +1042,8 @@ window.controller=helperGalleryAdmin(document.getElementById('admin'),{request})
     // runs with; an empty field is sent as null, never as that budget.
     const saves = () => writes.filter(value => value.path === '/_helper/api/admin/gallery/configs/1' && value.method === 'PUT').map(value => value.body);
     const saveForm = () => page.getByRole('button', { name: '保存配置', exact: true }).click();
-    requireTestOnChange = true; configs.get(1).test_required = true;
-    await page.getByRole('button', { name: '刷新分组', exact: true }).click(); await refreshed();
+    await tab('configs'); requireTestOnChange = true; configs.get(1).test_required = true;
+    await refresh();
     await row(1).getByText('需测试', { exact: true }).waitFor();
     await edit(1);
     assert.equal(await budgetControl.inputValue(), '8192', 'a setup saved before the field existed shows the budget it runs with');
@@ -963,12 +1126,12 @@ window.controller=helperGalleryAdmin(document.getElementById('admin'),{request})
     }
     // A saved setup whose budget this page may not send is not tested without it. The paid request
     // waits for a fresh read or a correction instead of running with the limit silently dropped.
-    configs.get(1).max_output_tokens = 500000;
-    await page.getByRole('button', { name: '刷新分组', exact: true }).click(); await refreshed();
+    await close(); configs.get(1).max_output_tokens = 500000;
+    await refresh();
     let withheld = testBodies().length;
     await row(1).getByRole('button', { name: '测试生成', exact: true }).click(); await testDialog.waitFor();
     assert.match(await testDialog.innerText(), /最大输出 Token\s+无法确认/);
-    await testDialog.getByText('无法确认该配置的最大输出 Token。请「刷新分组」后再测试；仍未解决时，请在编辑中填写 1～393216 的整数或留空后保存。', { exact: true }).waitFor();
+    await testDialog.getByText('无法确认该配置的最大输出 Token。请重新打开智商检测后再测试；仍未解决时，请在编辑中填写 1～393216 的整数或留空后保存。', { exact: true }).waitFor();
     assert.equal(await startTest().isDisabled(), true, 'a budget that cannot be sent withholds the paid request');
     await startTest().evaluate(node => node.click());
     assert.equal(testBodies().length, withheld, 'nothing is sent for a setup whose budget cannot be sent as saved');
@@ -980,7 +1143,7 @@ window.controller=helperGalleryAdmin(document.getElementById('admin'),{request})
     await close();
     // A response that states no budget at all is not read as a cleared one either.
     delete configs.get(1).max_output_tokens;
-    await page.getByRole('button', { name: '刷新分组', exact: true }).click(); await refreshed();
+    await refresh();
     withheld = testBodies().length;
     await row(1).getByRole('button', { name: '测试生成', exact: true }).click(); await testDialog.waitFor();
     assert.match(await testDialog.innerText(), /最大输出 Token\s+无法确认/); assert.equal(await startTest().isDisabled(), true, 'a missing budget is not a cleared one');
@@ -1003,12 +1166,12 @@ window.controller=helperGalleryAdmin(document.getElementById('admin'),{request})
     await saveForm(); await page.getByText('配置已保存。', { exact: true }).waitFor();
     assert.equal(saves().at(-1).max_output_tokens, 2048, 'a budget the administrator types is sent'); assert.equal(configs.get(1).max_output_tokens, 2048);
     delete configs.get(1).max_output_tokens;
-    await page.getByRole('button', { name: '刷新分组', exact: true }).click(); await refreshed();
+    await refresh();
     await edit(1); await budgetControl.fill('8'); await budgetControl.fill(''); await saveForm(); await page.getByText('配置已保存。', { exact: true }).waitFor();
     assert.equal(saves().at(-1).max_output_tokens, null, 'a budget the administrator clears is sent as null'); assert.equal(configs.get(1).max_output_tokens, null);
     // Saved without a budget, as a new setup is: the row tests it exactly so, without the parameter.
     configs.get(1).max_output_tokens = null;
-    await page.getByRole('button', { name: '刷新分组', exact: true }).click(); await refreshed();
+    await refresh();
     await row(1).getByRole('button', { name: '测试生成', exact: true }).click(); await testDialog.waitFor();
     assert.match(await testDialog.innerText(), /最大输出 Token\s+由网关决定（不传参数）/); assert.equal(await startTest().isDisabled(), false);
     await startTest().click();
@@ -1023,19 +1186,19 @@ window.controller=helperGalleryAdmin(document.getElementById('admin'),{request})
     // round and the timer wait. A setup needing a test cannot be checked in the first place.
     comparisonConfig = { config_ids: [1, 63, 64], prompt: commonPrompt, interval_minutes: 30, enabled: false, next_at: null, running: false };
     configs.get(1).test_required = true; configs.get(63).test_required = true; configs.get(65).test_required = true;
-    await page.getByRole('button', { name: '刷新分组', exact: true }).click(); await refreshed();
-    await sharedPanel.locator('.helper-gallery-admin-status').getByText('需测试', { exact: true }).waitFor();
+    await refresh();
+    await tab('comparison'); await sharedPanel.locator('.helper-gallery-admin-status').getByText('需测试', { exact: true }).waitFor();
     assert.match(await comparisonSummary.innerText(), /3 个参与配置 · 定时已暂停 · 需测试$/);
     assert.match(await sharedForm.innerText(), /配置 #1、#63 的当前设置尚未通过测试生成，本轮不会生成，也不会开启定时。请先为其「测试生成」，或将其移出参测配置。/);
     assert.equal(await sharedRun.isDisabled(), true); assert.equal(await page.locator('[name=gallery_comparison_enabled]').isDisabled(), true);
     assert.equal(await participant(1).isDisabled(), false, 'an existing untested member can be unchecked'); assert.equal(await participant(1).isChecked(), true);
     assert.equal(await participant(65).isDisabled(), true, 'an untested setup cannot be newly checked');
-    assert.equal(await row(63).getByRole('button', { name: '测试生成', exact: true }).isDisabled(), false, 'a member can be tested where it stands');
+    assert.equal(await row(63).locator('[data-test-config]').isDisabled(), false, 'a member can be tested where it stands');
     await sharedPanel.getByText('参测配置的当前设置尚未通过测试生成，本轮不会按定时生成；请先为其测试，或将其移出参测配置。', { exact: true }).waitFor();
     // Checked while it was tested, then marked untested: saving is withheld until it is unchecked.
     await participant(61).check();
     configs.get(61).test_required = true;
-    await page.getByRole('button', { name: '刷新分组', exact: true }).click(); await refreshed();
+    await refresh();
     await page.locator('label.check-chip').filter({ has: page.locator('[name=gallery_comparison_config_ids][value="61"]') }).getByText(/#61（需测试）$/).waitFor();
     assert.equal(await saveShared.isDisabled(), true, 'an untested setup cannot be saved into the comparison');
     assert.match(await sharedForm.innerText(), /配置 #61 尚未通过测试生成，不能新加入同题对比：请先为其「测试生成」，或取消勾选。/);
@@ -1046,15 +1209,37 @@ window.controller=helperGalleryAdmin(document.getElementById('admin'),{request})
     assert.deepEqual(comparisonConfig.config_ids, [62, 64]); assert.equal(await sharedRun.isDisabled(), false, 'a comparison without untested members runs again');
     assert.doesNotMatch(await comparisonSummary.innerText(), /需测试/);
     // A test started elsewhere holds the slot too: the page follows the server's answer.
-    remoteTesting = true; await page.getByRole('button', { name: '刷新分组', exact: true }).click();
+    remoteTesting = true; await refresh();
     await page.waitForFunction(() => document.querySelector('[data-gallery-config-id="65"] [data-test-config]')?.disabled === true);
     assert.equal(await runButton(65).isDisabled(), true, 'a test elsewhere withholds manual generation');
     remoteTesting = false;
     await page.waitForFunction(() => { const button = document.querySelector('[data-gallery-config-id="65"] [data-test-config]'); return button && !button.disabled; }, null, { timeout: 10000 });
     assert.equal(await runButton(65).isDisabled(), false, 'the slot is released without a manual refresh');
-    configs.clear(); keys=[]; comparisonConfig=null; await page.reload(); await page.getByText('还没有配置模型分组',{exact:true}).waitFor(); await page.getByText('已读取 4 个上游分组，尚无可用的分组 API Key。',{exact:false}).waitFor(); assert.equal(await page.getByRole('button',{name:'新增分组',exact:true}).isEnabled(),true); await capture(page, 'empty-no-key.png');
-    keyError='可用 Key 查询失败'; await page.getByRole('button',{name:'刷新分组',exact:true}).click(); await page.getByText('API Key 目录暂不可用，请刷新后确认可用的分组 Key。',{exact:true}).waitFor();
-    assert.equal(await page.evaluate(()=>localStorage.length+sessionStorage.length),0); await page.locator('.helper-gallery-admin-preview > summary').click(); await page.waitForFunction(()=>window.VIEW_CREATED===true); await page.evaluate(()=>document.getElementById('admin').remove()); await page.waitForFunction(()=>window.VIEW_DESTROYED===true); assert.deepEqual(errors,[]);
-    console.log(JSON.stringify({passed:true,screenshots,checks:['persisted list without automatic form/grid','same-group add/edit/select by config ID and Key ownership', 'single run and in-flight guard', 'cancel, conflict and confirmed config deletion','scheduled run noticed on editor open releases the run buttons','opened round list survives run polling','stale poll read dropped after a pause','failed pause keeps polling the active run','Key names, reasoning strength and per-group timeout safe payload','native switch geometry','revoked-key and options-failure pause','official no-Key groups remain visible','new saves and failed edits retained','shared membership links and operations','stale stop never targets a newer round','stop read-back recovery, preserved work and editing participants/prompt','refresh retains draft and jobs','catalog failure and retry','meaningful empty state','mobile/dark and lazy-view cleanup','retired none level is neither offered nor submitted','converted legacy none equal to a sibling is kept, named and never run','round holding a blocked config is refused until the participants change','history keeps the level a past run was sent with','model picker lists what the Key really offers and keeps unlisted names as explicit custom values','late model list for a Key left meanwhile is dropped; a name typed meanwhile is kept','listed levels are marked in place and never move the saved level','an untested setup cannot switch its timer on or newly join a comparison, but runs by hand','cancelled confirmation sends nothing and a double click sends one paid request','test reply is rendered in a sandbox frame and never published as a work','failed and non-displayable replies are shown as such and do not pass','a lost status read is retried without repeating the request','an existing untested member can be unchecked and saved','a test elsewhere withholds generation until the server releases the slot','a migrated setup shows the budget it runs with and a new one leaves it to the gateway','an invalid or unfinished budget can be neither tested nor saved','a draft test and the save of the same form send the same budget; a cleared field is sent as null','enabling, editing another field and a shared participant keep the saved budget','a changed budget needs a passing test of its own before the timer switches on','a saved budget that cannot be sent as reported withholds the test instead of being dropped','a saved budget a response did not state is kept by an untouched save and sent only once typed or cleared']},null,2));
+    // A clean demonstration of the actual table, using synthetic rows rather than the deliberately
+    // malformed and conflicting fixtures used for the assertions above.
+    configs.clear(); comparisonRound = null;
+    comparisonConfig = { config_ids: [201, 205], prompt: commonPrompt, interval_minutes: 30, enabled: false, running: false };
+    for (const [index, [model, name, group_id, api_format, reasoning_effort, enabled]] of [
+      ['atlas-code', '代码生成', 1, 'responses', 'high', false], ['nova-chat', '日常对话', 1, 'chat', 'default', true],
+      ['atlas-code', '轻量推理', 1, 'responses', 'low', false], ['prism-art', '视觉创作', 3, 'chat', 'high', true],
+      ['terra-pro', '综合能力', 3, 'responses', 'medium', false], ['orbit-mini', '快速响应', 3, 'chat', 'default', false],
+    ].entries()) {
+      const config_id = 201 + index;
+      configs.set(config_id, { config_id, model, name, group_id, key_id: group_id * 10, api_format, reasoning_effort, enabled,
+        interval_minutes: 30, max_output_tokens: null, test_required: config_id === 206, running: false });
+    }
+    await page.reload(); await row(206).waitFor();
+    assert.equal(await rowCount(), 6); assert.equal(await selected(201).isChecked(), true);
+    await capture(page, 'config-table.png');
+    await page.setViewportSize({ width: 320, height: 720 });
+    await page.evaluate(() => document.documentElement.classList.add('dark'));
+    await page.waitForTimeout(350); // Let the upstream color transitions finish before capture.
+    assert.equal(await page.locator('.helper-gallery-toolbar .helper-subnav').evaluate(node => node.scrollWidth <= node.clientWidth), true, 'all four tabs fit 320px');
+    await page.screenshot({ path: path.join(screenshots, 'config-table-320-dark.png') });
+    await page.setViewportSize({ width: 1440, height: 1100 });
+    configs.clear(); keys=[]; comparisonConfig=null; await page.reload(); await page.getByText('还没有配置模型分组',{exact:true}).waitFor(); await page.getByText('已读取 4 个上游分组，尚无可用的分组 API Key。',{exact:false}).waitFor(); assert.equal(await page.getByRole('button',{name:'新增配置',exact:true}).isEnabled(),true); await capture(page, 'empty-no-key.png');
+    keyError='可用 Key 查询失败'; await refresh(); await page.getByText('API Key 目录暂不可用，请刷新后确认可用的分组 Key。',{exact:true}).waitFor();
+    assert.equal(await page.evaluate(()=>localStorage.length+sessionStorage.length),0); await tab('preview'); await page.waitForFunction(()=>window.VIEW_CREATED===true); await page.evaluate(()=>document.getElementById('admin').remove()); await page.waitForFunction(()=>window.VIEW_DESTROYED===true); assert.deepEqual(errors,[]);
+    console.log(JSON.stringify({passed:true,screenshots,checks:['official group platform SVG and badges, display and Key aliases, missing directory fallback','centered comparison timer and wrapping phone caption','filters, pagination and cross-page draft keyed by config ID','dirty editor and comparison navigation guard','cancelled requests, stale schedule protection and inline rollback','320px tabs and menu fit, preview is disposed on exit','persisted list without automatic form/grid','same-group add/edit/select by config ID and Key ownership', 'single run and in-flight guard', 'cancel, conflict and confirmed config deletion','scheduled run noticed on editor open releases the run buttons','opened round list survives run polling','stale poll read dropped after a pause','failed pause keeps polling the active run','Key names, reasoning strength and per-group timeout safe payload','native switch geometry','revoked-key and options-failure pause','official no-Key groups remain visible','new saves and failed edits retained','shared membership links and operations','stale stop never targets a newer round','stop read-back recovery, preserved work and editing participants/prompt','refresh retains draft and jobs','catalog failure and retry','meaningful empty state','mobile/dark and lazy-view cleanup','retired none level is neither offered nor submitted','converted legacy none equal to a sibling is kept, named and never run','round holding a blocked config is refused until the participants change','history keeps the level a past run was sent with','model picker lists what the Key really offers and keeps unlisted names as explicit custom values','late model list for a Key left meanwhile is dropped; a name typed meanwhile is kept','listed levels are marked in place and never move the saved level','an untested setup cannot switch its timer on or newly join a comparison, but runs by hand','cancelled confirmation sends nothing and a double click sends one paid request','test reply is rendered in a sandbox frame and never published as a work','failed and non-displayable replies are shown as such and do not pass','a lost status read is retried without repeating the request','an existing untested member can be unchecked and saved','a test elsewhere withholds generation until the server releases the slot','a migrated setup shows the budget it runs with and a new one leaves it to the gateway','an invalid or unfinished budget can be neither tested nor saved','a draft test and the save of the same form send the same budget; a cleared field is sent as null','enabling, editing another field and a shared participant keep the saved budget','a changed budget needs a passing test of its own before the timer switches on','a saved budget that cannot be sent as reported withholds the test instead of being dropped','a saved budget a response did not state is kept by an untouched save and sent only once typed or cleared']},null,2));
   } finally { await browser.close(); await new Promise(resolve=>server.close(resolve)); }
 })().catch(error=>{console.error(error);process.exitCode=1});

@@ -4,7 +4,7 @@
 .model-latency .ml-models thead th { position: sticky; top: 0; z-index: 1; background: var(--ml-surface); }
 .model-latency .ml-models td { white-space: nowrap; font-variant-numeric: tabular-nums; }
 .model-latency .ml-models tbody tr { cursor: pointer; }
-.model-latency .ml-models tr.ml-selected td { background: rgb(20 184 166 / .1); }
+.model-latency .ml-models tr.ml-selected td { background: rgb(var(--helper-primary-500) / .1); }
 .model-latency .ml-model { font-weight: 500; text-align: left; }
 .model-latency .ml-detail { margin-top: 1.25rem; }
 .model-latency .ml-head { display: flex; flex-wrap: wrap; justify-content: space-between; column-gap: .75rem; }

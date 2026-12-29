@@ -1,5 +1,5 @@
-/* PlatformIcon.vue, Wei-Shaw/sub2api v0.2.28 (LGPL-3.0-or-later); see THIRD_PARTY_NOTICES.md.
- * Static geometry only. TypeSafe / Jev uses the upstream generic platform mark. */
+/* PlatformIcon.vue and GroupsView.vue, Wei-Shaw/sub2api v0.2.33 (LGPL-3.0-or-later);
+ * see THIRD_PARTY_NOTICES.md. TypeSafe / Jev uses the upstream generic globe. */
 'use strict';
 (() => {
   const marks = new Map([
@@ -35,6 +35,43 @@
     for (const child of children) node.append(shape(...child));
     return node;
   }
+  // GroupsView's platform column has its own palette (not platformBadgeLightClass).
+  // Keep full utility names for Tailwind, and keep ledger-only marks out of this directory.
+  const blue = 'bg-blue-100 text-blue-700 dark:bg-blue-900/30 dark:text-blue-400';
+  const platforms = new Map([
+    ['anthropic', ['Anthropic', 'bg-orange-100 text-orange-700 dark:bg-orange-900/30 dark:text-orange-400']],
+    ['openai', ['OpenAI', 'bg-emerald-100 text-emerald-700 dark:bg-emerald-900/30 dark:text-emerald-400']],
+    ['gemini', ['Gemini', blue]],
+    ['antigravity', ['Antigravity', 'bg-purple-100 text-purple-700 dark:bg-purple-900/30 dark:text-purple-400']],
+    ['grok', ['Grok', 'bg-zinc-200 text-zinc-800 dark:bg-zinc-700 dark:text-zinc-100']],
+    ['kimi', ['Kimi', 'bg-pink-100 text-pink-700 dark:bg-pink-900/30 dark:text-pink-400']],
+    ['zhipu', ['Zhipu GLM', 'bg-indigo-100 text-indigo-700 dark:bg-indigo-900/30 dark:text-indigo-400']],
+    ['deepseek', ['DeepSeek', 'bg-teal-100 text-teal-700 dark:bg-teal-900/30 dark:text-teal-400']],
+    ['minimax', ['MiniMax', 'bg-rose-100 text-rose-700 dark:bg-rose-900/30 dark:text-rose-400']],
+    ['opencode_go', ['OpenCode', 'bg-amber-100 text-amber-800 dark:bg-amber-900/30 dark:text-amber-300']],
+    ['typesafe', ['TypeSafe / Jev', blue]],
+    ['command_code', ['Command Code', blue]],
+    ['cline', ['Cline', blue]],
+    ['ollama_cloud', ['Ollama Cloud', 'bg-stone-100 text-stone-800 dark:bg-stone-900/30 dark:text-stone-300']],
+    ['composite', ['Composite', blue]],
+  ]);
+  // Composite is a group platform, not a subscription option.
+  const composite = [{ viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor', 'stroke-width': '2' },
+    ['circle', { cx: '6', cy: '12', r: '3' }], ['circle', { cx: '18', cy: '6', r: '3' }], ['circle', { cx: '18', cy: '18', r: '3' }],
+    ['path', { 'stroke-linecap': 'round', 'stroke-linejoin': 'round', d: 'M8.7 10.7 15.3 7.3M8.7 13.3l6.6 3.4' }]];
+  window.helperPlatformBadge = function (platform) {
+    const id = typeof platform === 'string' ? platform.trim() : '';
+    if (!id) return null;
+    const spec = platforms.get(id);
+    const [name, colors] = spec || [id, blue];
+    const [attrs, ...children] = id === 'composite' ? composite : marks.get(spec ? id : 'typesafe');
+    const badge = document.createElement('span');
+    badge.className = `inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 text-xs font-medium ${colors}`;
+    badge.dataset.platform = id;
+    badge.title = name;
+    badge.append(shape('svg', { class: 'w-3 h-3 flex-shrink-0', fill: 'currentColor', ...attrs, 'aria-hidden': 'true', focusable: 'false' }, ...children), name);
+    return badge;
+  };
   window.helperSubscriptionPlatform = function (id, label) {
     const badge = document.createElement('span');
     badge.className = 'ov-platform-badge';

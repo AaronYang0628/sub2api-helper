@@ -34,6 +34,10 @@ body > .helper-campaign-banner {
 @keyframes helper-campaign-glow { from { opacity: .56; } to { opacity: 1; } }
 @media (prefers-reduced-motion: reduce) { .helper-campaign-banner::before { animation: none; } }
 .helper-campaign-banner > span { min-width: 0; overflow-wrap: anywhere; }
+.helper-campaign-banner > span :is(s, strong) { white-space: nowrap; font-variant-numeric: tabular-nums; }
+.helper-campaign-banner > span s { color: var(--campaign-label); font-weight: 500; }
+.helper-campaign-banner > span strong { color: rgb(var(--campaign-accent)); font-size: 1.0625rem; font-weight: 800; }
+.helper-campaign-banner:has(> span strong) time span { background: var(--campaign-label); color: var(--campaign-ink); }
 .helper-campaign-banner time { display: flex; align-items: center; gap: .1875rem; white-space: nowrap; font-size: .875rem; font-variant-numeric: tabular-nums; }
 .helper-campaign-banner time span { margin-right: .375rem; padding: .0625rem .375rem; border-radius: .3125rem; border: 1px solid rgb(var(--campaign-accent) / .5); background: rgb(var(--campaign-accent) / .12); color: var(--campaign-label); font-size: .75rem; }
 .helper-campaign-banner time b { width: 1.625rem; line-height: 1.625rem; border-radius: .25rem; background: rgb(var(--campaign-accent)); color: var(--campaign-ink); font-weight: 700; }
@@ -47,6 +51,22 @@ body > .helper-campaign-banner {
 #app > [data-helper-campaign] > div.relative.min-h-screen > main > :is(.custom-page-layout, .table-page-layout:not(.mobile-mode)),
 #app > [data-helper-campaign] > div.relative.min-h-screen > main > .w-full.min-w-0 > .table-page-layout:not(.mobile-mode) {
   height: calc(100vh - 65px - 4rem - var(--helper-campaign-height)); /* h-16 + border, lg:p-8 */
+}
+
+/* CustomPageView.vue: the same-origin setup frame marks itself for its lifetime.
+   Never match a menu name, a src substring, or any other embedded feature. */
+@supports selector(:has(> iframe)) {
+  #app main > .custom-page-layout > .card > .custom-embed-shell > iframe.custom-embed-frame {
+    --helper-setup-host: 1;
+  }
+  #app main > .custom-page-layout > .card:has(> .custom-embed-shell > iframe.custom-embed-frame[data-helper-setup]),
+  #app main > .custom-page-layout > .card > .custom-embed-shell:has(> iframe.custom-embed-frame[data-helper-setup]) {
+    background: transparent; border: 0; border-radius: 0; box-shadow: none;
+  }
+  /* The child offers an equivalent, query-free link inside its navigation. */
+  #app main > .custom-page-layout > .card > .custom-embed-shell:has(> iframe.custom-embed-frame[data-helper-setup]) > a.custom-open-fab {
+    display: none;
+  }
 }
 
 /* A skipped version check does not warrant the upstream green check mark. */

@@ -64,6 +64,14 @@ class AssetDeliveryTests(unittest.TestCase):
         self.assertIn(f"/_helper/static/app.js?v={self.v}", page)
         self.assertNotIn('.js"', page.replace('.js?v=', ''))
 
+    def test_only_preset_accents_can_reach_html_and_the_asset_version_is_unchanged(self):
+        template = '<html lang="zh-CN"><script src="/_helper/static/app.js"></script></html>'
+        default = assets.rewrite(template)
+        self.assertIn('data-accent="teal"', default)
+        for invalid in (None, {'accent': 'blue'}, ['rose'], 'blue" style="invalid'):
+            self.assertEqual(assets.rewrite(template, invalid), default)
+        self.assertEqual(assets.rewrite(template, 'indigo'), default.replace('"teal"', '"indigo"'))
+
     def test_feature_page_lists_only_the_modules_assets(self):
         html = (assets.STATIC / "feature.html").read_text()
         every = {name for name in assets._STATIC_LINE.findall(html)}

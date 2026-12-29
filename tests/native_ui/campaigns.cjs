@@ -201,7 +201,8 @@ const html = `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
     await clean();
     await logout();
 
-    items = [{ text: '周末限时优惠，体验组和常用组倍率立减 0.1', end_at: '2025-03-03T09:35:49Z', banner_theme: 'teal' },
+    items = [{ text: '体验组 1.35× → 1.25×，常用组 0.3001× → 0.2001× · 倍率直降 0.1×',
+      banner_template: 'compare', end_at: '2025-03-03T09:35:49Z', banner_theme: 'teal' },
       { text: '社区问答夜开放报名', end_at: '2025-03-01T02:00:00Z', banner_theme: 'amber' },
       { text: '社区问答夜开放报名', end_at: '2025-03-01T02:00:00Z', banner_theme: 'red; color: orange' }];
     await navigate('/admin/dashboard', 'admin');
@@ -211,7 +212,14 @@ const html = `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
     const glow = () => banner.evaluate(node => getComputedStyle(node, '::before').animationName);
     assert.notEqual(await glow(), 'none');
     assert(await banner.evaluate(node => getComputedStyle(node).animationName === 'none'));
-    assert.deepEqual(await palette(), ['teal', 'rgb(2, 24, 21)', 'rgb(153, 246, 228)', 'rgb(94, 234, 212)']);
+    assert.deepEqual(await palette(), ['teal', 'rgb(2, 24, 21)', 'rgb(2, 24, 21)', 'rgb(94, 234, 212)']);
+    assert.equal(await time.locator('span').textContent(), '限时特惠');
+    assert.deepEqual(await banner.locator('s').allTextContents(), ['1.35×', '0.3001×']);
+    assert.deepEqual(await banner.locator('strong').allTextContents(), ['1.25×', '0.2001×', '0.1×']);
+    assert.equal(await banner.locator('strong').last().evaluate(node => getComputedStyle(node).color), 'rgb(94, 234, 212)');
+    await page.evaluate(() => { window.mutations = 0; });
+    await page.clock.runFor(1100);
+    assert.equal(await page.evaluate(() => window.mutations), 0, 'styled copy stays mounted through timer ticks');
     for (const width of [1280, 390, 320]) {
       await page.setViewportSize({ width, height: 760 });
       await page.evaluate(width => document.documentElement.classList.toggle('dark', width === 390), width);
@@ -228,6 +236,8 @@ const html = `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
     await page.clock.runFor(6200);
     await navigate('/admin/groups');
     assert.ok((await banner.innerText()).includes(items[1].text), 'rotation retains the server deadline for each campaign');
+    assert.equal(await time.locator('span').textContent(), '限时');
+    assert.equal(await banner.locator('strong, s').count(), 0);
     assert.deepEqual(await palette(), ['amber', 'rgb(27, 12, 1)', 'rgb(253, 227, 162)', 'rgb(252, 196, 83)']);
     await page.clock.runFor(6200);
     assert.deepEqual(await palette(), violet, 'invalid themes revert to violet even when the copy is identical');
@@ -267,9 +277,12 @@ const html = `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
     await page.clock.fastForward(31000);
     await (await poll).finished(); await frames();
     await clean();
-    items = [{ text: '限时体验', end_at: '2025-03-01T02:00:00Z' }];
+    items = [{ text: '体验 <img src=x onerror=alert(1)> · 倍率直降 0.01×', banner_template: 'drop', end_at: '2025-03-01T02:00:00Z' }];
     await navigate('/dashboard', 'admin');
     await time.waitFor();
+    assert.equal(await banner.locator(':scope > span').textContent(), items[0].text);
+    assert.equal(await banner.locator('strong').textContent(), '0.01×');
+    assert.equal(await banner.locator('a, button, img, script, iframe').count(), 0);
     await page.evaluate(() => window.dispatchEvent(new Event('pagehide')));
     await frames(); await clean();
     await page.evaluate(() => window.dispatchEvent(new Event('pageshow')));

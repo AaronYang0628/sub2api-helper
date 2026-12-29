@@ -42,7 +42,7 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
   });
   let config = initial();
   let version = 1;
-  const mode = { failGet: false, conflict: false, noEtag: false, failPut: 0 };
+  const mode = { failGet: 0, conflict: false, noEtag: false, failPut: 0 };
   const writes = [], requests = [], errors = [], resources = [];
   const etag = () => `"v${version}"`;
   const snapshot = () => JSON.parse(JSON.stringify(config));
@@ -53,7 +53,7 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
       requests.push({ method: req.method, ifMatch: req.headers['if-match'] });
       let result = {}, code = 200, extra = {};
       if (req.method === 'GET') {
-        if (mode.failGet) { code = 503; result = { detail: '分组成本配置暂不可用' }; }
+        if (mode.failGet) { code = mode.failGet; result = { detail: code === 403 ? '仅管理员可用' : '分组成本配置暂不可用' }; }
         else { result = snapshot(); if (!mode.noEtag) extra.ETag = etag(); }
       } else if (req.method === 'PUT') {
         const parts = []; for await (const part of req) parts.push(part);
@@ -131,18 +131,22 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
         return options.etag ? { data, etag: response.headers.get('etag') } : data;
       };
       window.savedCount = 0;
-      window.helperGroupCosts.editor(document.getElementById('editor-root'), api, () => { window.savedCount += 1; });
+      window.costEditor = window.helperGroupCosts.editor(document.getElementById('editor-root'), api, groupId => {
+        window.savedCount += 1;
+        window.savedGroup = groupId;
+      }, '2');
+      window.mountText = window.costEditor.root.textContent;
+      window.costEditor.reload(); // A host refresh during the initial request must not start another read.
     });
     const editor = page.locator('#editor-root .helper-gc');
-    const openButton = editor.getByRole('button', { name: '编辑分组成本', exact: true });
-    await openButton.waitFor();
-    // Lazy by contract: instantiating the editor and painting the entry point reads nothing.
-    assert.equal(requests.length, 0, 'the collapsed editor never reads the configuration');
-    assert.equal(await editor.getByRole('select').count(), 0, 'the collapsed editor shows only the entry point');
-    await openButton.click();
     const picker = editor.getByRole('combobox', { name: '选择分组' });
     await picker.waitFor();
-    assert.deepEqual(requests.map(r => r.method), ['GET'], 'opening the editor reads the configuration exactly once');
+    assert.match(await page.evaluate(() => window.mountText), /正在读取分组成本配置/);
+    assert.equal(await editor.getByRole('button', { name: /^(编辑分组成本|收起)$/ }).count(), 0);
+    assert.equal(await picker.inputValue(), '2', 'the editor opens on the group remembered by the host');
+    assert.equal(await page.evaluate(() => window.savedCount), 0, 'mounting never reports a save');
+    await picker.selectOption('1');
+    assert.deepEqual(requests.map(r => r.method), ['GET'], 'mounting reads once and switching groups uses that same snapshot');
 
     // Names arrive as text: the malicious group and cost item render literally and inertly.
     assert.equal(await page.evaluate(() => window.__xss || 0), 0, 'no injected handler ever runs');
@@ -174,6 +178,7 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
     await editor.getByRole('button', { name: '保存', exact: true }).click();
     await page.waitForFunction(() => window.savedCount === 1);
     assert.equal(writes.length, 1);
+    assert.equal(await page.evaluate(() => window.savedGroup), 1, 'the save callback carries the selected group');
     assert.equal(writes[0].ifMatch, '"v1"', 'the first write carries the read version');
     assert.deepEqual(writes[0].body, { group_id: 1, fixed_cny: '450.5', shares: [], platforms: [] });
     await editor.getByText('已保存：固定 ¥450.5/月', { exact: true }).waitFor();
@@ -249,6 +254,11 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
     await source.selectOption('fixed');
     await fixedInput.fill('499');
     confirmDialogs = false;
+    const beforeCancel = requests.length;
+    assert.equal(await page.evaluate(() => window.costEditor.canLeave()), false, 'a dirty draft can block navigation');
+    await page.evaluate(() => window.costEditor.reload());
+    await editor.getByRole('button', { name: '重新读取配置与流水' }).click();
+    assert.equal(requests.length, beforeCancel, 'cancelling either kind of reload makes no request');
     await picker.selectOption('2');
     assert.equal(await picker.inputValue(), '1', 'cancelling keeps the current group');
     assert.equal(await fixedInput.inputValue(), '499', 'cancelling keeps the draft');
@@ -285,17 +295,24 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
     assert.equal(await group2C1Box.isChecked(), true, 'the write for another group never discards unsaved edits of the group on screen');
     await group2C1Box.uncheck();
 
-    // The read failing is stated in place with a retry; recovery never duplicates requests.
-    await editor.getByRole('button', { name: '收起', exact: true }).click();
-    await openButton.waitFor();
-    mode.failGet = true;
+    // Host reload and retries replace the editor in place, never returning to an entry button.
+    mode.failGet = 503;
     const beforeFailedGet = requests.length;
-    await openButton.click();
+    await page.evaluate(() => window.costEditor.reload());
     await editor.getByText('分组成本配置读取失败：分组成本配置暂不可用', { exact: true }).waitFor();
-    mode.failGet = false;
-    await editor.getByRole('button', { name: '重试', exact: true }).click();
+    const retry = editor.getByRole('button', { name: '重试', exact: true });
+    mode.failGet = 403;
+    await retry.click();
+    await editor.getByRole('alert').getByText(/无权读取分组成本配置.*仅管理员可用/).waitFor();
+    assert.equal(await editor.getByRole('button').count(), 1, 'retry is the only action when access is denied');
+    mode.failGet = 0;
+    await retry.click();
     await picker.waitFor();
-    assert.deepEqual(requests.slice(beforeFailedGet).map(r => r.method), ['GET', 'GET'], 'a failed read plus one retry, nothing more');
+    assert.equal(await picker.inputValue(), '2', 'a successful retry restores the last group');
+    assert.deepEqual(requests.slice(beforeFailedGet).map(r => r.method), ['GET', 'GET', 'GET'], 'one request per reload or retry');
+    confirmDialogs = false;
+    assert.equal(await page.evaluate(() => window.costEditor.canLeave()), true, 'a reloaded draft is clean');
+    confirmDialogs = true;
 
     // Without a version header the configuration is read-only: the save is blocked and explained.
     mode.noEtag = true;
@@ -304,8 +321,17 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
     assert.equal(await editor.getByRole('button', { name: '保存', exact: true }).isDisabled(), true);
     mode.noEtag = false;
     await editor.getByRole('button', { name: '重新读取配置与流水', exact: true }).click();
-    await page.waitForFunction(() => !document.querySelector('.gc-feedback')?.textContent.includes('版本号'));
+    await editor.getByText('请选择要分摊的订阅平台。', { exact: true }).waitFor();
     assert.equal(await editor.getByRole('button', { name: '保存', exact: true }).isEnabled(), false, 'empty paid monitors need a platform');
+    assert.equal(await editor.locator('.gc-feedback').evaluate(node => getComputedStyle(node).fontSize), '12px');
+    const items = config.items;
+    config.items = [];
+    await page.evaluate(() => window.costEditor.reload());
+    await source.selectOption('template');
+    await editor.getByText('暂无可选的月费预算，请改用其他成本来源。').waitFor();
+    assert(await editor.getByRole('button', { name: '保存', exact: true }).isDisabled());
+    config.items = items;
+    await page.evaluate(() => window.costEditor.reload());
 
     // Paid receipts use the same visibility rule as fixed fees and templates.
     const save = editor.getByRole('button', { name: '保存', exact: true });
@@ -327,6 +353,10 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
     assert.equal(writes.length, beforeGLM, 'switching only edits the local draft');
     await glmPercent.fill('60');
     await editor.getByText('本组折合月费：¥60.00').waitFor();
+    mode.failPut = 403;
+    await save.click();
+    await editor.getByText(/无法保存，请核对管理权限和分组状态/).waitFor();
+    assert.equal(await glmPercent.inputValue(), '60', 'a rejected save keeps the draft');
     await save.click();
     await editor.getByText('已保存：智谱 GLM 年付折月 60%').waitFor();
     assert.deepEqual(writes.at(-1).body.platforms, [{ platform: 'zhipu', percent: '60', annual: true }]);
@@ -416,6 +446,12 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
     await editor.getByText('暂无可用于价格统计的公开按量分组。', { exact: true }).waitFor();
     assert.equal(await editor.getByRole('button', { name: '保存', exact: true }).count(), 0);
     assert((await editor.textContent()).includes('仍有历史分摊记录'), 'stale allocations stay reachable without groups');
+    mode.noEtag = true;
+    await page.evaluate(() => window.costEditor.reload());
+    await editor.getByText('缺少配置版本号，无法保存；请重新读取。', { exact: true }).waitFor();
+    assert(await editor.locator('.gc-ref-stale .gc-unlink').first().isDisabled(), 'missing ETag also blocks historical unlinks');
+    mode.noEtag = false;
+    await page.evaluate(() => window.costEditor.reload());
     // A failed unlink of a stale allocation is stated even though no draft exists at all. Without
     // groups the reference renders without its collapsible details wrapper.
     mode.failPut = 409;

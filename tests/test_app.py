@@ -202,6 +202,75 @@ class AppTests(unittest.TestCase):
                 self.assertNotIn("never-expose", response.text)
                 self.assertNotIn("password_hash", response.text)
 
+    def test_appearance_requires_admin_and_accepts_only_presets(self):
+        path = '/_helper/api/admin/appearance'
+        for headers in ({}, self.portal(), self.portal('admin-jwt')):
+            self.assertEqual(self.client.get(path, headers=headers).status_code, 401)
+            self.assertEqual(self.client.put(path, headers=headers, json={'accent': 'blue'}).status_code, 401)
+        for value in ({}, {'accent': 'blue', 'extra': True}, {'accent': None}, {'accent': ['blue']},
+                      {'accent': True}, {'accent': 'violet'}, {'accent': ' blue '}, {'accent': 'bad" style="invalid'}):
+            response = self.client.put(path, headers=self.auth, json=value)
+            self.assertEqual(response.status_code, 422, value)
+            self.assertNotIn('invalid', response.text)
+        self.assertEqual(self.client.get(path, headers=self.auth).json(), {'accent': 'teal'})
+        self.assertFalse(self.store.audits())
+        for scope in ('portal', 'public'):
+            self.assertEqual(self.client.get(f'/_helper/api/{scope}/appearance').status_code, 404)
+        # A stale or malformed stored value must not be echoed by either the API or the HTML.
+        with patch.object(self.store, 'get_setting', return_value='bad" style="invalid'):
+            self.assertEqual(self.client.get(path, headers=self.auth).json(), {'accent': 'teal'})
+            html = self.client.get('/_helper/setup').text
+            self.assertIn('data-accent="teal"', html)
+            self.assertNotIn('style="invalid', html)
+
+    def test_appearance_is_local_and_only_personalizes_uncached_html(self):
+        path = '/_helper/api/admin/appearance'
+        methods = ('settings', 'update_menus', 'request', 'list_groups', 'models')
+        for method in methods:
+            setattr(self.upstream, method, AsyncMock(side_effect=AssertionError('unexpected upstream call: ' + method)))
+        before = self.client.get('/_helper/setup')
+        self.assertIn('data-accent="teal"', before.text)
+        self.assertEqual(self.client.get('/_helper/features/catalog').status_code, 404)
+        modules = ('benchmark', 'pricing', 'ranking', 'catalog', 'operations', 'guide', 'polls')
+        self.enable_modules(**dict.fromkeys(modules, True))
+        for accent in ('blue', 'indigo', 'amber', 'teal', 'rose', 'rose'):
+            value = {'accent': accent}
+            self.assertEqual(self.client.put(path, headers=self.auth, json=value).json(), value)
+            self.assertEqual(self.client.get(path, headers=self.auth).json(), value)
+        self.assertEqual([(r['action'], r['detail']) for r in self.store.audits()],
+                         [('appearance.save', color) for color in ('rose', 'teal', 'amber', 'indigo', 'blue')])
+        for page in ['setup', 'console', *('features/' + name for name in modules)]:
+            response = self.client.get('/_helper/' + page + '?accent=blue')
+            self.assertEqual(response.status_code, 200, page)
+            self.assertEqual(response.headers['cache-control'], 'no-store')
+            self.assertRegex(response.text, r'<html\b[^>]*\bdata-accent="rose"')
+            self.assertNotIn(self.config.sub2api_url, response.text)
+        self.assertEqual(self.client.get('/_helper/setup').headers['content-security-policy'],
+                         before.headers['content-security-policy'])
+        static = self.client.get('/_helper/static/index.html')
+        self.assertNotIn('data-accent="rose"', static.text)
+        self.assertEqual(static.headers['cache-control'], 'no-cache')
+        status = self.client.get('/_helper/api/admin/status', headers=self.auth).json()
+        self.assertNotIn('appearance', status)
+        self.assertNotIn('accent', status)
+        for method in methods:
+            getattr(self.upstream, method).assert_not_called()
+        self.assertEqual(self.upstream.writes, [])
+
+    def test_appearance_survives_restart_without_crossing_upstream_bindings(self):
+        path = '/_helper/api/admin/appearance'
+        self.assertEqual(self.client.put(path, headers=self.auth, json={'accent': 'indigo'}).status_code, 200)
+        for url, expected in (('', 'teal'), ('https://other.example.test', 'teal'), (self.config.sub2api_url + '/', 'indigo')):
+            cfg = replace(self.config, sub2api_url=url, sub2api_admin_key=self.config.sub2api_admin_key if url else '',
+                          legacy_routes=True)
+            with TestClient(create_app(cfg, upstream=FakeUpstream(), mailer=FakeMailer(), background=False)) as client:
+                self.assertEqual(client.get(path, headers=self.auth).json(), {'accent': expected})
+                for page in ('/_helper/setup', '/'):
+                    self.assertIn(f'data-accent="{expected}"', client.get(page).text)
+                response = client.put('/api/appearance', headers=self.auth, json={'accent': 'blue'})
+                self.assertEqual(response.status_code, 200 if url else 409)
+                self.assertEqual(client.get(path, headers=self.auth).json(), {'accent': 'blue' if url else 'teal'})
+
     def test_operations_portal_is_read_only_and_placement_applies_to_existing_sessions(self):
         root = '/_helper/api/admin/operations'
         portal = '/_helper/api/portal/operations?period=2026-11'

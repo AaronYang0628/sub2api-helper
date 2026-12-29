@@ -22,6 +22,8 @@ from .upstream import UpstreamError
 
 BannerTheme = Literal['violet', 'blue', 'teal', 'amber', 'rose']
 DEFAULT_BANNER_THEME: BannerTheme = 'violet'
+BannerTemplate = Literal['custom', 'drop', 'compare']
+BANNER_LIMIT = 100
 
 _OPEN = {'pending', 'applying', 'active', 'restoring'}
 _ISSUES = {'skipped', 'conflict', 'failed'}
@@ -56,6 +58,38 @@ def _banner_theme(campaign):
     # Older records have no theme. Only known preset IDs cross the native UI boundary.
     theme = campaign.get('banner_theme')
     return theme if theme in get_args(BannerTheme) else DEFAULT_BANNER_THEME
+
+
+def public_banner_name(row):
+    # The strip is site-wide. A subscription or a missing exclusivity flag
+    # isn't proof of public access, even if an administrator can list the group.
+    name = row.get('name')
+    if (row.get('status') == 'active' and row.get('subscription_type') == 'standard'
+            and row.get('is_exclusive') is False and isinstance(name, str) and name.isprintable()
+            and len(name) <= BANNER_LIMIT):
+        return name.strip()
+    return ''
+
+
+def _template_copy(template, groups, names, reduction):
+    suffix = f' · 倍率直降 {reduction}×'
+    if all(names):
+        title = '、'.join(names)
+        if template == 'compare':
+            pairs = [f"{g['original']}× → {g['discounted']}×" for g in groups]
+            title = (f'{title} {pairs[0]}' if len(set(pairs)) == 1 else
+                     '，'.join(f'{name} {pair}' for name, pair in zip(names, pairs)))
+        if len(title + suffix) <= BANNER_LIMIT:
+            return title + suffix, True
+    # Never truncate a list, or imply that all groups share the first group's rate.
+    return f'{len(groups)} 个分组{suffix}', False
+
+
+def _notice(campaign):
+    item = {'text': campaign['banner_text'], 'end_at': campaign['end_at'], 'banner_theme': _banner_theme(campaign)}
+    if campaign.get('banner_template') in ('drop', 'compare'):
+        item['banner_template'] = campaign['banner_template']
+    return item
 
 
 def _public(campaign):
@@ -121,8 +155,7 @@ class Campaigns:
 
     def notices(self, now):
         scope = self._scope()
-        return [{'text': c['banner_text'], 'end_at': c['end_at'], 'banner_theme': _banner_theme(c)}
-                for c in self._open(scope)
+        return [_notice(c) for c in self._open(scope)
                 if self._advertised(c) and self._verified.get((scope, c['id']), 0) > monotonic()
                 and _window(c)[0] <= now < _window(c)[1]]
 
@@ -145,11 +178,16 @@ class Campaigns:
         for campaign in ads:
             matches = True
             for group in campaign['groups']:
-                live = _live_rate(rows.get(group['id']), campaign, group)
+                row = rows.get(group['id'])
+                live = _live_rate(row, campaign, group)
                 if live != group['discounted']:
                     matches = False
                     if live is not None:
                         self._mark(scope, campaign, group, 'conflict', '倍率已被另行修改，已停止展示，请人工核对')
+                elif campaign.get('_banner_named') and public_banner_name(row) != group['name'].strip():
+                    # A rename or visibility change hides the frozen copy, not
+                    # the underlying discount (which must still be restored).
+                    matches = False
             if matches:
                 verified[scope, campaign['id']] = monotonic() + 90
         self._verified = verified
@@ -182,8 +220,9 @@ class Campaigns:
                 if first < end and start < last:
                     raise HTTPException(409, '所选分组已有时间重叠的营销活动')
 
-    def preview(self, groups, name, reduction, start_at, duration_minutes, now):
-        """Keep _scope and _immediate in the server-side preview token only."""
+    def preview(self, groups, name, reduction, start_at, duration_minutes, now, *,
+                banner_template: BannerTemplate = 'custom', banner_text='', banner_theme=DEFAULT_BANNER_THEME):
+        """Freeze the copy with the rate pairs, including a predecessor's original rates."""
         scope = self._scope()
         if not scope:
             raise HTTPException(409, '请先连接上游站点')
@@ -226,8 +265,12 @@ class Campaigns:
         campaign = {'id': secrets.token_hex(16), 'name': (name or '').strip() or f'{platform} 倍率优惠',
                     'platform': platform, 'start_at': start.isoformat(), 'end_at': end.isoformat(),
                     'reduction': _text(reduction), 'status': 'scheduled', 'groups': list(selected.values()),
+                    'banner_template': banner_template, 'banner_text': banner_text, 'banner_theme': banner_theme,
                     '_scope': scope, '_immediate': start_at is None}
         self._check_window(scope, campaign, now)
+        if banner_template != 'custom':
+            campaign['banner_text'], campaign['_banner_named'] = _template_copy(
+                banner_template, campaign['groups'], [public_banner_name(g) for g in groups], campaign['reduction'])
         return campaign
 
     async def confirm(self, preview, now):
@@ -247,6 +290,10 @@ class Campaigns:
         for group in campaign['groups']:
             self._audit(campaign, group)
         await self.tick(now)
+        # Engine ticks already do this batch check. Immediate confirmation also
+        # needs it before publishing names: permissions may have changed during preview.
+        if campaign.get('_banner_named') and start <= now and scope == self._scope():
+            await self.verify_notices()
         return self._result(scope, campaign['id'])
 
     async def stop(self, id, now):
@@ -472,7 +519,7 @@ class Campaigns:
                 self._mark(scope, campaign, group, 'restoring', '原倍率尚未恢复，将重试', True)
             else:
                 self._mark(scope, campaign, group, 'active', '已核实活动倍率')
-                if self._advertised(campaign):
+                if self._advertised(campaign) and not campaign.get('_banner_named'):
                     self._verified[scope, campaign['id']] = monotonic() + 90
         else:
             self._mark(scope, campaign, group, 'conflict', '倍率已被另行修改，未覆盖，请人工核对')

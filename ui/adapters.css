@@ -2,7 +2,7 @@
  * the unmodified upstream styles and theme, rather than a separate palette. */
 @layer base {
   [hidden] { display: none !important; }
-  body.embedded, body.feature-body { @apply min-h-0 bg-transparent; }
+  body.feature-body { @apply min-h-0 bg-transparent; }
   h1 { @apply text-2xl font-semibold text-gray-900 dark:text-white; }
   h2 { @apply text-lg font-semibold text-gray-900 dark:text-white; }
   h3 { @apply text-base font-semibold text-gray-900 dark:text-white; }
@@ -12,29 +12,82 @@
 }
 
 @layer components {
-  .embed-shell, .feature-shell { @apply w-full min-w-0 p-4 sm:p-6; }
-  .embed-shell main, .feature-main { @apply min-w-0 p-0; }
-  .connection-card { @apply mb-4 rounded-xl border border-gray-200 bg-white p-4 dark:border-dark-700 dark:bg-dark-800; }
-  .connection-summary { @apply flex flex-wrap items-center justify-between gap-3; }
-  .connection-summary + .connection-form:not([hidden]) { @apply mt-3 border-t border-gray-100 pt-3 dark:border-dark-700; }
-  .connection-summary-info { @apply flex min-w-0 flex-wrap items-center gap-2; }
-  .connection-summary-title { @apply text-sm font-medium text-gray-900 dark:text-white; }
-  .connection-summary-url { @apply break-all text-xs text-gray-500 dark:text-dark-400; }
-  .connection-form { @apply flex flex-wrap items-end gap-3; }
-  .connection-field { @apply grid min-w-0 flex-1 gap-1.5; }
+  .feature-shell { @apply w-full min-w-0 p-4 sm:p-6; }
+  .feature-main { @apply min-w-0 p-0; }
+  /* AppLayout.vue: a fixed mesh behind the standalone settings workspace. */
+  .settings-page::before { content: ''; @apply pointer-events-none fixed inset-0 bg-mesh-gradient; }
+  .embed-shell { @apply relative w-full min-w-0 p-4 md:p-6 lg:p-8; }
+  /* One set of edges for the menu, content and connection panel, including wide tables. */
+  .settings-tabs-shell, .embed-shell main, .connection-card { @apply mx-auto min-w-0 max-w-6xl; }
+  .embed-shell main { @apply p-0; }
+  .connection-card .card-header { @apply flex-wrap; }
+  .connection-card .card-header > div:first-child { @apply min-w-0; overflow-wrap: anywhere; }
+  .connection-card:has(.connection-form[hidden]) .card-header { @apply border-b-0; }
+  .connection-card .connection-feedback:not(:empty) { @apply mx-6 mb-5 mt-0; }
+  .connection-form { @apply grid gap-6 md:grid-cols-2; }
+  .connection-field { @apply grid min-w-0 gap-2; }
   .connection-field > span { @apply text-sm font-medium text-gray-700 dark:text-gray-300; }
   .connection-field input { @apply input; }
   .connection-field input[readonly] { @apply text-gray-500 dark:text-dark-400; }
-  .connection-form > .button { @apply shrink-0; }
-  .connection-form > .pill { @apply mb-2.5; }
+  .connection-form > .button { @apply justify-self-start md:col-span-2; }
+  .connection-card .connection-feedback:empty { @apply hidden; }
   .connection-feedback { @apply mt-2 min-h-4 break-words text-xs text-gray-500 dark:text-dark-400; }
-  .connection-feedback.connected { @apply text-emerald-600 dark:text-emerald-400; }
   .connection-feedback.error { @apply text-red-500; }
   .connection-feedback.warning { @apply text-amber-600 dark:text-amber-400; }
-  .tabs-nav { @apply tabs mb-6 overflow-x-auto; }
-  .nav-item { @apply tab flex shrink-0 items-center gap-2 whitespace-nowrap; }
-  .nav-item.active { @apply tab-active; }
+  /* sub2api v0.2.33 SettingsView.vue. No fixed host header here. Keep the
+     scrollport inside the sticky shell, and full labels on narrow screens. */
+  .settings-tabs-shell {
+    @apply sticky top-3 z-30 mb-6 flex items-center gap-1 rounded-2xl border border-white/80 bg-white/90 p-1.5 backdrop-blur-xl;
+    box-shadow: 0 12px 28px rgb(15 23 42 / .07), 0 1px 0 rgb(255 255 255 / .9) inset;
+  }
+  .embed-shell:has(main .helper-subnav) .settings-tabs-shell { @apply mb-3; }
+  .settings-tabs-scroll { @apply min-w-0 flex-1 overflow-x-auto; scrollbar-width: none; }
+  /* The outer AppLayout already supplies the mesh and responsive page gutters. */
+  .settings-page.setup-in-frame { @apply bg-transparent; }
+  .setup-in-frame::before { @apply hidden; }
+  .setup-in-frame .embed-shell { @apply px-1 pt-0; }
+  .setup-in-frame .settings-tabs-shell { @apply top-0; }
+  .setup-with-fab .embed-shell { @apply pt-14; }
+  .setup-with-fab .settings-tabs-shell { @apply top-14; }
+  .setup-with-fab main :is([id], a, button, input, select, textarea) { @apply scroll-mt-32; }
+  .settings-open { @apply relative ml-1 flex h-10 w-10 shrink-0 items-center justify-center rounded-xl text-gray-500 hover:bg-gray-100 hover:text-gray-900 dark:text-gray-400 dark:hover:bg-dark-700 dark:hover:text-white; }
+  .settings-open svg { @apply h-4 w-4; }
+  .settings-tabs-scroll.more-tabs { mask-image: linear-gradient(to right, #000 calc(100% - 24px), transparent); }
+  .settings-tabs-scroll::-webkit-scrollbar { display: none; }
+  .settings-open::before { content: ''; @apply absolute inset-y-2 -left-1 w-px bg-gray-200 dark:bg-dark-600; }
+  .settings-tabs { @apply flex min-w-max items-center gap-1 md:min-w-full; }
+  .settings-tab {
+    @apply relative isolate flex h-10 min-w-[6.75rem] shrink-0 items-center justify-center gap-1.5 whitespace-nowrap rounded-xl border border-transparent px-3 text-sm font-medium text-gray-600 outline-none transition-colors duration-200 ease-out dark:text-gray-300;
+    @apply md:min-w-max md:flex-1 md:basis-0 md:px-2 md:text-[13px];
+  }
+  .settings-tab::before {
+    @apply absolute inset-0 -z-10 rounded-xl opacity-0 transition-opacity duration-200;
+    content: ''; background: linear-gradient(135deg, rgb(248 250 252 / .95), rgb(241 245 249 / .8));
+  }
+  .settings-tab:not(.active):is(:hover,:focus-visible)::before { opacity: 1; }
+  .settings-tab:focus-visible { @apply ring-2 ring-inset ring-primary-500/60; }
+  .settings-tab.active {
+    @apply border-primary-200/80 bg-white text-primary-700 dark:border-primary-400/30 dark:bg-dark-700/95 dark:text-primary-200;
+    box-shadow: 0 8px 18px rgb(15 23 42 / .08), 0 1px 0 rgb(255 255 255 / .92) inset;
+  }
+  .settings-tab.active::after {
+    @apply absolute inset-x-3 bottom-1 h-0.5 rounded-full;
+    content: ''; background: linear-gradient(90deg, rgb(var(--helper-primary-500)), var(--helper-tab-end, rgb(var(--helper-primary-400))));
+  }
+  [data-accent='teal'] .settings-tab { --helper-tab-end: #0ea5e9; }
+  .settings-tab-icon { @apply flex h-7 w-7 shrink-0 items-center justify-center rounded-lg text-gray-500 transition-colors duration-200 dark:text-gray-400; }
+  .settings-tab:not(.active):is(:hover,:focus-visible) .settings-tab-icon { @apply text-gray-700 dark:text-gray-200; }
+  .settings-tab.active .settings-tab-icon { @apply bg-primary-50 text-primary-600 dark:bg-primary-400/10 dark:text-primary-300; }
   .nav-icon { @apply h-4 w-4 shrink-0; }
+  .settings-tab-label { @apply whitespace-nowrap leading-none; }
+  .dark .settings-tabs-shell {
+    border-color: rgb(51 65 85 / .65); background: rgb(15 23 42 / .86);
+    box-shadow: 0 16px 36px rgb(0 0 0 / .28), 0 1px 0 rgb(255 255 255 / .06) inset;
+  }
+  .dark .settings-tab::before { background: linear-gradient(135deg, rgb(30 41 59 / .9), rgb(51 65 85 / .62)); }
+  .dark .settings-tab.active { box-shadow: 0 12px 26px rgb(0 0 0 / .22), 0 1px 0 rgb(255 255 255 / .08) inset; }
+  .settings-tab.active:focus-visible { @apply outline outline-2 -outline-offset-2 outline-primary-500; }
+  .embed-shell main :is([id], a, button, input, select, textarea) { @apply scroll-mt-20; }
   .feature-shell h1 { @apply text-lg leading-7; }
   .button { @apply btn btn-secondary whitespace-nowrap; }
   .button.primary { @apply btn-primary border-0; }
@@ -192,15 +245,65 @@
   .dialog-body { @apply overflow-y-auto px-4 py-3 sm:px-6 sm:py-4; max-height: calc(90vh - 150px); }
   .dialog-footer { @apply flex justify-end gap-3 border-t border-gray-200 px-4 py-3 dark:border-dark-700 sm:px-6 sm:py-4; }
   .form-error { @apply mt-3 whitespace-pre-wrap break-words text-sm text-red-500; }
-  .module-grid { @apply grid gap-6 sm:grid-cols-2 xl:grid-cols-4; }
-  .module-card { @apply mb-0 flex flex-col p-6; }
-  .module-icon { @apply mb-4 flex h-12 w-12 items-center justify-center rounded-xl bg-primary-100 text-primary-600 dark:bg-primary-900/30 dark:text-primary-400; }
-  .module-icon > svg { @apply h-6 w-6; }
-  .module-card h2 { @apply mb-4; }
-  .module-option { @apply mb-3 flex items-center justify-between gap-2 text-xs text-gray-500 dark:text-dark-400; }
-  .module-bottom { @apply mt-auto flex items-center justify-between gap-2 border-t border-gray-100 pt-4 dark:border-dark-700; }
+  /* The router and the gallery share one left-aligned row, not a card action. */
+  .helper-subnav { @apply mb-4 flex min-w-0 max-w-full items-center gap-4 overflow-x-auto sm:gap-6; scrollbar-width: none; }
+  .helper-subtab { @apply relative inline-flex h-10 shrink-0 items-center gap-1.5 whitespace-nowrap text-sm font-medium text-gray-600 transition-colors hover:text-gray-900 dark:text-gray-300 dark:hover:text-white; }
+  .helper-subtab.active { @apply text-primary-700 dark:text-primary-300; }
+  .helper-subtab.active::after { content: ''; @apply absolute inset-x-0 bottom-0 h-0.5 rounded-full bg-primary-500; }
+  .helper-subtab:focus-visible { @apply outline outline-2 -outline-offset-2 outline-primary-500; }
+  .subnav-link { @apply text-primary-700 dark:text-primary-300; }
+  .subnav-link > svg { @apply h-4 w-4; }
+  .embed-shell main .card-header { @apply flex-wrap gap-y-3; }
+  .embed-shell main .card-header > div:first-child { @apply min-w-0; }
+  .embed-shell main .card-header > div:first-child p { @apply text-sm dark:text-gray-400; }
+  .embed-shell main .card-header > select { @apply max-w-full sm:w-auto; }
+  .mail-settings { @apply space-y-6; }
+  .notice.mail-setup { @apply mb-0 flex-wrap items-center justify-between gap-3 rounded-lg; }
+  .mail-setup > div { @apply min-w-0 flex-1 basis-44; overflow-wrap: anywhere; }
+  .mail-setup h3 { @apply text-sm font-medium; }
+  .mail-setup p { @apply mt-1 text-xs text-gray-500 dark:text-gray-400; }
+  .mail-templates { @apply grid gap-6 md:grid-cols-2; }
+  .mail-template { @apply flex min-w-0 flex-col gap-3 text-sm; overflow-wrap: anywhere; }
+  .mail-template h3 { @apply text-sm font-medium text-gray-700 dark:text-gray-300; }
+  .mail-template .template-preview { @apply mt-1.5 max-w-none leading-5; }
+  .mail-template-copy { @apply flex-1 rounded-xl border border-gray-200 px-4 py-3 dark:border-dark-600; }
+  .mail-template .button.link { @apply px-1 text-xs; }
+  .mail-templates-heading, .mail-template-head { @apply flex flex-wrap items-center justify-between gap-2; }
+  .mail-template-head > .button-group { @apply min-w-0; }
+  .mail-template-head > .button-group:last-child { @apply w-full sm:w-auto; }
+  .mail-template-head .button.link:first-child { @apply pl-0 sm:pl-1; }
+  .mail-template-head .caption { @apply inline-flex items-center gap-1.5; }
+  .mail-templates-heading h3 { @apply text-sm font-medium text-gray-700 dark:text-gray-300; }
+  /* Match the header, inset tools and short colour strokes of OpsConcurrencyCard.vue. */
+  .module-grid { @apply grid auto-rows-fr grid-cols-1 items-stretch gap-4 sm:grid-cols-2 lg:grid-cols-3 xl:gap-6; }
+  .module-card { @apply mb-0 flex min-w-0 flex-col gap-3 rounded-3xl border-0 bg-white p-4 shadow-sm ring-1 ring-gray-900/5 dark:bg-dark-800 dark:ring-dark-700 xl:p-5; }
+  .module-card .module-hint { @apply flex min-h-6 items-center text-xs leading-5 text-gray-500 dark:text-dark-400; }
+  .module-card .module-public-link { @apply mt-0 flex min-w-0 items-center gap-1 text-xs text-primary-700 dark:text-primary-300; }
+  .module-public-link a { @apply truncate underline underline-offset-2; }
+  .module-guide-help { @apply p-1 hover:text-primary-700 dark:hover:text-primary-300; }
+  .module-guide-help svg { @apply h-4 w-4; }
+  .module-guide-hint { @apply m-auto max-w-[min(22rem,85vw)] rounded-xl border border-gray-200 bg-white p-4 text-sm text-gray-700 shadow-lg dark:border-dark-600 dark:bg-dark-800 dark:text-gray-200; }
+  .module-guide-hint:not(:popover-open) { display: none; }
+  .module-head, .module-card h2, .module-tools { @apply flex items-center gap-2; }
+  .module-head { @apply justify-between; }
+  .module-card h2 { @apply text-sm font-bold; }
+  .module-icon { @apply shrink-0 text-blue-500; }
+  .module-icon > svg { @apply h-4 w-4; stroke-width: 2; }
+  [data-module='benchmark'] .module-icon { @apply text-violet-500; }
+  [data-module='pricing'] .module-icon { @apply text-teal-500; }
+  [data-module='ranking'] .module-icon { @apply text-amber-500; }
+  [data-module='operations'] .module-icon { @apply text-emerald-500; }
+  [data-module='guide'] .module-icon { @apply text-indigo-500; }
+  [data-module='polls'] .module-icon { @apply text-rose-500; }
+  .module-tools { @apply shrink-0 gap-1.5; }
+  .module-tools .helper-switch { @apply ml-1 gap-0; }
+  .module-tools .helper-switch > span:last-child { @apply sr-only; }
+  .module-tools .button.module-tool { @apply h-7 w-7 rounded-lg border-0 bg-gray-100 p-0 text-gray-600 shadow-none hover:bg-gray-200 dark:bg-dark-700 dark:text-gray-300 dark:hover:bg-dark-600; }
+  .module-tools .button.module-tool svg { @apply h-3.5 w-3.5; }
+  .module-option { @apply flex items-center justify-between gap-2 text-xs text-gray-600 dark:text-dark-300; }
+  .module-option .helper-switch { @apply gap-0; }
   /* Placement follows upstream's single custom-menu visibility: user side, or admins only. */
-  .module-placement { @apply mt-3 flex flex-wrap items-center justify-between gap-2; }
+  .module-placement { @apply flex flex-wrap items-center justify-between gap-2 border-t border-gray-100 pt-3 dark:border-dark-700; }
   .module-placement-label { @apply text-xs text-gray-500 dark:text-dark-400; }
   .segmented { @apply inline-flex overflow-hidden rounded-lg border border-gray-200 bg-white dark:border-dark-600 dark:bg-dark-800; }
   .segmented .segment { @apply relative cursor-pointer select-none; }
@@ -218,7 +321,29 @@
   .menu-origin-form .field { @apply mb-3; }
   .menu-settings-status { @apply mt-4 grid gap-3; }
   .menu-settings-status .notice { @apply mb-0; }
-  .menu-preview-caption { @apply mb-3; }
+  .accent-body { @apply flex flex-col gap-4; }
+  .accent-choices { @apply flex min-w-0 flex-wrap gap-2; }
+  .accent-choices label { @apply relative cursor-pointer; }
+  .accent-choices input { @apply absolute inset-0 h-full w-full cursor-pointer opacity-0; }
+  .accent-choices label > span { @apply flex items-center gap-2 rounded-xl border border-gray-200 px-2.5 py-2 text-sm dark:border-dark-600; }
+  .accent-choices input:checked + span { @apply border-primary-500 bg-primary-50 font-medium text-primary-800 dark:bg-primary-900/30 dark:text-primary-200; }
+  .accent-choices input:focus-visible + span { @apply ring-2 ring-primary-500 ring-offset-2 dark:ring-offset-dark-800; }
+  .accent-dot { @apply flex h-4 w-4 items-center justify-center rounded-full bg-primary-600 text-white; }
+  .accent-dot svg { @apply hidden h-4 w-4; }
+  .accent-choices input:checked + span svg { @apply block; }
+  .accent-sample { @apply flex flex-wrap items-center gap-3 rounded-xl bg-gray-50 px-3 py-4 dark:bg-dark-900/50; }
+  .accent-sample .button { @apply pointer-events-none; }
+  .accent-pill { @apply rounded-md bg-primary-100 px-2 py-1 text-xs font-medium text-primary-800 dark:bg-primary-900/50 dark:text-primary-200; }
+  .accent-bars { @apply inline-flex h-[13px] items-end gap-0.5; }
+  .accent-bars i { @apply w-1 rounded-t-sm bg-primary-600 dark:bg-primary-400; }
+  .accent-bars i:nth-child(-n+6) { @apply opacity-60; }
+  #system-accent .accent-body { @apply lg:grid lg:grid-cols-2 lg:items-center lg:gap-x-8; }
+  #system-accent .accent-sample { @apply lg:col-start-2 lg:row-span-2 lg:row-start-1 lg:justify-center lg:py-6; }
+  #system-accent .button-group { @apply lg:col-span-2; }
+  #system-menu .menu-origin-form { @apply lg:grid lg:grid-cols-[minmax(0,1fr)_auto] lg:items-center lg:gap-x-6; }
+  #system-menu .menu-origin-form .field { @apply lg:mb-0; }
+  #system-menu :is(.connection-feedback, .menu-settings-status) { @apply lg:col-span-2; }
+  .menu-origin-form .connection-feedback:empty { @apply hidden; }
   /* Position and surface come unchanged from upstream .toast (top/right only). */
   .toast-row { @apply flex items-start gap-3; }
   .toast-row > svg { @apply mt-0.5 h-5 w-5 shrink-0 text-emerald-500; }
@@ -239,18 +364,10 @@
   .data-pre { @apply whitespace-pre-wrap break-words rounded-xl bg-gray-50 p-4 font-mono text-xs dark:bg-dark-900; }
   .feature-login { @apply px-6 py-12 text-center; }
   .feature-login p { @apply mt-3 text-sm text-gray-500 dark:text-dark-400; }
-  .connection-empty { @apply mt-6 p-8 text-center sm:p-12; }
-  .connection-empty-symbol { @apply mx-auto mb-4 flex h-12 w-12 items-center justify-center rounded-full bg-gray-100 text-gray-400 dark:bg-dark-700; }
-  .connection-empty-symbol > svg { @apply h-6 w-6; }
-  .connection-empty p { @apply mx-auto mt-2 max-w-xl text-sm text-gray-500 dark:text-dark-400; }
 }
 
 @media (max-width: 640px) {
   .toast { min-width: 0; max-width: calc(100vw - 2rem); }
-  .connection-form { display: grid; grid-template-columns: minmax(0, 1fr) auto; }
-  .connection-field { grid-column: 1 / -1; }
-  .connection-form > .pill { grid-column: 1 / -1; margin-bottom: 0; }
-  .connection-form > #disconnect { justify-self: end; }
   .card-header { flex-wrap: wrap; align-items: flex-start; }
   .stat-card { flex-direction: column; }
   .toolbar .count { width: 100%; margin-left: 0; }
@@ -298,6 +415,8 @@
   .supplement-item[open] .supplement-name { @apply whitespace-normal; overflow-wrap: anywhere; }
   .supplement-detail { @apply mt-2.5 border-t border-gray-100 pt-2.5 dark:border-dark-700; }
   .supplement-actions { @apply ml-auto shrink-0; }
-  .mail-history-filter { @apply w-auto max-w-full shrink-0; }
+  .history-select { @apply relative max-w-full; }
+  .history-select > .mail-history-filter { @apply w-auto max-w-full cursor-pointer appearance-none pr-9; }
+  .history-select svg { @apply pointer-events-none absolute right-3 top-1/2 h-4 w-4 -translate-y-1/2 rotate-90 text-gray-400; }
   .user-marks { @apply mt-1 flex flex-wrap items-center gap-1.5; }
 }

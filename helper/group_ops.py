@@ -15,7 +15,7 @@ from typing import Annotated, Literal
 from fastapi import Depends, Header, HTTPException, Request
 from pydantic import AwareDatetime, Field, field_validator, model_validator
 
-from .group_campaigns import BannerTheme, Campaigns, DEFAULT_BANNER_THEME
+from .group_campaigns import BANNER_LIMIT, BannerTemplate, BannerTheme, Campaigns, DEFAULT_BANNER_THEME
 from .group_pricing_sync import plan_pricing, pricing_equal
 from .schemas import Input
 from .subscription_platforms import SUBSCRIPTION_PLATFORMS
@@ -40,11 +40,18 @@ class Selection(Input):
 
 class CampaignInput(Selection):
     name: str = Field(default='', max_length=80)
-    banner_text: str = Field(default='', max_length=100)
+    banner_template: BannerTemplate = 'custom'
+    banner_text: str = Field(default='', max_length=BANNER_LIMIT)
     banner_theme: BannerTheme = DEFAULT_BANNER_THEME
     reduction: Decimal = Field(gt=0, lt=1000000, decimal_places=4, allow_inf_nan=False)
     start_at: AwareDatetime | None = None
     duration_minutes: int = Field(strict=True, ge=1, le=525600)
+
+    @model_validator(mode='after')
+    def check_banner(self):
+        if self.banner_template != 'custom' and self.banner_text:
+            raise ValueError('使用横幅模板时不能指定自定义文案')
+        return self
 
     @field_validator('name', 'banner_text')
     @classmethod
@@ -92,7 +99,9 @@ def _group(row, group_id, platform=None):
     return {'id': group_id, 'name': row['name'], 'platform': row['platform'], 'status': row.get('status'),
             'platform_name': SUBSCRIPTION_PLATFORMS.get(row['platform'], row['platform']),
             'subscription_type': row['subscription_type'], 'rate_multiplier': format(Decimal(str(row['rate_multiplier'])), 'f'),
-            'is_exclusive': row.get('is_exclusive') is True, 'model_count': len(row['model_pricing'] or [])}
+            # Unknown visibility must not become an explicitly public group.
+            'is_exclusive': row['is_exclusive'] if type(row.get('is_exclusive')) is bool else None,
+            'model_count': len(row['model_pricing'] or [])}
 
 
 def _snapshot(row):
@@ -224,8 +233,8 @@ def install_group_ops(app, router, engine, store, upstream, config, admin, nativ
             raise HTTPException(422, '预约时间须在未来一年内')
         start = value.start_at.astimezone(timezone.utc) if value.start_at else None
         preview = campaigns.preview(selected, value.name or f"{selected[0]['platform_name']} 限时优惠", value.reduction,
-                                    start, value.duration_minutes, now)
-        preview.update(banner_text=value.banner_text, banner_theme=value.banner_theme)
+                                    start, value.duration_minutes, now, banner_template=value.banner_template,
+                                    banner_text=value.banner_text, banner_theme=value.banner_theme)
         return {'token': remember('campaign', binding, preview),
                 'preview': {k: v for k, v in preview.items() if not k.startswith('_')}}
 

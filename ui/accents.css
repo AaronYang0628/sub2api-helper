@@ -1,0 +1,83 @@
+/* Tailwind RGB channels, also consumed directly by the feature styles and canvas.
+ * Keep the upstream teal default on unconfigured pages. Repeat it on a local
+ * preview so it can override a non-teal document without changing the site. */
+:root, [data-accent="teal"] {
+  --helper-primary-50: 240 253 250;
+  --helper-primary-100: 204 251 241;
+  --helper-primary-200: 153 246 228;
+  --helper-primary-300: 94 234 212;
+  --helper-primary-400: 45 212 191;
+  --helper-primary-500: 20 184 166;
+  --helper-primary-600: 13 148 136;
+  --helper-primary-700: 15 118 110;
+  --helper-primary-800: 17 94 89;
+  --helper-primary-900: 19 78 74;
+  --helper-primary-950: 4 47 46;
+}
+[data-accent="blue"] {
+  --helper-primary-50: 239 246 255;
+  --helper-primary-100: 219 234 254;
+  --helper-primary-200: 191 219 254;
+  --helper-primary-300: 147 197 253;
+  --helper-primary-400: 96 165 250;
+  --helper-primary-500: 59 130 246;
+  --helper-primary-600: 37 99 235;
+  --helper-primary-700: 29 78 216;
+  --helper-primary-800: 30 64 175;
+  --helper-primary-900: 30 58 138;
+  --helper-primary-950: 23 37 84;
+}
+[data-accent="indigo"] {
+  --helper-primary-50: 238 242 255;
+  --helper-primary-100: 224 231 255;
+  --helper-primary-200: 199 210 254;
+  --helper-primary-300: 165 180 252;
+  --helper-primary-400: 129 140 248;
+  --helper-primary-500: 99 102 241;
+  --helper-primary-600: 79 70 229;
+  --helper-primary-700: 67 56 202;
+  --helper-primary-800: 55 48 163;
+  --helper-primary-900: 49 46 129;
+  --helper-primary-950: 30 27 75;
+}
+[data-accent="amber"] {
+  --helper-primary-50: 255 251 235;
+  --helper-primary-100: 254 243 199;
+  --helper-primary-200: 253 230 138;
+  --helper-primary-300: 252 211 77;
+  --helper-primary-400: 251 191 36;
+  --helper-primary-500: 245 158 11;
+  --helper-primary-600: 217 119 6;
+  --helper-primary-700: 180 83 9;
+  --helper-primary-800: 146 64 14;
+  --helper-primary-900: 120 53 15;
+  --helper-primary-950: 69 26 3;
+}
+[data-accent="rose"] {
+  --helper-primary-50: 255 241 242;
+  --helper-primary-100: 255 228 230;
+  --helper-primary-200: 254 205 211;
+  --helper-primary-300: 253 164 175;
+  --helper-primary-400: 251 113 133;
+  --helper-primary-500: 244 63 94;
+  --helper-primary-600: 225 29 72;
+  --helper-primary-700: 190 18 60;
+  --helper-primary-800: 159 18 57;
+  --helper-primary-900: 136 19 55;
+  --helper-primary-950: 76 5 25;
+}
+
+@layer base {
+  input[type='radio'] { @apply accent-primary-600; }
+  :focus-visible { @apply outline-primary-600 dark:outline-primary-400; }
+}
+
+@layer components {
+  .helper-switch > input:checked + .switch { @apply bg-primary-600; }
+  .button.link, .table-page-nav button[aria-current='page'] {
+    @apply text-primary-700 dark:text-primary-300;
+  }
+
+  /* The historical “blue” pill is an informational status, not a selection. */
+  .pill.blue { @apply bg-teal-100 text-teal-700 dark:bg-teal-900/30 dark:text-teal-400; }
+}
