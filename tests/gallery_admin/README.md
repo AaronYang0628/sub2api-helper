@@ -9,11 +9,13 @@ HELPER_CHROMIUM_PATH=/usr/bin/chromium node tests/gallery_admin/test.cjs
 ```
 
 The fixture serves the real administration assets and a local mock API. It
-checks the four gallery tabs, filters, pagination, the comparison draft across
-pages, the unsaved-change guard, modal editing, schedule toggles (including
-stale configuration and failed writes), explicit generation confirmation,
-revoked keys, failed saves, catalog retry, inert names, 320/390px mobile
-layout, and viewer/timer cleanup.
+checks the four vertically stacked gallery sections (configurations, shared
+comparison, artwork preview, and generation logs), viewport-based lazy loading
+without duplicate fetches, in-page section navigation, filters, pagination, the
+comparison draft across pages, the unsaved-change guard, modal editing, schedule
+toggles (including stale configuration and failed writes), explicit generation
+confirmation, revoked keys, failed saves, catalog retry, inert names, 320/390px
+mobile layout, and viewer/observer/timer cleanup on exit.
 It also verifies one shared prompt for multiple dynamic groups, comparison
 progress, paused membership suppressing individual generation, and exiting a
 comparison while keeping its history and restoring individual controls.

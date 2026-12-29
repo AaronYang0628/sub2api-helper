@@ -111,9 +111,12 @@ async function checkRefundForm(page, origin) {
   const writes = [], costWrites = [], edits = [];
   const legacy = { name: '旧机房', period: 'month', amount: '840.00', paid_at: null, payment_method: '公司微信', payment_icon: 'wechat' };
   const settings = { cost_items: [legacy], model_prices: {} };
-  let delayCosts, failAfterCostCommit = true, lastPeriod;
+  let delayCosts, failAfterCostCommit = true, lastPeriod, overviewPeriod;
   await page.route('**/_helper/api/admin/**', async route => {
     const path = new URL(route.request().url()).pathname.split('/admin/')[1];
+    if (path === 'group-costs') return route.fulfill({ json: { groups: [], items: [], subscriptions: [], allocations: [], start_date: '2026-12-01', end_date: '2026-12-30' } });
+    if (path === 'price-comparison') return route.fulfill({ json: {} });
+    if (path === 'analytics/models') return route.fulfill({ json: { groups: [], models: [] } });
     if (path === 'connection') return route.fulfill({ json: { configured: true } });
     if (path === 'status') return route.fulfill({ json: { timezone: 'Asia/Shanghai' } });
     if (path === 'operations/categories') return route.fulfill({ json: { items: [{ id: 'servers', name: '服务器', active: true }, { id: 'network', name: '网络', active: true }], subscription_platforms: [{ id: 'openai', name: 'OpenAI' }] } });
@@ -139,7 +142,9 @@ async function checkRefundForm(page, origin) {
       return route.fulfill({ headers: { ETag: '"costs"' }, json: settings });
     }
     if (path === 'operations') {
-      lastPeriod = new URL(route.request().url()).searchParams.get('period');
+      const query = new URL(route.request().url()).searchParams, period = query.get('period');
+      if (query.get('page_size') === '1') overviewPeriod = period;
+      else lastPeriod = period;
       // The server contract: an expense without a stored discount counts at its own nominal amount.
       const actualOf = row => row.actual_amount ?? row.amount;
       const total = side => rows.filter(row => row.direction === side).reduce((sum, row) => sum + Number(row.amount), 0);
@@ -148,7 +153,7 @@ async function checkRefundForm(page, origin) {
       const categories = Object.fromEntries(['income', 'expense'].map(side => [side, rows.filter(r => r.direction === side).map(row => side === 'expense'
         ? { category: row.category, amount: row.amount, actual_amount: actualOf(row) }
         : { category: row.category, amount: row.amount })]));
-      return route.fulfill({ json: { period: lastPeriod, timezone: 'Asia/Shanghai', total: rows.length, items: rows, unresolved: [order],
+      return route.fulfill({ json: { period, timezone: 'Asia/Shanghai', total: rows.length, items: rows, unresolved: [order],
         summary: { income: income.toFixed(2), expense: expense.toFixed(2), net: (income - expense).toFixed(2), actual_expense: actualExpense.toFixed(2), actual_net: (income - actualExpense).toFixed(2) }, categories, sync: { state: 'ok', review_count: 1 } } });
     }
     if (path === 'operations/entries/11/void' && route.request().method() === 'POST') {
@@ -268,6 +273,8 @@ async function checkRefundForm(page, origin) {
   assert.deepEqual(costWrites[0].cost_items, [settings.cost_items[0], { cost_id: 'legacy-server-handle', name: '旧机房', currency: 'USD', original_amount: '7.00',
     category: 'servers', period: 'day', payment_method: '公司微信', payment_icon: 'wechat', paid_at: '2026-11-07', paid_time: '18:06' }]);
   assert.equal(writes.length, before); assert.equal(lastPeriod, '2026-11'); assert.equal(await month.inputValue(), '11');
+  await page.waitForLoadState('networkidle');
+  assert.equal(overviewPeriod, '2026-12', 'refreshing this month’s overview does not reset the November ledger');
   const costBadge = costs.locator('tr').filter({ hasText: '独立预算' }).locator('.ov-platform-badge');
   assert.equal(await costBadge.innerText(), 'OpenAI');
   assert.equal(await costBadge.locator('svg[aria-hidden="true"] path').count(), 1);

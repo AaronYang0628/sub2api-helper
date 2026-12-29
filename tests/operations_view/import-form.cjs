@@ -8,6 +8,10 @@ module.exports = async function checkImportForm(browser, origin) {
   try {
     await page.route('**/_helper/api/admin/**', async route => {
       const req = route.request(); const path = new URL(req.url()).pathname.split('/admin/')[1];
+      if (path === 'pricing-settings') return route.fulfill({ json: {} });
+      if (path === 'group-costs') return route.fulfill({ json: { groups: [], items: [], subscriptions: [], allocations: [], start_date: '2026-12-01', end_date: '2026-12-30' } });
+      if (path === 'price-comparison') return route.fulfill({ json: {} });
+      if (path === 'analytics/models') return route.fulfill({ json: { groups: [], models: [] } });
       let result;
       if (path === 'connection') result = { configured: true };
       else if (path === 'status') result = { timezone: 'Asia/Shanghai' };

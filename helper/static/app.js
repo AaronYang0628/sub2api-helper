@@ -40,14 +40,10 @@ function embedSetup() {
 const dayNames = ['周一', '周二', '周三', '周四', '周五', '周六', '周日'];
 // The first item is the landing page; old hash links retain their original task.
 const views = [
-  ['rules', '用户运营', 'users', [['rules', '邮件管理'], ['automations', '用户自动化'], ['smtp', '邮件服务']]],
-  ['schedules', '账号与分组', 'database', [['schedules', '启停时段'], ['groups', '营销活动'], ['group-sync', '分组同步']]],
-  ['analytics', '智商检测', 'sparkles'],
-  ['rewards', '排名与奖励', 'trophy', [['rewards', '用户用量排名'], ['settlements', '月度结算记录']]],
-  ['business', '站点经营', 'chartBar', [['business', '经营概况'], ['pricing', '分组回本与模型比价'], ['operations', '运营流水'], ['costs', '成本与定价']]],
-  ['modules', '功能与菜单', 'grid', [['modules', '功能管理'], ['menu', '菜单管理']]],
-  ['appearance', '外观', 'sun'],
-  ['system', '运行与系统', 'shield', [['system', '运行概况'], ['latency', '今日模型性能'], ['compatibility', '兼容性与审计'], ['fallback', '备用管理']]]
+  ['rules', '用户运营', 'users'], ['schedules', '账号与分组', 'database'],
+  ['analytics', '智商检测', 'sparkles'], ['rewards', '排名与奖励', 'trophy'],
+  ['business', '站点经营', 'chartBar'], ['modules', '功能与菜单', 'grid'],
+  ['appearance', '外观', 'sun'], ['system', '运行与系统', 'shield'],
 ];
 let activePage = '', pageController, pageAbort;
 let token = readSession();
@@ -151,7 +147,8 @@ async function api(path, method = 'GET', body, options = {}) {
   return options.etag ? { data, etag: response.headers.get('etag') } : data;
 }
 async function run(action, message, reload = true) {
-  try { await action(); if (message) toast(message); if (reload) await render(); }
+  const version = generation;
+  try { await action(); if (version !== generation) return; if (message) toast(message); if (reload) await reloadSection(reload); }
   catch (error) { toast(errorText(error), true); }
 }
 function card(title, subtitle, content, action) { return el('section', { class: 'card' }, title ? el('div', { class: 'card-header' }, el('div', {}, el('h2', {}, title), subtitle ? el('p', {}, subtitle) : null), action) : null, content); }
@@ -175,6 +172,7 @@ function field(label, input, help) { return el('label', { class: 'field' }, el('
 function input(name, value = '', type = 'text', extra = {}) { return el('input', { name, value, type, ...extra }); }
 function textArea(name, value = '', extra = {}) { return el('textarea', { name, rows: 4, value, ...extra }); }
 function modal(title, content, save, submitText = '保存', reload = true) {
+  const version = generation;
   const form = el('form'); const feedback = el('div', { class: 'form-error', role: 'alert' });
   const submit = el('button', { class: 'button primary', type: 'submit' }, submitText);
   form.append(el('div', { class: 'dialog-header' }, el('h2', {}, title), button('✕', () => editor.close(), 'ghost', { 'aria-label': '关闭' })), el('div', { class: 'dialog-body' }, content, feedback), el('div', { class: 'dialog-footer' }, button('取消', () => editor.close()), submit));
@@ -186,7 +184,7 @@ function modal(title, content, save, submitText = '保存', reload = true) {
       await save(form);
       // A slow send can finish after the operator closed it and opened a different editor.
       if (editor.contains(form)) editor.close();
-      if (reload) await render();
+      if (reload && version === generation) await reloadSection(reload);
     } catch (error) { feedback.textContent = errorText(error); } finally { submit.disabled = false; }
   });
   editor.replaceChildren(form); editor.showModal();
@@ -200,7 +198,7 @@ function setConnectionState(connected) {
   const keyInput = $('#connection-key');
   const connectBtn = $('#connect');
   const toggleBtn = $('#toggle-connection-form');
-  const system = activePage === '#system' || activePage === '#overview';
+  const system = resolveRoute(activePage.slice(1)).page === 'system';
   // The same form handles initial binding, reauthentication and explicit replacement.
   // Never show it while checking a cookie or while rendering an unrelated page.
   $('.connection-card').hidden = isNativeConsole || !sessionChecked || (connected && !system);
@@ -346,7 +344,7 @@ async function editSchedule(item = {}) {
       : autoRuleName(`定时调度 (${ids.length} 个账号)`, ` ${start}-${end}`);
     const name = String(data.get('name') || '').trim() || item.name || defaultName;
     await api(`/schedules${item.id ? `/${item.id}` : ''}`, item.id ? 'PUT' : 'POST', { name, start, end, timezone, account_ids: ids, weekdays: days, enabled: data.has('enabled') }); toast('定时调度已保存');
-  });
+  }, '保存', 'schedules');
 }
 function mailNotReady() { return `邮件服务尚未就绪：${state.status.mail_problem_text || '请先到「用户运营 → 邮件服务」确认'}`; }
 function mailNotice() {
@@ -363,6 +361,7 @@ function sendEmail(user) {
   }, '发送邮件');
 }
 async function reminderTestDialog({ user, rule }) {
+  const history = $('#mail-history-card');
   const ruleSelect = el('select', { name: 'rule_id' }, state.rules.map(r => el('option', { value: r.id }, r.name + (r.enabled ? '' : '（已暂停）'))));
   if (rule) ruleSelect.value = String(rule.id);
   const userSelect = rule ? el('select', { name: 'user_id', disabled: true }, el('option', { value: '' }, '选择用户')) : null;
@@ -379,7 +378,7 @@ async function reminderTestDialog({ user, rule }) {
     catch (error) { current = null; submit.hidden = true; retryPreview.hidden = false; throw error; }
     finally { ruleSelect.disabled = false; if (userSelect) userSelect.disabled = false; }
     toast(`测试提醒已发送给 ${recipient}`);
-    // User maintenance refreshes its marks. History loads fresh when its own tab opens.
+    if (history?.isConnected) history.reload();
     if (rule) await api('/reminder-marks').catch(error => toast(`测试提醒已发送给 ${recipient}；标记读取失败：${errorText(error)}`, true));
   }, '发送测试提醒', !rule);
   async function loadPreview() {
@@ -587,7 +586,7 @@ function editEmailTemplate(item = {}) {
     const payload = { name: String(data.get('name') || '').trim(), subject: String(data.get('subject') || '').trim(), body: String(data.get('body') || '').trim(), color: String(data.get('color') || 'gray') };
     await api(`/email-templates${item.id ? `/${item.id}` : ''}`, item.id ? 'PUT' : 'POST', payload);
     toast('邮件模板已保存');
-  });
+  }, '保存', 'rules');
 }
 function editRule(item = {}) {
   const moreSettings = el('details', { class: 'more-settings' },
@@ -606,7 +605,7 @@ function editRule(item = {}) {
     const name = String(data.get('name') || '').trim() || item.name || `闲置 ${days} 天提醒`;
     if (enabled && !confirm('启用此规则后，符合条件的用户可能在下次检查时被发信或禁用。确认保存？')) throw new Error('已取消保存。');
     await api(`/rules${item.id ? `/${item.id}` : ''}`, item.id ? 'PUT' : 'POST', { name, days, subject: data.get('subject'), body: data.get('body'), disable_after_email: data.has('disable_after_email'), enabled }); toast('自动化规则已保存');
-  });
+  }, '保存', 'automations');
 }
 const automationTypes = { monthly_rewards: '月度用量排名奖励', balance_below_usage: '余额低于今日消耗标色' };
 function automationPayload(item, enabled = item.enabled) {
@@ -709,7 +708,7 @@ async function editAutomation(item = {}) {
     Object.assign(value, { mode: data.get('mode'), rewards: ranks.map((rank, i) => ({ rank, amount: amounts[i] })) });
     if (value.enabled && !confirm(`确认启用「${value.name}」？${value.mode === 'automatic' ? '规则将按月自动向用户余额发放奖励。' : '规则将按配置执行。'}`)) throw new Error('已取消保存。');
     await api(`/automations${item.id ? `/${item.id}` : ''}`, item.id ? 'PUT' : 'POST', value); toast('自动化规则已保存');
-  });
+  }, '保存', 'automations');
 }
 function automationScope(item) {
   if (item.type === 'balance_below_usage') return '用户列表标色（不发信、不改余额）';
@@ -1113,7 +1112,7 @@ function pricingActions(name, edit, remove, reload = true, message = '') {
     if (confirm(`确认删除「${name}」？${message}`)) run(remove, '已删除', reload);
   }, 'link danger'));
 }
-function comparisonBasisCard(version) {
+function comparisonBasisCard(version, refreshGroup) {
   const panel = lazyCard(version, '价格比较基准', '', '正在读取折算基准…',
     () => api('/price-comparison', 'GET', undefined, { etag: true }), ({ data, etag }) => el('div', { class: 'card-body' },
       el('dl', { class: 'detail-grid' }, [['每 ¥1 对应的站内额度', data.credits_per_cny], ['每 US$1 对应的人民币金额', data.cny_per_usd], ['基准更新日期', data.effective_at ? fmtTime(data.effective_at) : null]].map(([label, value]) => el('div', { class: 'detail-item' }, el('dt', {}, label), el('dd', {}, value ?? '未设置')))),
@@ -1126,7 +1125,8 @@ function comparisonBasisCard(version) {
         await api('/price-comparison', 'PUT', Object.fromEntries(['credits_per_cny', 'cny_per_usd'].map(key => [key, data.get(key) || null])), { headers: etag ? { 'If-Match': etag } : {} });
         // Re-read only the basis and its ETag; the neighbouring allocation may be mid-edit.
         if (generation === version && panel.isConnected) {
-          panel.replaceWith(comparisonBasisCard(version));
+          panel.replaceWith(comparisonBasisCard(version, refreshGroup));
+          refreshGroup();
           toast('价格比较基准已保存');
         }
       }, '保存', false), 'small', { disabled: !etag })));
@@ -1169,7 +1169,7 @@ function pageNumbers(current, last) {
 }
 // Supplements list as compact rows: name and actions visible at a glance, the four info groups
 // unfold inside. Paging repaints these three rows only, so other cards keep their data and state.
-function modelSupplementsCard(version) {
+function modelSupplementsCard(version, refreshGroup) {
   const SIZE = 3;
   const view = { entries: [], etag: '', page: 1, open: new Set() };
   const body = el('div', {}, el('div', { class: 'loading' }, el('span', { class: 'spinner' }), '正在读取补录模型信息…'));
@@ -1229,6 +1229,7 @@ function modelSupplementsCard(version) {
     written = true;
     view.etag = etag || '';
     applySettings(data, reveal);
+    refreshGroup();
   }
   api('/pricing-settings', 'GET', undefined, { etag: true }).then(({ data, etag }) => {
     if (written || !current()) return;
@@ -1244,56 +1245,33 @@ function modelSupplementsCard(version) {
 }
 function selectedGroup() {
   const saved = state.modelMetricSelection;
-  return saved?.site === state.status.upstream_url ? saved.group : '';
+  return saved?.site && saved.site === state.status.upstream_url ? saved.group : '';
 }
 function rememberGroup(id) {
   if (id) state.modelMetricSelection = { site: state.status.upstream_url, group: String(id) };
 }
-function costsPage() {
-  const version = generation;
-  const costs = el('div', { class: 'card-body' });
-  pageController = helperGroupCosts.editor(costs, api, groupId => {
-    if (version === generation) rememberGroup(groupId);
-  }, selectedGroup());
-  return [el('section', { id: 'business-costs', class: 'rules-section' },
-    card('分组月费', '基础月费加上全站运维分摊，用于估算回本倍率，不改实际费率。', costs,
-      el('a', { href: '#pricing', class: 'button small' }, '查看分组回本', helperIcon('arrowRight'))),
-    el('div', { class: 'overview-grid items-start' }, comparisonBasisCard(version), modelSupplementsCard(version)))];
-}
-function modelMetricsCard(version) {
-  const body = el('div', {}, el('div', { class: 'loading' }, el('span', { class: 'spinner' }), '正在读取统计数据…'));
-  const group = el('select', { class: 'input', 'aria-label': 'API Key 所属分组' });
-  group.hidden = true;
-  let sequence = 0;
-  async function load(selected) {
-    const current = ++sequence;
-    try {
-      const data = await api(`/analytics/models${selected ? `?group_id=${encodeURIComponent(selected)}` : ''}`, 'GET', undefined,
-        { headers: { 'X-Locale': launchParams.get('lang') || document.documentElement.lang || 'zh-CN' } });
-      if (version !== generation || current !== sequence || !authorized) return;
-      const groups = Array.isArray(data.groups) ? data.groups : [];
-      group.replaceChildren(...groups.map(item => el('option', { value: String(item.id) }, item.name || `分组 #${item.id}`)));
-      group.value = String(data.group_id ?? '');
-      group.hidden = !groups.length;
-      if (!groups.length) { body.replaceChildren(empty('暂无可用于价格统计的公开按量分组')); return; }
-      rememberGroup(group.value);
+function modelMetricsCard(onSelect) {
+  const body = el('div');
+  const group = el('select', { class: 'input', 'aria-label': 'API Key 所属分组', hidden: true,
+    onchange: () => onSelect(group.value) });
+  const root = card('模型维度价格统计', '按分组合计全站余额扣费，不含订阅用量。', body, group);
+  root.id = 'business-pricing';
+  return {
+    root,
+    loading(id) {
+      if (id) group.value = id;
+      body.replaceChildren(el('div', { class: 'loading' }, el('span', { class: 'spinner' }), '正在读取统计数据…'));
+    },
+    failed(message) { body.replaceChildren(el('div', { class: 'card-body' }, notice(message, 'error'))); },
+    show(data, selected) {
+      group.replaceChildren(...data.groups.map(item => el('option', { value: String(item.id) }, item.name || `分组 #${item.id}`)));
+      group.value = selected;
+      group.hidden = !data.groups.length;
+      if (group.hidden) { body.replaceChildren(empty('暂无可用于价格统计的公开按量分组')); return; }
       body.replaceChildren(...(data.group_estimate ? [helperGroupCosts.summary(data.group_estimate)] : []),
         ...metricsTable(data, 'models', group.selectedOptions[0].textContent));
-    } catch (error) {
-      if (version !== generation || current !== sequence) return;
-      if (selected && error.status === 403) {
-        state.modelMetricSelection = null;
-        return load(''); // A formerly public group may no longer be eligible.
-      }
-      body.replaceChildren(el('div', { class: 'card-body' }, notice(errorText(error), 'error')));
-    }
-  }
-  group.addEventListener('change', () => {
-    body.replaceChildren(el('div', { class: 'loading' }, el('span', { class: 'spinner' }), '正在读取统计数据…'));
-    load(group.value);
-  });
-  load(selectedGroup());
-  return card('模型维度价格统计', '按分组合计全站余额扣费，不含订阅用量。', body, group);
+    },
+  };
 }
 function rankingRangeText(data) {
   const parse = value => {
@@ -1319,7 +1297,7 @@ function rankingRangeText(data) {
 function rankingMetricsCard(version) {
   const subtitle = el('span');
   const body = el('div', {}, el('div', { class: 'loading' }, el('span', { class: 'spinner' }), '正在读取统计数据…'));
-  const node = card('用户用量排名', subtitle, body);
+  const node = card('用户用量排名', subtitle, body, el('a', { href: '#reward-rules', class: 'button small' }, '奖励规则', helperIcon('arrowRight')));
   const subtitleLine = node.querySelector('.card-header p');
   subtitleLine.hidden = true;
   api('/analytics/ranking').then(data => {
@@ -1348,8 +1326,36 @@ function settlementsPage() {
 function businessPage() {
   const version = generation;
   const alive = () => generation === version && authorized;
-  return helperBusiness.page({ api, alive, timezone: state.status.timezone, selection: selectedGroup(),
-    onSelect: id => { if (alive()) rememberGroup(id); } });
+  const body = el('div', { class: 'card-body' });
+  const details = modelMetricsCard(id => overview.loadGroup(id));
+  const costs = pageController = helperGroupCosts.editor(body, api, id => {
+    if (alive()) overview.loadGroup(String(id || ''));
+  }, selectedGroup());
+  const overview = helperBusiness.page({ api, alive, timezone: state.status.timezone, selection: selectedGroup(), details,
+    onSelect(id) {
+      if (!alive()) return;
+      if (!id) { state.modelMetricSelection = null; return; }
+      rememberGroup(id);
+      costs.follow(id); // An open draft always wins over a pick in the report.
+    } });
+  const refreshGroup = () => { if (alive()) overview.loadGroup(selectedGroup()); };
+  const extras = el('div', { class: 'overview-grid items-start' }, comparisonBasisCard(version, refreshGroup));
+  let supplements = modelSupplementsCard(version, refreshGroup);
+  extras.append(supplements);
+  const operations = operationsPage(overview.readLedger, (currentMonth, changedCosts) => {
+    if (!alive()) return;
+    if (!currentMonth) overview.refreshCash();
+    refreshGroup();
+    costs.refreshIfClean();
+    if (changedCosts) {
+      const latest = modelSupplementsCard(version, refreshGroup);
+      supplements.replaceWith(latest); supplements = latest;
+    }
+  });
+  return [overview.cash, overview.group, details.root, operations,
+    el('section', { id: 'business-costs', class: 'rules-section' },
+      card('分组月费', '基础月费加上全站运维分摊，用于估算回本倍率，不改实际费率。', body,
+        el('a', { href: '#pricing', class: 'button small' }, '查看分组回本', helperIcon('arrowRight'))), extras)];
 }
 const OPERATION_CATEGORIES = {
   income: { recharge: '用户充值', other_income: '其他收入' },
@@ -1456,11 +1462,17 @@ function editOperation(refresh, item = null, linked = null, labels = {}) {
     await refresh();
   }, '保存', false);
 }
-function operationsPage() {
-  const container = el('div');
-  const refresh = () => view.refresh();
+function operationsPage(readLedger, onChanged) {
+  const container = el('div', { id: 'business-operations' });
+  const version = generation;
+  let period;
+  async function refresh(changedCosts = false) {
+    if (version !== generation || !authorized) return;
+    await view.refresh();
+    onChanged(period === helperOperationsView.period.monthKey(new Date(), state.status.timezone), changedCosts === true);
+  }
   const view = helperOperationsView(container, {
-    request: query => api(`/operations?${query}`), admin: true, timezone: state.status.timezone,
+    request: query => { period = query.get('period'); return readLedger(query); }, admin: true, timezone: state.status.timezone,
     actions: {
       create() { editOperation(refresh); return false; },
       importBill() { openBillImport(refresh); return false; },
@@ -1482,6 +1494,7 @@ function operationsPage() {
         try {
           const result = await api('/operations/sync', 'POST', {});
           toast(`订单核对结束，本次新增 ${result.booked ?? 0} 笔实收`);
+          await refresh(); return false;
         } catch (error) {
           await refresh(); // Even a failed scan updates the data-quality state, not the last complete totals.
           throw error;
@@ -1513,7 +1526,6 @@ function operationsPage() {
       }
     }
   });
-  const version = generation;
   const costs = el('div', { class: 'mt-3' });
   const loadCosts = () => api('/operations/cost-items').then(data => data.items);
   const drawCosts = () => costs.replaceChildren(costItemsCard(version, loadCosts, refreshCosts));
@@ -1541,49 +1553,59 @@ function operationsPage() {
   async function refreshCosts() {
     if (version !== generation || !authorized) return;
     drawCosts(); // Keep the selected period and page while updating the ledger and shared costs.
-    await refresh();
+    await refresh(true);
   }
   drawCosts();
   container.append(costs);
   // Keep only the active chart's ResizeObserver and listeners when switching console tabs.
   operationsView = view;
-  return [container];
+  container.prepend(el('h2', { class: 'mb-2' }, '运营流水'));
+  return container;
 }
 async function modulesPage() {
   const modulePageGeneration = generation;
   const [modules, menu] = await Promise.allSettled([api('/modules'), api('/menu-settings')]);
   if (modulePageGeneration !== generation) return [];
-  if (modules.status === 'rejected') throw modules.reason;
-  state.modules = modules.value;
-  const settings = menu.value;
+  const alive = () => modulePageGeneration === generation && authorized;
+  const holder = el('div', { class: 'module-holder' });
+  const menuCard = helperAppearance.menuCard(menu.value, menu.status === 'rejected' ? errorText(menu.reason) : '', alive, data => {
+    // Only a confirmed save changes copy targets, never an address draft.
+    if (data.modules) state.modules = data.modules;
+    draw(data);
+  });
+  function draw(settings) {
+    holder.replaceChildren(...moduleGrid(modulePageGeneration, settings, menuCard));
+  }
+  if (modules.status === 'fulfilled') { state.modules = modules.value; draw(menu.value); }
+  else holder.append(notice(`功能设置读取失败：${errorText(modules.reason)}`, 'error'));
+  return [holder, menuCard];
+}
+function moduleGrid(modulePageGeneration, settings, menuCard) {
   const savedOrigin = helperAppearance.validOrigin(settings?.public_origin ?? state.status.public_url);
   const feedback = el('div', { role: 'status', 'aria-live': 'polite' });
   const switches = [];
   let busy = false;
-  function setFeedback(text, failed = false) {
-    feedback.replaceChildren(text ? notice(text, failed ? 'error' : 'warning') : '');
-  }
-  const warning = menu.status === 'rejected' ? `菜单状态读取失败：${errorText(menu.reason)}`
-    : settings?.problems?.[0] || (!settings?.ready || !savedOrigin ? '请先设置有效的用户访问域名。'
-      : settings.in_sync ? '' : '已保存的菜单配置尚未同步。');
-  if (warning) setFeedback([warning, ' ', el('a', { href: '#menu', class: 'button link' }, '检查菜单设置')]);
+  function setFeedback(text) { feedback.replaceChildren(notice(text, 'warning')); }
   // Upstream lists a custom menu item either for users (and an admin's personal section) or for admins only.
   const placementOf = key => state.modules.visibility?.[key] === 'admin' ? 'admin' : 'user';
   const placements = [];
   const revokeHint = '免登录公开链接也将关闭；重新上线或移回用户端不会自动恢复。';
   const ledgerHint = '用户将看到已有和新增流水的备注全文，包括入账时写入的成本项名称。请先核对是否有敏感信息。';
   async function saveModules(changes, message) {
-    busy = true; paint();
+    busy = true; menuCard.lock(true); paint();
     // Consent to public access is never part of an ordinary module save, even from a stale tab.
     const { guide_public, ...modules } = state.modules;
     try {
       const saved = await api('/modules', 'PUT', { ...modules, ...changes });
       if (generation !== modulePageGeneration) return;
-      state.modules = saved; toast(message); await render();
+      state.modules = saved;
+      toast(message);
+      // Preserve the menu form, including a URL being edited, while reading back sync status.
+      await menuCard.recheck();
     } catch (error) {
       setFeedback(['功能状态未确认。', el('a', { href: '#menu', class: 'button link' }, '检查菜单设置')]);
       throw error;
-    } finally { busy = false; paint(); }
+    } finally { busy = false; menuCard.lock(false); paint(); }
   }
   function placement(key, title) {
     const name = `module-placement-${key}`;
@@ -1628,7 +1650,7 @@ async function modulesPage() {
     (!state.modules.guide || placementOf('guide') !== 'user' || !publicGuideOrigin()));
   const guidePublicLabel = '允许免登录访问';
   const guidePublicToggle = switcher(state.modules.guide_public === true, async value => {
-    busy = true; paint();
+    busy = true; menuCard.lock(true); paint();
     try {
       const headers = {};
       if (value) {
@@ -1653,7 +1675,7 @@ async function modulesPage() {
         state.modules.guide_public = actual.guide_public;
       } catch (_) { setFeedback('无法确认免登录访问是否已变更。请刷新核对后再分享链接或修改指南。', true); }
       toast(errorText(error), true);
-    } finally { busy = false; paint(); }
+    } finally { busy = false; menuCard.lock(false); paint(); }
   }, '', guidePublicDisabled);
   const guidePublicControl = guidePublicToggle.querySelector('input');
   guidePublicControl.setAttribute('aria-label', guidePublicLabel);
@@ -1721,6 +1743,7 @@ async function modulesPage() {
         : el('p', { class: 'module-hint' }, { benchmark: '展示同题对比与模型作品', pricing: '展示分组回本、成本分摊与模型比价',
           operations: '公开收支、交易时间与流水备注', polls: '在原站公告中插入投票' }[key]));
   }));
+  menuCard.onBusy = locked => { busy = locked; paint(); };
   paint();
   return [feedback, cards];
 }
@@ -1907,6 +1930,7 @@ function mailHistoryCard(version) {
   const kindSelect = el('select', { class: 'input mail-history-filter', 'aria-label': '邮件类型' },
     MAIL_HISTORY_KINDS.map(([value, label]) => el('option', { value }, label)));
   const node = card('邮件发送记录', subtitleText, [bodyWrap, pagerWrap], filterControl(kindSelect));
+  node.id = 'mail-history-card';
   const subtitleLine = node.querySelector('.card-header p');
   subtitleLine.hidden = true;
   async function showContent(item) {
@@ -2009,7 +2033,8 @@ function mailHistoryCard(version) {
     view.maxId = null;
     loadPage(1, view.size);
   });
-  loadPage(1, view.size);
+  node.reload = () => loadPage(1, view.size);
+  node.reload();
   return node;
 }
 async function schedulesPage() {
@@ -2026,7 +2051,7 @@ async function schedulesPage() {
     }, s.enabled ? '已启用' : '已暂停'),
     el('div', { class: 'button-group' },
       button('编辑', () => editSchedule(s), 'link'),
-      button('删除', () => { if (confirm(`删除「${s.name}」？删除后停止管理这些账号，保留账号当前调度状态。`)) run(() => api(`/schedules/${s.id}`, 'DELETE'), '规则已删除'); }, 'link danger'))
+      button('删除', () => { if (confirm(`删除「${s.name}」？删除后停止管理这些账号，保留账号当前调度状态。`)) run(() => api(`/schedules/${s.id}`, 'DELETE'), '规则已删除', 'schedules'); }, 'link danger'))
   ]));
   return [el('section', { id: 'rules-schedules', class: 'rules-section' },
     card('启停时段规则', `共 ${scheduleRows.length} 条规则 · 同一账号仅可由一条启用计划管理`, scheduleRows.length
@@ -2035,11 +2060,9 @@ async function schedulesPage() {
 }
 async function mailPage() {
   const version = generation;
-  const history = mailHistoryCard(version);
-  history.id = 'mail-history-card';
   const body = el('div', { class: 'card-body mail-settings' }, mailNotice());
   const panel = card('可复用邮件模板', '在用户列表发信时，可直接套用模板并标注用户行。', body);
-  const content = [el('section', { id: 'rules-users', class: 'rules-section' }, panel), history];
+  const content = [el('section', { id: 'rules-users', class: 'rules-section' }, panel)];
   let templates;
   try { templates = await api('/email-templates'); }
   catch (error) { body.append(notice(`邮件模板读取失败：${errorText(error)}`, 'error')); return content; }
@@ -2052,10 +2075,10 @@ async function mailPage() {
 function templateItem(t) {
   const color = t.color || 'gray';
   const reset = () => {
-    if (confirm(`恢复「${t.name}」的内置名称、主题、正文和标注颜色？`)) run(() => api(`/email-templates/${t.id}/reset`, 'POST'), '已恢复内置邮件模板');
+    if (confirm(`恢复「${t.name}」的内置名称、主题、正文和标注颜色？`)) run(() => api(`/email-templates/${t.id}/reset`, 'POST'), '已恢复内置邮件模板', 'rules');
   };
   const remove = () => {
-    if (confirm(`确认删除邮件模板「${t.name}」？`)) run(() => api(`/email-templates/${t.id}`, 'DELETE'), '邮件模板已删除');
+    if (confirm(`确认删除邮件模板「${t.name}」？`)) run(() => api(`/email-templates/${t.id}`, 'DELETE'), '邮件模板已删除', 'rules');
   };
   return el('li', { class: 'mail-template' },
     el('div', { class: 'mail-template-head' },
@@ -2078,24 +2101,20 @@ function remindersCard(rules) {
     }, r.enabled ? '已启用' : '已暂停'),
     el('div', { class: 'button-group' },
       button('编辑', () => editRule(r), 'link'), button('测试邮件', () => reminderTestDialog({ rule: r }), 'link'),
-      button('删除', () => { if (confirm(`确认删除规则「${r.name}」？`)) run(() => api(`/rules/${r.id}`, 'DELETE'), '规则已删除'); }, 'link danger'))
+      button('删除', () => { if (confirm(`确认删除规则「${r.name}」？`)) run(() => api(`/rules/${r.id}`, 'DELETE'), '规则已删除', 'automations'); }, 'link danger'))
   ]));
-  return card('闲置用户提醒规则', `共 ${ruleRows.length} 条规则`, [!state.status.mail_configured && el('div', { class: 'card-body' }, mailNotice()), ruleRows.length
+  return card('闲置用户提醒规则', `共 ${ruleRows.length} 条规则`, ruleRows.length
     ? table(['规则', '触发条件', '执行动作', '启用状态', '操作'], ruleRows)
-    : empty('还没有闲置提醒规则')], button('＋  新建提醒规则', () => editRule(), 'primary'));
+    : empty('还没有闲置提醒规则'), button('＋  新建提醒规则', () => editRule(), 'primary'));
 }
-async function automationsPage(rewardsOnly = false) {
+async function automationsPage() {
   const version = generation;
-  const [automations, reminders] = await Promise.allSettled([api('/automations'), rewardsOnly ? [] : api('/rules')]);
+  const [automations, reminders] = await Promise.allSettled([api('/automations'), api('/rules')]);
   if (version !== generation) return [];
-  const panels = [];
-  if (!rewardsOnly) {
-    state.rules = reminders.value || [];
-    if (reminders.status === 'rejected') panels.push(mailNotice(), notice(`闲置提醒读取失败：${errorText(reminders.reason)}`, 'error'));
-    else panels.push(remindersCard(state.rules));
-  }
+  state.rules = reminders.value || [];
+  const panels = [reminders.status === 'rejected' ? notice(`闲置提醒读取失败：${errorText(reminders.reason)}`, 'error') : remindersCard(state.rules)];
   if (automations.status === 'rejected') return [...panels, notice(`自动化规则读取失败：${errorText(automations.reason)}`, 'error')];
-  const autoRows = automations.value.filter(item => !rewardsOnly || item.type === 'monthly_rewards').map(item => row([
+  const autoRows = automations.value.map(item => row([
     // A rule named exactly after its type (the default name of the balance rule) shows that text once.
     nameCell(item.name, item.name !== (automationTypes[item.type] || item.type) ? automationTypes[item.type] || item.type : ''),
     item.type === 'balance_below_usage'
@@ -2112,16 +2131,15 @@ async function automationsPage(rewardsOnly = false) {
     el('div', { class: 'button-group' },
       button('预览 / 执行', () => previewAutomation(item), 'link'),
       button('编辑', () => editAutomation(item), 'link'),
-      button('删除', () => { if (confirm(`确认删除「${item.name}」？已冻结的结算记录会保留。`)) run(() => api(`/automations/${item.id}`, 'DELETE'), '规则已删除'); }, 'link danger'))
+      button('删除', () => { if (confirm(`确认删除「${item.name}」？已冻结的结算记录会保留。`)) run(() => api(`/automations/${item.id}`, 'DELETE'), '规则已删除', 'automations'); }, 'link danger'))
   ]));
   const actions = el('div', { class: 'button-group' },
-    rewardsOnly && el('a', { href: '#automations', class: 'button ghost' }, '所有规则'),
     el('a', { href: '#settlements', class: 'button ghost' }, '结算记录'),
     button('＋  新建自动化', () => editAutomation(), 'primary'));
   return [...panels, el('section', { id: 'rules-automations', class: 'rules-section' },
-    card(rewardsOnly ? '月度奖励规则' : '余额标色与月度奖励', `共 ${autoRows.length} 条规则`, autoRows.length
+    card('余额标色与月度奖励', `共 ${autoRows.length} 条规则`, autoRows.length
       ? table(['规则', '触发条件 / 奖励', '作用范围', '时区', '启用状态', '操作'], autoRows)
-      : empty(rewardsOnly ? '还没有月度奖励规则' : '还没有自动化规则'), actions))];
+      : empty('还没有自动化规则'), actions))];
 }
 function analyticsPage() {
   const gallery = el('div');
@@ -2141,6 +2159,13 @@ function smtpForm(settings) {
   const form = el('form', { method: 'post', class: 'mt-4 max-w-md' }, field('SMTP 密码', secret), el('div', { class: 'button-group' }, submit, clear));
   function update(value) {
     settings = value;
+    if (form.isConnected) {
+      state.status.mail_configured = value.configured;
+      state.status.mail_problem_text = value.problem_text;
+      const body = $('#rules-users .mail-settings');
+      body?.querySelector('.mail-setup')?.remove();
+      if (body && !value.configured) body.prepend(mailNotice());
+    }
     const line = mailStatusLine(value.configured, value.source, value.problem_text);
     summary.replaceChildren(line);
     clear.hidden = !value.password_saved;
@@ -2154,7 +2179,7 @@ function smtpForm(settings) {
       if (remove) {
         await api('/smtp-settings', 'DELETE');
         secret.value = '';
-        if (form.isConnected) await render(); // Re-read the effective source (legacy settings may still apply).
+        if (form.isConnected) update(await api('/smtp-settings')); // A legacy source may still apply.
         return;
       }
       // A typed password is saved first; an empty one only tests what is configured now
@@ -2162,7 +2187,7 @@ function smtpForm(settings) {
       if (secret.value) {
         const saved = await api('/smtp-settings', 'PUT', { password: secret.value });
         secret.value = '';
-        update(saved);
+        if (form.isConnected) update(saved);
       }
       if (!form.isConnected) return;
       const result = await api('/smtp-settings/test', 'POST');
@@ -2390,7 +2415,7 @@ async function systemPage() {
     ['服务地址', state.status.upstream_url || '—'],
     ['默认时区', state.status.timezone || 'Asia/Shanghai'],
     ['邮件服务', runtimeMail],
-    ['外链域名', state.status.public_url || '尚未配置（请到功能与菜单 → 菜单管理填写）'],
+    ['外链域名', state.status.public_url || '尚未配置（请到功能与菜单 → 菜单访问地址填写）'],
     ['版本', state.status.version || '—'],
     ['调度引擎', state.status.engine?.running ? pill('运行中', 'green') : pill('等待启动', 'amber')]
   ];
@@ -2433,7 +2458,7 @@ async function compatibilityPage() {
         ['版本状态', compatData?.update_skipped ? pill('本次已跳过') : compatData?.update_available ? pill('上游有更新，建议核查', 'amber') : compatData?.latest_commit ? pill('与开发基准一致', 'green') : pill('等待检查')]
       ].map(([k, v]) => el('div', { class: 'detail-row' }, el('span', { class: 'muted' }, k), el('span', { class: 'value code' }, v)))),
       checks.length ? table(['检查项', '状态', '说明'], checks.map(c => row([c.name, pill(c.ok ? '通过' : '未通过', c.ok ? 'green' : 'red'), el('div', { class: 'code' }, c.detail || '—')]))) : empty('尚未执行接口检查')
-    ], button('↻  立即检查', () => run(() => api('/compatibility/check', 'POST', {}), '兼容性检查完成'), 'primary')));
+    ], button('↻  立即检查', () => run(() => api('/compatibility/check', 'POST', {}), '兼容性检查完成', 'compatibility'), 'primary')));
   return [compatSection, el('section', { id: 'system-audit', class: 'rules-section' }, auditCard(auditData, auditErr))];
 }
 function fallbackPage() {
@@ -2444,40 +2469,82 @@ function fallbackPage() {
         el('a', { href: '#users', class: 'button' }, helperIcon('users'), '用户维护（备用）'))))
   ];
 }
+// One document per primary entry. The other hashes are bookmarks within that
+// document; following one must not discard drafts, restart a poll or repeat GETs.
 const routes = {
-  rules: mailPage, automations: automationsPage, smtp: smtpPage,
-  'reward-rules': () => automationsPage(true), schedules: schedulesPage,
-  groups: () => helperGroupOps.page('campaign'), 'group-sync': () => helperGroupOps.page('sync'),
-  analytics: analyticsPage, rewards: () => [rankingMetricsCard(generation)], settlements: settlementsPage,
-  business: businessPage, pricing: () => [modelMetricsCard(generation)], operations: operationsPage, costs: costsPage,
-  modules: modulesPage, menu: () => helperAppearance.menuPage(), appearance: () => helperAppearance.page(),
-  system: systemPage, latency: latencyPage, compatibility: compatibilityPage, fallback: fallbackPage,
-  accounts: accountsPage, users: usersPage
+  rules: { rules: mailPage, 'mail-history': () => [mailHistoryCard(generation)], automations: automationsPage, smtp: smtpPage },
+  schedules: { schedules: schedulesPage, groups: () => helperGroupOps.page() },
+  analytics: { analytics: analyticsPage },
+  rewards: { rewards: () => [rankingMetricsCard(generation)], settlements: settlementsPage },
+  business: { business: businessPage },
+  modules: { modules: modulesPage },
+  appearance: { appearance: () => helperAppearance.page() },
+  system: { system: systemPage, latency: latencyPage, compatibility: compatibilityPage, fallback: fallbackPage },
+  accounts: { accounts: accountsPage }, users: { users: usersPage },
 };
-function resolveRoute(hashRoute) {
-  const page = hashRoute === 'audit' ? 'compatibility' : hashRoute === 'overview' ? 'system'
-    : hashRoute === 'mail-history' ? 'rules' : Object.hasOwn(routes, hashRoute) ? hashRoute : 'rules';
-  const selected = page === 'reward-rules' ? 'automations' : ['accounts', 'users'].includes(page) ? 'fallback' : page;
-  const [nav, title, , tabs] = views.find(([key, , , items]) => key === selected || items?.some(([id]) => id === selected));
-  return { page, nav, selected, tabs, title: page === 'accounts' ? '账号管理' : page === 'users' ? '用户维护' : title,
-    anchor: hashRoute === 'audit' ? 'system-audit' : hashRoute === 'mail-history' ? 'mail-history-card' : '' };
+const bookmarks = {
+  'reward-rules': ['rules', '#rules-automations'], 'group-sync': ['schedules', '[data-group-mode="sync"]'],
+  pricing: ['business', '#business-pricing'], operations: ['business', '#business-operations'], costs: ['business', '#business-costs'],
+  menu: ['modules', '#system-menu'], audit: ['system', '#system-audit'], overview: ['system', null],
+};
+function resolveRoute(hash) {
+  const alias = Object.hasOwn(bookmarks, hash) ? bookmarks[hash] : null;
+  const page = alias?.[0] || Object.keys(routes).find(key => Object.hasOwn(routes[key], hash)) || 'rules';
+  const nav = ['accounts', 'users'].includes(page) ? 'system' : page;
+  const title = page === 'accounts' ? '账号管理' : page === 'users' ? '用户维护' : views.find(([key]) => key === nav)[1];
+  const section = Object.hasOwn(routes[page], hash) ? hash : page;
+  return { page, nav, title, hash: alias ? hash : section,
+    anchor: alias ? alias[1] : section === page ? null : `[data-block="${section}"]` };
 }
-function subnav(target) {
-  if (!target.tabs) return null;
-  const tabs = el('nav', { class: 'helper-subnav', 'aria-label': `${target.title}子页面` },
-    target.tabs.map(([key, label]) => el('a', { href: `#${key}`, class: `helper-subtab${target.selected === key ? ' active' : ''}`,
-      'aria-current': target.selected === key ? 'page' : null }, label)));
-  if (target.nav === 'rewards') tabs.append(el('a', { class: 'helper-subtab subnav-link', href: '#reward-rules' }, '奖励规则', helperIcon('arrowRight')));
-  return tabs;
+let mountedPage = '', stopPositioning;
+function positionPage() {
+  stopPositioning?.();
+  const target = resolveRoute(activePage.slice(1));
+  const open = $('.settings-open');
+  if (open) open.href = `/_helper/setup#${target.hash}`;
+  if (mountedPage !== target.page) return;
+  if (!target.anchor) { window.scrollTo({ top: 0, behavior: 'instant' }); return; }
+  if (target.hash === 'latency') $('#system-latency')?.load();
+  // A table above the destination can finish after it. Keep the bookmark in
+  // view during initial layout, but never fight a user who starts scrolling.
+  const align = () => $(target.anchor, main)?.scrollIntoView({ block: 'start', behavior: 'instant' });
+  const controller = new AbortController();
+  const observer = new ResizeObserver(align);
+  const stop = () => { clearTimeout(timer); controller.abort(); observer.disconnect(); stopPositioning = null; };
+  const timer = setTimeout(stop, 4000);
+  stopPositioning = stop;
+  for (const type of ['pointerdown', 'wheel', 'keydown', 'touchstart']) {
+    window.addEventListener(type, stop, { once: true, passive: true, capture: true, signal: controller.signal });
+  }
+  observer.observe(main);
+  align();
+}
+async function fillBlock(block, load) {
+  const current = ++block.revision;
+  const alive = () => block.isConnected && block.revision === current && authorized;
+  try {
+    const result = await load();
+    if (!alive()) return;
+    block.replaceChildren(...result.filter(Boolean));
+    if (block.dataset.block === 'latency' && activePage === '#latency') $('#system-latency')?.load();
+  } catch (error) {
+    if (alive()) block.replaceChildren(notice(errorText(error), 'error'), button('重试', () => fillBlock(block, load), 'small'));
+  }
+}
+function reloadSection(key) {
+  if (key === true) return render(); // Standalone backup account/user screens.
+  const block = $(`[data-block="${key}"]`, main);
+  if (block) return fillBlock(block, routes[mountedPage][key]);
 }
 function cleanupPage() {
+  stopPositioning?.(); mountedPage = '';
   pageAbort?.abort(); pageAbort = null;
   pageController?.destroy?.(); pageController = null;
   operationsView?.destroy(); operationsView = null;
   usersViewStop?.(); usersViewStop = null;
 }
 function centerTab(link) {
-  const bar = link?.closest('.settings-tabs-scroll, .helper-subnav');
+  const bar = link?.closest('.settings-tabs-scroll');
   if (!bar || !bar.clientWidth || bar.scrollWidth <= bar.clientWidth) return;
   const box = link.getBoundingClientRect(), view = bar.getBoundingClientRect();
   bar.scrollLeft += box.left - view.left - (view.width - box.width) / 2;
@@ -2501,7 +2568,6 @@ $('#navigation').addEventListener('keydown', event => {
 window.addEventListener('resize', () => {
   centerTab($('#navigation :focus') || $('#navigation .active'));
   updateTabEdge();
-  centerTab($('.helper-subnav .active'));
 });
 async function render() {
   cleanupPage();
@@ -2509,7 +2575,7 @@ async function render() {
   activePage = location.hash;
   const target = resolveRoute(activePage.slice(1));
   const open = $('.settings-open');
-  if (open) open.href = `/_helper/setup#${target.anchor ? activePage.slice(1) : target.page}`;
+  if (open) open.href = `/_helper/setup#${target.hash}`;
   if (target.page !== 'system' && showCredentialForm) {
     showCredentialForm = false;
     $('#connection-key').value = '';
@@ -2534,11 +2600,8 @@ async function render() {
   // The active tab is the page title. render() names the main landmark for the requested page
   // here, once: a slower page finishing late must not rename the page that replaced it.
   main.setAttribute('aria-label', target.title);
-  // Keep the switcher in place through loading, failure and success, independent of card actions.
   const loading = el('div', { class: 'loading' }, el('span', { class: 'spinner' }), '正在加载…');
-  const tabs = subnav(target);
-  main.replaceChildren(...(tabs ? [tabs, loading] : [loading]));
-  if (tabs) centerTab($('.active', tabs));
+  main.replaceChildren(loading);
   pageAbort = new AbortController();
   try {
     const status = await api('/status');
@@ -2548,13 +2611,16 @@ async function render() {
     sessionChecked = true;
     if (state.status.upstream_url && !$('#connection-url').value) $('#connection-url').value = state.status.upstream_url;
     setConnectionState(true);
-    const content = await routes[target.page]();
-    if (version === generation) {
-      if (!authorized) { disconnected(); return; }
-      loading.replaceWith(...content.filter(Boolean));
-      // Instant: panels above an anchor keep filling in, and a smooth scroll would aim at the old position.
-      if (target.anchor) document.getElementById(target.anchor)?.scrollIntoView({ block: 'start', behavior: 'instant' });
-    }
+    mountedPage = target.page;
+    const sections = Object.entries(routes[target.page]);
+    const blocks = sections.map(([key]) => {
+      const block = el('div', { class: 'console-block', 'data-block': key }, loading.cloneNode(true));
+      block.revision = 0;
+      return block;
+    });
+    loading.replaceWith(...blocks);
+    sections.forEach(([, load], index) => fillBlock(blocks[index], load));
+    positionPage();
   } catch (error) {
     if (version !== generation) return;
     sessionChecked = true;
@@ -2582,6 +2648,11 @@ async function handleDisconnect() {
 $('#disconnect-summary')?.addEventListener('click', handleDisconnect);
 window.addEventListener('hashchange', () => {
   if (location.hash === activePage) return;
+  if (authorized && mountedPage === resolveRoute(location.hash.slice(1)).page && !editor.open) {
+    activePage = location.hash;
+    positionPage();
+    return;
+  }
   const leave = () => {
     if ($('#connect').disabled || (showCredentialForm && $('#connection-key').value && !confirm('放弃尚未提交的管理员 Key？'))) return false;
     if (editor.open && editor.querySelector('form') && !confirm('放弃当前编辑并离开？')) return false;
@@ -2597,6 +2668,15 @@ window.addEventListener('hashchange', () => {
   }
   if (editor.open) editor.close();
   render();
+});
+// A link to the current fragment does not emit hashchange (e.g. returning
+// to the top of the selected primary page after scrolling down).
+document.addEventListener('click', event => {
+  if (event.defaultPrevented || event.button || event.ctrlKey || event.metaKey || event.altKey || event.shiftKey) return;
+  const link = event.target.closest?.('a[href^="#"]');
+  if (link && !link.target && link.hash === activePage && mountedPage) {
+    event.preventDefault(); positionPage();
+  }
 });
 embedSetup();
 initializeConnection();

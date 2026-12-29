@@ -93,7 +93,7 @@ const fixture = `
 Object.defineProperty(navigator,'clipboard',{configurable:true,value:{writeText:async text=>{if(window.COPY_FAILS)throw new Error('denied');window.COPIED=text}}});
 const execCopy=document.execCommand.bind(document);document.execCommand=command=>command==='copy'&&window.COPY_FAILS?false:execCopy(command);
 window.realHelperGallery=window.helperGallery;
-window.helperGallery=(container,options)=>{ window.VIEW_OPTIONS=options;window.VIEW_CREATED=true;container.textContent='最近生成的作品';return {ready:Promise.resolve(),refresh(){window.VIEW_REFRESHES=(window.VIEW_REFRESHES||0)+1},focusSource(id){window.VIEW_SOURCE=id},destroy(){window.VIEW_DESTROYED=true}} };
+window.helperGallery=(container,options)=>{ window.VIEW_OPTIONS=options;window.VIEW_CREATED=true;window.VIEW_CREATES=(window.VIEW_CREATES||0)+1;container.textContent='最近生成的作品';return {ready:Promise.resolve(),refresh(){window.VIEW_REFRESHES=(window.VIEW_REFRESHES||0)+1},focusSource(id){window.VIEW_SOURCE=id},destroy(){window.VIEW_DESTROYED=true}} };
 const request=async(path,method='GET',data)=>{const response=await fetch('/_helper/api/admin'+path,{method,headers:{'Content-Type':'application/json'},...(data===undefined?{}:{body:JSON.stringify(data)})});const body=await response.json();if(!response.ok)throw new Error(body.detail);return body};
 window.controller=helperGalleryAdmin(document.getElementById('admin'),{request});
 `;
@@ -257,11 +257,19 @@ window.controller=helperGalleryAdmin(document.getElementById('admin'),{request})
     page.on('dialog', dialog => { lastDialog = dialog.message(); return acceptDialog ? dialog.accept() : dialog.dismiss(); });
     const card = groupID => page.locator(`[data-gallery-group-id="${groupID}"]`);
     const row = configID => page.locator(`[data-gallery-config-id="${configID}"]`);
-    const tab = key => page.locator(`[data-gallery-tab="${key}"]`).click();
+    const section = key => page.locator(`#gallery-${key}`);
+    const inViewport = locator => locator.evaluate(node => {
+      const rect = node.getBoundingClientRect();
+      return rect.bottom > 0 && rect.top < window.innerHeight && rect.width > 0 && rect.height > 0;
+    });
+    const gotoSection = async key => {
+      await section(key).evaluate(node => node.scrollIntoView({ block: 'start', behavior: 'instant' }));
+      await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+    };
     const more = async value => { await row(value).getByRole('button', { name: '更多' }).click(); await row(value).locator('.helper-gallery-more').waitFor(); };
     const edit = async configID => {
       if (await page.locator('dialog.helper-gallery-admin-editor[open]').count()) await close();
-      await tab('configs'); await row(configID).getByRole('button', { name: /^编辑配置 / }).click();
+      await gotoSection('configs'); await row(configID).getByRole('button', { name: /^编辑配置 / }).click();
       await page.getByRole('dialog', { name: /^编辑配置 / }).waitFor(); await page.locator('[name=gallery_model]').waitFor();
     };
     const refresh = () => page.evaluate(() => window.controller.refresh());
@@ -302,9 +310,19 @@ window.controller=helperGalleryAdmin(document.getElementById('admin'),{request})
         ledger.querySelectorAll('svg').length, missing.textContent, missing.querySelectorAll('svg').length];
     }), [null, 3, 'devin', true, 0, '平台未记录', 0]);
     await capture(page, 'saved-groups.png');
-    // A single set of controls follows config IDs across pages, filters and tabs. No selection
+    // A single set of controls follows config IDs across pages, filters and stacked sections. No selection
     // changes the saved roster, posts a job or resolves a model list just to populate the table.
-    assert.deepEqual(await page.locator('[data-gallery-tab]').allTextContents(), ['测评配置', '同题对比', '作品预览', '生成日志']);
+    assert.equal(await page.locator('.helper-subnav, [data-gallery-tab]').count(), 0, 'no internal secondary tabs remain');
+    assert.equal(await page.locator('.page-head').count(), 0, 'no console page-head added');
+    assert.deepEqual(await page.locator('#admin > section .card-header h2').allTextContents(), ['测评配置', '同题对比', '作品预览', '生成日志']);
+    const sectionBoxes = await page.locator('.helper-gallery-admin-catalog .card, #gallery-comparison, #gallery-preview, #gallery-logs').evaluateAll(nodes => nodes.map(node => {
+      const r = node.getBoundingClientRect();
+      return { x: Math.round(r.x), y: Math.round(r.y), width: Math.round(r.width), height: Math.round(r.height) };
+    }));
+    assert.equal(sectionBoxes.length, 4);
+    assert.equal(sectionBoxes.every((box, i) => box.width > 0 && box.height > 0 && box.x === sectionBoxes[0].x && box.width === sectionBoxes[0].width && (i === 0 || box.y > sectionBoxes[i - 1].y)), true, 'all four cards are visible in order and share one width');
+    assert.equal(await page.evaluate(() => window.VIEW_CREATED), undefined, 'offscreen preview stays idle until scrolled or opened');
+    assert.equal(logRequests.length, 0, 'offscreen logs stay idle until scrolled');
     assert.deepEqual((await page.locator('.helper-gallery-table th').allTextContents()).slice(1), ['模型 / 展示名', '分组 / 平台', '接口 / Key 名', '思考档位', '测试状态', '调度', '操作']);
     assert.equal(await page.locator('.helper-gallery-table thead th').first().evaluate(cell => getComputedStyle(cell).position), 'sticky');
     const selected = value => row(value).locator('[data-gallery-select]');
@@ -343,6 +361,7 @@ window.controller=helperGalleryAdmin(document.getElementById('admin'),{request})
     assert.equal(await selected(1).isChecked(), true); assert.equal(await selected(105).isChecked(), true);
     await chooseFilter('每页条数', '10'); assert.match(await bulk.innerText(), /已选 2 项 · 已保存 0 项.*待加入 #1、#105/);
     await bulk.getByRole('button', { name: '设置同题对比' }).click();
+    assert.equal(await inViewport(section('comparison')), true, 'bulk comparison action scrolls to comparison section');
     assert.equal(await page.locator('[name=gallery_comparison_config_ids]:checked').count(), 2);
     const comparisonStatus = page.locator('.helper-gallery-comparison-form > .helper-gallery-admin-status');
     assert.equal(await comparisonStatus.locator('.pill').innerText(), '同题定时已暂停');
@@ -359,7 +378,9 @@ window.controller=helperGalleryAdmin(document.getElementById('admin'),{request})
     await page.setViewportSize({ width: 1440, height: 1100 });
     await page.locator('[name=gallery_comparison_config_ids][value="105"]').uncheck();
     assert.equal(await page.getByRole('button', { name: '保存同题设置' }).isDisabled(), true, 'a one-member draft cannot be published');
-    await tab('configs'); acceptDialog = false;
+    await section('comparison').getByRole('button', { name: '选择配置', exact: true }).click();
+    assert.equal(await inViewport(section('configs')), true, 'choose-configs button scrolls back to the config table');
+    acceptDialog = false;
     assert.equal(await page.evaluate(() => window.controller.canLeave()), false); assert.match(lastDialog, /同题对比有未保存/);
     assert.equal(await selected(1).isChecked(), true, 'cancelling navigation leaves the draft intact');
     await row(1).locator('[data-schedule]').click(); assert.match(lastDialog, /消耗分组 Key/); assert.equal(await row(1).locator('[data-schedule]').isChecked(), false);
@@ -417,10 +438,13 @@ window.controller=helperGalleryAdmin(document.getElementById('admin'),{request})
     await refresh();
     const logs = page.locator('.helper-gallery-logs'), failures = logs.getByLabel('仅看失败'), filter = logs.getByLabel('配置', { exact: true });
     const earlier = logs.getByRole('button', { name: '加载更早记录' });
-    assert.equal(logRequests.length, 0, 'a closed log panel never queries history');
-    await tab('logs');
+    const beforeLogScroll = logRequests.length;
+    await Promise.all([page.waitForResponse(response => response.url().includes('/gallery/logs?')), gotoSection('logs')]);
     const failedRow = logs.getByRole('row').filter({ hasText: '保留配置' });
     await failedRow.waitFor(); assert.equal(await failures.isChecked(), true);
+    assert.equal(logRequests.length, beforeLogScroll + 1);
+    await gotoSection('configs'); await gotoSection('logs');
+    assert.equal(logRequests.length, beforeLogScroll + 1, 'scrolling back to already-loaded logs does not re-read');
     assert.equal(logRequests.at(-1).failures, 'true');
     assert.equal(await filter.locator('option[value="2"]').textContent(), '#2 · 已撤销 Key 的分组 · kept-model');
     assert.deepEqual(await logs.locator('th').allTextContents(), ['时间', '配置', '耗时', '结果', '类型 / 代码', '摘要', 'Request ID']);
@@ -459,7 +483,8 @@ window.controller=helperGalleryAdmin(document.getElementById('admin'),{request})
     assert.equal(logRequests.at(-1).config_id, '2'); assert.equal(logRequests.at(-1).before_id, undefined);
     failLogs = true; await failures.check(); await logs.getByText('生成日志读取失败：记录暂时不可用。').waitFor();
     assert.equal(await logs.locator('table').count(), 0, 'a 503 does not display the previous table');
-    failLogs = false; await filter.selectOption(''); await failedRow.waitFor();
+    failLogs = false; await gotoSection('configs'); await gotoSection('logs'); await failedRow.waitFor();
+    await filter.selectOption(''); await failedRow.waitFor();
     // The model is a picker over the Key's real list. A saved name outside that list is kept as an
     // explicit custom value instead of being swapped for a listed one.
     const modelSelect = () => page.locator('[name=gallery_model]'), customModel = () => page.locator('[name=gallery_model_custom]');
@@ -498,10 +523,10 @@ window.controller=helperGalleryAdmin(document.getElementById('admin'),{request})
     await page.locator('[name=gallery_enabled]').uncheck(); await page.getByText('自动生成已暂停。', { exact: true }).waitFor();
     const priorLogReads = logRequests.length;
     await page.locator('.helper-gallery-admin-form').getByRole('button', { name: '生成一轮', exact: true }).click(); await page.getByText('本轮生成已结束，可在「作品预览」查看作品。', { exact: true }).waitFor({ timeout: 8000 });
-    assert.equal(logRequests.length, priorLogReads, 'the poll does not read a hidden log tab');
-    await close(); await tab('logs'); await failedRow.waitFor();
-    assert.equal(logRequests.length, priorLogReads + 1, 'logs reload once when reopened after a config stops running');
-    await tab('configs'); assert.equal(writes.filter(value => value.path.endsWith('/run')).length, 1);
+    assert.equal(logRequests.length, priorLogReads, 'the poll does not read an offscreen log section');
+    await close(); await gotoSection('logs'); await failedRow.waitFor();
+    assert.equal(logRequests.length, priorLogReads + 1, 'logs reload once when scrolled back into view after a config stops running');
+    await gotoSection('configs'); assert.equal(writes.filter(value => value.path.endsWith('/run')).length, 1);
     const runsBeforeReset = writes.filter(value => value.path.endsWith('/run')).length;
     await edit(1); await timeoutControl.fill(''); await page.getByRole('button', { name: '保存配置', exact: true }).click();
     await page.getByText('配置已保存。', { exact: true }).waitFor();
@@ -520,10 +545,12 @@ window.controller=helperGalleryAdmin(document.getElementById('admin'),{request})
     await model.fill('kept-model'); await page.locator('[name=gallery_api_format]').selectOption('chat');
     assert.doesNotMatch(await advice.innerText(), /网关列出/); await close();
     failedLog.api_format = 'chat'; // the joined current config changed; the request snapshot did not
-    await tab('logs'); await failedRow.getByText(/本次请求接口 Responses/).waitFor();
+    await refresh();
+    await Promise.all([page.waitForResponse(response => response.url().includes('/gallery/logs?')), gotoSection('logs')]);
+    await failedRow.getByText(/本次请求接口 Responses/).waitFor();
     await failedRow.getByRole('button', { name: '复制该条诊断' }).click();
     assert.match(await page.evaluate(() => window.COPIED), /本次请求接口 responses/);
-    await tab('configs');
+    await gotoSection('configs');
     delete failedLog.effort_hint; Object.assign(failedLog, originalFailure);
     await row(2).locator('[data-schedule]').click(); await page.getByText('自动生成已暂停。', { exact: true }).waitFor(); assert.equal(configs.get(2).enabled, false);
     await page.getByRole('button', { name: '新增配置', exact: true }).click(); const picker = page.getByRole('combobox', { name: '选择要添加的分组', exact: true });
@@ -573,14 +600,14 @@ window.controller=helperGalleryAdmin(document.getElementById('admin'),{request})
     assert.equal(await runButton(1).isDisabled(), true);
     await page.getByText('本轮生成已结束，可在「作品预览」查看作品。', { exact: true }).waitFor();
     assert.equal(writes.at(-1).path, '/_helper/api/admin/gallery/configs/52/run');
-    const sharedPanel = page.locator('.helper-gallery-comparison'); assert.equal(await sharedPanel.isVisible(), false); await tab('comparison');
+    const sharedPanel = page.locator('.helper-gallery-comparison'); assert.equal(await sharedPanel.isVisible(), true); await gotoSection('comparison');
     await page.locator('[name=gallery_comparison_config_ids][value="1"]').check(); await page.locator('[name=gallery_comparison_config_ids][value="52"]').check(); assert.equal(await page.locator('[name=gallery_comparison_config_ids][value="2"]').isDisabled(), true);
     assert.match(await sharedPanel.innerText(), /门户只展示已勾选配置的作品，暂停同题定时不改变名单/);
     const commonPrompt = '所有分组请用 SVG 创作相同主题：海边落日。';
     assert.equal(await page.locator('[name=gallery_comparison_prompt]').inputValue(), '请生成一个精美、有创意、可交互的独立 HTML 或 SVG 作品。只输出完整代码，不使用外部资源。');
     await page.locator('[name=gallery_comparison_prompt]').fill(commonPrompt); await page.getByRole('button', { name: '保存同题设置', exact: true }).click(); await page.getByText('同题设置已保存。', { exact: true }).waitFor();
     assert.deepEqual(writes.find(value=>value.path.endsWith('/comparison')&&value.method==='PUT').body, { config_ids: [1,52], prompt: commonPrompt, interval_minutes: 30, enabled: false });
-    await tab('configs');
+    await gotoSection('configs');
     assert.equal(await row(1).locator('[data-schedule],[data-run-config]').count(), 0, 'pausing a saved round never enables independent generation');
     const rosterWrites = writes.length;
     await selected(1).uncheck(); await selected(51).check();
@@ -590,32 +617,37 @@ window.controller=helperGalleryAdmin(document.getElementById('admin'),{request})
     assert.deepEqual(comparisonConfig.config_ids, [1, 52]); assert.equal(writes.length, rosterWrites);
     await bulk.getByRole('button', { name: '恢复已保存名单' }).click();
     assert.equal(await selected(1).isChecked(), true); assert.equal(await selected(51).isChecked(), false);
-    await row(1).getByRole('button', { name: '同题已暂停', exact: true }).click(); assert.equal(await sharedPanel.isVisible(), true, 'membership link opens shared settings');
+    await row(1).getByRole('button', { name: '同题已暂停', exact: true }).click(); assert.equal(await inViewport(sharedPanel), true, 'membership link scrolls to shared settings');
     await edit(52); assert.equal(await page.locator('[name=gallery_prompt]').count(), 0); assert.equal(await page.locator('[name=gallery_reasoning_effort]').inputValue(), 'default');
     assert.equal(await timeoutControl.isVisible(), true, 'shared participants keep per-group timeout setting');
     await timeoutControl.fill('900'); await page.getByRole('button', { name: '保存配置', exact: true }).click(); await page.getByText('配置已保存。', { exact: true }).waitFor();
     assert.equal(configs.get(52).timeout_seconds, 900);
     assert.equal(writes.at(-1).body.max_output_tokens, 4096, 'changing the timeout of a shared participant keeps its saved budget');
     assert.equal('prompt' in writes.at(-1).body, false);
-    await tab('comparison'); await page.locator('[name=gallery_comparison_enabled]').check(); await page.getByText('同题定时已开启。', { exact: true }).waitFor(); await page.locator('[name=gallery_comparison_enabled]').uncheck(); await page.getByText('同题定时已暂停，当前一轮会继续完成。', { exact: true }).waitFor();
-    // A run that finished while the panel was closed, with no client-visible running state to
-    // invalidate the cache, must still appear on the next expansion.
+    await gotoSection('comparison'); await page.locator('[name=gallery_comparison_enabled]').check(); await page.getByText('同题定时已开启。', { exact: true }).waitFor(); await page.locator('[name=gallery_comparison_enabled]').uncheck(); await page.getByText('同题定时已暂停，当前一轮会继续完成。', { exact: true }).waitFor();
+    // A run that finished while the log section was offscreen reloads once invalidated and scrolled into view.
+    await gotoSection('configs');
     logItems.unshift({ ...failedLog, id: 6, config_name: '关闭期间完成的配置', summary: null, diagnostic: null, error: '模型网关限流或额度受限（HTTP 429），本次不会自动重试' });
-    // Opening after a completed standalone run refreshes the cached rows. Wait for that
-    // request (not a still-visible cached row) before counting the shared round's reload.
-    await Promise.all([page.waitForResponse(response => response.url().includes('/gallery/logs?')), tab('logs')]);
+    const readsBeforeRefresh = logRequests.length;
+    await refresh();
+    assert.equal(logRequests.length, readsBeforeRefresh, 'refreshing while logs are offscreen defers the log read');
+    await Promise.all([page.waitForResponse(response => response.url().includes('/gallery/logs?')), gotoSection('logs')]);
     await logs.getByText('关闭期间完成的配置').waitFor(); logItems.shift();
     await failedRow.waitFor(); const beforeComparisonLogReads = logRequests.length;
-    await tab('comparison');
+    await gotoSection('comparison');
     const beforeRound = writes.length; acceptDialog = false;
     await sharedPanel.getByRole('button', { name: '同题生成一轮', exact: true }).click();
     assert.match(lastDialog, /实际消耗/); assert.equal(writes.length, beforeRound); acceptDialog = true;
     await sharedPanel.getByRole('button', { name: '同题生成一轮', exact: true }).click();
     await sharedPanel.getByRole('button', { name: '终止本轮' }).waitFor();
-    await tab('logs'); await failedRow.waitFor(); const openLogReads = logRequests.length;
-    assert.equal(openLogReads, beforeComparisonLogReads + 1);
-    await sharedPanel.getByText('本轮同题对比已结束，可在「作品预览」查看各配置的作品。', { exact: true }).waitFor({ state: 'attached', timeout: 8000 }); assert.equal(comparisonRound.status, 'partial');
-    await failedRow.waitFor(); assert.equal(logRequests.length, openLogReads + 1, 'a round refreshes the open log tab once'); await tab('comparison');
+    await gotoSection('logs'); await failedRow.waitFor(); const openLogReads = logRequests.length;
+    assert.equal(openLogReads, beforeComparisonLogReads, 'scrolling back to already-loaded logs does not re-read');
+    await Promise.all([
+      page.waitForResponse(response => response.url().includes('/gallery/logs?')),
+      sharedPanel.getByText('本轮同题对比已结束，可在「作品预览」查看各配置的作品。', { exact: true }).waitFor({ state: 'attached', timeout: 8000 }),
+    ]);
+    assert.equal(comparisonRound.status, 'partial');
+    await failedRow.waitFor(); assert.equal(logRequests.length, openLogReads + 1, 'a round refreshes the visible log section once'); await gotoSection('comparison');
     // Every round here is simulated locally. Distinguish a stale tab's stop from a
     // subsequent explicit stop, and keep the form locked through the status read-back.
     const sharedRun = sharedPanel.getByRole('button', { name: '同题生成一轮', exact: true });
@@ -669,8 +701,12 @@ window.controller=helperGalleryAdmin(document.getElementById('admin'),{request})
     await page.locator('[name=gallery_comparison_prompt]').fill(commonPrompt+' 保留编辑。'); rejectComparison=true; await page.getByRole('button',{name:'保存同题设置',exact:true}).click(); await page.getByText('同题设置暂时无法保存，请重试。',{exact:true}).waitFor(); assert.equal(await page.locator('[name=gallery_comparison_prompt]').inputValue(),commonPrompt+' 保留编辑。'); rejectComparison=false;
     await page.getByRole('button',{name:'退出同题配置',exact:true}).click(); await page.getByText('已退出同题配置，作品已保留。',{exact:true}).waitFor(); assert.equal(comparisonConfig,null); assert.equal(comparisonRound.items.length,3); assert.match(await row(1).innerText(),/已暂停/);
     assert.match(lastDialog, /门户将按分组权限展示所有配置的保留作品/);
-    await tab('configs'); await more(52); await row(52).getByRole('button',{name:/^查看配置 /}).click(); await page.waitForFunction(()=>window.VIEW_CREATED===true && window.VIEW_SOURCE===52);
-    await tab('configs'); await more(52);
+    await gotoSection('configs'); await more(52); await row(52).getByRole('button',{name:/^查看配置 /}).click();
+    await page.waitForFunction(()=>window.VIEW_CREATED===true && window.VIEW_CREATES===1 && window.VIEW_SOURCE===52);
+    assert.equal(await inViewport(section('preview')), true, 'row work action scrolls to the preview section');
+    await gotoSection('configs'); await gotoSection('preview');
+    assert.equal(await page.evaluate(() => window.VIEW_CREATES), 1, 'scrolling back to preview reuses the existing viewer');
+    await gotoSection('configs'); await more(52);
     const remove = page.getByRole('button', { name: '删除', exact: true }), beforeDelete = writes.length;
     acceptDialog = false; await remove.click(); assert.match(lastDialog, /将同时删除该配置下的全部历史作品，且不可恢复/); assert.equal(writes.length, beforeDelete);
     acceptDialog = true; rejectDelete = true; await edit(52); await model.fill('pending'); await remove.click(); await page.getByText('正在生成，不能删除此配置。', { exact: true }).waitFor(); assert.equal(await model.inputValue(), 'pending');
@@ -694,12 +730,23 @@ window.controller=helperGalleryAdmin(document.getElementById('admin'),{request})
       const cell = node.closest('td').getBoundingClientRect(), rect = node.getBoundingClientRect();
       return rect.left >= cell.left && rect.right <= cell.right && node.scrollWidth <= node.clientWidth;
     })), true, 'platform and aliases fit the dark, narrow card');
-    for (const key of ['configs', 'comparison', 'logs', 'preview']) {
-      await tab(key);
+    for (const key of ['configs', 'comparison', 'preview', 'logs']) {
+      await gotoSection(key);
+      if (key === 'preview') await page.waitForFunction(() => window.VIEW_CREATED === true);
       if (key === 'logs') await failedRow.waitFor();
-      assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true, `320px ${key} tab does not overflow`);
+      assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true, `320px ${key} section does not overflow`);
     }
-    await tab('configs'); assert.equal(await page.evaluate(() => window.VIEW_DESTROYED), true, 'leaving preview tears down its feed');
+    const mobileCards = await page.locator('.helper-gallery-admin-catalog .card, #gallery-comparison, #gallery-preview, #gallery-logs').evaluateAll(nodes => nodes.map(node => {
+      const r = node.getBoundingClientRect();
+      return { x: Math.round(r.x), width: Math.round(r.width) };
+    }));
+    assert.equal(mobileCards.length, 4);
+    assert.equal(mobileCards.every(box => box.x === mobileCards[0].x && box.width === mobileCards[0].width), true, 'all four cards align on 320px mobile');
+    const mobileLogReads = logRequests.length;
+    await gotoSection('configs'); await gotoSection('preview'); await gotoSection('logs');
+    assert.equal(await page.evaluate(() => window.VIEW_CREATES), 1, 'scrolling back to preview on mobile reuses the ready viewer');
+    assert.equal(logRequests.length, mobileLogReads, 'scrolling back to logs on mobile does not re-read');
+    await gotoSection('configs');
     await more(1);
     assert.equal(await row(1).locator('.helper-gallery-more').evaluate(node => { const rect = node.getBoundingClientRect(); return rect.left >= 0 && rect.right <= innerWidth && rect.top >= 0 && rect.bottom <= innerHeight; }), true, 'mobile menu fits the viewport');
     await page.keyboard.press('Escape'); await edit(1);
@@ -707,7 +754,7 @@ window.controller=helperGalleryAdmin(document.getElementById('admin'),{request})
     await close();
     await page.setViewportSize({ width: 1440, height: 1100 }); await page.evaluate(() => document.documentElement.classList.remove('dark'));
     // An opened last-round list must survive the run polling below: it is re-rendered for shared data only.
-    await tab('comparison');
+    await gotoSection('comparison');
     const roundDetails = page.locator('details.helper-gallery-admin-round-details');
     if (await roundDetails.getAttribute('open') === null) await roundDetails.locator(':scope > summary').click();
     assert.notEqual(await roundDetails.getAttribute('open'), null, 'the last round starts expanded');
@@ -773,7 +820,7 @@ window.controller=helperGalleryAdmin(document.getElementById('admin'),{request})
     // A round holding a blocked legacy config is never requested, by hand or when its timer is
     // switched on. The panel names the configuration; adjusting the participants restores the round.
     const sharedForm = page.locator('form.helper-gallery-comparison-form'), comparisonSummary = sharedPanel.locator(':scope > .card-header .caption');
-    await tab('comparison');
+    await gotoSection('comparison');
     await page.locator('[name=gallery_comparison_config_ids][value="63"]').check(); await page.locator('[name=gallery_comparison_config_ids][value="64"]').check();
     assert.match(await page.locator('label.check-chip').filter({ has: page.locator('[name=gallery_comparison_config_ids][value="63"]') }).innerText(), /#63（档位重复）/);
     await page.getByRole('button', { name: '保存同题设置', exact: true }).click(); await page.getByText('同题设置已保存。', { exact: true }).waitFor();
@@ -793,7 +840,7 @@ window.controller=helperGalleryAdmin(document.getElementById('admin'),{request})
     await edit(64); await page.locator('[name=gallery_reasoning_effort]').selectOption('high');
     // The editor closes only after the save and the conflict refresh have both completed.
     await page.getByRole('button', { name: '保存配置', exact: true }).click(); await page.locator('[name=gallery_model]').waitFor({ state: 'hidden', timeout: 8000 });
-    await tab('comparison'); assert.equal(await sharedForm.locator('.helper-gallery-admin-conflict').innerText(), '');
+    await gotoSection('comparison'); assert.equal(await sharedForm.locator('.helper-gallery-admin-conflict').innerText(), '');
     assert.equal(await sharedForm.getByText('参测配置的旧「关闭」档位与同分组另一配置重复，本轮不会按定时生成；请调整参测配置或为其选择不同档位。', { exact: true }).count(), 0);
     assert.doesNotMatch(await comparisonSummary.innerText(), /档位重复/);
     assert.doesNotMatch(await row(63).innerText(), /档位重复/);
@@ -804,7 +851,7 @@ window.controller=helperGalleryAdmin(document.getElementById('admin'),{request})
     assert.deepEqual(comparisonConfig.config_ids, [63, 64]);
     await page.getByRole('button', { name: '退出同题配置', exact: true }).click(); await page.getByText('已退出同题配置，作品已保留。', { exact: true }).waitFor(); assert.equal(comparisonConfig, null);
     // Outside a comparison, deleting the other setup recovers the blocked row the same way.
-    await tab('configs'); assert.match(await row(65).innerText(), /档位重复/); assert.equal(await runButton(65).isDisabled(), true);
+    await gotoSection('configs'); assert.match(await row(65).innerText(), /档位重复/); assert.equal(await runButton(65).isDisabled(), true);
     await more(66); await row(66).getByRole('button', { name: '删除', exact: true }).click(); await page.getByText('配置和历史作品已删除。', { exact: true }).waitFor();
     assert.equal(configs.has(66), false); assert.doesNotMatch(await row(65).innerText(), /档位重复/); assert.equal(await runButton(65).isDisabled(), false, 'the row blocked by the deleted setup recovers on its own');
     assert.equal(writes.filter(value => value.path.endsWith('/comparison/run')).length, comparisonRunsBefore, 'no round was requested while a conflict was being resolved');
@@ -812,12 +859,12 @@ window.controller=helperGalleryAdmin(document.getElementById('admin'),{request})
     const noneLog = { ...otherLog, id: 7, config_id: 61, config_name: '旧关闭档位', model: 'legacy-model', api_format: 'chat', reasoning_effort: 'none', status: 'failed', error: '模型输出在到达长度上限时被截断，未得到可展示的作品；可降低思考强度、缩短提示词或更换模型，本次不会自动重试', diagnostic: 'chat items=message parts=text thought=0 status=length reason=-', summary: null };
     logItems.unshift(noneLog);
     try {
-      await Promise.all([page.waitForResponse(response => response.url().includes('/gallery/logs?')), tab('logs')]);
+      await Promise.all([page.waitForResponse(response => response.url().includes('/gallery/logs?')), gotoSection('logs')]);
       const historyRow = logs.getByRole('row').filter({ hasText: '旧关闭档位' }); await historyRow.waitFor();
       assert.match(await historyRow.innerText(), /legacy-model · none · 当前接口 Chat Completions/);
       await historyRow.getByRole('button', { name: '复制该条诊断' }).click();
       assert.match(await page.evaluate(() => window.COPIED), /配置「旧关闭档位」#61（[\s\S]*思考强度 none[\s\S]*诊断：chat items=message parts=text thought=0 status=length reason=-$/);
-    } finally { logItems.shift(); await tab('configs'); }
+    } finally { logItems.shift(); await gotoSection('configs'); }
     // ---- Model modelPicker -------------------------------------------------------
     // The modelPicker reads what each Key really lists. A reply for a Key left meanwhile arrives late
     // and is dropped; the name on screen is kept, never swapped for a listed one.
@@ -894,7 +941,7 @@ window.controller=helperGalleryAdmin(document.getElementById('admin'),{request})
     assert.equal(await scheduleSwitch.isDisabled(), true, 'an untested setup cannot switch its timer on');
     assert.equal(await formRun().isDisabled(), false, 'a deliberate single round is not gated by the test');
     await page.getByText('当前设置尚未通过测试生成：开启定时或新加入同题对比前，请先「测试生成」。', { exact: true }).waitFor();
-    await close(); await tab('comparison');
+    await close(); await gotoSection('comparison');
     assert.equal(await participant(1).isDisabled(), true, 'an untested setup cannot be newly checked');
     assert.match(await page.locator('label.check-chip').filter({ has: page.locator('[name=gallery_comparison_config_ids][value="1"]') }).innerText(), /#1（需测试）$/);
     await edit(1);
@@ -987,8 +1034,10 @@ window.controller=helperGalleryAdmin(document.getElementById('admin'),{request})
     assert.equal(testPosts(), posts + 1); assert.equal(await startTest().isEnabled(), true); rejectTest = null;
     await closeTest();
     // The management preview's work modal offers the same dialog for the configuration as saved now.
-    // The page was reloaded above, so the management preview is created again first.
-    await more(1); await row(1).getByRole('button', { name: /^查看配置 / }).click(); await page.waitForFunction(() => !!window.VIEW_OPTIONS);
+    // Clicking the row work action focuses config #1 in the existing viewer without recreating it.
+    await gotoSection('configs');
+    await more(1); await row(1).getByRole('button', { name: /^查看配置 / }).click();
+    await page.waitForFunction(() => !!window.VIEW_OPTIONS && window.VIEW_SOURCE === 1 && window.VIEW_CREATES === 1);
     await page.evaluate(() => { const node = document.createElement('div'); node.id = 'real-feed'; document.body.append(node); window.realFeed = window.realHelperGallery(node, window.VIEW_OPTIONS); });
     const realFeed = page.locator('#real-feed');
     await realFeed.getByRole('button', { name: '查看作品：最近作品', exact: true }).click();
@@ -1042,7 +1091,7 @@ window.controller=helperGalleryAdmin(document.getElementById('admin'),{request})
     // runs with; an empty field is sent as null, never as that budget.
     const saves = () => writes.filter(value => value.path === '/_helper/api/admin/gallery/configs/1' && value.method === 'PUT').map(value => value.body);
     const saveForm = () => page.getByRole('button', { name: '保存配置', exact: true }).click();
-    await tab('configs'); requireTestOnChange = true; configs.get(1).test_required = true;
+    await gotoSection('configs'); requireTestOnChange = true; configs.get(1).test_required = true;
     await refresh();
     await row(1).getByText('需测试', { exact: true }).waitFor();
     await edit(1);
@@ -1187,7 +1236,7 @@ window.controller=helperGalleryAdmin(document.getElementById('admin'),{request})
     comparisonConfig = { config_ids: [1, 63, 64], prompt: commonPrompt, interval_minutes: 30, enabled: false, next_at: null, running: false };
     configs.get(1).test_required = true; configs.get(63).test_required = true; configs.get(65).test_required = true;
     await refresh();
-    await tab('comparison'); await sharedPanel.locator('.helper-gallery-admin-status').getByText('需测试', { exact: true }).waitFor();
+    await gotoSection('comparison'); await sharedPanel.locator('.helper-gallery-admin-status').getByText('需测试', { exact: true }).waitFor();
     assert.match(await comparisonSummary.innerText(), /3 个参与配置 · 定时已暂停 · 需测试$/);
     assert.match(await sharedForm.innerText(), /配置 #1、#63 的当前设置尚未通过测试生成，本轮不会生成，也不会开启定时。请先为其「测试生成」，或将其移出参测配置。/);
     assert.equal(await sharedRun.isDisabled(), true); assert.equal(await page.locator('[name=gallery_comparison_enabled]').isDisabled(), true);
@@ -1230,16 +1279,30 @@ window.controller=helperGalleryAdmin(document.getElementById('admin'),{request})
     }
     await page.reload(); await row(206).waitFor();
     assert.equal(await rowCount(), 6); assert.equal(await selected(201).isChecked(), true);
+    assert.equal(await page.evaluate(() => window.VIEW_CREATED), undefined, 'preview stays idle after reload until scrolled or clicked');
     await capture(page, 'config-table.png');
     await page.setViewportSize({ width: 320, height: 720 });
     await page.evaluate(() => document.documentElement.classList.add('dark'));
     await page.waitForTimeout(350); // Let the upstream color transitions finish before capture.
-    assert.equal(await page.locator('.helper-gallery-toolbar .helper-subnav').evaluate(node => node.scrollWidth <= node.clientWidth), true, 'all four tabs fit 320px');
+    assert.equal(await page.locator('.helper-subnav, [data-gallery-tab]').count(), 0, 'no internal secondary tabs on mobile');
+    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true, 'flattened page fits 320px');
+    await gotoSection('configs');
     await page.screenshot({ path: path.join(screenshots, 'config-table-320-dark.png') });
-    await page.setViewportSize({ width: 1440, height: 1100 });
+    await page.setViewportSize({ width: 1440, height: 1100 }); await page.evaluate(() => document.documentElement.classList.remove('dark'));
+    assert.equal(await page.evaluate(() => window.VIEW_CREATED), undefined, 'preview stays idle at top before row work action');
+    await more(201); await row(201).getByRole('button', { name: /^查看配置 / }).click();
+    await page.waitForFunction(() => window.VIEW_CREATED === true && window.VIEW_CREATES === 1 && window.VIEW_SOURCE === 201);
+    assert.equal(await inViewport(section('preview')), true, 'clicking row work from a fresh page initializes and scrolls to preview');
+    await gotoSection('configs'); await more(205); await row(205).getByRole('button', { name: /^查看配置 / }).click();
+    await page.waitForFunction(() => window.VIEW_CREATES === 1 && window.VIEW_SOURCE === 205);
     configs.clear(); keys=[]; comparisonConfig=null; await page.reload(); await page.getByText('还没有配置模型分组',{exact:true}).waitFor(); await page.getByText('已读取 4 个上游分组，尚无可用的分组 API Key。',{exact:false}).waitFor(); assert.equal(await page.getByRole('button',{name:'新增配置',exact:true}).isEnabled(),true); await capture(page, 'empty-no-key.png');
     keyError='可用 Key 查询失败'; await refresh(); await page.getByText('API Key 目录暂不可用，请刷新后确认可用的分组 Key。',{exact:true}).waitFor();
-    assert.equal(await page.evaluate(()=>localStorage.length+sessionStorage.length),0); await tab('preview'); await page.waitForFunction(()=>window.VIEW_CREATED===true); await page.evaluate(()=>document.getElementById('admin').remove()); await page.waitForFunction(()=>window.VIEW_DESTROYED===true); assert.deepEqual(errors,[]);
-    console.log(JSON.stringify({passed:true,screenshots,checks:['official group platform SVG and badges, display and Key aliases, missing directory fallback','centered comparison timer and wrapping phone caption','filters, pagination and cross-page draft keyed by config ID','dirty editor and comparison navigation guard','cancelled requests, stale schedule protection and inline rollback','320px tabs and menu fit, preview is disposed on exit','persisted list without automatic form/grid','same-group add/edit/select by config ID and Key ownership', 'single run and in-flight guard', 'cancel, conflict and confirmed config deletion','scheduled run noticed on editor open releases the run buttons','opened round list survives run polling','stale poll read dropped after a pause','failed pause keeps polling the active run','Key names, reasoning strength and per-group timeout safe payload','native switch geometry','revoked-key and options-failure pause','official no-Key groups remain visible','new saves and failed edits retained','shared membership links and operations','stale stop never targets a newer round','stop read-back recovery, preserved work and editing participants/prompt','refresh retains draft and jobs','catalog failure and retry','meaningful empty state','mobile/dark and lazy-view cleanup','retired none level is neither offered nor submitted','converted legacy none equal to a sibling is kept, named and never run','round holding a blocked config is refused until the participants change','history keeps the level a past run was sent with','model picker lists what the Key really offers and keeps unlisted names as explicit custom values','late model list for a Key left meanwhile is dropped; a name typed meanwhile is kept','listed levels are marked in place and never move the saved level','an untested setup cannot switch its timer on or newly join a comparison, but runs by hand','cancelled confirmation sends nothing and a double click sends one paid request','test reply is rendered in a sandbox frame and never published as a work','failed and non-displayable replies are shown as such and do not pass','a lost status read is retried without repeating the request','an existing untested member can be unchecked and saved','a test elsewhere withholds generation until the server releases the slot','a migrated setup shows the budget it runs with and a new one leaves it to the gateway','an invalid or unfinished budget can be neither tested nor saved','a draft test and the save of the same form send the same budget; a cleared field is sent as null','enabling, editing another field and a shared participant keep the saved budget','a changed budget needs a passing test of its own before the timer switches on','a saved budget that cannot be sent as reported withholds the test instead of being dropped','a saved budget a response did not state is kept by an untouched save and sent only once typed or cleared']},null,2));
+    assert.equal(await page.evaluate(()=>localStorage.length+sessionStorage.length),0); await gotoSection('preview'); await page.waitForFunction(()=>window.VIEW_CREATED===true);
+    const logsBeforeDestroy = logRequests.length;
+    await page.evaluate(()=>document.getElementById('admin').remove()); await page.waitForFunction(()=>window.VIEW_DESTROYED===true);
+    await page.evaluate(() => { window.dispatchEvent(new Event('resize')); window.dispatchEvent(new Event('scroll')); });
+    assert.equal(logRequests.length, logsBeforeDestroy, 'destroyed view starts no further log reads');
+    assert.deepEqual(errors,[]);
+    console.log(JSON.stringify({passed:true,screenshots,checks:['official group platform SVG and badges, display and Key aliases, missing directory fallback','flattened four-section vertical layout with aligned widths and no secondary tabs','centered comparison timer and wrapping phone caption','filters, pagination and cross-page draft keyed by config ID','dirty editor and comparison navigation guard','cancelled requests, stale schedule protection and inline rollback','320px stacked cards and menu fit, preview and observers are disposed on exit','persisted list without automatic form/grid','same-group add/edit/select by config ID and Key ownership', 'single run and in-flight guard', 'cancel, conflict and confirmed config deletion','scheduled run noticed on editor open releases the run buttons','opened round list survives run polling','stale poll read dropped after a pause','failed pause keeps polling the active run','Key names, reasoning strength and per-group timeout safe payload','native switch geometry','revoked-key and options-failure pause','official no-Key groups remain visible','new saves and failed edits retained','shared membership links and operations','stale stop never targets a newer round','stop read-back recovery, preserved work and editing participants/prompt','refresh retains draft and jobs','catalog failure and retry','meaningful empty state','mobile/dark and lazy-view cleanup','retired none level is neither offered nor submitted','converted legacy none equal to a sibling is kept, named and never run','round holding a blocked config is refused until the participants change','history keeps the level a past run was sent with','model picker lists what the Key really offers and keeps unlisted names as explicit custom values','late model list for a Key left meanwhile is dropped; a name typed meanwhile is kept','listed levels are marked in place and never move the saved level','an untested setup cannot switch its timer on or newly join a comparison, but runs by hand','cancelled confirmation sends nothing and a double click sends one paid request','test reply is rendered in a sandbox frame and never published as a work','failed and non-displayable replies are shown as such and do not pass','a lost status read is retried without repeating the request','an existing untested member can be unchecked and saved','a test elsewhere withholds generation until the server releases the slot','a migrated setup shows the budget it runs with and a new one leaves it to the gateway','an invalid or unfinished budget can be neither tested nor saved','a draft test and the save of the same form send the same budget; a cleared field is sent as null','enabling, editing another field and a shared participant keep the saved budget','a changed budget needs a passing test of its own before the timer switches on','a saved budget that cannot be sent as reported withholds the test instead of being dropped','a saved budget a response did not state is kept by an untouched save and sent only once typed or cleared']},null,2));
   } finally { await browser.close(); await new Promise(resolve=>server.close(resolve)); }
 })().catch(error=>{console.error(error);process.exitCode=1});

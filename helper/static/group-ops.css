@@ -81,6 +81,10 @@
 .group-ops .go-detail > summary > div { display: inline-flex; max-width: calc(100% - 1.5rem); vertical-align: middle; }
 .group-ops .go-detail > summary > .go-info { flex-direction: column; gap: .25rem; }
 .group-ops .go-detail > :is(.caption, .notice) { margin-bottom: .5rem; }
+.group-ops .go-history { border-top: 1px solid #f3f4f6; }
+.dark .group-ops .go-history { border-color: #334155; }
+.group-ops .go-history-head { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem 1rem; padding: 1rem 1.5rem; }
+.group-ops .go-history-head h3 { font-size: .875rem; font-weight: 500; }
 .group-ops .go-log > .go-detail { padding: .5rem 1.5rem; }
 .group-ops .go-log > .go-detail[open] { padding-bottom: 1rem; }
 .group-ops .go-log .go-detail > .button { margin-top: .75rem; }

@@ -62,6 +62,7 @@ function shell({ native = true, open = true, child = origin, frame = setup, dark
         const data = { status: { upstream_url: origin, mail_configured: false, mail_problem_text: '尚未配置 SMTP', engine: {} },
           'email-templates': templates, 'mail-history': { items: [], total: 0, page: 1, page_size: 20, max_id: null },
           accounts: [], automations: [], rules: [], schedules: [], 'smtp-settings': { configured: false },
+          compatibility: {checks: []}, audit: [], 'gallery/logs': {items:[], total:0}, 'group-ops/campaigns': {campaigns:[]},
           'group-ops': { native_ui: true, campaigns: [], timezone: 'Asia/Shanghai', groups: [
             { id: 1, platform: 'openai', name: '测试分组', status: 'active', subscription_type: 'standard', rate_multiplier: '1.2' }] },
           gallery: { groups: [{ config_id: 1, group_id: 1, key_id: 1, model: 'model-test', name: '主力', api_format: 'chat' }] },
@@ -85,13 +86,13 @@ function shell({ native = true, open = true, child = origin, frame = setup, dark
       const card = await frame.locator('#rules-users .card').boundingBox();
       assert.equal(nav.y, 65 + (width >= 768 ? 32 : 16));
       assert.equal(nav.height, 54);
-      const tabs = frame.locator('#main > .helper-subnav');
-      const row = await tabs.boundingBox();
-      assert.equal(row.x, card.x, 'the subnavigation sits on the content edge, never inside a card');
-      assert.equal(row.y - nav.y - nav.height, 12);
-      assert.equal(card.y - row.y - row.height, 16);
+      assert.equal(card.y - nav.y - nav.height, 24, 'first card follows the primary navigation directly');
       assert.equal(await frame.locator('.connection-card').isVisible(), false);
-      assert.equal(await tabs.locator('a').count(), 3);
+      assert.equal(await frame.locator('.helper-subnav,.helper-subtab,[data-gallery-tab]').count(), 0);
+      await frame.locator('#system-mail').waitFor();
+      await frame.locator('#rules-automations').waitFor();
+      assert.deepEqual(await frame.locator('#main > [data-block]').evaluateAll(nodes => nodes.map(n => n.dataset.block)),
+        ['rules', 'mail-history', 'automations', 'smtp']);
       assert.equal(await frame.locator('#rules-users .card-body > .mail-setup').count(), 1);
       assert.equal(await frame.locator('body').evaluate(n => n.scrollWidth <= innerWidth), true);
       assert.equal(await frame.locator('body').evaluate(n => getComputedStyle(n, '::before').display), 'none');
@@ -121,27 +122,29 @@ function shell({ native = true, open = true, child = origin, frame = setup, dark
     assert.equal(await p.locator('.card').evaluate(n => getComputedStyle(n).backgroundColor), 'rgba(0, 0, 0, 0)');
     assert.equal(await frame.locator('body').evaluate(() => location.search), '');
     const menu = await frame.locator('.settings-tabs-shell').boundingBox();
-    const row = await frame.locator('.helper-subnav').boundingBox();
-    // The same 1152px column and secondary row must survive both navigation
-    // styles, page-level actions, wide tables and the arrival of async data.
-    for (const [hash, ready, content] of [
-      ['analytics', '[data-gallery-config-id]', '.helper-gallery-admin-catalog .card'],
-      ['rewards', '.metric-ranking', '#main > .card'],
-      ['settlements', '#rewards-settlements', '#rewards-settlements .card'],
-      ['schedules', '#rules-schedules', '#rules-schedules .card'],
-      ['groups', '[name=banner_template]', '.group-ops > .card'],
-      ['group-sync', '[name=source_id]', '.group-ops > .card'],
-      ['rules', '.mail-templates', '#rules-users .card'],
+    // All related blocks exist simultaneously. Width stays the same as the
+    // menu even when a table has more columns than fit inside its card.
+    for (const [hash, ready, selectors] of [
+      ['analytics', '[data-gallery-config-id]', ['#gallery-configs .card', '#gallery-comparison', '#gallery-preview', '#gallery-logs']],
+      ['rewards', '.metric-ranking', ['[data-block=rewards] > .card', '#rewards-settlements .card']],
+      ['schedules', '[name=source_id]', ['#rules-schedules .card', '[data-group-mode=campaign] > .card', '[data-group-mode=sync] > .card']],
+      ['rules', '.mail-templates', ['#rules-users .card', '#mail-history-card', '#rules-automations .card', '#system-mail .card']],
     ]) {
-      await frame.locator(`a[href="#${hash}"]`).first().click();
+      await frame.locator(`#navigation a[href="#${hash}"]`).click();
       await frame.locator(ready).first().waitFor();
-      const section = await frame.locator(content).first().boundingBox();
-      const sub = await frame.locator('.helper-subnav').boundingBox();
-      assert.deepEqual([section.x, section.width], [menu.x, menu.width], `${hash} shares the menu edges`);
-      assert.deepEqual([sub.x, sub.y, sub.height], [row.x, row.y, row.height], `${hash} keeps the same secondary row`);
-      assert.equal(await frame.locator('.card-header .helper-subnav').count(), 0);
+      let previous = menu.y + menu.height;
+      for (const selector of selectors) {
+        const panel = frame.locator(selector).first();
+        await panel.waitFor();
+        const section = await panel.boundingBox();
+        assert.deepEqual([section.x, section.width], [menu.x, menu.width], `${hash} shares the menu edges`);
+        assert(section.y > previous, `${selector} appears below the previous panel`);
+        previous = section.y + section.height;
+      }
+      assert.equal(await frame.locator('.helper-subnav, .helper-subtab, [data-gallery-tab]').count(), 0);
     }
-    await frame.locator('.mail-setup a').click(); await frame.locator('#system-mail').waitFor();
+    await frame.locator('.mail-setup a').click();
+    await frame.locator('.settings-open[href="/_helper/setup#smtp"]').waitFor();
     // Check the actual upstream stops, not just equality of two classes which
     // could both inherit the same accidental override. Hover never submits.
     const save = frame.getByRole('button', { name: '保存并测试连接' });

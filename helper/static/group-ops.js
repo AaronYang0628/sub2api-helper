@@ -113,7 +113,10 @@
       ready.length && data.token ? confirmButton : caption('没有可确认的同步变更。')];
   }
 
-  function editor({ groups, native_ui, unavailable_count, campaigns }, { sync, clock, root, write, requestApi, signal }) {
+  function editor({ groups: initialGroups, native_ui, unavailable_count, campaigns: initialCampaigns }, { sync, clock, root, write, requestApi, signal }) {
+    // Each editor tracks its own shallow snapshot so in-place figure refreshes never hide changes from the sibling.
+    const groups = initialGroups.map(group => ({ ...group }));
+    let campaigns = initialCampaigns;
     const platforms = new Map(groups.map(g => [g.platform, g.platform_name || g.platform]));
     const platform = el('select', { name: 'platform' }, [...platforms].map(([id, label]) => option(id, label)));
     platform.value = groups.find(g => g.status === 'active')?.platform || groups[0].platform;
@@ -167,7 +170,7 @@
     const controls = el('div', { class: 'go-stack' },
       unavailable_count > 0 && notice(`${unavailable_count} 个分组配置不完整，未列入可选范围，请在原站核对。`, 'warning'),
       fields, !sync && bannerWarning, selection, hint, line(preview, count));
-    let version = 0, checks = [];
+    let version = 0, checks = [], hasPreview = false, previewing = false;
     const selected = () => checks.filter(box => box.checked);
     const byId = new Map(groups.map(g => [g.id, g]));
     const samePlatform = () => groups.filter(g => g.platform === platform.value);
@@ -200,6 +203,8 @@
     // Only a preview of the current inputs may arm the one-shot confirmation.
     function invalidate() {
       version++;
+      hasPreview = false;
+      previewing = false;
       output.replaceChildren();
       if (!sync) updateBanner();
       const n = selected().length;
@@ -209,18 +214,29 @@
       for (const box of checks) box.disabled = !box.checked && n >= LIMIT;
     }
 
+    // Drop an armed or in-flight preview without resetting inputs, selections or a completed sync result.
+    function invalidatePreview() {
+      if (hasPreview || previewing) invalidate();
+      else version++;
+    }
+
     function detail(g) {
       if (sync) return g.model_count == null ? '价卡数未知' : `${g.model_count} 条价卡`;
       return g.rate_multiplier == null ? '倍率待核对' : `${g.rate_multiplier}×`;
     }
     function refreshFigures(rows, latest) {
       const fresh = new Map(rows.map(g => [g.id, g]));
-      const changed = !sync && template.value !== 'custom' && selected().some(box => {
-        const group = byId.get(Number(box.value)), live = fresh.get(group.id);
-        return !live || ['platform', 'subscription_type', 'status', 'name', 'is_exclusive', 'rate_multiplier']
-          .some(key => group[key] !== live[key]);
+      const tracked = selected().map(box => byId.get(Number(box.value)));
+      if (sync && source.value && byId.has(Number(source.value))) tracked.push(byId.get(Number(source.value)));
+      const keys = sync
+        ? ['platform', 'subscription_type', 'status', 'name', 'is_exclusive', 'rate_multiplier', 'model_count']
+        : ['platform', 'subscription_type', 'status', 'name', 'is_exclusive', 'rate_multiplier'];
+      const changed = tracked.some(group => {
+        const live = fresh.get(group.id);
+        return !live || keys.some(key => group[key] !== live[key]);
       });
-      campaigns = latest;
+      const campaignsChanged = !sync && latest !== undefined && JSON.stringify(campaigns) !== JSON.stringify(latest);
+      if (latest !== undefined) campaigns = latest;
       for (const group of groups) {
         const live = fresh.get(group.id);
         const matches = live?.platform === group.platform && live.subscription_type === group.subscription_type;
@@ -229,7 +245,7 @@
         if (!sync) group.is_exclusive = matches && live.name === group.name && live.status === 'active' ? live.is_exclusive : null;
       }
       for (const node of selection.querySelectorAll('[data-go-id]')) node.textContent = detail(byId.get(Number(node.dataset.goId)));
-      if (changed) invalidate();
+      if ((changed || campaignsChanged) && (hasPreview || previewing)) invalidate();
       else if (!sync && !output.childElementCount) updateBanner();
     }
 
@@ -285,11 +301,14 @@
       const body = payload();
       if (typeof body === 'string') return output.append(notice(body, 'error'));
       const path = sync ? '/sync' : '/campaigns', request = version;
+      previewing = true;
       preview.disabled = true;
       preview.textContent = '正在预览…';
       try {
         const data = await requestApi(`${BASE}${path}/preview`, 'POST', body, { signal });
         if (request !== version || !root.isConnected) return;
+        previewing = false;
+        hasPreview = true;
         const submit = removals => confirmPreview(request, path, data.token, removals);
         const content = sync ? syncPreview(data, submit) : [campaignInfo(data.preview, clock, true),
           !body.start_at && caption('立即开始的活动以确认创建时为起点，以上为预计时间。'), rates(data.preview.groups),
@@ -307,6 +326,7 @@
             : '无法预览活动，请检查开始时间、倍率减值和持续时间。', 'error'));
       } finally {
         if (request === version) {
+          previewing = false;
           preview.disabled = false;
           preview.textContent = previewLabel;
         }
@@ -318,7 +338,7 @@
       invalidate();
       output.append(caption(sync ? '正在逐组同步…' : '正在创建活动…'));
       try {
-        const result = await write(path + '/confirm', removals ? { token, confirm_removals: true } : { token });
+        const result = await write(path + '/confirm', removals ? { token, confirm_removals: true } : { token }, 'POST', sync ? 'sync' : 'campaign');
         if (!root.isConnected) return;
         checks.forEach(box => { box.checked = false; });
         if (sync) {
@@ -351,43 +371,63 @@
     controls.addEventListener('change', invalidate);
     showPlatform();
     let saved = draft();
-    const title = sync ? '同步分组定价' : '限时倍率优惠';
-    const descriptionText = sync ? '以同平台分组为来源，先预览每个目标的变更。' : '选择参与分组和倍率减值，预览后再确认活动。';
-    return { node: card(title, descriptionText, el('div', { class: 'card-body go-stack' }, controls, output)), invalidate, refreshFigures,
-      dirty: () => draft() !== saved };
+    const title = sync ? '分组同步' : '营销活动';
+    const descriptionText = sync ? '以同平台分组为来源同步模型定价，先预览每个目标的变更。' : '限时倍率优惠：选择参与分组和倍率减值，预览后再确认活动。';
+    return { node: card(title, descriptionText, el('div', { class: 'card-body go-stack' }, controls, output)),
+      invalidate, invalidatePreview, refreshFigures, dirty: () => draft() !== saved };
   }
 
-  async function page(mode = 'campaign') {
-    const sync = mode === 'sync';
-    const label = sync ? '分组同步' : '营销活动';
+  async function page() {
     let data;
-    try { data = await api(BASE); } catch (_) { /* The local activity log does not require an upstream connection. */ }
-    const root = el('fieldset', { class: 'group-ops', 'aria-label': label });
+    try { data = await api(BASE); }
+    catch (error) {
+      if (error?.name === 'AbortError' || error?.status === 401) throw error;
+      /* The local activity log does not require an upstream connection. */
+    }
+    const campaignRoot = el('fieldset', { class: 'group-ops', 'data-group-mode': 'campaign', 'aria-label': '营销活动' });
+    const syncRoot = el('fieldset', { class: 'group-ops', 'data-group-mode': 'sync', 'aria-label': '分组同步' });
     const zone = data?.timezone || state.status.timezone;
-    const clock = !sync && new Intl.DateTimeFormat('zh-CN', { timeZone: zone, dateStyle: 'medium', timeStyle: 'medium', hour12: false });
-    const log = !sync && el('div', { class: 'go-log' });
-    const warning = !sync && el('div', { role: 'status' });
+    const clock = new Intl.DateTimeFormat('zh-CN', { timeZone: zone, dateStyle: 'medium', timeStyle: 'medium', hour12: false });
+    const log = el('div', { class: 'go-log' });
+    const logHint = caption('');
+    const warning = el('div', { role: 'status' });
     const previews = new AbortController();
-    const form = data?.groups.length ? editor(data, { sync, clock, root, write, requestApi, signal: previews.signal }) : null;
-    root.canLeave = () => !form?.dirty() || confirm(`「${label}」有未保存的更改，确认放弃并离开？`);
-    let campaigns = [], reading = null, directory = null;
+    const connected = () => campaignRoot.isConnected || syncRoot.isConnected;
+    let campaigns = null, reading = null, directory = null, busy = false;
+
+    function setBusy(value) {
+      busy = value;
+      campaignRoot.disabled = syncRoot.disabled = value;
+    }
 
     async function requestApi(...args) {
       try { return await api(...args); }
       catch (error) {
-        if (root.isConnected && error.status === 401) disconnected();
+        if (connected() && error.status === 401) disconnected();
         throw error;
       }
     }
+
+    const campaignForm = data?.groups.length ? editor(data, { sync: false, clock, root: campaignRoot, write, requestApi, signal: previews.signal }) : null;
+    const syncForm = data?.groups.length ? editor(data, { sync: true, clock, root: syncRoot, write, requestApi, signal: previews.signal }) : null;
+    campaignRoot.canLeave = () => !campaignForm?.dirty() || confirm('「营销活动」有未保存的更改，确认放弃并离开？');
+    syncRoot.canLeave = () => !syncForm?.dirty() || confirm('「分组同步」有未保存的更改，确认放弃并离开？');
+
     async function refreshDirectory() {
-      if (!form || !root.isConnected) return;
+      if ((!campaignForm && !syncForm) || !connected()) return;
       directory?.abort();
       const controller = directory = new AbortController();
       try {
         const result = await requestApi(BASE, 'GET', undefined, { signal: controller.signal });
-        if (!controller.signal.aborted) form.refreshFigures(result.groups, result.campaigns);
+        if (!controller.signal.aborted && connected()) {
+          campaignForm?.refreshFigures(result.groups, result.campaigns);
+          syncForm?.refreshFigures(result.groups, result.campaigns);
+        }
       } catch (_) {
-        if (!controller.signal.aborted) form.refreshFigures([]);
+        if (!controller.signal.aborted && connected()) {
+          campaignForm?.refreshFigures([]);
+          syncForm?.refreshFigures([]);
+        }
       } finally { if (directory === controller) directory = null; }
     }
 
@@ -395,20 +435,20 @@
       if (c.status !== 'ended' || !c.groups.length || !c.groups.every(g => ['restored', 'cancelled'].includes(g.status))) return;
       return button('删除', async event => {
         event.preventDefault(); // Leave the summary collapsed when the operator cancels.
-        if (root.disabled || !confirm(`确认删除已结束的活动「${c.name}」？只删除本站活动记录，保留审计记录，不修改分组倍率。`)) return;
+        if (campaignRoot.disabled || !confirm(`确认删除已结束的活动「${c.name}」？只删除本站活动记录，保留审计记录，不修改分组倍率。`)) return;
         try {
-          await write(`/campaigns/${c.id}`, undefined, 'DELETE');
-          if (root.isConnected) paint(campaigns.filter(item => item.id !== c.id), false);
+          await write(`/campaigns/${c.id}`, undefined, 'DELETE', 'delete');
+          if (campaignRoot.isConnected) paint(campaigns.filter(item => item.id !== c.id), false);
         } catch (error) {
-          if (root.isConnected) toast(error.status === 409 ? error.message : '无法确认活动是否已删除，请稍后核对活动列表。', true);
+          if (campaignRoot.isConnected) toast(error.status === 409 ? error.message : '无法确认活动是否已删除，请稍后核对活动列表。', true);
         }
       }, 'small danger');
     }
 
     function paint(items, refresh = true) {
       warning.replaceChildren();
-      if (log.childElementCount && JSON.stringify(campaigns) === JSON.stringify(items)) return;
-      if (refresh && log.childElementCount) refreshDirectory();
+      if (campaigns && JSON.stringify(campaigns) === JSON.stringify(items)) return;
+      if (refresh && campaigns) refreshDirectory();
       campaigns = items;
       const expanded = new Map([...log.querySelectorAll('details')].map(d => [d.dataset.campaignId, d.open]));
       log.replaceChildren(...items.map(c => {
@@ -417,13 +457,12 @@
         return el('details', { class: 'go-detail', 'data-campaign-id': c.id, open },
           el('summary', {}, campaignInfo(c, clock, false, deleteAction(c))), rates(c.groups),
           stop && button(stop, async () => {
-            if (root.disabled || !confirm(`确认${stop}「${c.name}」？已生效的分组将尝试恢复原倍率。`)) return;
-            form?.invalidate();
-            try { await write(`/campaigns/${c.id}/stop`, {}); }
-            catch (_) { if (root.isConnected) toast('无法确认活动是否已停止，请核对活动状态。', true); }
+            if (campaignRoot.disabled || !confirm(`确认${stop}「${c.name}」？已生效的分组将尝试恢复原倍率。`)) return;
+            try { await write(`/campaigns/${c.id}/stop`, {}, 'POST', 'stop'); }
+            catch (_) { if (campaignRoot.isConnected) toast('无法确认活动是否已停止，请核对活动状态。', true); }
           }, 'small danger'));
       }));
-      if (!items.length) log.append(empty('暂无营销活动'));
+      logHint.textContent = items.length ? '各分组独立执行和恢复。遇到冲突或失败时，请在原站核对实际倍率。' : '暂无营销活动';
     }
 
     async function readCampaigns() {
@@ -436,32 +475,47 @@
       } finally { if (reading === controller) reading = null; }
     }
 
-    async function write(path, body, method = 'POST') {
-      root.disabled = true;
+    async function write(path, body, method = 'POST', actor = '') {
+      setBusy(true);
       reading?.abort(); // Discard polls started before a create, stop or delete, even during JSON parsing.
+      if (actor !== 'delete') directory?.abort();
+      if (actor === 'campaign') syncForm?.invalidatePreview();
+      else if (actor === 'sync') campaignForm?.invalidatePreview();
+      else if (actor === 'stop') {
+        campaignForm?.invalidatePreview();
+        syncForm?.invalidatePreview();
+      }
       try {
         const result = await requestApi(BASE + path, method, body);
-        if (!sync && root.isConnected && result.campaign) paint([result.campaign, ...campaigns.filter(c => c.id !== result.campaign.id)]);
+        if (campaignRoot.isConnected && result.campaign) paint([result.campaign, ...(campaigns || []).filter(c => c.id !== result.campaign.id)]);
         if (result.results) refreshDirectory();
         return result;
-      } finally { root.disabled = false; }
+      } finally { setBusy(false); }
     }
 
-    const unavailable = sync ? '分组目录暂时无法读取，请稍后重试。' : '分组目录暂时无法读取，仍可查看和停止已有活动。';
-    root.append(form?.node || (data ? empty('暂无分组') : notice(unavailable, 'warning')));
-    if (!sync) {
-      if (data) paint(data.campaigns);
-      else await readCampaigns();
-      root.append(card('活动列表', '各分组独立执行和恢复。遇到冲突或失败时，请在原站核对实际倍率。', [warning, log]));
-    }
-    // The router may discard a stale response or remove a whole subpage wrapper at once.
+    const fallbackCard = (title, descriptionText, unavailable) => card(title, descriptionText,
+      data ? empty('暂无分组') : el('div', { class: 'card-body' }, notice(unavailable, 'warning')));
+    const campaignCard = campaignForm?.node || fallbackCard('营销活动', '限时倍率优惠：选择参与分组和倍率减值，预览后再确认活动。', '分组目录暂时无法读取，仍可查看和停止已有活动。');
+    campaignCard.append(el('section', { class: 'go-history' }, el('div', { class: 'go-history-head' },
+      el('h3', {}, '活动列表'), logHint), warning, log));
+    campaignRoot.append(campaignCard);
+    syncRoot.append(
+      syncForm?.node || fallbackCard('分组同步', '以同平台分组为来源同步模型定价，先预览每个目标的变更。', '分组目录暂时无法读取，请稍后重试。'));
+    if (data) paint(data.campaigns);
+    else await readCampaigns();
+
+    // The router may discard a stale response or remove a whole page wrapper at once.
     setTimeout(() => {
-      if (!root.isConnected) return;
-      const timer = sync ? null : setInterval(() => {
-        if (root.isConnected && !document.hidden && !root.disabled && !reading) readCampaigns();
-      }, 15000);
+      if (!connected()) return;
+      const timer = campaignRoot.isConnected ? setInterval(() => {
+        if (campaignRoot.isConnected && !document.hidden && !busy && !reading) readCampaigns();
+      }, 15000) : null;
       const observer = new MutationObserver(() => {
-        if (root.isConnected) return;
+        if (!campaignRoot.isConnected) {
+          clearInterval(timer);
+          reading?.abort();
+        }
+        if (connected()) return;
         clearInterval(timer);
         reading?.abort();
         directory?.abort();
@@ -470,7 +524,7 @@
       });
       observer.observe(main, { childList: true, subtree: true });
     }, 0);
-    return [root];
+    return [campaignRoot, syncRoot];
   }
 
   window.helperGroupOps = { page };

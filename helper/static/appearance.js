@@ -62,13 +62,13 @@ window.helperAppearance = (() => {
     return node;
   }
 
-  function menuCard(settings, problem, alive) {
+  function menuCard(settings, problem, alive, onSaved) {
     let saved = settings?.public_origin ?? state.status.public_url ?? '';
     const browserOrigin = validOrigin(location.origin);
     const detectedOrigin = () => settings?.sub2api_public_origin || browserOrigin;
     const origin = input('public_origin', saved || detectedOrigin(), 'url', { id: 'menu-public-origin', required: true,
       autocomplete: 'url', spellcheck: 'false', placeholder: 'https://sub2api.example.com' });
-    let initial = origin.value, busy = false, uncertain = false;
+    let initial = origin.value, busy = false, locked = false, uncertain = false;
     const feedback = el('p', { class: 'connection-feedback', role: 'status', 'aria-live': 'polite' });
     const status = el('div', { class: 'menu-settings-status' });
     const save = el('button', { type: 'submit', class: 'button primary' }, '保存域名');
@@ -81,11 +81,11 @@ window.helperAppearance = (() => {
       feedback.hidden = !text;
     }
     function paint() {
-      origin.disabled = busy;
-      save.disabled = busy || (!dirty() && Boolean(settings));
-      detect.disabled = busy || !detectedOrigin();
+      origin.disabled = busy || locked;
+      save.disabled = busy || locked || (!dirty() && Boolean(settings));
+      detect.disabled = busy || locked || !detectedOrigin();
       detect.textContent = settings?.sub2api_public_origin ? '使用 sub2api 地址' : '使用当前域名';
-      sync.disabled = busy || dirty() || !settings?.ready;
+      sync.disabled = busy || locked || dirty() || !settings?.ready;
       const message = uncertain ? notice('上次同步未得到确认。当前菜单状态未知，请刷新页面核对。', 'warning')
         : problem ? notice(`菜单状态读取失败：${problem}`, 'warning')
         : settings?.in_sync ? notice('上游菜单与已保存的配置一致。', 'success') : notice('菜单尚未同步到已保存的配置。', 'warning');
@@ -95,7 +95,7 @@ window.helperAppearance = (() => {
       if (busy || (syncing ? sync : save).disabled) return;
       const value = validOrigin(origin.value.trim());
       if (!value) { setFeedback('请填写完整源地址，例如 https://api.example.com，不含路径、查询参数或账号密码。', true); return; }
-      busy = true; paint(); setFeedback(syncing ? '正在同步菜单并核对上游结果…' : '正在保存访问域名…');
+      busy = true; node.onBusy?.(true); paint(); setFeedback(syncing ? '正在同步菜单并核对上游结果…' : '正在保存访问域名…');
       try {
         const data = syncing ? await api('/menu-settings/sync', 'POST', {}) : await api('/menu-settings', 'PUT', { public_origin: value });
         if (!alive()) return;
@@ -104,12 +104,13 @@ window.helperAppearance = (() => {
         settings = data; saved = initial = origin.value = data.public_origin;
         state.status.public_url = saved;
         problem = ''; uncertain = false;
+        onSaved(data);
         setFeedback(syncing ? (data.changed ? '菜单已同步，并通过上游回读确认。' : '上游菜单已与当前配置一致。')
           : (data.in_sync ? '访问域名已保存，当前菜单与配置一致。' : '访问域名已保存。点击“同步菜单”后才会更新上游入口。'));
       } catch (error) {
         if (syncing) uncertain = true;
         setFeedback(syncing ? `菜单同步未确认：${errorText(error)}。请刷新页面核对后再重试。` : `访问域名保存失败：${errorText(error)}`, true);
-      } finally { busy = false; paint(); }
+      } finally { busy = false; node.onBusy?.(false); paint(); }
     }
     origin.addEventListener('input', () => { setFeedback(''); paint(); });
     const form = el('form', { class: 'menu-origin-form', onsubmit: event => { event.preventDefault(); submit(false); } },
@@ -118,7 +119,22 @@ window.helperAppearance = (() => {
     setFeedback(''); paint();
     const node = card('菜单访问地址', '更换域名后，先保存，再同步已有菜单。', el('div', { class: 'card-body' }, form));
     node.id = 'system-menu';
-    node.canLeave = () => !busy && (origin.value === initial || !dirty() || confirm('放弃尚未保存的菜单访问地址？'));
+    node.lock = value => { locked = value; paint(); };
+    node.recheck = async () => {
+      let data;
+      try { data = await api('/menu-settings'); }
+      catch (error) { problem = errorText(error); }
+      if (!alive()) return;
+      if (data) {
+        const clean = !dirty();
+        settings = data; saved = data.public_origin || '';
+        if (clean) origin.value = initial = saved;
+        problem = ''; uncertain = false; setFeedback('');
+      }
+      paint();
+      onSaved(data || {});
+    };
+    node.canLeave = () => !busy && !locked && (origin.value === initial || !dirty() || confirm('放弃尚未保存的菜单访问地址？'));
     return node;
   }
 
@@ -131,13 +147,5 @@ window.helperAppearance = (() => {
     document.documentElement.dataset.accent = data.accent;
     return [accentCard(data.accent, alive)];
   }
-  async function menuPage() {
-    const version = generation;
-    const alive = () => version === generation && authorized;
-    let data, problem;
-    try { data = await api('/menu-settings'); }
-    catch (error) { problem = errorText(error); }
-    return alive() ? [menuCard(data, problem, alive)] : [];
-  }
-  return { page, menuPage, validOrigin };
+  return { page, menuCard, validOrigin };
 })();

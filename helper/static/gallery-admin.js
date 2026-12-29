@@ -129,7 +129,8 @@
     // never overwrite what the administrator selected since.
     const modelCache = new Map(); let modelRead = 0;
     const comparison = { data: null, selected: new Set(), loaded: false, dirty: false, busy: false, pendingEnabled: null, revision: 0, poll: null, polls: 0, controls: null };
-    const view = { tab: 'configs', page: 1, size: 10 };
+    const view = { page: 1, size: 10 };
+    const lazy = { armed: false, observer: null, armFrame: null, logsVisible: false, logsDirty: true };
     // Detail reads are sequenced per configuration. A response that arrives after a newer read or
     // after a pause, save or delete for the same configuration is stale and is dropped, so it
     // cannot restore a schedule the administrator has just switched off.
@@ -189,56 +190,67 @@
     const groupCount = el('span', { class: 'table-pagination-summary' });
     const nav = el('nav', { class: 'table-page-nav', 'aria-label': '测评配置分页' });
     const pagination = el('div', { class: 'table-pagination', hidden: true }, el('div', { class: 'table-pagination-info' }, groupCount, el('label', { class: 'table-page-size' }, '每页条数', pageSize)), nav);
-    const catalogPanel = el('section', { class: 'helper-gallery-admin-catalog' }, filters, optionsFeedback,
-      el('div', { class: 'card table-scroll-container' }, batch, list, pagination));
+    filters.hidden = true;
+    const catalogSummary = el('p', { class: 'caption' }, '正在读取已保存配置…');
+    const catalogControls = el('div', { class: 'helper-gallery-catalog-controls', hidden: true }, filters, optionsFeedback, batch);
+    const catalogPanel = el('section', { id: 'gallery-configs', class: 'helper-gallery-admin-catalog', 'aria-label': '测评配置' },
+      el('div', { class: 'card table-scroll-container' },
+        el('div', { class: 'card-header' }, el('div', {}, el('h2', {}, '测评配置'), catalogSummary), add),
+        catalogControls, list, pagination));
     const logs = { items: [], before: null, revision: 0, timezone: state.timezone };
     const logCount = el('span', { class: 'caption' });
-    const logConfig = el('select', { class: 'input', 'aria-label': '配置', onchange: invalidateLogs }, el('option', { value: '' }, '全部配置'));
-    const logFailures = el('input', { type: 'checkbox', checked: true, onchange: invalidateLogs });
+    const logConfig = el('select', { class: 'input', 'aria-label': '配置', onchange: () => invalidateLogs(true) }, el('option', { value: '' }, '全部配置'));
+    const logFailures = el('input', { type: 'checkbox', checked: true, onchange: () => invalidateLogs(true) });
     const logOutput = el('div', { class: 'overflow-x-auto' });
-    const logFeedback = el('p', { class: 'helper-gallery-admin-feedback', role: 'status' });
+    const logFeedback = el('p', { class: 'helper-gallery-admin-feedback', role: 'status' }, '滚动到此处加载生成日志…');
     const copyFailures = button('复制全部失败', () => copyLogs(logs.items.filter(row => row.status === 'failed')), 'button small', 'clipboard');
     copyFailures.title = '复制当前已加载的所有失败记录'; copyFailures.disabled = true;
     const earlier = button('加载更早记录', () => loadLogs(logs.before), 'button small'); earlier.hidden = true;
-    const logPanel = el('section', { class: 'card helper-gallery-logs', hidden: true },
-      el('div', { class: 'flex flex-wrap items-center justify-between gap-3 border-b border-gray-100 px-4 py-3 dark:border-dark-700/50 sm:px-6' },
-        el('div', { class: 'helper-gallery-log-filters' }, field('配置', logConfig), el('label', { class: 'check-row' }, logFailures, '仅看失败'), logCount), copyFailures),
+    const logPanel = el('section', { id: 'gallery-logs', class: 'card helper-gallery-logs', 'aria-label': '生成日志' },
+      el('div', { class: 'card-header' }, el('div', {}, el('h2', {}, '生成日志'), el('p', { class: 'caption' }, '查看近期生成任务状态、错误信息与可复制的诊断摘要。')), copyFailures),
+      el('div', { class: 'helper-gallery-log-bar' },
+        el('div', { class: 'helper-gallery-log-filters' }, field('配置', logConfig), el('label', { class: 'check-row' }, logFailures, '仅看失败'), logCount)),
       logOutput, logFeedback, earlier);
-    const gallery = el('div', { class: 'helper-gallery-admin-gallery' });
-    const comparisonSummary = el('span', { class: 'caption' });
+    const gallery = el('div', { class: 'helper-gallery-admin-gallery' }, el('p', { class: 'caption', role: 'status' }, '滚动到此处加载作品预览…'));
+    const comparisonSummary = el('p', { class: 'caption' });
     const comparisonBody = el('div', { class: 'card-body' });
-    const comparisonPanel = el('section', { class: 'card helper-gallery-comparison', hidden: true },
-      el('div', { class: 'card-header' }, comparisonSummary, button('选择配置', () => switchTab('configs'), 'button small')), comparisonBody);
-    const previewPanel = el('section', { class: 'helper-gallery-admin-preview', hidden: true }, gallery);
-    const panels = { configs: catalogPanel, comparison: comparisonPanel, preview: previewPanel, logs: logPanel };
-    const tabs = el('nav', { class: 'helper-subnav', 'aria-label': '智商检测' },
-      Object.entries({ configs: '测评配置', comparison: '同题对比', preview: '作品预览', logs: '生成日志' }).map(([key, label]) => {
-        panels[key].setAttribute('aria-label', label);
-        return el('button', { type: 'button', class: 'helper-subtab', 'data-gallery-tab': key, onclick: () => switchTab(key) }, label);
-      }));
-    container.replaceChildren(el('div', { class: 'helper-gallery-toolbar flex flex-wrap items-center justify-between gap-3' }, tabs, add),
-      feedback, retry, ...Object.values(panels), editor);
+    const comparisonPanel = el('section', { id: 'gallery-comparison', class: 'card helper-gallery-comparison', 'aria-label': '同题对比' },
+      el('div', { class: 'card-header' }, el('div', {}, el('h2', {}, '同题对比'), comparisonSummary), button('选择配置', () => scrollToSection(catalogPanel), 'button small')), comparisonBody);
+    const previewPanel = el('section', { id: 'gallery-preview', class: 'card helper-gallery-admin-preview', 'aria-label': '作品预览' },
+      el('div', { class: 'card-header' }, el('div', {}, el('h2', {}, '作品预览'), el('p', { class: 'caption' }, '展示所有配置的保留作品。'))),
+      el('div', { class: 'card-body' }, gallery));
+    container.replaceChildren(feedback, retry, catalogPanel, comparisonPanel, previewPanel, logPanel, editor);
     list.append(el('p', { class: 'caption', role: 'status' }, el('span', { class: 'spinner', 'aria-hidden': 'true' }), '正在读取测评配置…'));
-    switchTab('configs');
 
-    function switchTab(key, configID) {
+    function scrollToSection(section) {
+      if (state.destroyed || !section) return;
+      section.scrollIntoView({ block: 'start', behavior: 'instant' });
+    }
+    function openPreview(configID) {
       if (state.destroyed) return;
-      if (view.tab === 'preview' && key !== 'preview') releaseViewer();
-      if (view.tab === 'logs' && key !== 'logs') logs.revision++;
-      view.tab = key;
-      for (const tab of tabs.children) {
-        const active = tab.dataset.galleryTab === key;
-        panels[tab.dataset.galleryTab].hidden = !active;
-        tab.classList.toggle('active', active);
-        if (active) tab.setAttribute('aria-current', 'page'); else tab.removeAttribute('aria-current');
-      }
-      add.hidden = key !== 'configs';
-      const currentTab = tabs.querySelector('.active');
-      if (tabs.scrollWidth > tabs.clientWidth) tabs.scrollLeft = currentTab.offsetLeft - tabs.offsetLeft - (tabs.clientWidth - currentTab.offsetWidth) / 2;
-      if (tabs.getBoundingClientRect().bottom < 0) tabs.scrollIntoView({ block: 'start', behavior: 'instant' });
-      // A timer may finish while logs are hidden. Read again only on entry or on a visible update.
-      if (key === 'logs') loadLogs();
-      if (key === 'preview') ensureViewer(configID);
+      scrollToSection(previewPanel);
+      ensureViewer(configID);
+    }
+    function armLazy() {
+      if (state.destroyed || lazy.armed || !state.catalogLoaded) return;
+      lazy.armed = true;
+      lazy.armFrame = requestAnimationFrame(() => {
+        lazy.armFrame = null;
+        if (state.destroyed || typeof IntersectionObserver !== 'function') return;
+        lazy.observer = new IntersectionObserver(entries => {
+          if (state.destroyed) return;
+          for (const entry of entries) {
+            if (entry.target === previewPanel) {
+              if (entry.isIntersecting && !state.viewer) ensureViewer();
+            } else if (entry.target === logPanel) {
+              lazy.logsVisible = entry.isIntersecting;
+              if (entry.isIntersecting && lazy.logsDirty) loadLogs();
+            }
+          }
+        }, { threshold: 0 });
+        if (!state.viewer) lazy.observer.observe(previewPanel);
+        lazy.observer.observe(logPanel);
+      });
     }
 
     function say(text, kind = '', target = state.editorOpen ? editorFeedback : feedback) {
@@ -280,9 +292,10 @@
         el('thead', { class: 'bg-gray-50 dark:bg-dark-800' }, el('tr', {}, ['时间', '配置', '耗时', '结果', '类型 / 代码', '摘要', 'Request ID'].map(th))),
         el('tbody', { class: 'divide-y divide-gray-200 bg-white dark:divide-dark-700 dark:bg-dark-900' }, logs.items.map(logRow)));
     }
-    function invalidateLogs() {
+    function invalidateLogs(force = false) {
       logs.revision++;
-      if (view.tab === 'logs') loadLogs();
+      lazy.logsDirty = true;
+      if (force || lazy.logsVisible) loadLogs();
     }
     function syncLogConfigs(changed = false) {
       const selected = logConfig.value;
@@ -292,6 +305,7 @@
     }
     async function loadLogs(before = null) {
       const revision = ++logs.revision;
+      if (!before) lazy.logsDirty = false;
       const query = new URLSearchParams({ failures: String(logFailures.checked), limit: '50' });
       if (logConfig.value) query.set('config_id', logConfig.value);
       if (before) query.set('before_id', before);
@@ -314,7 +328,11 @@
         if (before) {
           // A failed later page keeps the loaded rows and the cursor, so the same click retries it.
           copyFailures.disabled = !logs.items.some(row => row.status === 'failed'); earlier.hidden = !logs.before; earlier.disabled = false;
-        } else logCount.textContent = '读取失败';
+        } else {
+          // Allow scrolling back into view to retry a failed initial load.
+          lazy.logsDirty = true;
+          logCount.textContent = '读取失败';
+        }
         say(`生成日志读取失败：${errorText(error)}`, 'error', logFeedback);
       }
     }
@@ -326,7 +344,7 @@
       return comparison.loaded ? (comparison.data?.config?.config_ids || []).some(value => id(value) === configID)
         : findConfig(configID)?.comparison_member === true;
     }
-    function openComparison() { switchTab('comparison'); }
+    function openComparison() { scrollToSection(comparisonPanel); }
     function turn(page) {
       view.page = page; renderRows(); list.scrollTop = 0;
     }
@@ -377,6 +395,9 @@
       view.page = Math.min(pages, Math.max(1, view.page));
       const from = (view.page - 1) * view.size, page = rows.slice(from, from + view.size);
       paintPagination(rows.length, pages, from, page.length);
+      catalogSummary.textContent = state.groups.length
+        ? `共 ${state.groups.length} 个配置 · 最多保存 32 个，可勾选加入同题对比`
+        : '共 0 个配置 · 选择上游分组与可用 Key 后即可开始评测';
       filters.hidden = !state.groups.length;
       if (!state.groups.length) {
         const reason = state.groupError ? '上游分组目录暂不可用，请刷新后添加。' : state.keyError ? 'API Key 目录暂不可用，请刷新后确认可用的分组 Key。'
@@ -424,7 +445,7 @@
         menu.style.bottom = above ? `${innerHeight - rect.top + 4}px` : 'auto';
       });
       menu.addEventListener('click', event => { if (event.target.closest('button') && menu.matches(':popover-open')) menu.hidePopover(); });
-      const view = button('作品', () => switchTab('preview', configID), 'button small ghost', 'grid'); view.setAttribute('aria-label', `查看配置 #${configID} 的作品`);
+      const view = button('作品', () => openPreview(configID), 'button small ghost', 'grid'); view.setAttribute('aria-label', `查看配置 #${configID} 的作品`);
       menu.append(view);
       if (!shared) {
         const run = button('生成一轮', () => runRow(group), 'button small ghost', 'play');
@@ -618,9 +639,11 @@
     }
     async function ensureViewer(configID) {
       if (!state.viewer && typeof window.helperGallery === 'function') {
+        gallery.replaceChildren();
         // ``onTest`` exists only here, in the administration console. The public gallery never
         // receives it, so a visitor has no way to start a paid request.
         state.viewer = window.helperGallery(gallery, { request, timezone: state.timezone, onTest: testFromWork });
+        lazy.observer?.unobserve(previewPanel);
       }
       const viewer = state.viewer;
       await viewer?.ready;
@@ -639,7 +662,11 @@
       if (state.destroyed) return;
       state.destroyed = true; state.epoch++; comparison.revision++; modelRead++; logs.revision++;
       lifetime.abort(); stopPolling(); clearTimeout(comparison.poll); clearTimeout(state.testPoll); clearTimeout(state.slotPoll);
-      clearTimeout(attachTimeout); detachObserver.disconnect(); closeTest(true); releaseViewer();
+      clearTimeout(attachTimeout); detachObserver.disconnect();
+      if (lazy.armFrame !== null) { cancelAnimationFrame(lazy.armFrame); lazy.armFrame = null; }
+      lazy.observer?.disconnect(); lazy.observer = null;
+      lazy.logsVisible = false;
+      closeTest(true); releaseViewer();
       if (editor.open) editor.close();
       container.replaceChildren();
     }
@@ -823,6 +850,7 @@
       const summary = `已选 ${selected.size} 项 · 已保存 ${saved.size} 项${delta ? ` · ${delta}（未保存）` : ''}`;
       selectedSummary.textContent = loaded ? summary : '同题名单暂不可用';
       batch.hidden = !state.groups.length || !loaded;
+      catalogControls.hidden = filters.hidden && batch.hidden && !optionsFeedback.textContent;
       clearSelection.hidden = !selected.size;
       revert.hidden = !delta;
       clearSelection.disabled = revert.disabled = !loaded || state.busy || comparison.busy || comparisonRunning();
@@ -1550,9 +1578,9 @@
       if (state.destroyed) return;
       const [catalog, options, shared] = results;
       if (catalog.status === 'fulfilled' && Array.isArray(catalog.value?.groups)) {
-        const previouslyRunning = new Set(state.groups.filter(g => g.running).map(g => id(g.config_id)));
+        const hadCatalog = state.catalogLoaded;
         state.groups = catalog.value.groups.filter(group => id(group?.config_id) && id(group?.group_id));
-        syncLogConfigs(state.groups.some(g => previouslyRunning.has(id(g.config_id)) && !g.running));
+        syncLogConfigs(hadCatalog);
         state.catalogLoaded = true; state.catalogError = null;
         state.timezone = typeof catalog.value.timezone === 'string' ? catalog.value.timezone : 'Asia/Shanghai';
         const defaultTimeout = catalog.value.default_timeout_seconds;
@@ -1565,7 +1593,7 @@
         const message = catalog.status === 'rejected' ? errorText(catalog.reason) : '已保存分组列表响应不兼容。';
         state.catalogError = message;
         feedback.textContent = message; feedback.className = 'helper-gallery-admin-feedback error';
-        if (!state.catalogLoaded) { groupCount.textContent = '暂未读取已保存分组'; list.replaceChildren(el('p', { class: 'caption' }, '无法确认已有配置，请刷新后重试。')); }
+        if (!state.catalogLoaded) { catalogSummary.textContent = '暂未读取已保存配置'; groupCount.textContent = '暂未读取已保存分组'; list.replaceChildren(el('p', { class: 'caption' }, '无法确认已有配置，请刷新后重试。')); }
       }
       if (options.status === 'fulfilled' && options.value && Array.isArray(options.value.groups) && Array.isArray(options.value.keys)) {
         state.optionsLoaded = true;
@@ -1597,7 +1625,7 @@
           try { await readDetail(state.epoch, true); } catch (error) { say(errorText(error), 'error'); }
         } else drawConfiguration(defaultGroup(state.groupID), false);
       }
-      state.busy = false; renderRows(); syncControls();
+      state.busy = false; renderRows(); syncControls(); armLazy();
       if (comparisonRunning()) pollComparison(revision);
       else {
         const running = state.groups.find(config => config.running);

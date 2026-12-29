@@ -518,6 +518,18 @@
     reload();
     return {
       root, reload,
+      follow(id) {
+        if (state.dirty || state.saving) return;
+        if (state.phase === 'loading') state.groupId = Number(id);
+        else if (state.phase === 'ready' && groupIds().has(Number(id))) switchGroup(id);
+      },
+      refreshIfClean() {
+        if (!state.dirty && !state.saving) return reload();
+        // Never silently replace a split the administrator is editing. Its ETag
+        // still guards the eventual save against a changed expense snapshot.
+        state.error = '流水已变更。当前草稿已保留，请核对后重新读取配置与流水。';
+        refreshFoot();
+      },
       canLeave: () => !state.saving && (!state.dirty || window.confirm('放弃尚未保存的分组成本修改？')),
     };
   }

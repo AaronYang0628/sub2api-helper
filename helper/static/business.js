@@ -32,16 +32,13 @@ window.helperBusiness = (() => {
   }
   const tiles = (...children) => el('dl', { class: 'business-tiles grid gap-3' }, children);
 
-  async function loadCash(panel, api, alive, timezone) {
+  function showCash(panel, data, timezone) {
     const { monthKey, totals, money, signed, basisText } = helperOperationsView.period;
     const period = monthKey(new Date(), timezone);
     const [year, month] = period.split('-').map(Number);
     const end = new Date(Date.UTC(year, month, 0)).toISOString().slice(0, 10);
     panel.dates.textContent = `${period}-01 至 ${end}`;
     try {
-      // Even with the minimum detail page, summary covers every valid entry.
-      const data = await api(`/operations?period=${period}&page=1&page_size=1`);
-      if (!alive()) return;
       const { income, expense, net, actualExpense, actualNet } = totals(data, true);
       if (data.period !== period || income === null || expense === null || net !== income - expense ||
           (actualNet !== null && (actualExpense === null || actualNet !== income - actualExpense))) {
@@ -56,7 +53,7 @@ window.helperBusiness = (() => {
         note(basisText(data.sync || {}, data.timezone || timezone) + (review > 0 ? ` · 待核对订单 ${review} 笔` : '')
           + '。净现金流是已记账收入减支出，不代表利润。'));
     } catch (_) {
-      if (alive()) panel.body.replaceChildren(note('本月收支读取失败，请到运营流水核对。'));
+      panel.body.replaceChildren(note('本月收支读取失败，请到运营流水核对。'));
     }
   }
 
@@ -96,13 +93,34 @@ window.helperBusiness = (() => {
     ];
   }
 
-  function page({ api, alive, timezone, selection, onSelect }) {
+  function page({ api, alive, timezone, selection, onSelect, details }) {
     const cash = panel('business-cash', '本月现金收支', 'creditCard', link('#operations', '运营流水'));
     const picker = el('select', { class: 'input business-picker', 'aria-label': '回本估算分组', hidden: true });
     const group = panel('business-group', '近 30 天分组回本', 'chartBar', link('#pricing', '查看完整计算'), picker);
+    // The ledger already requests this month's first page. Its summary is
+    // period-wide even when the detailed list has an independent paginator.
+    let cashRead = 0;
+    async function readLedger(query) {
+      const currentMonth = query.get('period') === helperOperationsView.period.monthKey(new Date(), timezone);
+      const ticket = currentMonth ? ++cashRead : null;
+      try {
+        const data = await api(`/operations?${query}`);
+        if (ticket === cashRead && alive()) showCash(cash, data, timezone);
+        return data;
+      } catch (error) {
+        if (ticket === cashRead && alive()) showCash(cash, null, timezone);
+        throw error;
+      }
+    }
+    function refreshCash() {
+      const period = helperOperationsView.period.monthKey(new Date(), timezone);
+      return readLedger(new URLSearchParams({ period, page: 1, page_size: 1 })).catch(() => {});
+    }
     let sequence = 0;
     async function loadGroup(id) {
       const current = ++sequence;
+      details.loading(id);
+      if (id) picker.value = id;
       group.body.replaceChildren(note('正在读取分组用量…'));
       group.dates.textContent = '';
       try {
@@ -112,17 +130,19 @@ window.helperBusiness = (() => {
         const selected = String(data.group_id ?? '');
         if (!Array.isArray(data.groups) || (id && id !== selected) ||
             (data.groups.length && !data.groups.some(row => String(row.id) === selected))) {
+          details.failed('分组与统计结果不一致，请重新选择分组。');
           group.body.replaceChildren(note('分组与统计结果不一致，请重新选择分组。'));
           return;
         }
         picker.replaceChildren(...data.groups.map(row => el('option', { value: String(row.id) }, row.name || `分组 #${row.id}`)));
         picker.hidden = !data.groups.length;
+        details.show(data, selected);
         if (picker.hidden) {
           group.body.replaceChildren(note('暂无可用于价格统计的公开按量分组。'));
           return;
         }
         picker.value = selected;
-        if (!id) onSelect(selected);
+        onSelect(selected);
         const { start_date: start, end_date: end } = data;
         if (![start, end].every(day => /^\d{4}-\d{2}-\d{2}$/.test(day)) || Date.parse(end) - Date.parse(start) !== 29 * 86400000) {
           group.body.replaceChildren(note('分组用量统计期间不完整，无法估算回本倍率。'));
@@ -133,19 +153,14 @@ window.helperBusiness = (() => {
       } catch (error) {
         if (!alive() || current !== sequence) return;
         // A remembered group can lose eligibility. Only the server can pick its replacement.
-        if (id && error.status === 403) return loadGroup('');
+        if (id && error.status === 403) { onSelect(''); return loadGroup(''); }
+        details.failed(errorText(error));
         group.body.replaceChildren(note('暂时无法读取分组用量，请稍后重试。'));
       }
     }
-    picker.addEventListener('change', () => {
-      if (!alive()) return;
-      onSelect(picker.value); // A click through to pricing while loading should keep this choice.
-      loadGroup(picker.value);
-    });
-    // Render independently: a slow usage query must not hold up the local book.
-    loadCash(cash, api, alive, timezone);
+    picker.addEventListener('change', () => { if (alive()) loadGroup(picker.value); });
     loadGroup(selection);
-    return [cash.root, group.root];
+    return { cash: cash.root, group: group.root, loadGroup, readLedger, refreshCash };
   }
   return { page };
 })();

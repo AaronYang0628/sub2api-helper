@@ -1,4 +1,4 @@
-/* 「运行与系统 → 今日模型性能」: per-model latency for today, with an hourly trend. */
+/* 「运行与系统 · 今日模型性能」: per-model latency for today, with an hourly trend. */
 window.helperModelLatency = (() => {
   const METRICS = { first_token: '首字延迟', duration: '总耗时' };
   // Survive page re-renders so an action elsewhere on the page keeps the chart open.
@@ -39,10 +39,19 @@ window.helperModelLatency = (() => {
   }
 
   function panel(request, alive) {
+    let chart, paintedDark, detachObserver, themeObserver;
+    let started = false;
+    const isDark = () => document.documentElement.classList.contains('dark');
+    const body = el('div', { class: 'card-body model-latency' }, button('查看今日性能', () => load(), 'primary'));
+    const section = el('section', { id: 'system-latency', class: 'rules-section' },
+      card('今日模型性能', '各模型的首字延迟和总耗时，点击模型查看今天的变化', body));
     // alive() is asked first: it also handles a session that expired while waiting.
     const current = () => alive() && section.isConnected;
-    const body = el('div', { class: 'card-body model-latency' }, el('p', { class: 'muted', role: 'status' }, '正在读取今日使用记录…'));
-    let chart;
+    function cleanup() {
+      detachObserver?.disconnect(); detachObserver = null;
+      themeObserver?.disconnect(); themeObserver = null;
+      chart?.destroy(); chart = null;
+    }
     function paint(data, focus) {
       const model = data.models.find(m => m.model === selected) || data.models[0];
       selected = model.model;
@@ -51,18 +60,38 @@ window.helperModelLatency = (() => {
       const { scrollTop = 0, scrollLeft = 0 } = list() || {};
       const open = body.querySelector('details')?.open;
       chart?.destroy();
+      chart = null;
       body.replaceChildren(...report(data, model, next => paint(data, next)));
       const canvas = body.querySelector('canvas');
       chart = canvas && trend(canvas, data.date, model.hours, metric);
+      paintedDark = isDark();
       Object.assign(list(), { scrollTop, scrollLeft });
       if (open) body.querySelector('details').open = true;
       if (focus) body.querySelector(focus)?.focus({ preventScroll: true });
     }
+    function watch(data) {
+      detachObserver?.disconnect();
+      themeObserver?.disconnect();
+      // Observe main (or body) with subtree so removing an ancestor wrapper still destroys the chart.
+      const root = section.closest('main') || document.body;
+      detachObserver = new MutationObserver(() => {
+        if (!section.isConnected) cleanup();
+      });
+      detachObserver.observe(root, { childList: true, subtree: true });
+      themeObserver = new MutationObserver(() => {
+        if (!section.isConnected) cleanup();
+        else if (chart && isDark() !== paintedDark) paint(data);
+      });
+      themeObserver.observe(document.documentElement, { attributes: true, attributeFilter: ['class'] });
+    }
     async function load() {
+      if (started || !current()) return;
+      started = true;
       if (!trend || !window.Chart) {
         body.replaceChildren(notice('模型性能图表资源加载失败，请刷新页面后重试。', 'error'));
         return;
       }
+      body.replaceChildren(el('p', { class: 'muted', role: 'status' }, '正在读取今日使用记录…'));
       try {
         for (;;) {
           const data = await request('/model-latency');
@@ -70,15 +99,7 @@ window.helperModelLatency = (() => {
           if (data.complete) {
             if (!data.models.length) return body.replaceChildren(el('p', { class: 'muted' }, '今天还没有使用记录。'));
             paint(data);
-            // The console replaces the main element's children on navigation or logout.
-            const observer = new MutationObserver(() => {
-              if (!section.isConnected) {
-                observer.disconnect();
-                chart?.destroy();
-              } else if (chart) paint(data);
-            });
-            observer.observe(section.parentNode, { childList: true });
-            observer.observe(document.documentElement, { attributes: true, attributeFilter: ['class'] });
+            watch(data);
             return;
           }
           body.replaceChildren(el('p', { class: 'muted', role: 'status' }, `今日记录较多，正在分批读取：${data.read} / ${data.total}`));
@@ -88,13 +109,7 @@ window.helperModelLatency = (() => {
         body.replaceChildren(notice(`模型性能读取失败：${errorText(error)}`, 'error'));
       }
     }
-    const section = el('section', { id: 'system-latency', class: 'rules-section' }, card('今日模型性能', '各模型的首字延迟和总耗时，点击模型查看今天的变化', body));
-    // Read only once the panel is on screen: a page left before it rendered must not cost a day's read.
-    new ResizeObserver((_, observer) => {
-      if (!section.isConnected) return;
-      observer.disconnect();
-      load();
-    }).observe(section);
+    section.load = load;
     return section;
   }
 

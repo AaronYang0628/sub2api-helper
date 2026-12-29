@@ -909,7 +909,7 @@ def create_app(config=None, upstream=None, store=None, mailer=None, background=T
                         newconfig = replace(newconfig, public_url=origin)
                         discovered = True
                     except ValueError:
-                        warning = "；".join(filter(None, (warning, "管理员 Key 已验证，请在「功能与菜单 → 菜单管理」填写用户可访问的公开根地址")))
+                        warning = "；".join(filter(None, (warning, "管理员 Key 已验证，请在「功能与菜单 → 菜单访问地址」填写用户可访问的公开根地址")))
                 if not newconfig.public_url:
                     newconfig = replace(newconfig, public_url=_default_public_origin(newconfig))
                 vault.write(value.url, value.admin_key)

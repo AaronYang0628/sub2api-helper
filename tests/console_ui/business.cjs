@@ -58,6 +58,9 @@ const incomplete = { reason: '上游统计不完整或日期不符，无法估�
         }
         if (key === `${api}/connection`) return route.fulfill({ json: { configured: true, upstream_url: origin } });
         if (key === `${api}/status`) return route.fulfill({ json: { timezone, upstream_url: origin } });
+        if (key === `${api}/group-costs`) return route.fulfill({ json: { groups: [], items: [], subscriptions: [], allocations: [], start_date: '2026-12-03', end_date: '2027-01-01' } });
+        if (key === `${api}/operations/cost-items`) return route.fulfill({ json: { items: [] } });
+        if (key === `${api}/price-comparison` || key === `${api}/pricing-settings`) return route.fulfill({ json: {} });
         if (key === `${api}/operations`) {
           periods.push(Object.fromEntries(url.searchParams));
           return route.fulfill({ json: ledger });
@@ -95,7 +98,7 @@ const incomplete = { reason: '上游统计不完整或日期不符，无法估�
     await group.getByText('建议设置 0.5×').waitFor();
     await cash.getByText('折后净现金流 +¥200.01').waitFor();
     assert.deepEqual(queries, [{ id: null, locale: 'en' }]);
-    assert.deepEqual(periods, [{ period: '2027-01', page: '1', page_size: '1' }]);
+    assert.deepEqual(periods, [{ period: '2027-01', page: '1', page_size: '20' }]);
     const totals = await cash.innerText();
     for (const text of ['2027-01-01 至 2027-01-31', '¥1,270.01', '¥1,350.02', '−¥80.01', '折后实付 ¥1,070.00', '订单尚未同步', '不代表利润']) assert(totals.includes(text), text);
     assert.doesNotMatch(totals, /99999|99,999|流水备注/);
@@ -147,11 +150,13 @@ const incomplete = { reason: '上游统计不完整或日期不符，无法估�
     await group.getByRole('link', { name: '查看完整计算' }).click();
     await page.locator('.gc-sum-detail summary').click();
     assert.match(await page.locator('.gc-sum-detail').innerText(), /300\.00 × 10 ÷ 5999\.999999 按 0\.001 向上取整，得到 0\.501×/);
-    assert.deepEqual(ids().slice(4), ['9'], 'pricing reads only the chosen group');
+    assert.deepEqual(ids().slice(4), [], 'jumping to the already visible report issues no duplicate read');
+    await page.locator('#navigation a[href="#business"]').click();
+    await picker.selectOption('7'); await group.getByText('建议设置 0.5×').waitFor();
     expired = true;
-    await page.locator('.helper-subnav a[href="#business"]').click();
+    await picker.selectOption('9'); await page.waitForFunction(() => document.querySelector('.business-picker')?.options.length === 1);
     await group.getByText('建议设置 0.5×').waitFor();
-    assert.deepEqual(ids().slice(5), ['9', null], 'an ineligible selection falls back once to the server default');
+    assert.deepEqual(ids().slice(4), ['7', '9', null], 'an ineligible selection falls back once to the server default');
     assert.equal(await picker.inputValue(), '7');
     expired = false;
     estimates[7] = { ...paid, credits_per_cny: null, actual_cny: null, reason: '未设置每元额度换算基准' };

@@ -40,7 +40,6 @@
     @apply sticky top-3 z-30 mb-6 flex items-center gap-1 rounded-2xl border border-white/80 bg-white/90 p-1.5 backdrop-blur-xl;
     box-shadow: 0 12px 28px rgb(15 23 42 / .07), 0 1px 0 rgb(255 255 255 / .9) inset;
   }
-  .embed-shell:has(main .helper-subnav) .settings-tabs-shell { @apply mb-3; }
   .settings-tabs-scroll { @apply min-w-0 flex-1 overflow-x-auto; scrollbar-width: none; }
   /* The outer AppLayout already supplies the mesh and responsive page gutters. */
   .settings-page.setup-in-frame { @apply bg-transparent; }
@@ -245,14 +244,15 @@
   .dialog-body { @apply overflow-y-auto px-4 py-3 sm:px-6 sm:py-4; max-height: calc(90vh - 150px); }
   .dialog-footer { @apply flex justify-end gap-3 border-t border-gray-200 px-4 py-3 dark:border-dark-700 sm:px-6 sm:py-4; }
   .form-error { @apply mt-3 whitespace-pre-wrap break-words text-sm text-red-500; }
-  /* The router and the gallery share one left-aligned row, not a card action. */
-  .helper-subnav { @apply mb-4 flex min-w-0 max-w-full items-center gap-4 overflow-x-auto sm:gap-6; scrollbar-width: none; }
-  .helper-subtab { @apply relative inline-flex h-10 shrink-0 items-center gap-1.5 whitespace-nowrap text-sm font-medium text-gray-600 transition-colors hover:text-gray-900 dark:text-gray-300 dark:hover:text-white; }
-  .helper-subtab.active { @apply text-primary-700 dark:text-primary-300; }
-  .helper-subtab.active::after { content: ''; @apply absolute inset-x-0 bottom-0 h-0.5 rounded-full bg-primary-500; }
-  .helper-subtab:focus-visible { @apply outline outline-2 -outline-offset-2 outline-primary-500; }
-  .subnav-link { @apply text-primary-700 dark:text-primary-300; }
-  .subnav-link > svg { @apply h-4 w-4; }
+  /* No intermediate tabs: every block has a permanent place below its primary menu. */
+  .console-block { @apply min-w-0 scroll-mt-20; }
+  .console-block + .console-block, .console-block > .group-ops + .group-ops { @apply mt-6; }
+  .console-block > :last-child, .console-block > .group-ops > .card:last-child { @apply mb-0; }
+  .console-block > .group-ops { @apply min-w-0 scroll-mt-20; }
+  .module-holder, #business-group, #business-operations { @apply mb-6; }
+  #business-operations > :last-child > .card { @apply mb-0; }
+  .setup-with-fab .console-block, .setup-with-fab .console-block > .group-ops { @apply scroll-mt-32; }
+  .embed-shell main:not(:empty) + .connection-card { @apply mt-6; }
   .embed-shell main .card-header { @apply flex-wrap gap-y-3; }
   .embed-shell main .card-header > div:first-child { @apply min-w-0; }
   .embed-shell main .card-header > div:first-child p { @apply text-sm dark:text-gray-400; }
