@@ -1277,6 +1277,9 @@ window.controller=helperGalleryAdmin(document.getElementById('admin'),{request})
       configs.set(config_id, { config_id, model, name, group_id, key_id: group_id * 10, api_format, reasoning_effort, enabled,
         interval_minutes: 30, max_output_tokens: null, test_required: config_id === 206, running: false });
     }
+    // Return to the top before reloading so Chromium's scroll restoration does not
+    // reopen the page at #gallery-comparison and pull #gallery-preview into view.
+    await page.evaluate(() => window.scrollTo(0, 0));
     await page.reload(); await row(206).waitFor();
     assert.equal(await rowCount(), 6); assert.equal(await selected(201).isChecked(), true);
     assert.equal(await page.evaluate(() => window.VIEW_CREATED), undefined, 'preview stays idle after reload until scrolled or clicked');
