@@ -147,7 +147,8 @@ class GroupOperationsTests(unittest.TestCase):
         self.assertCountEqual(self.upstream.writes, [(1, '1.1'), (2, '0.7')])
         self.assertEqual(campaign['status'], 'running')
         self.assertEqual(campaign['banner_theme'], 'violet')
-        self.assertEqual(self.notices(), [{'text': self.sale['banner_text'], 'end_at': campaign['end_at'], 'banner_theme': 'violet'}])
+        self.assertEqual(self.notices(), [{'id': campaign['id'], 'text': self.sale['banner_text'],
+                                          'end_at': campaign['end_at'], 'banner_theme': 'violet'}])
         self.proxy.profile.return_value['role'] = 'admin'
         self.assertEqual(len(self.notices()), 1)
         self.proxy.profile.return_value['status'] = 'disabled'
@@ -175,7 +176,15 @@ class GroupOperationsTests(unittest.TestCase):
         campaign = self.post('/campaigns/confirm', token)['campaign']
         self.assertEqual(campaign['banner_theme'], 'rose')
         self.assertEqual(self.client.get(ROOT + '/campaigns', headers=self.auth).json()['campaigns'], [campaign])
-        self.assertEqual(self.notices(), [{'text': self.sale['banner_text'], 'end_at': campaign['end_at'], 'banner_theme': 'rose'}])
+        self.assertEqual(self.notices(), [{'id': campaign['id'], 'text': self.sale['banner_text'],
+                                          'end_at': campaign['end_at'], 'banner_theme': 'rose'}])
+
+    def test_identical_banners_have_distinct_campaign_ids(self):
+        first = self.create_sale(group_ids=[1])
+        second = self.create_sale(group_ids=[4])
+        ids = [item['id'] for item in self.notices()]
+        self.assertCountEqual(ids, [first['id'], second['id']])
+        self.assertNotEqual(ids[0], ids[1])
 
     def test_server_templates_freeze_exact_group_rates_without_accepting_browser_copy(self):
         self.upstream.groups[1].update(name='体验 <b>组</b>', rate_multiplier=0.3001)
@@ -199,8 +208,8 @@ class GroupOperationsTests(unittest.TestCase):
             self.post('/campaigns/confirm', token | alteration, 422)
         sale = self.post('/campaigns/confirm', token)['campaign']
         self.assertEqual(sale['banner_text'], copy)
-        self.assertEqual(self.notices(), [{'text': copy, 'end_at': sale['end_at'], 'banner_theme': 'teal',
-                                          'banner_template': 'compare'}])
+        self.assertEqual(self.notices(), [{'id': sale['id'], 'text': copy, 'end_at': sale['end_at'],
+                                          'banner_theme': 'teal', 'banner_template': 'compare'}])
         self.assertCountEqual(self.upstream.writes, [(1, '0.2001'), (4, '1.25')])
         self.assertNotIn(copy, str(self.app.state.store.audits()))
         self.post('/campaigns/confirm', token, 409)
@@ -221,8 +230,8 @@ class GroupOperationsTests(unittest.TestCase):
         self.assertIsNone(directory[1]['is_exclusive'])
         sale = self.create_sale(banner_template='drop', banner_text='')
         self.assertEqual(sale['banner_text'], '2 个分组 · 倍率直降 0.1×')
-        self.assertEqual(self.notices(), [{'text': sale['banner_text'], 'end_at': sale['end_at'], 'banner_theme': 'violet',
-                                          'banner_template': 'drop'}])
+        self.assertEqual(self.notices(), [{'id': sale['id'], 'text': sale['banner_text'], 'end_at': sale['end_at'],
+                                          'banner_theme': 'violet', 'banner_template': 'drop'}])
 
     def test_only_admin_can_delete_fully_restored_campaign_without_upstream_io(self):
         sale = self.create_sale()

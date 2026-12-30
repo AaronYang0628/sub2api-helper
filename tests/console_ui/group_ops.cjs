@@ -64,6 +64,12 @@ delete groups[6].is_exclusive;
           campaignReads++;
           return route.fulfill(expired ? { status: 401, json: { detail: '登录过期' } } : { json: { campaigns } });
         }
+        if (key === '/_helper/api/admin/subscription-exchange') {
+          return route.fulfill({ json: { enabled: false, groups: [], offers: [] } });
+        }
+        if (key === '/_helper/api/admin/subscription-exchange/orders') {
+          return route.fulfill({ json: { orders: [] } });
+        }
       }
       if (url.origin === origin && request.method() === 'DELETE' && key === pending?.key && pending.remove) {
         const { remove, conflict } = pending;

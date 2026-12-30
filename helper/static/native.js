@@ -37,6 +37,46 @@
   const CAMPAIGN_MAIN = '#app > .min-h-screen > aside.sidebar ~ div.relative.min-h-screen > header.glass.sticky.top-0 + main';
   const CAMPAIGN_THEMES = ['violet', 'blue', 'teal', 'amber', 'rose'];
   let campaigns = null, pageHidden = false;
+  // Local preferences only. Never use decoded, unverified claims for authorization.
+  function campaignUserScope(jwt) {
+    let prefix = 't_', key = jwt;
+    try {
+      const parts = jwt.split('.');
+      if (parts.length === 3) {
+        const bytes = atob(parts[1].replace(/-/g, '+').replace(/_/g, '/'));
+        const payload = JSON.parse(new TextDecoder().decode(Uint8Array.from(bytes, c => c.charCodeAt(0))));
+        const user = [payload.sub, payload.user_id, payload.id, payload.email]
+          .find(value => typeof value === 'number' || (typeof value === 'string' && value.trim()));
+        if (user !== undefined) { prefix = 'u_'; key = String(user); }
+      }
+    } catch (_) { /* Opaque or malformed credentials use only their fingerprint. */ }
+    let hash = 0x811c9dc5;
+    for (const byte of new TextEncoder().encode(key)) hash = Math.imul(hash ^ byte, 0x01000193);
+    return prefix + (hash >>> 0).toString(16).padStart(8, '0');
+  }
+  function campaignSig(item) {
+    return JSON.stringify([item.id || '', item.text || '', item.end_at || '', item.banner_theme || 'violet', item.banner_template || '']);
+  }
+  const dismissedFallback = new Map();
+  function writeDismissed(scope, map) {
+    const key = `helper:campaign-dismissed:${scope}`;
+    try {
+      if (map.size) localStorage.setItem(key, JSON.stringify(Object.fromEntries(map)));
+      else localStorage.removeItem(key);
+      dismissedFallback.delete(scope);
+    } catch (_) { dismissedFallback.set(scope, map); }
+  }
+  function readDismissed(scope) {
+    let map = dismissedFallback.get(scope);
+    if (!map) {
+      try { map = new Map(Object.entries(JSON.parse(localStorage.getItem(`helper:campaign-dismissed:${scope}`) || '{}'))); }
+      catch (_) { map = new Map(); }
+    }
+    const count = map.size, now = Date.now();
+    for (const [sig, end] of map) if (!Number.isFinite(end) || end <= now) map.delete(sig);
+    if (map.size !== count) writeDismissed(scope, map);
+    return map;
+  }
   function sizeCampaign(view) {
     if (campaigns !== view || !view.bar.isConnected) return;
     const height = `${view.bar.offsetHeight}px`;
@@ -75,9 +115,20 @@
     const [hh, mm, ss] = digits.map(node => element('b', {}, node));
     const label = document.createTextNode('限时');
     const time = element('time', { role: 'timer' }, element('span', {}, label), days, hh, ':', mm, ':', ss);
-    const bar = element('div', { class: 'helper-campaign-banner' }, time, text);
-    campaigns = { main, layout, bar, text, label, time, days, digits, controller: new AbortController(), items: [], start: performance.now() };
-    refreshCampaigns(campaigns);
+    const close = element('button', { type: 'button', class: 'helper-campaign-close', 'aria-label': '关闭活动提示', title: '关闭' }, icon('x'));
+    const bar = element('div', { class: 'helper-campaign-banner' }, time, text, close);
+    const scope = campaignUserScope(state.observedToken);
+    const view = { main, layout, bar, text, label, time, days, digits, scope, controller: new AbortController(), items: [], start: performance.now() };
+    close.addEventListener('click', () => {
+      if (!currentCampaigns(view)) return;
+      const dismissed = readDismissed(scope), now = performance.now();
+      // Persist the server's remaining lifetime on the local wall clock, including on skewed clients.
+      for (const item of view.items) if (item.end > now) dismissed.set(item.sig, Date.now() + (item.end - now));
+      writeDismissed(scope, dismissed);
+      view.items = []; clearTimeout(view.tick); removeCampaignBar(view);
+    });
+    campaigns = view;
+    refreshCampaigns(view);
   }
   function currentCampaigns(view) {
     if (campaigns !== view) return false;
@@ -92,12 +143,13 @@
     if (!currentCampaigns(view)) return;
     // Convert server deadlines to the monotonic browser clock, not the user's wall clock.
     const server = typeof data?.now === 'string' ? Date.parse(data.now) : NaN;
-    const received = performance.now();
+    const received = performance.now(), dismissed = readDismissed(view.scope);
     view.items = Number.isFinite(server) && Array.isArray(data.items) ? data.items
       .filter(item => typeof item?.text === 'string' && item.text.trim() && typeof item.end_at === 'string')
-      .map(item => ({ text: item.text, end: received + (Date.parse(item.end_at) - server),
+      .map(item => ({ sig: campaignSig(item), text: item.text, end: received + (Date.parse(item.end_at) - server),
         preset: item.banner_template === 'drop' || item.banner_template === 'compare',
-        theme: CAMPAIGN_THEMES.includes(item.banner_theme) ? item.banner_theme : 'violet' })) : [];
+        theme: CAMPAIGN_THEMES.includes(item.banner_theme) ? item.banner_theme : 'violet' }))
+      .filter(item => !dismissed.has(item.sig)) : [];
     drawCampaign(view);
     view.poll = setTimeout(() => refreshCampaigns(view), 30000);
   }
@@ -205,6 +257,8 @@
     alarm: 'M12 9v4l2.5 1.5M7 19l-2 2m12-2 2 2M3 7l4-4m14 4-4-4M20 13a8 8 0 1 1-16 0 8 8 0 0 1 16 0z',
     mail: 'M21.75 6.75v10.5a2.25 2.25 0 01-2.25 2.25h-15a2.25 2.25 0 01-2.25-2.25V6.75m19.5 0A2.25 2.25 0 0019.5 4.5h-15a2.25 2.25 0 00-2.25 2.25m19.5 0v.243a2.25 2.25 0 01-1.07 1.916l-7.5 4.615a2.25 2.25 0 01-2.36 0L3.32 8.91a2.25 2.25 0 01-1.07-1.916V6.75',
     book: 'M12 5.5c-3-2-6-2-9-1v14c3-1 6-1 9 1 3-2 6-2 9-1v-14c-3-1-6-1-9 1Zm0 0v14',
+    card: 'M2.25 8.25h19.5M2.25 10.5h19.5M6.75 15h3.75M5.25 4.5h13.5a3 3 0 0 1 3 3v9a3 3 0 0 1-3 3H5.25a3 3 0 0 1-3-3v-9a3 3 0 0 1 3-3Z',
+    trophy: 'M6 3h12v6a6 6 0 1 1-12 0V3Zm0 2H2v2a5 5 0 0 0 5 5m11-7h4v2a5 5 0 0 1-5 5m-5 3v4m-4 2h8m-6-2h4',
     x: 'M6 18L18 6M6 6l12 12',
   };
   function element(tag, properties = {}, ...children) {
@@ -238,14 +292,22 @@
   function loadingMessage(text) { return element('p', { class: 'helper-native-message helper-native-loading', role: 'status' }, element('span', { class: 'helper-native-spinner', 'aria-hidden': 'true' }), text); }
   function message(text, kind = '') { return element('p', { class: `helper-native-message ${kind}`, role: kind === 'error' ? 'alert' : 'note' }, text); }
   function currentKind() {
+    if (/^\/redeem\/?$/.test(location.pathname) && window === window.top && token()) return 'redeem';
     return /^\/keys\/?$/.test(location.pathname) ? 'keys' : location.pathname.match(/^\/admin\/(accounts|users|groups)\/?$/)?.[1] || null;
   }
   function token() { try { return localStorage.getItem('auth_token') || ''; } catch (_) { return ''; } }
   function validID(value) { return typeof value === 'string' && /^[1-9][0-9]*$/.test(value) && Number.isSafeInteger(Number(value)) ? value : null; }
   function visible(node) { return node.isConnected && node.getClientRects().length > 0 && !node.closest('[hidden], [aria-hidden="true"]'); }
   function errorMessage(error) { return error?.message || '助手请求未完成，请稍后重试。'; }
+  const EXCHANGE = '/native/subscription-exchange/';
+  function exchangeLocale() {
+    let locale = document.documentElement.lang;
+    try { locale ||= localStorage.getItem('locale'); } catch (_) { /* Optional preference. */ }
+    return /^[a-z]{2,8}(-[a-z0-9]{1,8})*$/i.test(locale || '') ? locale : '';
+  }
   async function request(path, method = 'GET', body, signal, out) {
     const credential = token(), kind = currentKind();
+    const locale = path.startsWith(EXCHANGE) && exchangeLocale();
     if (!credential) throw new Error('请先登录 sub2api。');
     const controller = new AbortController(), timer = setTimeout(() => controller.abort(), 15000);
     // A caller may abandon a read it no longer waits for; an answer that still comes back changes nothing.
@@ -256,7 +318,8 @@
     const raw = body instanceof Blob || body instanceof ArrayBuffer || ArrayBuffer.isView(body);
     try {
       const response = await fetch(API + path, { method, credentials: 'omit', redirect: 'error', signal: controller.signal,
-        headers: { Authorization: `Bearer ${credential}`, 'X-Admin-UI-Request': '1', ...(body !== undefined && !raw ? { 'Content-Type': 'application/json' } : {}) },
+        headers: { Authorization: `Bearer ${credential}`, 'X-Admin-UI-Request': '1', ...(locale ? { 'X-Locale': locale } : {}),
+          ...(body !== undefined && !raw ? { 'Content-Type': 'application/json' } : {}) },
         ...(body !== undefined ? { body: raw ? body : JSON.stringify(body) } : {}) });
       if (out && typeof out === 'object') out.headers = response.headers;
       let data; try { data = await response.json(); } catch (_) { throw new Error('助手响应格式不兼容，请检查代理和版本。'); }
@@ -266,7 +329,7 @@
         // A notice can appear above any list. Its access errors belong to the
         // poll, not to the scheduling or mail buttons underneath the popup.
         if (!path.startsWith('/native/') && (kind === 'accounts' || kind === 'users') && !signal?.aborted && currentKind() === kind && token() === credential && (response.status === 401 || response.status === 403)) { state.phase = 'error'; state.error = detail; scheduleScan(); }
-        throw new Error(detail);
+        throw Object.assign(new Error(detail), { status: response.status });
       }
       return data;
     } catch (error) {
@@ -286,7 +349,7 @@
   function checkIdentity() {
     const credential = token();
     if (state.observedToken !== credential) {
-      stopCampaigns();
+      stopCampaigns(); clearRedeem(); clearClaims();
       if (state.observedToken) revokeNativeSession(state.observedToken);
       if (state.useKey && state.useKey.credential !== credential) clearUseKey();
       closeDialog(); state.observedToken = credential; state.key = ''; state.phase = 'idle';
@@ -312,6 +375,237 @@
     document.body.append(dialog); state.dialog = dialog; dialog.showModal();
     tipHide();
     return { dialog, body, footer, heading, current: () => state.dialog === dialog && generation === state.generation };
+  }
+  // RedeemView.vue owns its form and every child. Only add a sibling, and only
+  // while the same authenticated form is mounted. A disabled feature stays quiet.
+  let redeemMount = null;
+  function clearRedeem() {
+    if (!redeemMount) return;
+    redeemMount.controller.abort(); redeemMount.wrapper.remove(); redeemMount = null;
+    if (state.dialog?.classList.contains('helper-subex-dialog')) closeDialog();
+  }
+  function redeemForm() {
+    const form = document.querySelector('#app .card > .p-6 > form input#code')?.closest('form');
+    return form?.querySelector('button[type="submit"].btn.btn-primary') ? form : null;
+  }
+  function liveRedeem(mount) {
+    return redeemMount === mount && currentKind() === 'redeem' && state.observedToken === token() && redeemForm() === mount.form;
+  }
+  function hasOffers(data) { return data?.enabled === true && Array.isArray(data.offers) && data.offers.length > 0; }
+  function scanRedeem() {
+    const form = redeemForm();
+    if (form === redeemMount?.form) {
+      if (redeemMount.enabled && form.nextElementSibling !== redeemMount.wrapper) form.after(redeemMount.wrapper);
+      return;
+    }
+    clearRedeem();
+    if (!form) return;
+    const glyph = icon('card'); glyph.setAttribute('class', 'h-5 w-5 mr-2');
+    const open = button([glyph, '使用余额兑换订阅'], () => openExchange(mount), 'btn btn-primary w-full py-3 helper-redeem-sub-btn');
+    const wrapper = element('div', { class: 'mt-3 helper-redeem-sub-wrap' }, open);
+    const mount = { form, open, wrapper, enabled: false, controller: new AbortController() };
+    redeemMount = mount;
+    request(EXCHANGE + 'offers', 'GET', undefined, mount.controller.signal).then(data => {
+      if (!liveRedeem(mount) || !hasOffers(data)) return;
+      mount.enabled = true; form.after(wrapper);
+    }).catch(() => { /* Older helpers and unsupported sessions leave the original form alone. */ });
+  }
+  function exchangeCard(offer, balance, choose) {
+    const status = offer.subscription_status;
+    const insufficient = !(Number(balance) >= Number(offer.price));
+    const badge = status === 'suspended' ? '已暂停 · 不可自助兑换' : status === 'active'
+      ? `生效中，到期 ${offer.current_expires_at?.slice(0, 10) || '待确认'} · 兑换将重置` : status === 'expired' ? '已过期，兑换将重开' : '未订阅';
+    const limits = [['daily_limit_usd', '日'], ['weekly_limit_usd', '周'], ['monthly_limit_usd', '月']]
+      .filter(([key]) => offer[key] != null).map(([key, label]) => `${label}上限 $${offer[key]}`);
+    return element('button', { type: 'button', class: 'helper-subex-card', disabled: status === 'suspended' || insufficient,
+      onclick: () => choose(offer.id) },
+    element('span', { class: 'helper-subex-line' }, element('strong', {}, offer.title || offer.group_name),
+      element('strong', {}, `$${offer.price} · ${offer.validity_days} 天`)),
+    element('span', { class: 'helper-subex-line' }, offer.title && offer.title !== offer.group_name ? offer.group_name : null,
+      offer.platform && element('span', { class: 'helper-subex-pill' }, offer.platform),
+      element('span', { class: 'helper-subex-pill' }, badge), insufficient && element('strong', {}, '余额不足')),
+    limits.length ? element('span', {}, limits.join(' · ')) : null,
+    offer.description ? element('span', { class: 'helper-native-message' }, offer.description) : null);
+  }
+  function openExchange(mount) {
+    if (!liveRedeem(mount) || !mount.enabled || mount.open.disabled) return;
+    const view = openDialog('使用余额兑换订阅');
+    view.dialog.classList.add('helper-subex-dialog');
+    const current = () => view.current() && liveRedeem(mount);
+    const primary = (label, action) => button(label, action, 'btn btn-primary');
+    function show(step, content, ...actions) {
+      view.body.replaceChildren(element('div', { class: 'helper-native-form' }, element('strong', {}, step), content));
+      view.body.scrollTop = 0; view.footer.replaceChildren(...actions);
+    }
+    async function select() {
+      if (!current()) return;
+      view.footer.replaceChildren(); view.body.replaceChildren(loadingMessage('正在读取可用余额和订阅…'));
+      let data;
+      try { data = await request(EXCHANGE + 'offers', 'GET', undefined, mount.controller.signal); }
+      catch (_) { /* The feature may have been withdrawn since the initial read. */ }
+      if (!current()) return;
+      if (!hasOffers(data)) { mount.enabled = false; mount.wrapper.remove(); closeDialog(); return; }
+      show('1 / 3 · 选择订阅', [element('p', { class: 'helper-native-summary' }, `当前可用余额：$${data.balance}`),
+        data.offers.map(offer => exchangeCard(offer, data.balance, quote))], button('取消', closeDialog));
+    }
+    function failure(error, id, submitted) {
+      const unknown = (submitted && (!error.status || error.status >= 500)) ||
+        (error.status === 409 && /正在处理|待人工核对|请勿重复提交/.test(error.message));
+      const retry = !unknown && (error.status === 409 || error.status === 410);
+      const text = unknown && !error.status ? '无法确认兑换结果，请先核对余额及订阅，切勿重复提交。' : errorMessage(error);
+      const actions = [unknown ? button('关闭', closeDialog) : button('返回选择', select)];
+      if (retry) actions.push(primary('重新获取报价', () => quote(id)));
+      show('2 / 3 · 确认报价', message(text, 'error'), ...actions);
+    }
+    async function quote(id) {
+      if (!current()) return;
+      view.footer.replaceChildren(); view.body.replaceChildren(loadingMessage('正在核实订阅和报价…'));
+      let data;
+      try { data = await request(EXCHANGE + 'quote', 'POST', { offer_id: id }, mount.controller.signal); }
+      catch (error) { if (current()) failure(error, id, false); return; }
+      if (!current()) return;
+      const reset = data.will_reset === true;
+      const confirm = primary('确认使用余额兑换', () => submit(id, data.quote_token, reset, confirm, consent));
+      const consent = element('input', { type: 'checkbox', required: true, onchange: () => { confirm.disabled = !consent.checked; } });
+      confirm.disabled = reset;
+      show('2 / 3 · 确认报价', [
+        element('div', { class: 'helper-native-summary' }, element('strong', {}, `${data.group_name} · ${data.validity_days} 天`),
+          element('p', {}, `余额扣款：-$${data.price}`), element('p', {}, `可用余额：$${data.balance_before} → $${data.balance_after}`)),
+        reset && element('div', { class: 'helper-native-shared helper-subex-warn' },
+          element('strong', { class: 'helper-native-shared-title' }, `当前订阅仍在生效，到期日：${data.current_expires_at?.slice(0, 10) || '待确认'}。`),
+          element('p', {}, `兑换会立即撤销当前订阅，剩余天数作废、不叠加。日、周、月已用额度全部清零，从今天起重新计算 ${data.validity_days} 天。`),
+          element('label', {}, consent, '我已知晓并同意重置当前订阅，原剩余天数不叠加')),
+      ], button('返回选择', select), confirm);
+    }
+    async function submit(id, quoteToken, reset, confirm, consent) {
+      if (!current() || confirm.disabled || (reset && !consent.checked)) return;
+      confirm.disabled = mount.open.disabled = true;
+      view.footer.replaceChildren(); view.body.replaceChildren(loadingMessage('兑换处理中，请勿重复提交…'));
+      try {
+        const result = await request(EXCHANGE + 'redeem', 'POST', { quote_token: quoteToken, confirm_reset: reset });
+        if (!current()) return;
+        if (result?.ok !== true) throw new Error();
+        show('3 / 3 · 兑换成功', element('div', { class: 'helper-subex-success', role: 'status' },
+          element('strong', {}, `${result.group_name} · ${result.validity_days} 天`),
+          element('p', {}, `新到期日：${result.new_expires_at?.slice(0, 10) || '请刷新后查看'}`),
+          element('p', {}, `剩余余额：${result.new_balance == null ? '请刷新后查看' : '$' + result.new_balance}`),
+          result.reset && element('p', {}, '原订阅已重置，使用额度已清零。')),
+        primary('完成并刷新页面', () => location.reload()));
+      } catch (error) { if (current()) failure(error, id, true); }
+      finally { mount.open.disabled = false; }
+    }
+    select();
+  }
+  // The ranking frame handles its own claims. Elsewhere, check once per signed-in
+  // AppLayout session; queued results never displace another open dialog.
+  let rewards = null;
+  function clearClaims() {
+    if (!rewards) return;
+    rewards.controller.abort(); clearInterval(rewards.timer);
+    rewards.dialog?.close(); rewards.dialog?.remove(); rewards = null;
+  }
+  function resumeClaims() {
+    if (rewards && !rewards.submitting && Date.now() - rewards.checked >= 300000) clearClaims();
+  }
+  function scanClaims() {
+    if (window !== window.top || pageHidden || document.hidden || !state.observedToken || !document.querySelector(CAMPAIGN_MAIN)) return;
+    if (/^\/custom\/sub2api-helper-ranking\/?$/.test(location.pathname)) {
+      // A claim can be consumed in the frame. Don't pop an earlier snapshot on exit.
+      if (!rewards?.submitting && (rewards?.loading || rewards?.claims || rewards?.dialog)) clearClaims();
+      return;
+    }
+    if (!rewards) {
+      const view = { scope: campaignUserScope(state.observedToken), checked: Date.now(), controller: new AbortController(), loading: true };
+      rewards = view;
+      request('/native/rewards/pending', 'GET', undefined, view.controller.signal).then(data => {
+        if (view !== rewards || token() !== state.observedToken || !Array.isArray(data?.claims) || !data.claims.length) return;
+        view.claims = data.claims;
+        scheduleScan();
+      }).catch(() => { /* Optional on older installations. */ }).finally(() => { view.loading = false; });
+    }
+    if (!rewards.claims || rewards.dialog || document.querySelector('dialog[open], body > .modal-overlay')) return;
+    const claims = rewards.claims;
+    rewards.claims = null;
+    const key = month => `helper:reward-later:${rewards.scope}:${month}`;
+    const first = claims.find(item => {
+      if (!/^\d{4}-\d{2}$/.test(item?.month) || !(Date.parse(item.claim_expires_at) > Date.now())) return false;
+      try { return !sessionStorage.getItem(key(item.month)); } catch (_) { return true; }
+    });
+    if (!first) return;
+    const awards = claims.filter(item => item === first || (first.choice_group && item?.month === first.month && item.choice_group === first.choice_group));
+    showClaim(rewards, awards, key(first.month));
+  }
+  function showClaim(view, awards, laterKey) {
+    const first = awards[0], dual = awards.length > 1, deadline = Date.parse(first.claim_expires_at);
+    const dialog = element('dialog', { class: 'helper-native-claim-dialog', 'aria-labelledby': 'helper-claim-title' });
+    const title = text => element('h2', { id: 'helper-claim-title', tabindex: '-1', autofocus: true }, text);
+    const clock = document.createTextNode('');
+    const current = () => rewards === view && token() === state.observedToken && dialog.open;
+    let selected = awards.reduce((a, b) => Number(a.amount) >= Number(b.amount) ? a : b);
+    const claim = button('', submit, 'helper-claim-primary');
+    const later = button('稍后再领', defer, 'helper-claim-later');
+    const radios = [];
+    function choose(award) {
+      selected = award;
+      claim.textContent = dual ? `确认领取所选奖励（$${award.amount}）` : `立即领取 $${award.amount}`;
+    }
+    const cards = awards.map(award => {
+      const economical = award.award_type === 'economical';
+      const name = economical ? '🧾 拼单省钱王特别奖' : `👑 月度消耗第 ${award.rank} 名`;
+      const stats = [award.actual_cost != null && `消耗 $${award.actual_cost}`, award.tokens != null && `${award.tokens} Token`,
+        award.unit_price != null && `$${award.unit_price}/1M`].filter(Boolean).join(' · ');
+      const radio = dual && element('input', { type: 'radio', name: 'helper-claim', value: award.award_id,
+        checked: award === selected, onchange: () => choose(award) });
+      if (radio) radios.push(radio);
+      return element(dual ? 'label' : 'div', { class: 'helper-claim-card' }, radio, element('strong', {}, name),
+        element('b', {}, `$${award.amount}`), stats && element('small', {}, stats));
+    });
+    function tick() {
+      const seconds = Math.max(0, Math.ceil((deadline - Date.now()) / 1000));
+      const hms = [Math.floor(seconds / 3600) % 24, Math.floor(seconds / 60) % 60, seconds % 60];
+      clock.data = seconds ? `7 天内领取 · 剩余 ${Math.floor(seconds / 86400)} 天 ${hms.map(n => String(n).padStart(2, '0')).join(':')}` : '领取期限已过';
+      if (!seconds) { claim.disabled = true; clearInterval(view.timer); }
+    }
+    function defer() {
+      if (!current() || view.submitting) return;
+      try { sessionStorage.setItem(laterKey, '1'); } catch (_) { /* This document has consumed its prompt. */ }
+      dialog.close();
+    }
+    async function submit() {
+      if (!current() || claim.disabled || view.submitting || deadline <= Date.now()) return;
+      view.submitting = claim.disabled = later.disabled = true;
+      for (const radio of radios) radio.disabled = true;
+      claim.textContent = '正在存入余额…';
+      clearInterval(view.timer);
+      const done = button('开心收下', () => dialog.close(), 'helper-claim-primary');
+      try {
+        const result = await request('/native/rewards/claim', 'POST', { month: selected.month, award_id: selected.award_id });
+        if (!current()) return;
+        if (result?.ok !== true) throw new Error();
+        dialog.classList.add('is-claimed');
+        dialog.replaceChildren(element('div', { class: 'helper-claim-burst', 'aria-hidden': 'true' }), icon('trophy'),
+          element('b', {}, `+$${result.amount}`), title('已存入您的账户余额'),
+          ...(result.forfeited_award_id ? [element('p', {}, '另一项奖励已自动放弃，双料荣誉保留。')] : []), done);
+      } catch (error) {
+        if (!current()) return;
+        done.textContent = '关闭';
+        dialog.replaceChildren(title('月度奖励'), element('p', { role: 'alert' }, error.status ? errorMessage(error) : '未能确认入账结果，请先核对余额，不要重复领取。'), done);
+      } finally { view.submitting = false; }
+      done.focus();
+    }
+    const [year, month] = first.month.split('-');
+    choose(selected);
+    dialog.append(icon('trophy'), title(`恭喜获得 ${year}年${Number(month)}月 月度奖励！`),
+      element('time', { datetime: first.claim_expires_at }, clock));
+    if (dual) dialog.append(element('p', {}, element('strong', {}, '👑×🧾 干饭省钱王！'), '奖励仅可二选一，确认领取后另一项将自动放弃。'),
+      element('div', { class: 'helper-claim-options', role: 'radiogroup', 'aria-label': '选择一项奖励' }, cards));
+    else dialog.append(cards[0]);
+    dialog.append(claim, later);
+    dialog.oncancel = event => { if (view.submitting) event.preventDefault(); else if (later.isConnected) defer(); };
+    dialog.onclose = () => { clearInterval(view.timer); dialog.remove(); view.dialog = null; };
+    view.dialog = dialog;
+    view.timer = setInterval(tick, 1000); tick();
+    document.body.append(dialog); dialog.showModal();
   }
   function formatWeekdays(weekdays) {
     const list = Array.isArray(weekdays) ? weekdays : [];
@@ -1418,16 +1712,18 @@
   function scan() {
     state.scheduled = false;
     const kind = currentKind(), credential = checkIdentity(), key = `${kind || ''}:${credential}`;
-    const availableRows = kind ? rows() : [];
+    if (kind === 'redeem') scanRedeem(); else clearRedeem();
+    const availableRows = kind && kind !== 'redeem' ? rows() : [];
     const groups = new Set(availableRows.map(info => info.group));
     for (const node of document.querySelectorAll('[data-helper-native-action]')) {
       if (!kind || !groups.has(node.parentElement) || node.dataset.helperNativeAction !== kind || state.phase !== 'ready') node.remove();
     }
     scanUseKey(availableRows);
     scanCampaigns();
+    scanClaims();
     scanPolls();
     if (lastCheckStart >= 0) updateCheckHint();
-    if (!kind) {
+    if (!kind || kind === 'redeem') {
       plansFor(''); reconcilePlans([]);
       userMailsFor(''); reconcileUserMails([]);
       state.key = ''; state.phase = 'idle'; document.querySelector('[data-helper-native-unavailable]')?.remove(); updateMobileHint(null, []); return;
@@ -1477,6 +1773,7 @@
   document.addEventListener('scroll', tipFollow, true);
   function onNavigation() {
     // Invalidate immediately, even if the router returns to accounts before the next frame.
+    if (redeemMount && currentKind() !== 'redeem') clearRedeem();
     if (state.useKey && currentKind() !== 'keys') clearUseKey();
     if (plans.key && currentKind() !== 'accounts') { plansFor(''); reconcilePlans([]); }
     if (userMails.key && currentKind() !== 'users') { userMailsFor(''); reconcileUserMails([]); }
@@ -1490,13 +1787,14 @@
   window.addEventListener('resize', scheduleScan);
   window.addEventListener('storage', event => { if (event.key === 'auth_token' || event.key === null) { closeDialog(); checkIdentity(); scheduleScan(); } });
   window.addEventListener('pagehide', () => { pageHidden = true; stopCampaigns(); life.away = true; lifecycle(false); clearUseKey(); checkIdentity(); });
-  window.addEventListener('pageshow', () => { pageHidden = false; scheduleScan(); });
+  window.addEventListener('pageshow', () => { pageHidden = false; resumeClaims(); scheduleScan(); });
   document.addEventListener('submit', observeBalanceForm, true);
   // Coming back to the page reads the list again; being hidden or gone stops the minute timer.
   window.addEventListener('blur', () => { life.away = true; });
   window.addEventListener('focus', () => { if (life.away && !document.hidden) { life.away = false; refreshUsers(); } scheduleScan(); });
   document.addEventListener('visibilitychange', () => {
     if (document.hidden) { stopCampaigns(); life.away = true; lifecycle(false); return; }
+    resumeClaims();
     if (life.away) { life.away = false; refreshUsers(); }
     scheduleScan();
   });

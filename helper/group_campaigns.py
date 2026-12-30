@@ -86,7 +86,8 @@ def _template_copy(template, groups, names, reduction):
 
 
 def _notice(campaign):
-    item = {'text': campaign['banner_text'], 'end_at': campaign['end_at'], 'banner_theme': _banner_theme(campaign)}
+    item = {'id': campaign['id'], 'text': campaign['banner_text'], 'end_at': campaign['end_at'],
+            'banner_theme': _banner_theme(campaign)}
     if campaign.get('banner_template') in ('drop', 'compare'):
         item['banner_template'] = campaign['banner_template']
     return item

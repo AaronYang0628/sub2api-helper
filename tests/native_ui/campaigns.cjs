@@ -59,6 +59,7 @@ const html = `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
         calls.push([request.method(), request.headers().authorization]);
         return route.fulfill({ json: { now, items } });
       }
+      if (url === origin + '/_helper/api/native/rewards/pending') return route.fulfill({ json: { claims: [], claim_ttl_days: 7 } });
       if (url === origin + '/_helper/api/session/revoke' && request.method() === 'POST') return route.fulfill({ status: 204 });
       if (url === origin + '/dashboard') return route.fulfill({ contentType: 'text/html', body: html });
       for (const name of ['native.js', 'native.css', 'style.css']) {
@@ -102,7 +103,14 @@ const html = `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
     await time.waitFor();
     assert.deepEqual(calls, [['GET', 'Bearer fixture-user-jwt']]);
     assert.ok((await banner.innerText()).includes(text), 'the configured copy is displayed literally');
-    assert.equal(await banner.locator('a, button, [role="link"], [role="button"], script, iframe').count(), 0);
+    const close = banner.locator(':scope > button.helper-campaign-close[type="button"][aria-label="关闭活动提示"]');
+    const onlyClose = async () => {
+      assert.equal(await banner.locator('button').count(), 1);
+      assert.equal(await close.count(), 1);
+      assert.equal(await banner.locator('a, [role="link"], [role="button"], img, script, iframe').count(), 0);
+      assert.equal(await banner.locator(':scope > span button').count(), 0);
+    };
+    await onlyClose();
     assert.equal(await page.evaluate(() => window.injected), undefined);
     const seconds = async () => Number(await time.locator('b').last().innerText());
     assert.equal(await time.locator('b').count(), 3);
@@ -159,9 +167,13 @@ const html = `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
       const geometry = await banner.evaluate(node => {
         const bar = node.getBoundingClientRect(), nav = document.querySelector('header').getBoundingClientRect();
         const side = document.querySelector('aside').getBoundingClientRect(), timer = node.querySelector('time').getBoundingClientRect();
-        return { scrollY, bar, nav, side, timer, scrollWidth: document.documentElement.scrollWidth };
+        const dismiss = node.querySelector('button').getBoundingClientRect(), copy = node.querySelector(':scope > span').getBoundingClientRect();
+        return { scrollY, bar, nav, side, timer, dismiss, copy, scrollWidth: document.documentElement.scrollWidth };
       });
-      const { scrollY, bar, nav, side, timer, scrollWidth } = geometry;
+      const { scrollY, bar, nav, side, timer, dismiss, copy, scrollWidth } = geometry;
+      assert.ok(dismiss.top >= bar.top && dismiss.bottom <= bar.bottom && dismiss.right <= bar.right &&
+        dismiss.left >= Math.max(copy.right, timer.right) && dismiss.width > 0 && dismiss.height > 0,
+      `dismiss button has its own space at ${width}px: ${JSON.stringify(geometry)}`);
       assert.ok(scrollY > 0 && bar.top === 0 && bar.left === 0 && bar.right === width && bar.height >= 44 &&
         bar.bottom === side.top && side.bottom === 700 && nav.top === bar.bottom && nav.left === side.right &&
         timer.bottom <= bar.bottom && timer.left >= 0 && timer.right <= width && scrollWidth <= width,
@@ -258,7 +270,7 @@ const html = `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
       const json = Response.prototype.json;
       Response.prototype.json = async function () {
         const data = await json.call(this);
-        await new Promise(resolve => { window.release = resolve; });
+        if (Array.isArray(data?.items)) await new Promise(resolve => { window.release = resolve; });
         return data;
       };
     });
@@ -282,11 +294,50 @@ const html = `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
     await time.waitFor();
     assert.equal(await banner.locator(':scope > span').textContent(), items[0].text);
     assert.equal(await banner.locator('strong').textContent(), '0.01×');
-    assert.equal(await banner.locator('a, button, img, script, iframe').count(), 0);
+    await onlyClose();
     await page.evaluate(() => window.dispatchEvent(new Event('pagehide')));
     await frames(); await clean();
+    items.push({ id: 42, text: '第二条活动', end_at: items[0].end_at });
     await page.evaluate(() => window.dispatchEvent(new Event('pageshow')));
     await time.waitFor();
+    const refresh = async action => {
+      const response = page.waitForResponse(origin + endpoint);
+      await action(); await (await response).finished(); await frames();
+    };
+    const nextPoll = () => refresh(() => page.clock.fastForward(31000));
+    await close.click(); await clean();
+    const stored = () => page.evaluate(() => Object.entries(localStorage).filter(([key]) => key.startsWith('helper:campaign-dismissed:')));
+    const [[key, value]] = await stored();
+    assert.match(key, /^helper:campaign-dismissed:t_[0-9a-f]{8}$/);
+    assert.equal(Object.keys(JSON.parse(value)).length, 2, 'one close dismisses the full active rotation, not only the visible item');
+    assert.ok(!value.includes('admin-jwt'));
+    await nextPoll(); await clean();
+    await navigate('/keys'); await navigate('/dashboard'); await clean();
+    await refresh(() => page.reload()); await clean();
+    await refresh(() => page.evaluate(() => {
+      Object.defineProperty(document, 'hidden', { configurable: true, value: true });
+      document.dispatchEvent(new Event('visibilitychange'));
+      delete document.hidden;
+      document.dispatchEvent(new Event('visibilitychange'));
+    }));
+    await clean();
+    items[1].text = '更新后的活动';
+    await nextPoll(); await time.waitFor();
+    assert.equal(await banner.locator(':scope > span').textContent(), items[1].text, 'an edit to the same campaign is visible');
+    await close.click(); await clean();
+    items[1].id++;
+    await nextPoll(); await time.waitFor();
+    await close.click(); await clean();
+    await navigate('/dashboard', 'user'); await time.waitFor();
+    assert.equal(await banner.locator(':scope > span').textContent(), items[0].text, 'a different account sees all active campaigns');
+    const switchUser = (id, suffix) => refresh(() => page.evaluate(jwt => {
+      localStorage.setItem('auth_token', jwt);
+      window.dispatchEvent(new StorageEvent('storage', { key: 'auth_token' }));
+    }, `header.${Buffer.from(JSON.stringify({ user_id: id, exp: suffix })).toString('base64url')}.signature`));
+    await switchUser(147, 1); await close.click(); await clean();
+    assert.ok((await stored()).some(([key]) => /^helper:campaign-dismissed:u_[0-9a-f]{8}$/.test(key)));
+    await switchUser(147, 2); await clean(); // Refreshed JWT, same account.
+    await switchUser(148, 1); await time.waitFor();
     await page.evaluate(() => document.querySelector('aside').remove());
     await frames();
     assert.equal(await banner.count(), 0, 'a lone sticky header is not an authenticated app layout');

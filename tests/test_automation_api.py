@@ -2,12 +2,14 @@
 
 import asyncio
 from copy import deepcopy
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import hashlib
+from http.server import ThreadingHTTPServer
 import tempfile
+from threading import Thread
 from types import SimpleNamespace
 import unittest
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 from fastapi.testclient import TestClient
 import httpx
@@ -15,9 +17,13 @@ import httpx
 from helper.app import create_app
 from helper.config import Config
 from helper.store import Store
-try:
-    from tests.test_app import FakeMailer, FakeUpstream
-except ModuleNotFoundError:
+from helper.upstream import Upstream
+
+if __package__:
+    from . import mock_upstream
+    from .test_app import FakeMailer, FakeUpstream
+else:
+    import mock_upstream
     from test_app import FakeMailer, FakeUpstream
 
 
@@ -45,6 +51,7 @@ def orchestration():
     return SimpleNamespace(
         preview=AsyncMock(return_value={"actions": [], "skipped": []}),
         run=AsyncMock(return_value={"actions": [], "executed": 1, "errors": []}),
+        expire_unclaimed_rewards=Mock(return_value=0),
     )
 
 
@@ -243,11 +250,29 @@ class AutomationApiTests(unittest.TestCase):
             self.assertEqual(enabled.json()["enabled_at"], later.isoformat())
             self.assertNotEqual(enabled.json()["enabled_at"], enabled_at)
 
+    def test_legacy_economical_default_is_not_applied_by_an_ordinary_edit(self):
+        activated = "2026-10-25T12:00:00+00:00"
+        legacy = self.store.create("automations", rewards(enabled=True, enabled_at=activated))
+        item, = self.client.get("/_helper/api/admin/automations", headers=self.auth).json()
+        self.assertNotIn("economical_enabled", item)
+        renamed = self.update(legacy["id"], rewards(enabled=True, name="Renamed")).json()
+        self.assertIs(renamed["economical_enabled"], False)
+        self.assertEqual(renamed["enabled_at"], activated)
+        edited_at = datetime(2026, 11, 17, 12, tzinfo=timezone.utc)
+        with patch("helper.app.datetime") as clock:
+            clock.now.return_value = edited_at
+            enabled = self.update(legacy["id"], rewards(enabled=True, economical_enabled=True)).json()
+        self.assertIs(enabled["economical_enabled"], True)
+        self.assertEqual(enabled["enabled_at"], edited_at.isoformat())
+        self.assertIs(self.update(legacy["id"], rewards(enabled=True)).json()["economical_enabled"], True)
+        self.assertIs(self.create(rewards())["economical_enabled"], True)
+
     def test_material_monthly_edits_reset_activation_after_settlement_boundary(self):
         """A pre-November draft cannot acquire October backfill rights by editing it in November."""
         original_activation = datetime(2026, 10, 25, 12, tzinfo=timezone.utc)
         edited_at = datetime(2026, 11, 17, 12, tzinfo=timezone.utc)
         material_edits = [
+            {"economical_enabled": False},
             {"mode": "approval"},
             {"timezone": "UTC"},
             {"rewards": [{"rank": 1, "amount": "100"}, {"rank": 2, "amount": "20"}, {"rank": 3, "amount": "10"}]},
@@ -348,7 +373,10 @@ class AutomationApiTests(unittest.TestCase):
         self.assertEqual(response.status_code, 200, response.text)
         rows = response.json()
         self.assertEqual([row["month"] for row in rows], ["2026-11", "2026-10", "2026-09"])
-        self.assertEqual(set(rows[0]), {"month", "start_date", "end_date", "timezone", "rule_id", "actions"})
+        self.worker.expire_unclaimed_rewards.assert_called_once_with()
+        self.assertEqual(set(rows[0]), {"month", "start_date", "end_date", "timezone", "rule_id", "actions",
+                                        "settled_at", "claim_expires_at", "claim_ttl_days", "ranking_admins"})
+        self.assertIsNone(rows[0]["claim_expires_at"])
         self.assertEqual(set(rows[0]["actions"][0]), {"user_id", "rank", "amount", "actual_cost", "month", "status", "completed_at", "note"})
         self.assertEqual(rows[0]["actions"][0]["note"], "冻结的奖励备注")
         self.assertNotIn("do-not-return", response.text)
@@ -392,6 +420,170 @@ class AutomationApiTests(unittest.TestCase):
                 self.assertEqual(response.status_code, 404, response.text)
         self.worker.run.assert_not_awaited()
         self.worker.preview.assert_not_awaited()
+
+
+class MemberFinancialApiTests(unittest.TestCase):
+    """Exercise both authentication paths and the production adapter against the loopback fixture."""
+
+    ranking = "/_helper/api/portal/ranking"
+    native = "/_helper/api/native/rewards"
+    settlements = "/_helper/api/admin/settlements"
+
+    def setUp(self):
+        for name in ("BALANCES", "BALANCE_NOTES", "SUBSCRIPTIONS", "REVOKED", "REDEEMED"):
+            self.enterContext(patch.dict(getattr(mock_upstream, name), {}))
+        server = ThreadingHTTPServer(("127.0.0.1", 0), mock_upstream.Handler)
+        self.addCleanup(server.server_close)
+        Thread(target=server.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True).start()
+        self.addCleanup(server.shutdown)
+        config = Config(sub2api_url=f"http://127.0.0.1:{server.server_port}", sub2api_admin_key="fixture-admin-key",
+                        admin_token="helper-token", native_ui=True, db_path=":memory:")
+        raw = httpx.AsyncClient(trust_env=False)
+        self.addCleanup(lambda: asyncio.run(raw.aclose()))
+        self.upstream = Upstream(config, raw)
+        self.app = create_app(config, upstream=self.upstream, mailer=FakeMailer(), background=False)
+        self.client = self.enterContext(TestClient(self.app))
+        self.app.state.store.set_setting("modules", {"ranking": True})
+        self.auth = {"Authorization": "Bearer " + config.admin_token}
+        self.member = {"Authorization": "Bearer fixture-user-jwt"}
+        self.portal = self.session("fixture-user-jwt")
+
+    def session(self, token):
+        response = self.client.post("/_helper/api/portal/session", json={"token": token})
+        self.assertEqual(response.status_code, 200, response.text)
+        return {"X-Portal-Session": response.json()["session"]}
+
+    def settle(self):
+        root = "/_helper/api/admin/automations"
+        saved = self.client.post(root, headers=self.auth, json=rewards(enabled=True, mode="approval"))
+        self.assertEqual(saved.status_code, 200, saved.text)
+        result = self.client.post(f"{root}/{saved.json()['id']}/run", headers=self.auth)
+        self.assertEqual(result.status_code, 200, result.text)
+        self.assertTrue(all(a["status"] == "unclaimed" for a in result.json()["actions"]))
+        self.assertFalse(mock_upstream.BALANCE_NOTES)
+        self.assertEqual(mock_upstream.BALANCES[2], 0)
+        return result.json()["month"]
+
+    def history(self):
+        response = self.client.get(self.settlements, headers=self.auth)
+        self.assertEqual(response.status_code, 200, response.text)
+        for forbidden in ("ledger_key", "idempotency_key", "helper-monthly-"):
+            self.assertNotIn(forbidden, response.text)
+        item, = response.json()
+        return item
+
+    def test_portal_claim_is_owner_only_and_credits_once(self):
+        month = self.settle()
+        history = self.history()
+        self.assertIs(history["ranking_admins"], True)
+        self.assertEqual(history["claim_ttl_days"], 7)
+        self.assertEqual(datetime.fromisoformat(history["claim_expires_at"]) - datetime.fromisoformat(history["settled_at"]),
+                         timedelta(days=7))
+        response = self.client.get(self.ranking, headers=self.portal)
+        self.assertNotIn("idempotency_key", response.text)
+        self.assertNotIn("user_id", response.text)
+        claim, = response.json()["my_claims"]
+        self.assertEqual((claim["month"], claim["award_id"], claim["amount"]), (month, "rank-2", "20.00"))
+        self.assertEqual(claim["claim_expires_at"], history["claim_expires_at"])
+        path = self.ranking + "/claim"
+        body = {"month": month, "award_id": "rank-2"}
+        self.assertEqual(self.client.post(path, headers=self.member, json=body).status_code, 401)
+        self.assertEqual(self.client.post(path, headers=self.portal, json=body | {"user_id": 2}).status_code, 422)
+        self.assertEqual(self.client.post(path, headers=self.session("fixture-admin-jwt"), json=body).status_code, 404)
+        self.assertEqual(self.client.post(path, headers=self.portal, json=body | {"award_id": "rank-1"}).status_code, 404)
+        self.assertFalse(mock_upstream.BALANCE_NOTES)
+        credited = self.client.post(path, headers=self.portal, json=body)
+        self.assertEqual(credited.status_code, 200, credited.text)
+        self.assertEqual((credited.json()["ok"], credited.json()["amount"]), (True, "20.00"))
+        self.assertEqual(self.client.post(path, headers=self.portal, json=body).status_code, 409)
+        self.assertEqual(self.client.post(self.native + "/claim", headers=self.member, json=body).status_code, 409)
+        self.assertEqual(mock_upstream.BALANCES[2], 20)
+        self.assertEqual(self.client.get(self.ranking, headers=self.portal).json()["my_claims"], [])
+        done = self.history()["actions"][1]
+        self.assertEqual((done["status"], done["claimed_at"]), ("done", credited.json()["claimed_at"]))
+
+    def test_native_fallback_claims_one_of_two_awards_when_ranking_is_unavailable(self):
+        self.upstream.monthly_spending = AsyncMock(return_value=[
+            {"user_id": 2, "actual_cost": 120, "tokens": 1_000_000_000},
+            {"user_id": 4, "actual_cost": 100, "tokens": 500},
+        ])
+        month = self.settle()
+        mine = self.client.get(self.ranking, headers=self.portal).json()["my_claims"]
+        self.assertEqual([a["award_id"] for a in mine], ["rank-1", "economical"])
+        self.assertTrue(all(a["dual_honor"] for a in mine))
+        body = {"month": month, "award_id": "economical"}
+        self.app.state.store.set_setting("modules", {"ranking": True, "visibility": {"ranking": "admin"}})
+        self.assertEqual(self.client.post(self.ranking + "/claim", headers=self.portal, json=body).status_code, 403)
+        self.app.state.store.set_setting("modules", {"ranking": False})
+        self.assertEqual(self.client.post(self.ranking + "/claim", headers=self.portal, json=body).status_code, 404)
+        pending, claim = self.native + "/pending", self.native + "/claim"
+        self.assertEqual(self.client.get(pending, headers=self.portal).status_code, 401)
+        self.assertEqual(self.client.post(claim, json=body).status_code, 401)
+        self.assertEqual(self.client.get(pending, headers=self.member).json(), {"claims": mine, "claim_ttl_days": 7})
+        self.assertEqual(self.client.post(claim, headers=self.member, json=body | {"award_id": "rank-2"}).status_code, 404)
+        result = self.client.post(claim, headers=self.member, json=body)
+        self.assertEqual(result.status_code, 200, result.text)
+        self.assertEqual((result.json()["amount"], result.json()["forfeited_award_id"]), ("10.00", "rank-1"))
+        self.assertEqual(self.client.get(pending, headers=self.member).json()["claims"], [])
+        for award in ("rank-1", "economical"):
+            self.assertEqual(self.client.post(claim, headers=self.member, json=body | {"award_id": award}).status_code, 409)
+        self.assertEqual(mock_upstream.BALANCES[2], 10)
+        first, second, eco = self.history()["actions"]
+        self.assertEqual([first["status"], second["status"], eco["status"]], ["forfeited", "unclaimed", "done"])
+        self.assertEqual(first["forfeited_at"], eco["claimed_at"])
+        self.assertEqual(first["choice_group"], eco["choice_group"])
+        self.assertEqual((eco["tokens"], eco["unit_price"], eco["award_type"]), (1_000_000_000, "0.1200", "economical"))
+
+    def test_history_expires_unclaimed_awards_at_the_seven_day_boundary(self):
+        month = self.settle()
+        expires = datetime.fromisoformat(self.history()["claim_expires_at"])
+        with patch("helper.automation.datetime", wraps=datetime) as clock:
+            clock.now.return_value = expires - timedelta(microseconds=1)
+            self.assertTrue(all(a["status"] == "unclaimed" for a in self.history()["actions"]))
+            clock.now.return_value = expires
+            for award in self.history()["actions"]:
+                self.assertEqual((award["status"], award["expired_at"]), ("expired", expires.isoformat()))
+            self.assertFalse(self.client.get(self.native + "/pending", headers=self.member).json()["claims"])
+            for path, headers in ((self.native, self.member), (self.ranking, self.portal)):
+                expired = self.client.post(path + "/claim", headers=headers, json={"month": month, "award_id": "rank-2"})
+                self.assertEqual(expired.status_code, 410, expired.text)
+        self.assertFalse(mock_upstream.BALANCE_NOTES)
+
+    def test_subscription_exchange_through_admin_and_native_routes(self):
+        mock_upstream.BALANCES[2] = 25
+        root = "/_helper/api/admin/subscription-exchange"
+        native = "/_helper/api/native/subscription-exchange"
+        self.assertEqual(self.client.get(root, headers=self.member).status_code, 401)
+        self.assertEqual(self.client.get(native + "/offers", headers=self.portal).status_code, 401)
+        self.assertFalse(self.client.get(root, headers=self.auth).json()["enabled"])
+        offer = {"id": "month", "title": "月卡", "group_id": 3, "validity_days": 30, "price": "10"}
+        saved = self.client.put(root, headers=self.auth, json={"enabled": True, "offers": [offer]})
+        self.assertEqual(saved.status_code, 200, saved.text)
+        for reset, balance in ((False, "15.00"), (True, "5.00")):
+            offered, = self.client.get(native + "/offers", headers=self.member).json()["offers"]
+            self.assertEqual((offered["id"], offered["will_reset"]), ("month", reset))
+            quote = self.client.post(native + "/quote", headers=self.member, json={"offer_id": "month"})
+            self.assertEqual(quote.status_code, 200, quote.text)
+            self.assertEqual(quote.json()["balance_after"], balance)
+            body = {"quote_token": quote.json()["quote_token"]}
+            if reset:
+                self.assertEqual(self.client.post(native + "/redeem", headers=self.member, json=body).status_code, 409)
+                body["confirm_reset"] = True
+            result = self.client.post(native + "/redeem", headers=self.member, json=body)
+            self.assertEqual(result.status_code, 200, result.text)
+            self.assertEqual((result.json()["reset"], result.json()["new_balance"]), (reset, balance))
+            self.assertTrue(result.json()["new_expires_at"])
+            self.assertEqual(self.client.post(native + "/redeem", headers=self.member, json=body).json(), result.json())
+            self.assertEqual(mock_upstream.BALANCES[2], float(balance))
+            self.assertEqual(len(mock_upstream.SUBSCRIPTIONS), 1)
+            for secret in ("HSUB-", "redeem_code", "helper-subex-"):
+                self.assertNotIn(secret, quote.text + result.text)
+        orders = self.client.get(root + "/orders", headers=self.auth)
+        self.assertEqual([order["status"] for order in orders.json()["orders"]], ["done", "done"])
+        self.assertNotIn("HSUB-", orders.text)
+        self.assertEqual(len(mock_upstream.REVOKED), 1)
+        self.assertEqual(len(mock_upstream.REDEEMED), 2)
+        self.assertEqual(self.client.post(native + "/quote", headers=self.member, json={"offer_id": "month"}).status_code, 400)
 
 
 class AutomationApiSerializationTests(unittest.IsolatedAsyncioTestCase):

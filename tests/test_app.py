@@ -1732,7 +1732,7 @@ class AppTests(unittest.TestCase):
         body = self.client.get("/_helper/api/portal/models?group_id=3", headers=self.portal()).json()
         self.assertEqual((body["comparison"]["basis"], body["models"][0]["comparison"]["status"]), (None, "no_basis"))
 
-    ROW_KEYS = ["rank", "label", "requests", "input_tokens", "output_tokens", "cache_tokens", "total_tokens", "actual_cost", "is_me", "reward"]
+    ROW_KEYS = ["rank", "label", "requests", "input_tokens", "output_tokens", "cache_tokens", "total_tokens", "actual_cost", "unit_price", "is_me", "reward"]
 
     def monthly_rewards(self, zone="Asia/Shanghai", enabled=True, rewards=("30", "20", "10"), **extra):
         rule = {"type": "monthly_rewards", "enabled": enabled, "timezone": zone, "mode": "approval", "enabled_at": "2026-01-01T00:00:00+00:00",
@@ -1755,17 +1755,22 @@ class AppTests(unittest.TestCase):
         response = self.client.get("/_helper/api/portal/ranking", headers=self.portal())
         self.assertEqual(response.status_code, 200, response.text)
         body = response.json()
-        self.assertEqual(set(body), {"start_date", "end_date", "timezone", "ranking", "rewards", "truncated"})
+        self.assertEqual(set(body), {"start_date", "end_date", "timezone", "ranking", "rewards", "truncated",
+                                     "ranking_admins", "claim_ttl_days", "economical", "my_claims"})
         self.assertIsNone(body["rewards"])
+        self.assertIs(body["ranking_admins"], False)
+        self.assertEqual((body["claim_ttl_days"], body["my_claims"]), (7, []))
+        self.assertEqual(body["economical"], {"enabled": False, "min_tokens": 1_000_000_000, "amount": None,
+                                               "tentative": False, "leader": None, "me": None})
         self.assertIs(body["truncated"], False)
         rows = body["ranking"]
         # Only the masked label identifies a user; raw identities and upstream-only fields stay private.
         self.assertEqual([list(row) for row in rows], [self.ROW_KEYS, self.ROW_KEYS])
         self.assertEqual(rows, [
             {"rank": 1, "label": "bo***@example.test", "requests": 200, "input_tokens": 5000, "output_tokens": 1000, "cache_tokens": 800,
-             "total_tokens": 6000, "actual_cost": 2.5, "is_me": False, "reward": None},
+             "total_tokens": 6000, "actual_cost": 2.5, "unit_price": "416.6667", "is_me": False, "reward": None},
             {"rank": 2, "label": "al***@example.test", "requests": 100, "input_tokens": 4000, "output_tokens": 500, "cache_tokens": 300,
-             "total_tokens": 4500, "actual_cost": 1.5, "is_me": True, "reward": None},
+             "total_tokens": 4500, "actual_cost": 1.5, "unit_price": "333.3333", "is_me": True, "reward": None},
         ])
         for forbidden in ("Alice", "Bob", "alice", "bob", "alice@example.test", "bob@example.test", "Administrator", "admin@example.test",
                           "removed@example.test", "email", "username", "user_id", "private_future_field", "account_cost", "secret"):
@@ -1782,7 +1787,11 @@ class AppTests(unittest.TestCase):
         body = self.client.get("/_helper/api/portal/ranking", headers=self.portal()).json()
         self.assertEqual([(row["rank"], row["label"], row["reward"]) for row in body["ranking"]], [(1, "al***@example.test", "30.00")])
         rewards = body["rewards"]
-        self.assertEqual(set(rewards), {"rewards", "timezone", "mode", "settlement_at"})
+        self.assertEqual(set(rewards), {"rewards", "timezone", "mode", "settlement_at", "claim_ttl_days",
+                                        "economical_enabled", "economical_min_tokens", "economical_amount"})
+        self.assertEqual((rewards["claim_ttl_days"], rewards["economical_min_tokens"]), (7, 1_000_000_000))
+        self.assertEqual((rewards["economical_enabled"], rewards["economical_amount"]), (False, "0"))
+        self.assertFalse(body["economical"]["enabled"])
         self.assertEqual(rewards["rewards"], [{"rank": 1, "amount": "30"}, {"rank": 2, "amount": "20"}, {"rank": 3, "amount": "10"}])
         self.assertEqual((rewards["mode"], rewards["timezone"]), ("approval", "Asia/Shanghai"))
         # The last second of the ranking month is the statistics cutoff, never the first day of the next one.
@@ -1799,6 +1808,8 @@ class AppTests(unittest.TestCase):
         self.monthly_rewards()
         path = "/_helper/api/portal/ranking"
         ordinary = self.client.get(path, headers=self.portal())
+        self.assertIs(ordinary.json()["ranking_admins"], True)
+        self.assertTrue(all(list(row) == self.ROW_KEYS for row in ordinary.json()["ranking"]))
         row = ordinary.json()["ranking"][0]
         self.assertEqual(list(row), self.ROW_KEYS)
         self.assertEqual((row["label"], row["rank"], row["reward"], row["is_me"]), ("ad***@example.test", 1, "30.00", False))
@@ -1806,6 +1817,93 @@ class AppTests(unittest.TestCase):
         row = self.client.get(path, headers=self.portal("admin-jwt")).json()["ranking"][0]
         self.assertEqual(list(row), self.ROW_KEYS[:-1] + ["user_id", "reward"])
         self.assertEqual((row["label"], row["user_id"], row["is_me"]), ("admin@example.test", 99, True))
+
+    def test_economical_projection_uses_eligible_users_and_unrounded_prices(self):
+        self.enable_modules(ranking=True, ranking_admins=False)
+        self.monthly_rewards(economical_enabled=True, rewards=("30", "20", "10.125"))
+        path = "/_helper/api/portal/ranking"
+        bob, alice, admin, removed = self.upstream.usage
+        bob.update(total_tokens=2_000_000_000, actual_cost=2)
+        alice.update(total_tokens=1_000_000_000, actual_cost=1.01)
+        admin.update(total_tokens=3_000_000_000, actual_cost=0.01)
+        removed.update(total_tokens=3_000_000_000, actual_cost=0.001)
+        response = self.client.get(path, headers=self.portal())
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(len(self.upstream.breakdown_calls), 1)
+        body = response.json()
+        self.assertTrue(body["rewards"]["economical_enabled"])
+        self.assertEqual(body["rewards"]["economical_amount"], "10.125")
+        self.assertEqual(body["economical"], {
+            "enabled": True, "min_tokens": 1_000_000_000, "amount": "10.125", "tentative": False,
+            "leader": {"label": "bo***@example.test", "rank": 1, "total_tokens": 2_000_000_000, "actual_cost": 2,
+                       "unit_price": "0.0010", "is_me": False, "dual_honor": True},
+            "me": {"total_tokens": 1_000_000_000, "actual_cost": 1.01, "unit_price": "0.0010", "qualified": True,
+                   "is_leader": False, "gap_to_leader": "0.000010"},
+        })
+        self.assertTrue(body["ranking"][0]["is_economical"] and body["ranking"][0]["dual_honor"])
+        self.assertEqual(list(body["ranking"][1]), self.ROW_KEYS)
+        self.assertNotIn("user_id", response.text)
+        self.assertNotIn("bob@example.test", response.text)
+        self.enable_modules(ranking=True, ranking_admins=True)
+        admin_view = self.client.get(path, headers=self.portal("admin-jwt")).json()
+        self.assertTrue(admin_view["ranking_admins"])
+        self.assertTrue(admin_view["economical"]["me"]["is_leader"])
+        self.assertIsNone(admin_view["economical"]["me"]["gap_to_leader"])
+        self.assertEqual(admin_view["economical"]["leader"]["user_id"], 99)
+        self.assertNotIn("role", admin_view["economical"]["leader"])
+        self.assertNotIn("is_admin", admin_view["ranking"][2])
+
+    def test_economical_progress_without_payable_prize_or_qualifier(self):
+        self.enable_modules(ranking=True, ranking_admins=False)
+        self.monthly_rewards(economical_enabled=True, rewards=("30", "20", "0"))
+        self.upstream.usage[0].update(total_tokens=1_000_000_000, actual_cost=0)
+        self.upstream.usage[1].update(total_tokens=999_999_999, actual_cost=1)
+        body = self.client.get("/_helper/api/portal/ranking", headers=self.portal()).json()
+        eco = body["economical"]
+        self.assertTrue(eco["enabled"])
+        self.assertIsNone(eco["amount"])
+        self.assertIsNone(eco["leader"])
+        self.assertFalse(eco["me"]["qualified"])
+        self.assertIsNone(eco["me"]["gap_to_leader"])
+        self.assertIsNone(body["ranking"][1]["unit_price"])
+
+    def test_capped_cost_table_merges_token_leader_with_full_identity_collision_protection(self):
+        self.enable_modules(ranking=True, ranking_admins=False)
+        self.monthly_rewards(zone="UTC", economical_enabled=True)
+        self.upstream.users.append({"id": 9, "status": "disabled", "role": "user", "email": "AL***@example.test"})
+        # Only Bob (8) is eligible in the capped cost list. Alice (7) appears only on the token list.
+        base = self.upstream.usage[0]
+        costs = [base | {"user_id": uid, "actual_cost": 3, "total_tokens": 1_000_000_000}
+                 for uid in [8, *range(1000, 1199)]]
+        tokens = [self.upstream.usage[1] | {"total_tokens": 2_000_000_000, "actual_cost": 2},
+                  costs[0] | {"actual_cost": 0.01}, *costs[1:-1]]
+        path = "/_helper/api/portal/ranking"
+        for cutoff, tentative in ((1_000_000_000, True), (999_999_999, False)):
+            tokens[-1] = tokens[-1] | {"total_tokens": cutoff}
+            self.upstream.user_breakdown = AsyncMock(side_effect=[costs, tokens])
+            response = self.client.get(path, headers=self.portal())
+            self.assertEqual(response.status_code, 200, response.text)
+            body = response.json()
+            self.assertEqual([call.kwargs for call in self.upstream.user_breakdown.await_args_list],
+                             [{"timezone": "UTC"}, {"timezone": "UTC", "sort_by": "total_tokens"}])
+            self.assertTrue(all(call.args == (body["start_date"], body["end_date"])
+                                for call in self.upstream.user_breakdown.await_args_list))
+            self.assertTrue(body["truncated"])
+            self.assertEqual([row["label"] for row in body["ranking"]], ["bo***@example.test"])
+            self.assertNotIn("is_economical", body["ranking"][0])
+            eco = body["economical"]
+            self.assertIs(eco["tentative"], tentative)
+            self.assertEqual(eco["leader"]["label"], "***@example.test")
+            self.assertIsNone(eco["leader"]["rank"])
+            self.assertFalse(eco["leader"]["dual_honor"])
+            self.assertTrue(eco["leader"]["is_me"] and eco["me"]["is_leader"])
+            self.assertEqual(eco["me"]["total_tokens"], 2_000_000_000)
+            for forbidden in ("user_id", "email", "username", "al***@example.test", "alice@example.test", "secret"):
+                self.assertNotIn(forbidden, response.text.lower())
+        self.upstream.user_breakdown = AsyncMock(side_effect=[costs, tokens])
+        admin = self.client.get(path, headers=self.portal("admin-jwt")).json()["economical"]
+        self.assertIsNone(admin["me"])
+        self.assertEqual((admin["leader"]["user_id"], admin["leader"]["label"]), (7, "alice@example.test"))
 
     def test_mask_collisions_include_unlisted_identities_and_advance_past_rank_labels(self):
         self.enable_modules(ranking=True, ranking_admins=False)
@@ -1969,7 +2067,7 @@ class AppTests(unittest.TestCase):
                          [(1, "bob@example.test", 8, False), (2, "alice@example.test", 7, False)])
         self.assertEqual([list(row) for row in rows], [self.ROW_KEYS[:-1] + ["user_id", "reward"]] * 2)
         self.assertEqual(rows[0], {"rank": 1, "label": "bob@example.test", "requests": 200, "input_tokens": 5000, "output_tokens": 1000, "cache_tokens": 800,
-                                   "total_tokens": 6000, "actual_cost": 2.5, "is_me": False, "user_id": 8, "reward": None})
+                                   "total_tokens": 6000, "actual_cost": 2.5, "unit_price": "416.6667", "is_me": False, "user_id": 8, "reward": None})
         for forbidden in ("private_future_field", "account_cost", "Administrator", "admin@example.test", "removed@example.test", "secret"):
             self.assertNotIn(forbidden, response.text)
 

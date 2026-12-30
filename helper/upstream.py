@@ -343,9 +343,51 @@ class Upstream:
         key = self._idempotency_key(idempotency_key)
         if note is None:
             note = "Helper monthly reward " + key  # Preserve the request fingerprint of legacy settlements.
-        elif not isinstance(note, str) or not 1 <= len(note) <= 200 or re.search(r"[\x00-\x1f\x7f-\x9f]", note):
-            raise ValueError("奖励备注必须为 1 至 200 个字符，且不含控制字符")
+        else:
+            self._validate_note(note, "奖励备注")
         return await self.request("POST", f"/api/v1/admin/users/{self._id(user_id)}/balance", json={"balance": value, "operation": "add", "notes": note}, headers={"Idempotency-Key": key})
+
+    async def subtract_balance(self, user_id: int, amount: float, idempotency_key: str, note: str) -> Any:
+        """One debit attempt only. The upstream checks the available balance atomically."""
+        value = self._positive_number(amount, "扣款金额")
+        key = self._idempotency_key(idempotency_key)
+        self._validate_note(note, "扣款备注")
+        return await self.request("POST", f"/api/v1/admin/users/{self._id(user_id)}/balance",
+                                  json={"balance": value, "operation": "subtract", "notes": note},
+                                  headers={"Idempotency-Key": key})
+
+    async def list_user_subscriptions(self, user_id: int) -> list[dict[str, Any]]:
+        rows = await self.request("GET", f"/api/v1/admin/users/{self._id(user_id)}/subscriptions")
+        if not isinstance(rows, list) or any(not isinstance(row, dict) for row in rows):
+            raise UpstreamError("sub2api 用户订阅列表响应不兼容")
+        fields = ("id", "user_id", "group_id", "status", "starts_at", "expires_at", "group")
+        return [{key: row[key] for key in fields if key in row} for row in rows]
+
+    async def revoke_subscription(self, subscription_id: int) -> Any:
+        return await self.request("POST", f"/api/v1/admin/subscriptions/{self._id(subscription_id)}/revoke")
+
+    async def restore_subscription(self, subscription_id: int) -> Any:
+        return await self.request("POST", f"/api/v1/admin/subscriptions/{self._id(subscription_id)}/restore")
+
+    async def create_and_redeem_subscription(self, *, user_id: int, group_id: int, validity_days: int,
+                                             code: str, idempotency_key: str, note: str = "") -> Any:
+        self._id(user_id)
+        self._id(group_id)
+        if type(validity_days) is not int or not 1 <= validity_days <= 36500:
+            raise ValueError("订阅有效天数必须为 1 至 36500 的整数")
+        if not isinstance(code, str) or not re.fullmatch(r"[!-~]{3,128}", code):
+            raise ValueError("兑换码必须为 3 至 128 个可打印 ASCII 字符，且不含空格")
+        key = self._idempotency_key(idempotency_key)
+        self._validate_note(note, "兑换备注", minimum=0)
+        return await self.request("POST", "/api/v1/admin/redeem-codes/create-and-redeem",
+                                  json={"code": code, "type": "subscription", "value": validity_days,
+                                        "user_id": user_id, "group_id": group_id, "validity_days": validity_days,
+                                        "notes": note}, headers={"Idempotency-Key": key})
+
+    @staticmethod
+    def _validate_note(note: str, label: str, *, minimum: int = 1) -> None:
+        if not isinstance(note, str) or not minimum <= len(note) <= 200 or re.search(r"[\x00-\x1f\x7f-\x9f]", note):
+            raise ValueError(f"{label}必须为 {minimum} 至 200 个字符，且不含控制字符")
 
     @staticmethod
     def _idempotency_key(value: str) -> str:
@@ -416,16 +458,19 @@ class Upstream:
             raise ValueError("排名数量必须在 1 至 100 之间")
         return await self.request("GET", "/api/v1/admin/dashboard/users-ranking", params={**self._dates(start_date, end_date), "limit": limit})
 
-    async def user_breakdown(self, start_date: str, end_date: str, timezone: str | None = None) -> list[dict[str, Any]]:
+    async def user_breakdown(self, start_date: str, end_date: str, timezone: str | None = None,
+                             *, sort_by: str = "actual_cost") -> list[dict[str, Any]]:
         """Per-user usage with token splits for the portal ranking page.
 
         One request whose result upstream caps at USER_BREAKDOWN_LIMIT rows, so
         the caller must treat a capped list as possibly incomplete. Only
         whitelisted fields leave this adapter: never cost or account_cost.
         """
+        if sort_by not in ("actual_cost", "total_tokens"):
+            raise ValueError("用户用量排序字段无效")
         zone = timezone or self.timezone
         ZoneInfo(zone)
-        params = {**self._dates(start_date, end_date), "timezone": zone, "sort_by": "actual_cost", "limit": USER_BREAKDOWN_LIMIT}
+        params = {**self._dates(start_date, end_date), "timezone": zone, "sort_by": sort_by, "limit": USER_BREAKDOWN_LIMIT}
         payload = await self.request("GET", "/api/v1/admin/dashboard/user-breakdown", params=params)
         if not isinstance(payload, dict) or not isinstance(payload.get("users"), list):
             raise UpstreamError("sub2api 用户用量明细响应不兼容")

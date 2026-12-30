@@ -23,9 +23,20 @@
 body > .helper-campaign-banner {
   position: fixed; inset: 0 0 auto; z-index: 41; isolation: isolate; box-sizing: border-box;
   display: flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: .375rem 1rem;
-  min-height: 44px; padding: .5rem .75rem; text-align: center; font-size: .9375rem; font-weight: 700; line-height: 1.25rem;
+  min-height: 44px; padding: .5rem 2.75rem; text-align: center; font-size: .9375rem; font-weight: 700; line-height: 1.25rem;
   color: #fff; background: var(--campaign-ink) linear-gradient(105deg, transparent 46%, var(--campaign-tint) 84%, transparent);
 }
+@media (max-width: 640px) {
+  body > .helper-campaign-banner { padding: .5rem 2.5rem .5rem .75rem; }
+}
+body > .helper-campaign-banner > .helper-campaign-close {
+  position: absolute; top: 50%; right: .375rem; transform: translateY(-50%);
+  display: inline-flex; align-items: center; justify-content: center; width: 1.75rem; height: 1.75rem;
+  padding: 0; border: 0; border-radius: .375rem; background: transparent; color: rgba(255,255,255,.82);
+  cursor: pointer; transition: background-color .15s, color .15s;
+}
+body > .helper-campaign-banner > .helper-campaign-close:hover { background: rgba(255,255,255,.18); color: #fff; }
+body > .helper-campaign-banner > .helper-campaign-close:focus-visible { outline: 2px solid #fff; }
 .helper-campaign-banner::before {
   content: ''; position: absolute; inset: 0; z-index: -1; pointer-events: none;
   background: radial-gradient(ellipse 32% 210% at 84% 100%, var(--campaign-glow), var(--campaign-halo) 55%, transparent);
@@ -123,6 +134,67 @@ dialog.helper-native-dialog::backdrop { background: rgba(0,0,0,.5); backdrop-fil
   .helper-native-two { grid-template-columns: 1fr; }
   .helper-native-dialog .modal-header, .helper-native-dialog .modal-body, .helper-native-dialog .modal-footer { padding-left: 1rem; padding-right: 1rem; }
 }
+
+/* RedeemView.vue keeps both actions on its native .btn-primary sizing. */
+.helper-subex-dialog .helper-native-form { grid-template-columns: minmax(0,1fr); font-size: .875rem; color: #1e293b; overflow-wrap: anywhere; }
+.dark .helper-subex-dialog .helper-native-form { color: #e2e8f0; }
+.helper-subex-card { display: grid; grid-template-columns: minmax(0,1fr); gap: .5rem; padding: 1rem; border-radius: .75rem; border: 1px solid #e2e8f0; text-align: left; font-variant-numeric: tabular-nums; }
+.dark .helper-subex-card { border-color: #475569; }
+.helper-subex-card:is(:hover,:focus-visible):not(:disabled) { border-color: #14b8a6; background: rgba(20,184,166,.08); }
+.helper-subex-card:disabled { cursor: not-allowed; color: #64748b; background: #f8fafc; }
+.dark .helper-subex-card:disabled { color: #94a3b8; background: rgba(15,23,42,.5); }
+.helper-subex-line { display: flex; flex-wrap: wrap; align-items: center; gap: .375rem .625rem; }
+.helper-subex-line:first-child { justify-content: space-between; font-size: 1rem; }
+.helper-subex-pill { border-radius: .375rem; padding: .125rem .5rem; font-size: .75rem; background: rgba(100,116,139,.13); }
+.helper-subex-card:disabled .helper-subex-line strong:last-child, .helper-subex-card:disabled .helper-subex-pill:last-child { color: #b45309; }
+.dark .helper-subex-card:disabled .helper-subex-line strong:last-child, .dark .helper-subex-card:disabled .helper-subex-pill:last-child { color: #fcd34d; }
+.helper-subex-warn label { display: flex; align-items: flex-start; gap: .5rem; font-weight: 600; cursor: pointer; }
+.helper-subex-warn input { flex: none; width: 1rem; height: 1rem; margin-top: .125rem; accent-color: #d97706; }
+.helper-subex-success { padding: 1rem; border: 1px solid #6ee7b7; border-radius: .75rem; background: #ecfdf5; color: #065f46; line-height: 1.75; }
+.dark .helper-subex-success { border-color: #047857; background: rgba(6,78,59,.25); color: #6ee7b7; }
+
+/* The main-site fallback is a standalone dialog, above the AppLayout shell. */
+dialog.helper-native-claim-dialog {
+  --claim-bg: #fff; --claim-muted: #475569; --claim-green: #047857; --claim-gold: #b45309;
+  position: fixed; width: min(34rem, calc(100vw - 2rem)); max-height: 90vh; margin: auto; padding: clamp(1rem, 4vw, 2rem);
+  border: 1px solid #fbbf2480; border-radius: 1.5rem; text-align: center; color: #1f2937; overflow-wrap: anywhere;
+  overflow: auto; overscroll-behavior: contain; background: radial-gradient(ellipse at top, #fbbf2429, transparent 55%), var(--claim-bg);
+  box-shadow: 0 1.5rem 5rem #02061766, 0 0 2rem #fbbf2426; font-size: .875rem;
+}
+.dark dialog.helper-native-claim-dialog { --claim-bg: #0f172a; --claim-muted: #cbd5e1; --claim-green: #6ee7b7; --claim-gold: #fcd34d; color: #f1f5f9; }
+.helper-native-claim-dialog[open] { display: grid; justify-items: center; grid-template-columns: minmax(0,1fr); gap: .875rem; }
+.helper-native-claim-dialog::backdrop { background: rgb(2 6 23 / .72); backdrop-filter: blur(5px); }
+.helper-native-claim-dialog > svg { width: 3.5rem; height: 3.5rem; color: var(--claim-gold); filter: drop-shadow(0 0 .75rem #fbbf2477); }
+.helper-native-claim-dialog h2 { margin: 0; font-size: clamp(1rem, 4vw, 1.25rem); line-height: 1.4; font-weight: 800; }
+.helper-native-claim-dialog time { color: #78350f; background: #fef3c7; padding: .25rem .625rem; border-radius: 1rem; font-size: .75rem; font-variant-numeric: tabular-nums; }
+.dark .helper-native-claim-dialog time { color: #fde68a; background: #422f19; }
+.helper-claim-options { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: .75rem; width: 100%; }
+.helper-claim-card { display: grid; justify-items: center; gap: .375rem; width: 100%; min-width: 0; padding: .875rem; background: var(--claim-bg); border: 1px solid #fbbf24; border-radius: 1rem; }
+label.helper-claim-card { cursor: pointer; border-color: #94a3b880; }
+.helper-claim-card input { accent-color: #059669; width: 1rem; height: 1rem; }
+.helper-claim-card:has(:checked) { border-color: #10b981; background: #10b98114; box-shadow: inset 0 0 0 1px #10b981; }
+.helper-claim-card small { color: var(--claim-muted); }
+.helper-native-claim-dialog b { font-size: 1.75rem; color: var(--claim-green); line-height: 1.2; }
+.helper-claim-primary { width: 100%; padding: .75rem; border-radius: .75rem; color: #422006; background: linear-gradient(#fde68a, #fbbf24); font-weight: 700; box-shadow: 0 3px 0 #b45309; }
+.helper-claim-later { padding: .625rem .75rem; color: var(--claim-muted); }
+.helper-native-claim-dialog button:disabled { opacity: .65; cursor: not-allowed; }
+.helper-native-claim-dialog button:focus-visible, .helper-claim-card:focus-within { outline: 2px solid var(--claim-green); outline-offset: 2px; }
+@media (max-width: 480px) {
+  .helper-claim-options { grid-template-columns: minmax(0,1fr); }
+  label.helper-claim-card { grid-template-columns: auto minmax(0,1fr); justify-items: start; text-align: left; padding: .625rem; gap: .125rem .625rem; }
+  .helper-claim-card input { grid-row: span 3; align-self: center; }
+  label.helper-claim-card b { font-size: 1.375rem; }
+}
+@media (prefers-reduced-motion: no-preference) {
+  .helper-claim-burst { position: absolute; inset: 0; overflow: hidden; pointer-events: none; }
+  .helper-claim-burst::before, .helper-claim-burst::after {
+    content: ''; position: absolute; left: 50%; top: 23%; width: .5rem; height: .5rem; border-radius: 50%; opacity: 0;
+    box-shadow: 0 -5rem #fef3c7, 4rem -4rem #fbbf24, 6rem 0 #7dd3fc, 4rem 4rem #a78bfa, 0 5rem #6ee7b7, -4rem 4rem #fde68a, -6rem 0 #fb7185, -4rem -4rem #ddd6fe;
+    animation: helper-claim-burst .85s ease-out;
+  }
+  .helper-claim-burst::after { animation-delay: .15s; rotate: 23deg; }
+}
+@keyframes helper-claim-burst { from { transform: scale(.25); opacity: 1; } to { transform: scale(2.5) rotate(20deg); opacity: 0; } }
 
 /* Key guide. Tabs, code boxes and copy button take the values of the native Use Key modal
  * (UseKeyModal.vue); the editor below them puts the form next to the reader from render(). */

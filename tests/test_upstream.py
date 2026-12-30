@@ -357,6 +357,21 @@ class UpstreamTests(unittest.IsolatedAsyncioTestCase):
         await adapter.user_breakdown("2026-11-01", "2026-11-26")
         self.assertEqual(seen[-1]["timezone"], "Asia/Shanghai")
 
+    async def test_user_breakdown_only_accepts_known_sort_fields(self):
+        calls = []
+
+        def handler(request):
+            calls.append(dict(request.url.params))
+            return success({"users": []})
+
+        adapter = await self.use_adapter(handler)
+        await adapter.user_breakdown("2026-11-01", "2026-11-26", "UTC", sort_by="total_tokens")
+        for invalid in ("cost", "tokens", "", None, []):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                await adapter.user_breakdown("2026-11-01", "2026-11-26", sort_by=invalid)
+        self.assertEqual(calls, [{"start_date": "2026-11-01", "end_date": "2026-11-26", "timezone": "UTC",
+                                  "sort_by": "total_tokens", "limit": "200"}])
+
     async def test_user_breakdown_accepts_an_empty_list_and_non_string_email_as_blank(self):
         adapter = await self.use_adapter(lambda request: success({"users": [{"user_id": 7, "email": 5, "requests": 0, "input_tokens": 0,
                                                                             "output_tokens": 0, "cache_tokens": 0, "total_tokens": 0, "actual_cost": 3}]}))
@@ -671,6 +686,84 @@ class UpstreamTests(unittest.IsolatedAsyncioTestCase):
             with self.subTest(invalid=invalid), self.assertRaises(ValueError):
                 await adapter.add_balance(9, 30, "award", note=invalid)
         self.assertEqual(payloads, [{"balance": 30, "operation": "add", "notes": note}])
+
+    async def test_subscription_exchange_uses_admin_routes_and_narrow_payloads(self):
+        calls = []
+        row = {"id": 17, "user_id": 9, "group_id": 4, "status": "active", "starts_at": "2026-11-01T00:00:00Z",
+               "expires_at": "2026-12-01T00:00:00Z", "group": {"id": 4}}
+
+        def handler(request):
+            self.assertEqual(request.headers["x-api-key"], "admin-secret")
+            self.assertTrue({"authorization", "cookie"}.isdisjoint(request.headers))
+            calls.append((request.method, request.url.path, request.headers.get("Idempotency-Key"),
+                          json.loads(request.content) if request.content else None))
+            if request.method == "GET":
+                return success([row | {"notes": "private", "user": {"email": "private"}}])
+            return success({"ok": True})
+
+        adapter = await self.use_adapter(handler, headers={"Authorization": "Bearer fake", "Idempotency-Key": "stale"})
+        self.assertEqual(await adapter.list_user_subscriptions(9), [row])
+        self.assertEqual(await adapter.subtract_balance(9, 10.25, "deduct", "订阅扣款"), {"ok": True})
+        self.assertEqual(await adapter.revoke_subscription(17), {"ok": True})
+        self.assertEqual(await adapter.restore_subscription(17), {"ok": True})
+        granted = await adapter.create_and_redeem_subscription(user_id=9, group_id=4, validity_days=30,
+                                                               code="HSUB-A1B2", idempotency_key="grant", note="月卡")
+        self.assertEqual(granted, {"ok": True})
+        self.assertEqual(calls, [
+            ("GET", "/api/v1/admin/users/9/subscriptions", None, None),
+            ("POST", "/api/v1/admin/users/9/balance", "deduct", {"balance": 10.25, "operation": "subtract", "notes": "订阅扣款"}),
+            ("POST", "/api/v1/admin/subscriptions/17/revoke", None, None),
+            ("POST", "/api/v1/admin/subscriptions/17/restore", None, None),
+            ("POST", "/api/v1/admin/redeem-codes/create-and-redeem", "grant",
+             {"code": "HSUB-A1B2", "type": "subscription", "value": 30, "validity_days": 30,
+              "user_id": 9, "group_id": 4, "notes": "月卡"}),
+        ])
+
+    async def test_subscription_list_rejects_malformed_responses(self):
+        adapter = await self.use_adapter(lambda request: success(payload))
+        for payload in (None, {"items": []}, [None], [{}, "private"], "private"):
+            with self.subTest(payload=payload), self.assertRaises(UpstreamError) as caught:
+                await adapter.list_user_subscriptions(9)
+            self.assertNotIn("private", str(caught.exception))
+        payload = []
+        self.assertEqual(await adapter.list_user_subscriptions(9), [])
+
+    async def test_invalid_exchange_requests_never_reach_the_upstream(self):
+        adapter = await self.use_adapter(lambda request: self.fail("Invalid exchange request reached upstream"))
+        debit = dict(user_id=9, amount=1, idempotency_key="deduct", note="月卡")
+        grant = dict(user_id=9, group_id=3, validity_days=30, code="abc", idempotency_key="grant")
+        for action in (adapter.list_user_subscriptions, adapter.revoke_subscription, adapter.restore_subscription):
+            for invalid in (0, -1, "9", True):
+                with self.subTest(action=action.__name__, invalid=invalid), self.assertRaises(ValueError):
+                    await action(invalid)
+        for change in ({"user_id": True}, {"amount": True}, {"amount": 0}, {"amount": -1}, {"amount": float("nan")},
+                       {"amount": float("inf")}, {"idempotency_key": "bad key"}, {"note": ""}, {"note": None},
+                       {"note": "a\x85b"}, {"note": "x" * 201}):
+            with self.subTest(debit=change), self.assertRaises(ValueError):
+                await adapter.subtract_balance(**(debit | change))
+        for field, invalids in {
+            "user_id": (True, 0), "group_id": ("3", -1), "validity_days": (True, 30.0, 0, 36501),
+            "code": ("ab", "a b", "a\nb", "aaa\x7f", "中文码", "x" * 129, None),
+            "idempotency_key": ("", "invalid key"), "note": (None, "a\nb", "x" * 201),
+        }.items():
+            for invalid in invalids:
+                with self.subTest(field=field, invalid=invalid), self.assertRaises(ValueError):
+                    await adapter.create_and_redeem_subscription(**(grant | {field: invalid}))
+
+    async def test_exchange_writes_do_not_retry_on_ambiguous_failure(self):
+        calls = []
+
+        def handler(request):
+            calls.append(request.url.path)
+            raise httpx.ReadTimeout("unknown outcome", request=request)
+
+        adapter = await self.use_adapter(handler)
+        with self.assertRaises(UpstreamError):
+            await adapter.subtract_balance(9, 10, "deduct", "月卡")
+        with self.assertRaises(UpstreamError):
+            await adapter.create_and_redeem_subscription(user_id=9, group_id=3, validity_days=36500,
+                                                         code="x" * 128, idempotency_key="grant")
+        self.assertEqual(calls, ["/api/v1/admin/users/9/balance", "/api/v1/admin/redeem-codes/create-and-redeem"])
 
     async def test_balance_credit_never_retries_after_ambiguous_network_failure(self):
         calls = []

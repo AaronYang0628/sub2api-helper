@@ -468,12 +468,12 @@ function pagination({ total, page, pageSize, onPage, onPageSize }) {
         : node('button', { type: 'button', class: `fv-page-btn fv-page-number${item === current ? ' is-active' : ''}`, 'aria-label': `第 ${item} 页`, 'aria-current': item === current ? 'page' : undefined, onclick: () => { if (item !== current) onPage(item); } }, String(item))),
       step('下一页', current + 1, PAGER_PATHS.next, 'is-next')));
 }
-// Ranking mirrors upstream's usage table (components/admin/usage/UserTokenRanking.vue) plus one reward column.
+// Ranking extends upstream's usage table (components/admin/usage/UserTokenRanking.vue) with prices and awards.
 // Every Tailwind class stays in a full literal so the style build keeps it.
 const RK_CARD = 'card mb-0';
 const RK_TOOLBAR = 'flex flex-wrap items-center justify-between gap-3 border-b border-gray-100 px-4 py-3 dark:border-dark-700/50 sm:px-6';
-const RK_NOTE = 'text-xs text-gray-400 dark:text-gray-500';
-const RK_TOOLS = 'flex items-center gap-3';
+const RK_NOTE = 'text-xs text-gray-500 dark:text-dark-400';
+const RK_TOOLS = 'flex flex-wrap items-center gap-3';
 const RK_SCROLL = 'overflow-x-auto';
 const RK_TABLE = 'w-full min-w-max divide-y divide-gray-200 dark:divide-dark-700';
 const RK_HEAD = 'bg-gray-50 dark:bg-dark-800';
@@ -489,8 +489,7 @@ const RK_SORT_OFF = 'text-gray-500 dark:text-dark-400';
 const RK_BODY = 'divide-y divide-gray-200 bg-white dark:divide-dark-700 dark:bg-dark-900';
 const RK_ROW = 'transition-colors hover:bg-gray-50 dark:hover:bg-dark-700/40';
 const RK_RANK_CELL = 'px-4 py-3 sm:px-6';
-const RK_MEDAL = 'inline-flex h-6 w-6 items-center justify-center rounded-full text-xs font-semibold';
-const RK_MEDALS = ['bg-amber-100 text-amber-700 dark:bg-amber-500/20 dark:text-amber-400', 'bg-gray-200 text-gray-600 dark:bg-gray-500/20 dark:text-gray-300', 'bg-orange-100 text-orange-700 dark:bg-orange-500/20 dark:text-orange-400'];
+const RK_HONORS = ['🍖 头牌干饭王', '🍜 招牌常客', '🧋 快乐续杯党'];
 const RK_PLAIN = 'inline-block w-6 text-center text-sm tabular-nums text-gray-400';
 const RK_USER = 'max-w-[260px] truncate px-4 py-3 text-sm font-medium text-gray-700 dark:text-gray-200';
 const RK_ME = 'badge badge-primary ml-1';
@@ -503,7 +502,7 @@ const RK_PRIZE = 'badge badge-warning';
 const RK_NONE = 'text-gray-400 dark:text-gray-500';
 const RK_EMPTY = 'py-12 text-center text-sm text-gray-400';
 const RK_LOADING = 'py-12 text-center';
-const RK_COLUMNS = [['requests', '请求数'], ['input_tokens', '输入 Token'], ['output_tokens', '输出 Token'], ['cache_tokens', '缓存 Token'], ['total_tokens', '总 Token'], ['actual_cost', '费用']];
+const RK_COLUMNS = [['requests', '请求数'], ['input_tokens', '输入 Token'], ['output_tokens', '输出 Token'], ['cache_tokens', '缓存 Token'], ['total_tokens', '总 Token'], ['actual_cost', '费用'], ['unit_price', '单价 (/1M)']];
 const RK_SPAN = RK_COLUMNS.length + 3;
 // Upstream formatCompactNumber: 950, 1.2K, 18.3M, 1.1B.
 const compact = value => { const n = Number(value) || 0; const [scale, unit] = n >= 1e9 ? [1e9, 'B'] : n >= 1e6 ? [1e6, 'M'] : n >= 1e3 ? [1e3, 'K'] : [1, '']; return unit ? (n / scale).toFixed(1) + unit : String(n); };
@@ -519,35 +518,120 @@ function rankingSubtitle(data) {
   // The month belongs to the window, not to the browser clock: start_date read in the window's zone.
   let month = Number(String(data.start_date).slice(5, 7));
   try { month = Number(new Intl.DateTimeFormat('en-US', { timeZone: data.timezone, month: 'numeric' }).format(new Date(`${data.start_date}T12:00:00Z`))); } catch (_) { /* keep the calendar month of start_date */ }
-  const text = `${month || ''} 月用量排行`;
-  if (!data.rewards) return text;
-  const settlement = settlementText(data.rewards);
-  // The cutoff ends the statistics; it never promises a payout at that second.
-  return text + ' · ' + (settlement ? `统计至 ${settlement}，` : '') + (data.rewards.mode === 'approval' ? '审核后发放' : '月结后自动发放');
+  const parts = [`${month || ''} 月用量排行`];
+  if (data.rewards) {
+    const settlement = settlementText(data.rewards);
+    // The cutoff ends the statistics; it never promises a payout at that second.
+    parts.push((settlement ? `统计至 ${settlement}，` : '') + (data.rewards.mode === 'approval' ? '审核后可领取' : '月结后可领取'));
+  }
+  parts.push(data.ranking_admins === false ? '管理员不参与排名与获奖' : '管理员参与排名与获奖');
+  return parts.join(' · ');
+}
+function rankingRuleGuide(data) {
+  if (!data) return null;
+  const ttl = data.claim_ttl_days || 7;
+  const rewards = data.rewards?.rewards || [];
+  const prizeOf = rank => {
+    const item = rewards.find(entry => Number(entry.rank) === rank);
+    if (!item || !(Number(item.amount) > 0)) return null;
+    const raw = String(item.amount).trim();
+    const [whole, frac = ''] = raw.split('.');
+    return `$${whole}.${frac.padEnd(2, '0')}`;
+  };
+  const tierText = [1, 2, 3].map(rank => {
+    const amount = prizeOf(rank);
+    return amount ? `第 ${rank} 名 ${amount}` : null;
+  }).filter(Boolean).join('、');
+  const eco = data.economical;
+  const items = [
+    node('li', {}, node('strong', {}, '评奖范围：'),
+      `按自然月统计启用中用户的实际消耗（含钱包与订阅）。${data.ranking_admins === false ? '仅普通用户参与排名与获奖，管理员不参与。' : '普通用户与管理员同等参与排名与获奖。'}`),
+    node('li', {}, node('strong', {}, '👑 消费榜前三名：'),
+      tierText ? `按当月实际消耗（actual_cost）从高到低排名，当前奖励为 ${tierText}（消费相同按总 Token 降序）。`
+        : '按当月实际消耗（actual_cost）从高到低排名（消费相同按总 Token 降序）；当前未开启现金奖励。'),
+    eco?.enabled ? node('li', {}, node('strong', {}, '🧾 拼单省钱王（最省特别奖）：'),
+      `当月总 Token（输入 + 输出 + 缓存）达 ${compact(eco.min_tokens)} 且有正消费，单价（实际消耗 ÷ 总 Token）最低者获奖` +
+      (Number(eco.amount) > 0 ? `，奖金 $${eco.amount}（与第 3 名相同）` : '') +
+      '。若与消费前三名重合，保留 👑×🧾 干饭省钱王荣誉与动效，现金奖励在领奖时自主二选一。') : null,
+    data.rewards ? node('li', {}, node('strong', {}, '🎁 领取与失效：'),
+      `统计至月末 23:59:59，${data.rewards.mode === 'approval' ? '管理员审核确认' : '次月自动'}结算冻结名单；获奖用户须在 ${ttl} 天内点击领奖弹窗存入余额，逾期自动作废，未达资格不顺延。`) : null,
+  ].filter(Boolean);
+  return node('details', { class: 'fv-rk-guide' },
+    node('summary', {}, '📜 评奖规则与奖项说明'),
+    node('ul', {}, items));
+}
+function rankingCrown() {
+  return strokeIcon('M4.5 16 2 6l6 5 4-8 4 8 6-5-2.5 10z M5 20h14', 'fv-rk-emblem');
+}
+function rankingName(item) {
+  return [node('span', { class: 'fv-rk-name' }, item.label), item.is_me ? node('span', { class: RK_ME }, '我') : null];
+}
+function rankingPodium(title, rank, item) {
+  return node('article', { class: `fv-rk-podium fv-rk-podium-${rank}` },
+    node('h3', {}, title, rankingCrown()),
+    item ? [node('div', { class: 'fv-rk-winner' }, rankingName(item)),
+      node('div', { class: 'fv-rk-result' }, node('strong', {}, `$${Number(item.actual_cost).toFixed(4)}`),
+        item.tentative ? node('span', { class: 'fv-rk-chip', title: '榜单可能不完整，该名次暂定' }, '暂定')
+          : item.reward != null ? node('span', { class: 'fv-rk-chip' }, `💰 $${item.reward}`) : null)]
+      : node('div', { class: 'fv-rk-vacant' }, '虚位以待'));
+}
+function economicalProgress({ me, min_tokens }) {
+  if (!me) return null;
+  const percent = Math.min(100, me.total_tokens / min_tokens * 100);
+  const current = me.unit_price ? `当前 $${me.unit_price}/1M` : '';
+  const gap = me.gap_to_leader ? `（距榜首差 $${me.gap_to_leader}/1M）` : '';
+  const text = !me.qualified ? `🧭 我的干饭进度：${compact(me.total_tokens)} / ${compact(min_tokens)} (${Math.floor(percent)}%) ${current}`
+    : me.is_leader ? `🔥 已满 1B 且暂居省钱榜首！${current}` : `🍽️ 已满 1B！${current}${gap}`;
+  const fill = node('span');
+  fill.style.width = `${percent}%`;
+  return node('div', { class: 'fv-rk-quest' }, text,
+    node('div', { class: 'fv-rk-progress', role: 'progressbar', 'aria-label': '我的干饭进度', 'aria-valuenow': Math.floor(percent),
+      title: `${me.total_tokens.toLocaleString()} / ${min_tokens.toLocaleString()} Token` }, fill));
+}
+function economicalPodium(eco) {
+  const { leader } = eco;
+  return node('article', { class: 'fv-rk-podium fv-rk-podium-eco' },
+    node('h3', {}, '🧾 拼单省钱王', Number(eco.amount) > 0 ? node('span', { class: 'fv-rk-chip' }, `💰 $${eco.amount}`) : null),
+    node('div', {}, '🎯 ≥1B Token · 🧋 均价最低 · 🎁 同第 3 名'),
+    leader ? [node('div', { class: 'fv-rk-winner' }, rankingName(leader),
+      leader.dual_honor ? node('span', { class: 'fv-rk-chip fv-rk-dual' }, '👑×🧾 干饭省钱王') : null,
+      eco.tentative ? node('span', { class: 'fv-rk-chip', title: '用量榜仅返回前 200 位用户，可能还有符合条件的用户，结果暂定' }, '暂定') : null),
+    node('div', { class: 'fv-rk-result' }, node('strong', {}, `$${leader.unit_price}/1M`), `${compact(leader.total_tokens)} Token`)]
+      : node('div', { class: 'fv-rk-vacant' }, '⏳ 席位待开张：首位月用量达 1B 的干饭人将暂居榜首！'),
+    economicalProgress(eco));
+}
+function rankingHall(rows, eco) {
+  if (!rows.length && !eco?.enabled) return null;
+  // Podiums always use the server order, independent of the table's page and sort.
+  return node('section', { class: 'fv-rk-honors' }, node('h2', {}, '🍽️ 本月干饭风云榜'),
+    node('div', { class: eco?.enabled ? 'fv-rk-hall has-eco' : 'fv-rk-hall' },
+      RK_HONORS.map((title, i) => rankingPodium(title, i + 1, rows.find(item => item.rank === i + 1))),
+      eco?.enabled ? economicalPodium(eco) : null));
 }
 function rankingRow(item) {
   const rank = Number(item.rank) || 0;
   // A row the API marks tentative has no settled order yet (the upstream list was cut inside a tie):
   // plain number instead of a medal, and the reward cell says so instead of showing a prize.
-  const medal = item.tentative ? '' : RK_MEDALS[rank - 1];
+  const medal = !item.tentative && RK_HONORS[rank - 1];
   return node('tr', { class: medal ? `${RK_ROW} fv-rk-top-${rank}` : RK_ROW },
-    node('td', { class: `${RK_RANK_CELL} fv-rk-sticky-rank` }, medal ? node('span', { class: `${RK_MEDAL} ${medal}` }, String(rank))
+    node('td', { class: `${RK_RANK_CELL} fv-rk-sticky-rank` }, medal
+      ? node('span', { class: `fv-rk-crown fv-rk-crown-${rank}` }, rankingCrown(), node('span', {}, rank))
       : node('span', { class: RK_PLAIN, title: item.tentative ? '榜单可能不完整，该名次暂定' : undefined }, String(rank))),
     node('td', { class: `${RK_USER} fv-rk-sticky-user`, title: item.label },
-      item.label,
-      item.is_me ? node('span', { class: RK_ME }, '我') : null,
-      item.user_id ? node('span', { class: RK_USER_ID }, `#${item.user_id}`) : null),
+      node('div', { class: 'fv-rk-identity' }, rankingName(item), item.user_id ? node('span', { class: RK_USER_ID }, `#${item.user_id}`) : null),
+      item.is_economical ? node('span', { class: 'fv-rk-tag' }, item.dual_honor ? '👑🧾 干饭省钱王' : '🧾 省钱王') : null),
     node('td', { class: RK_NUM }, Number(item.requests).toLocaleString()),
     node('td', { class: RK_NUM }, compact(item.input_tokens)),
     node('td', { class: RK_NUM }, compact(item.output_tokens)),
     node('td', { class: RK_NUM }, compact(item.cache_tokens)),
     node('td', { class: RK_TOTAL }, compact(item.total_tokens)),
     node('td', { class: RK_COST }, `$${Number(item.actual_cost).toFixed(4)}`),
+    node('td', { class: RK_NUM }, item.unit_price == null ? '—' : `$${item.unit_price}`),
     // The API sends the rule amount ready to show (30.00, 0.50, 0.004): a sub-cent prize must not read as $0.00.
     node('td', { class: RK_REWARD }, item.reward == null ? node('span', { class: RK_NONE }, item.tentative ? '暂定' : '—') : node('span', { class: RK_PRIZE }, `$${item.reward}`)));
 }
 // data === null draws the upstream loading row.
-function rankingTable(data) {
+function rankingTable(data, showClaims) {
   const rows = Array.isArray(data?.ranking) ? data.ranking : [];
   const state = { sort: 'actual_cost', page: 1, pageSize: 20 };
   const head = node('thead', { class: RK_HEAD }), body = node('tbody', { class: RK_BODY }), foot = node('div');
@@ -556,15 +640,16 @@ function rankingTable(data) {
     if (reset) state.page = 1;
     state.page = Math.min(Math.max(1, state.page), Math.max(1, Math.ceil(rows.length / state.pageSize)));
     // Sorting only reorders rows on screen: rank and reward stay those of the official settlement order.
-    const amount = (item, key) => Number(item[key]) || 0;
-    const sorted = state.sort === 'actual_cost' ? rows : [...rows].sort((a, b) => amount(b, state.sort) - amount(a, state.sort) || amount(b, 'actual_cost') - amount(a, 'actual_cost') || amount(b, 'total_tokens') - amount(a, 'total_tokens') || a.rank - b.rank);
+    const cheapest = state.sort === 'unit_price';
+    const sortValue = item => cheapest ? (item.unit_price > 0 ? Number(item.unit_price) : Infinity) : -(Number(item[state.sort]) || 0);
+    const sorted = state.sort === 'actual_cost' ? rows : [...rows].sort((a, b) => sortValue(a) - sortValue(b) || a.rank - b.rank);
     const placeholder = (classes, content) => node('tr', {}, node('td', { colspan: RK_SPAN, class: classes }, content));
     head.replaceChildren(node('tr', {},
       node('th', { class: `${RK_TH_RANK} fv-rk-sticky-rank`, scope: 'col' }, '#'),
       node('th', { class: `${RK_TH_USER} fv-rk-sticky-user`, scope: 'col' }, '用户'),
-      RK_COLUMNS.map(([key, label]) => node('th', { class: RK_TH_SORT, 'aria-sort': key === state.sort ? 'descending' : undefined },
+      RK_COLUMNS.map(([key, label]) => node('th', { class: RK_TH_SORT, 'aria-sort': key === state.sort ? (cheapest ? 'ascending' : 'descending') : undefined },
         node('button', { type: 'button', class: `${RK_SORT} ${key === state.sort ? RK_SORT_ON : RK_SORT_OFF}`, onclick: () => { if (key !== state.sort) { state.sort = key; draw(true); } } },
-          label, key === state.sort ? [' ', node('span', { 'aria-hidden': 'true' }, '↓')] : null))),
+          label, key === state.sort ? [' ', node('span', { 'aria-hidden': 'true' }, cheapest ? '↑' : '↓')] : null))),
       node('th', { class: RK_TH_REWARD }, '预计奖励')));
     body.replaceChildren(...(data ? rows.length ? sorted.slice((state.page - 1) * state.pageSize, state.page * state.pageSize).map(rankingRow)
       : [placeholder(RK_EMPTY, '暂无数据')] : [placeholder(RK_LOADING, node('span', { class: 'spinner', role: 'status', 'aria-label': '加载中' }))]));
@@ -580,14 +665,140 @@ function rankingTable(data) {
       node('p', { class: RK_NOTE }, rankingSubtitle(data)),
       // A capped upstream list is cut before ineligible accounts are dropped, so only the listed rows are
       // counted - and the caveat shows even when none of the cut rows is eligible.
-      data && (rows.length || data.truncated) ? node('div', { class: RK_TOOLS },
-        node('span', { class: RK_NOTE }, data.truncated ? `已列出 ${rows.length} 位用户，榜单可能不完整` : `共 ${rows.length} 位用户`)) : null),
+      data ? node('div', { class: RK_TOOLS },
+        rows.length || data.truncated ? node('span', { class: RK_NOTE }, data.truncated ? `已列出 ${rows.length} 位用户，榜单可能不完整` : `共 ${rows.length} 位用户`) : null,
+        showClaims ? node('button', { type: 'button', class: 'fv-rk-claim', onclick: showClaims }, '🎁 有奖励待领取') : null) : null),
+    rankingHall(rows, data?.economical),
+    rankingRuleGuide(data),
     node('div', { class: RK_SCROLL }, node('table', { class: RK_TABLE }, head, body)),
     foot);
 }
-async function ranking() {
+function claimCard(award, dual) {
+  const economical = award.award_type === 'economical';
+  const title = economical ? (dual ? '🧾 拼单省钱王' : '🧾 拼单省钱王特别奖')
+    : `👑 ${dual ? '消费' : '月度消耗'}第 ${award.rank} 名`;
+  const stats = [`消耗 $${award.actual_cost}`, `${compact(award.tokens)} Token`];
+  if (award.unit_price) stats.push(`$${award.unit_price}/1M`);
+  return node(dual ? 'button' : 'div', dual ? { type: 'button', role: 'radio', class: 'fv-claim-card fv-claim-choice' } : { class: 'fv-claim-card' },
+    node('strong', {}, title), node('span', { class: 'fv-claim-amount' }, `$${award.amount}`),
+    node('span', { class: 'fv-claim-stats' }, stats.join(' · ')));
+}
+function celebrateClaim(dialog, result) {
+  const particles = ['🎉', '✨', '🍖', '🍜', '🧋', '🧾'];
+  const done = node('button', { type: 'button', class: 'fv-claim-primary', onclick: () => dialog.close() }, '🎊 开心收下');
+  dialog.classList.add('is-claimed');
+  dialog.replaceChildren(node('div', { class: 'fv-claim-panel' },
+    node('div', { class: 'fv-claim-burst', 'aria-hidden': 'true' }, Array.from({ length: 24 }, (_, i) => node('span', {}, particles[i % particles.length]))),
+    node('div', { class: 'fv-claim-amount' }, `+$${result.amount}`),
+    node('h2', { id: 'fv-claim-title' }, '已存入您的账户余额'),
+    result.forfeited_award_id ? node('p', {}, '另一项奖励已自动放弃，双料荣誉保留。') : null, done));
+  done.focus();
+}
+function showRewardClaims(claims) {
+  // Claim one month at a time. A fresh ranking read after closing determines what is still available.
+  const newest = [...claims].sort((a, b) => b.month.localeCompare(a.month))[0];
+  const awards = claims.filter(item => item === newest || (item.month === newest.month && newest.choice_group && item.choice_group === newest.choice_group));
+  const dual = awards.length === 2;
+  const [year, month] = newest.month.split('-');
+  const badge = dual ? '👑×🧾' : newest.award_type === 'rank' ? '👑' : '🧾';
+  const dialog = node('dialog', { class: 'fv-claim-dialog', 'aria-labelledby': 'fv-claim-title' });
+  const countdown = node('time', { class: 'fv-claim-clock', datetime: newest.claim_expires_at });
+  const cards = awards.map(award => claimCard(award, dual));
+  const alert = node('p', { role: 'alert', hidden: true });
+  const submit = node('button', { type: 'button', class: 'fv-claim-primary', onclick: claim });
+  const later = node('button', { type: 'button', class: 'fv-claim-later', onclick: () => dialog.close() }, '稍后再领');
+  let selected, timer, refreshOnClose = false;
+  function choose(index) {
+    selected = awards[index];
+    submit.textContent = dual ? `✨ 确认领取所选奖励（$${selected.amount}）` : `✨ 立即领取 $${selected.amount}`;
+    if (dual) cards.forEach((card, i) => {
+      card.tabIndex = i === index ? 0 : -1;
+      card.setAttribute('aria-checked', String(i === index));
+    });
+  }
+  if (dual) cards.forEach((card, i) => {
+    card.onclick = () => choose(i);
+    card.onkeydown = event => {
+      if (!['ArrowRight', 'ArrowLeft', 'ArrowUp', 'ArrowDown'].includes(event.key)) return;
+      event.preventDefault();
+      choose(1 - i);
+      cards[1 - i].focus();
+    };
+  });
+  choose(dual && Number(awards[1].amount) > Number(awards[0].amount) ? 1 : 0);
+  function stopClaim(message) {
+    clearInterval(timer);
+    refreshOnClose = true;
+    alert.textContent = message;
+    alert.hidden = false;
+    submit.disabled = submit.hidden = true;
+    if (dual) cards.forEach(card => { card.disabled = true; });
+    later.disabled = false;
+    later.textContent = '关闭并刷新榜单';
+    later.focus();
+  }
+  function tick() {
+    const remaining = Date.parse(newest.claim_expires_at) - Date.now();
+    if (remaining <= 0) {
+      countdown.textContent = '⏳ 领取期限已过';
+      stopClaim('按本机时间已到期，请刷新榜单核实奖励状态。');
+      return;
+    }
+    const hours = Math.floor(remaining / 3600000);
+    const left = hours ? `${Math.floor(hours / 24)} 天 ${hours % 24} 小时` : '不足 1 小时';
+    countdown.textContent = `⏳ 剩余 ${left}失效，逾期作废`;
+  }
+  async function claim() {
+    if (submit.disabled) return;
+    tick();
+    if (submit.disabled) return;
+    clearInterval(timer);
+    refreshOnClose = true;
+    submit.disabled = later.disabled = true;
+    if (dual) cards.forEach(card => { card.disabled = true; });
+    submit.replaceChildren(node('span', { class: 'spinner', 'aria-hidden': 'true' }), '正在存入余额…');
+    const controller = new AbortController();
+    const deadline = setTimeout(() => controller.abort(), 45000);
+    try {
+      const result = await request('/ranking/claim', 'POST', { month: selected.month, award_id: selected.award_id }, { signal: controller.signal });
+      if (result?.ok !== true) throw new Error();
+      celebrateClaim(dialog, result);
+    } catch (error) {
+      // A disconnected POST may already have credited the account. Re-read before allowing another choice.
+      stopClaim(error.status >= 400 ? error.message : '未能确认入账结果，请先核对余额，不要重复领取。');
+    } finally {
+      clearTimeout(deadline);
+    }
+  }
+  dialog.append(node('div', { class: 'fv-claim-panel' },
+    node('div', { class: 'fv-claim-aura', 'aria-hidden': 'true' }),
+    node('div', { class: 'fv-claim-badge', 'aria-hidden': 'true' }, badge),
+    node('h2', { id: 'fv-claim-title', tabindex: '-1', autofocus: true }, `🎉 恭喜获得 ${year}年${Number(month)}月 月度奖励！`), countdown,
+    dual ? [node('div', { class: 'fv-claim-dual' }, node('strong', {}, '👑×🧾 干饭省钱王！您同时拿下消费榜与最省特别奖！'),
+      node('p', {}, '荣誉与动效同享，现金奖励仅可二选一，确认领取后另一项将自动放弃。')),
+    node('div', { class: 'fv-claim-options', role: 'radiogroup', 'aria-label': '选择一项奖励' }, cards)] : cards[0],
+    alert, submit, later));
+  dialog.oncancel = event => { if (later.disabled) event.preventDefault(); };
+  dialog.onclose = () => {
+    clearInterval(timer);
+    dialog.remove();
+    if (refreshOnClose) ranking(false);
+  };
+  featureMain.append(dialog);
+  dialog.showModal();
+  timer = setInterval(tick, 60000);
+  tick();
+}
+async function ranking(autoOpen = true) {
   featureMain.replaceChildren(rankingTable(null));
-  featureMain.replaceChildren(rankingTable(await request('/ranking')));
+  try {
+    const data = await request('/ranking');
+    const showClaims = Array.isArray(data.my_claims) && data.my_claims.length ? () => showRewardClaims(data.my_claims) : null;
+    featureMain.replaceChildren(rankingTable(data, showClaims));
+    if (autoOpen && showClaims) showClaims();
+  } catch (error) {
+    showReadError(featureMain, error, () => ranking(autoOpen));
+  }
 }
 // 可用模型 is display only. Names are the gateway's own listing for each group; capabilities and
 // reference prices are what the public model catalog states, or an administrator's supplied reference

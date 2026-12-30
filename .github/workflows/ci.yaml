@@ -93,6 +93,7 @@ jobs:
           done
           node tests/native_ui/polls.cjs
           node tests/native_ui/campaigns.cjs
+          node tests/native_ui/redeem_sub.cjs
           node tests/console_ui/group_costs.cjs
           node tests/console_ui/business.cjs
           node tests/console_ui/group_ops.cjs

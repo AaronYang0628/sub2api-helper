@@ -410,6 +410,7 @@ class Automation(Input):
     enabled: bool = False
     timezone: str = "Asia/Shanghai"
     mode: Literal["automatic", "approval"] = "automatic"
+    economical_enabled: bool = Field(default=True, strict=True)
     rewards: list[RankReward] = Field(default_factory=lambda: [RankReward(rank=n) for n in (1, 2, 3)], min_length=3, max_length=3)
     color: Tone = "green"
 
@@ -430,6 +431,49 @@ class Automation(Input):
 
 # Fields that belong to one automation type only; the other type's rows do not carry them.
 AUTOMATION_FIELDS = {
-    "monthly_rewards": ("name", "type", "enabled", "timezone", "mode", "rewards"),
+    "monthly_rewards": ("name", "type", "enabled", "timezone", "mode", "rewards", "economical_enabled"),
     "balance_below_usage": ("name", "type", "enabled", "timezone", "color"),
 }
+
+
+class MonthlyRewardClaim(Input):
+    month: str = Field(pattern=r"^\d{4}-(?:0[1-9]|1[0-2])$")
+    award_id: str = Field(min_length=1, max_length=64)
+
+
+def _exchange_text(value):
+    if isinstance(value, str) and any(category(char) == "Cc" for char in value):
+        raise ValueError("兑换信息不能包含控制字符")
+    return value
+
+
+ExchangeText = Annotated[str, BeforeValidator(_exchange_text)]
+
+
+class SubscriptionOfferInput(Input):
+    id: str | None = Field(default=None, max_length=64, pattern=r"^[a-zA-Z0-9_-]{1,64}$")
+    group_id: int = Field(gt=0, lt=2**63)
+    title: ExchangeText = Field(default="", max_length=80)
+    description: ExchangeText = Field(default="", max_length=240)
+    validity_days: int = Field(ge=1, le=3650)
+    price: Decimal = Field(gt=0, le=1000000, max_digits=13, decimal_places=6)
+    enabled: bool = True
+
+
+class SubscriptionExchangeSettings(Input):
+    enabled: bool = False
+    offers: list[SubscriptionOfferInput] = Field(default_factory=list, max_length=32)
+
+
+class SubscriptionExchangeQuoteRequest(Input):
+    offer_id: str = Field(min_length=1, max_length=64)
+
+
+class SubscriptionExchangeRedeemRequest(Input):
+    quote_token: str = Field(min_length=16, max_length=128)
+    confirm_reset: bool = False
+
+
+class SubscriptionExchangeReconcileRequest(Input):
+    action: Literal["retry_grant", "restore_old", "retry_revoke_and_grant", "mark_resolved"]
+    note: ExchangeText = Field(default="", max_length=200)

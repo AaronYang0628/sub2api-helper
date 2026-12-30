@@ -422,11 +422,16 @@ async function checkPublicGuide(browser, backendOrigin, siteOrigin, guideAuth, h
   // The portal ranking contract: the current calendar month in the rule timezone. Rows 21-25 request
   // most but spend least, so a column sort has to happen over the whole list before the page is cut.
   const shanghaiNow = () => Object.fromEntries(new Intl.DateTimeFormat('en-US', { timeZone: 'Asia/Shanghai', year: 'numeric', month: '2-digit', day: '2-digit' }).formatToParts(new Date()).map(({ type, value }) => [type, value]));
+  let rankingAdmins = true, pendingClaims = [], economical = { enabled: false };
   function rankingContract({ year, month, day }, noRows, mode, cutoff) {
     const last = new Date(Date.UTC(Number(year), Number(month), 0)).getUTCDate();
     return { start_date: `${year}-${month}-01`, end_date: `${year}-${month}-${day}`, timezone: 'Asia/Shanghai', truncated: Boolean(cutoff),
+      ranking_admins: rankingAdmins, my_claims: pendingClaims, claim_ttl_days: 7, economical,
       ranking: noRows ? [] : Array.from({ length: cutoff || 25 }, (_, index) => { const rank = index + 1; return { rank, label: `${String.fromCharCode(97 + index)}a***@example.test`, is_me: rank === 7, requests: rank > 20 ? 9000 + rank : rank * 37,
-        input_tokens: (25 - rank) * 1000000, output_tokens: (25 - rank) * 100000, cache_tokens: 0, total_tokens: (25 - rank) * 1100000, actual_cost: 1000 - rank * 10, reward: rank <= 3 && rank !== cutoff ? ['30.00', '20.00', '10.00'][index] : null, ...(rank === cutoff ? { tentative: true } : {}) }; }),
+        input_tokens: (25 - rank) * 1000000, output_tokens: (25 - rank) * 100000, cache_tokens: 0, total_tokens: (25 - rank) * 1100000, actual_cost: 1000 - rank * 10,
+        unit_price: rank === 25 ? null : rank === 24 ? '0.000000' : ((24 - rank) * 0.5).toFixed(6),
+        ...(rank === economical.leader?.rank ? { ...economical.leader, is_economical: true } : {}),
+        reward: rank <= 3 && rank !== cutoff ? ['30.00', '20.00', '10.00'][index] : null, ...(rank === cutoff ? { tentative: true } : {}) }; }),
       rewards: mode ? { rewards: [{ rank: 1, amount: '30.00' }, { rank: 2, amount: '20.00' }, { rank: 3, amount: '10.00' }], timezone: 'Asia/Shanghai', mode,
         settlement_at: `${year}-${month}-${String(last).padStart(2, '0')}T23:59:59+08:00` } : null };
   }
@@ -597,7 +602,7 @@ async function checkPublicGuide(browser, backendOrigin, siteOrigin, guideAuth, h
   let pricingMode = 'standard';
   const rankingRows = scope => scope.locator('tbody tr').evaluateAll(rows => rows.map(row => {
     const cells = [...row.querySelectorAll('td')].map(cell => cell.textContent.trim());
-    return { rank: cells[0], user: cells[1], numbers: cells.slice(2, 8), reward: cells[8] };
+    return { rank: cells[0], user: cells[1], numbers: cells.slice(2, 8), unitPrice: cells[8], reward: cells[9] };
   }));
   const server = http.createServer(async (req, res) => {
     const url = new URL(req.url, 'http://localhost');
@@ -708,7 +713,8 @@ async function checkPublicGuide(browser, backendOrigin, siteOrigin, guideAuth, h
       res.writeHead(200, { 'Content-Type': 'application/json' }); res.end(JSON.stringify(value)); return;
     }
     const file = url.pathname === '/_helper/static/style.css' ? cssFile : path.join(root, url.pathname.startsWith('/_helper/static/') ? 'helper/static/' + path.basename(url.pathname) : 'helper/static/feature.html');
-    res.writeHead(200, { 'Content-Type': file.endsWith('.js') ? 'text/javascript' : file.endsWith('.css') ? 'text/css' : 'text/html', 'Content-Security-Policy': "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; frame-src 'self'; connect-src 'self'; object-src 'none'" }); res.end(await fs.readFile(file));
+    const inlineStyles = url.pathname === '/_helper/features/ranking' ? '' : " 'unsafe-inline'";
+    res.writeHead(200, { 'Content-Type': file.endsWith('.js') ? 'text/javascript' : file.endsWith('.css') ? 'text/css' : 'text/html', 'Content-Security-Policy': `default-src 'self'; script-src 'self'; style-src 'self'${inlineStyles}; img-src 'self' data:; frame-src 'self'; connect-src 'self'; object-src 'none'` }); res.end(await fs.readFile(file));
   });
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
   const origin = `http://127.0.0.1:${server.address().port}`;
@@ -1018,13 +1024,28 @@ async function checkPublicGuide(browser, backendOrigin, siteOrigin, guideAuth, h
     await page.getByRole('alert').waitFor();
     assert.equal(await page.locator('.helper-gallery-work,dialog').count(), 0, 'the batch endpoint disappearing clears the gallery');
     newFirst = manyRows = false;
-    // Ranking page against the portal contract: upstream's usage table plus one 预计奖励 column, with the
-    // # and 用户 columns pinned and the list paged instead of cut to a Top N.
+    // Ranking: the official podium stays fixed even when the usage table is sorted or paged.
     const rankingUrl = theme => origin + `/_helper/features/ranking?token=x&theme=${theme}`;
     const monthLabel = String(Number(shanghaiNow().month));
     const rankingCard = page.locator('#feature-main section.card');
     const rankingSubtitle = () => rankingCard.locator(':scope > div:first-child > p').textContent();
     const rankingCount = () => rankingCard.locator(':scope > div:first-child > div > span').textContent();
+    const hall = rankingCard.locator('.fv-rk-hall');
+    const ecoCard = hall.locator('.fv-rk-podium-eco');
+    const ruleGuide = rankingCard.locator('details.fv-rk-guide');
+    const checkPolicy = async (scope, enabled) => {
+      const policy = enabled ? '管理员参与排名与获奖' : '管理员不参与排名与获奖';
+      assert((await scope.locator('#feature-main section.card > div:first-child > p').textContent()).includes(policy), `subtitle states policy: ${policy}`);
+      assert.equal(await scope.locator('.fv-rk-rules').count(), 0, 'no standalone extra policy pill row');
+      assert.equal(await scope.locator('tbody, .fv-rk-hall').getByText(/管理员/).count(), 0, 'no participation badges identify individual administrators');
+      assert.equal(await scope.locator('tbody [class*="admin"], tbody [data-admin], tbody [title*="管理员"]').count(), 0);
+    };
+    const checkHallWidth = async (width, columns) => {
+      await page.setViewportSize({ width, height: 844 });
+      assert.equal(await hall.evaluate(el => getComputedStyle(el).gridTemplateColumns.split(' ').length), columns);
+      assert(await page.evaluate(() => document.documentElement.scrollWidth === innerWidth), `no page overflow at ${width}px`);
+      assert(await hall.locator('article').evaluateAll(cards => cards.every(el => el.scrollWidth <= el.clientWidth)), `podiums fit at ${width}px`);
+    };
     const rankingPager = rankingCard.locator('.fv-pagination');
     const pageSummary = () => rankingPager.locator('.fv-page-summary').textContent();
     const nextButton = () => page.getByRole('button', { name: '下一页', exact: true });
@@ -1068,24 +1089,33 @@ async function checkPublicGuide(browser, backendOrigin, siteOrigin, guideAuth, h
         else await row.locator('.fv-rk-sticky-rank').hover();
         const cells = await row.locator('td').evaluateAll(nodes => nodes.map(node => {
           const style = getComputedStyle(node);
-          return { bg: style.backgroundColor, shadow: style.boxShadow };
+          return { bg: style.backgroundColor, shadow: style.boxShadow, gradient: style.backgroundImage.includes('linear-gradient') };
         }));
         assert.deepEqual(cells.map(cell => cell.bg), cells.map((_, i) => i < 2 || accent ? color : 'rgba(0, 0, 0, 0)'), `rank ${rank}: pinned and scrolling cell backgrounds`);
-        assert.equal(cells[0].shadow, accent ? `${accent} 3px 0px 0px 0px inset` : 'none', `rank ${rank}: left accent`);
-        assert(cells.slice(1).every(cell => !cell.shadow.includes(' 3px 0px')), 'only the pinned rank cell takes the accent');
+        assert(cells.every(cell => cell.gradient === Boolean(accent)), 'metal gradients only on the podium rows');
+        assert.equal(cells[0].shadow, accent ? `${accent} 4px 0px 0px 0px inset` : 'none', `rank ${rank}: left accent`);
+        assert(cells.slice(1).every(cell => !cell.shadow.includes(' 4px 0px')), 'only the pinned rank cell takes the accent');
       }
       await page.mouse.move(0, 0);
     };
     await page.setViewportSize({ width: 390, height: 844 });
     empty = true; await page.goto(rankingUrl('light')); await page.getByText('暂无数据', { exact: true }).waitFor();
     assert.equal(await page.locator('tbody tr').count(), 1, 'a month without usage shows the upstream empty row');
-    assert.equal(await rankingSubtitle(), `${monthLabel} 月用量排行`, 'without a reward rule nothing promises a payout');
+    assert.equal(await rankingSubtitle(), `${monthLabel} 月用量排行 · 管理员参与排名与获奖`, 'without a reward rule nothing promises a payout');
     assert.equal(await page.getByText('位用户').count(), 0, 'the user count stays hidden while empty');
     assert.equal(await rankingPager.count(), 0, 'an empty month has no page bar');
+    assert.equal(await hall.count(), 0);
+    await checkPolicy(page, true);
+    assert.equal(await rankingCard.locator('tbody td').getAttribute('colspan'), '10');
+    assert.equal(await ruleGuide.count(), 1);
+    assert.equal(await ruleGuide.evaluate(el => el.open), false, 'rule guide starts collapsed');
+    assert.equal(await rankingCard.getByText(/逾期自动作废/).count(), 0);
     fail = true; await page.goto(rankingUrl('light')); await page.getByRole('alert').waitFor();
     assert.equal(await page.locator('#feature-main section.card').count(), 0, 'a failed load leaves only the error');
     fail = false; empty = false; noWorks = true; await page.goto(rankingUrl('light')); await page.getByText('暂无数据', { exact: true }).waitFor();
-    assert.match(await rankingSubtitle(), new RegExp(`^${monthLabel} 月用量排行 · 统计至 ${monthLabel}月\\d{1,2}日 23:59:59，审核后发放$`), 'the cutoff is a statistics deadline and approval mode says so');
+    assert.match(await rankingSubtitle(), new RegExp(`^${monthLabel} 月用量排行 · 统计至 ${monthLabel}月\\d{1,2}日 23:59:59，审核后可领取 · 管理员参与排名与获奖$`), 'the cutoff is a statistics deadline and approval mode says so');
+    await ruleGuide.locator('summary').click();
+    assert.match(await ruleGuide.textContent(), /评奖范围：.*普通用户与管理员同等参与排名与获奖.*第 1 名 \$30\.00.*7 天内点击领奖弹窗存入余额，逾期自动作废/);
     noWorks = false; await page.goto(rankingUrl('light')); await page.locator('tbody tr td:nth-child(2)').first().waitFor();
     assert.equal(await rankingCount(), '共 25 位用户');
     assert.equal(await page.locator('select[aria-label="显示数量"]').count(), 0, 'the Top N picker is gone');
@@ -1099,15 +1129,26 @@ async function checkPublicGuide(browser, backendOrigin, siteOrigin, guideAuth, h
     let ranked = await rankingRows(page);
     assert.equal(ranked.length, 20, 'the first page lists twenty users');
     assert.deepEqual(ranked.map(row => row.user.endsWith('我')), Array.from({ length: 20 }, (_, index) => index === 6), 'only the viewer’s own row is marked');
-    assert.deepEqual(await page.locator('tbody .rounded-full').evaluateAll(nodes => nodes.map(node => node.textContent.trim())), ['1', '2', '3'], 'only the top three carry medal badges');
+    assert.deepEqual(await page.locator('tbody .fv-rk-crown').evaluateAll(nodes => nodes.map(node => node.textContent.trim())), ['1', '2', '3'], 'only the top three carry medal badges');
     assert.deepEqual(ranked.map(row => row.reward), ['$30.00', '$20.00', '$10.00', ...Array(17).fill('—')], 'reward badges belong to the official ranks');
-    // 3.25rem on a phone: the rank column is exactly that wide, so the user column follows it without a gap.
+    await checkPolicy(page, true);
+    assert.equal(await rankingCard.getByRole('heading', { name: '🍽️ 本月干饭风云榜' }).count(), 1);
+    assert.deepEqual(await hall.locator('h3').allTextContents(), ['🍖 头牌干饭王', '🍜 招牌常客', '🧋 快乐续杯党']);
+    assert.deepEqual(await hall.locator('.fv-rk-name').allTextContents(), ranked.slice(0, 3).map(row => row.user));
+    assert.deepEqual(await hall.locator('.fv-rk-chip').allTextContents(), ['💰 $30.00', '💰 $20.00', '💰 $10.00']);
+    await checkHallWidth(1280, 3);
+    await checkHallWidth(390, 1);
+    // 3.75rem on a phone: the rank column is exactly that wide, so the user column follows it without a gap.
     const checkRankColumns = async theme => {
       await page.mouse.move(0, 0);
       const header = theme === 'dark' ? 'rgb(30, 41, 59)' : 'rgb(249, 250, 251)';
       const column = [header, ...rankPalette[theme].slice(0, 3).map(([rest]) => rest)];
       assert.deepEqual(await stickyColumns(rankingCard, '.fv-rk-sticky-user', '.overflow-x-auto', ['.fv-rk-sticky-rank', '.fv-rk-sticky-user'],
-        pinned => Math.abs(pinned[1][0] - pinned[0][0] - 52) < 0.5 && Math.abs(pinned[1][1] - pinned[0][1] - 52) < 0.5), [...column, ...column]);
+        pinned => pinned[1].every((x, i) => Math.abs(x - pinned[0][i] - 60) < 0.5)), [...column, ...column]);
+      assert.deepEqual(await page.locator('tbody .fv-rk-crown').evaluateAll(crowns => crowns.map(el => {
+        const box = el.closest('td').getBoundingClientRect(), svg = el.querySelector('svg[aria-hidden=true]').getBoundingClientRect();
+        return [el.querySelector('span').textContent, svg.left >= box.left && svg.right <= box.right && svg.width > 0];
+      })), [['1', true], ['2', true], ['3', true]]);
       for (const [i, colors] of rankPalette[theme].entries()) await checkRankStyle(i + 1, colors);
     };
     await checkRankColumns('light');
@@ -1125,7 +1166,7 @@ async function checkPublicGuide(browser, backendOrigin, siteOrigin, guideAuth, h
     ranked = await rankingRows(page);
     assert.equal(await pageSummary(), '显示第 1 到 20 条，共 25 条', 'a new sort column starts at the first page');
     assert.deepEqual(ranked.map(row => Number(row.rank)), [25, 24, 23, 22, 21, ...Array.from({ length: 15 }, (_, index) => 20 - index)], 'rows are sorted by the column first and the page is cut afterwards');
-    assert.equal(await page.locator('tbody .rounded-full').count(), 0, 'no medal row remains on a page without the top three');
+    assert.equal(await page.locator('tbody .fv-rk-crown').count(), 0, 'no medal row remains on a page without the top three');
     await page.getByRole('button', { name: '请求数', exact: true }).click();
     assert.equal(Number((await rankingRows(page))[0].rank), 25, 'clicking the active column keeps the order');
     await page.getByRole('button', { name: '费用', exact: true }).focus(); await page.keyboard.press('Enter');
@@ -1138,25 +1179,158 @@ async function checkPublicGuide(browser, backendOrigin, siteOrigin, guideAuth, h
     assert.equal(await pageSummary(), '显示第 1 到 25 条，共 25 条', 'a new page size starts at the first page');
     assert.equal(await rankingPager.locator('.fv-page-number').count(), 1, 'a single page has one page button');
     assert.equal(await nextButton().isDisabled(), true);
+    await page.getByRole('button', { name: '单价 (/1M)', exact: true }).click();
+    assert.equal(await page.locator('th[aria-sort="ascending"]').textContent(), '单价 (/1M) ↑');
+    const cheapest = await rankingRows(page);
+    assert.deepEqual(cheapest, [...ranked.slice(0, 23).reverse(), ranked[23], ranked[24]], 'ascending numeric price, zero and unknown last, with official rewards intact');
+    assert.deepEqual(cheapest.slice(-2).map(row => row.unitPrice), ['$0.000000', '—']);
+    assert.deepEqual(await hall.locator('.fv-rk-name').allTextContents(), ranked.slice(0, 3).map(row => row.user), 'sorting does not reorder the podium');
     rankingCutoff = 25; await page.goto(rankingUrl('dark')); await page.locator('tbody tr td:nth-child(2)').first().waitFor();
     assert.equal(await rankingCount(), '已列出 25 位用户，榜单可能不完整', 'a capped list counts the listed rows and says the ranking may be incomplete');
-    assert.equal(await page.locator('tbody .rounded-full').count(), 3, 'rows above the cut keep their medals');
+    assert.equal(await page.locator('tbody .fv-rk-crown').count(), 3, 'rows above the cut keep their medals');
     await checkRankColumns('dark');
     await rankingCard.locator('.overflow-x-auto').evaluate(node => { node.scrollLeft = 0; });
     // The real API marks a row tied at the cut-off cost as tentative: no medal, and the reward cell says so.
     await nextButton().click();
     const lastRow = page.locator('tbody tr').last();
     assert.equal((await rankingRows(page)).at(-1).reward, '暂定', 'a tentative row says so instead of showing a prize');
-    assert.equal(await lastRow.locator('.rounded-full').count(), 0, 'a tentative row gets no rank medal');
+    assert.equal(await lastRow.locator('.fv-rk-crown').count(), 0, 'a tentative row gets no rank crown');
     assert.equal(await lastRow.locator('td').first().locator('span').getAttribute('title'), '榜单可能不完整，该名次暂定');
     await page.screenshot({ path: path.join(directory, 'ranking-mobile-dark.png'), fullPage: true });
     rankingCutoff = 3;
     for (const theme of ['light', 'dark']) {
       await page.goto(rankingUrl(theme));
-      await page.getByText('暂定', { exact: true }).waitFor();
+      await page.locator('tbody').getByText('暂定', { exact: true }).waitFor();
+      assert.equal(await hall.locator('.fv-rk-podium-3 .fv-rk-chip').textContent(), '暂定');
       await checkRankStyle(3, rankPalette[theme][3]); // No bronze when the cut falls at rank 3.
     }
     rankingCutoff = 0;
+    rankingAdmins = false;
+    economical = { enabled: true, min_tokens: 1000000000, amount: '10.00', tentative: false, leader: null, me: null };
+    noWorks = true;
+    await page.goto(rankingUrl('dark')); await ecoCard.waitFor();
+    assert.equal(await hall.getByText('虚位以待', { exact: true }).count(), 3);
+    assert.match(await ecoCard.textContent(), /席位待开张/);
+    noWorks = false;
+    economical.leader = { label: 'ba***@example.test', rank: 2, total_tokens: 2000000000, unit_price: '0.490000', is_me: false, dual_honor: true };
+    economical.me = { total_tokens: 425000000, qualified: false, is_leader: false, unit_price: '2.188235' };
+    economical.tentative = true;
+    await page.goto(rankingUrl('dark')); await ecoCard.waitFor();
+    await checkPolicy(page, false);
+    await ruleGuide.locator('summary').click();
+    assert.match(await ruleGuide.textContent(), /仅普通用户参与排名与获奖，管理员不参与.*🧾 拼单省钱王（最省特别奖）：.*1\.0B.*奖金 \$10\.00.*自主二选一/);
+    assert.match(await ecoCard.textContent(), /🧾 拼单省钱王.*💰 \$10.00.*👑×🧾 干饭省钱王.*\$0.490000\/1M.*2.0B Token/);
+    assert.match(await ecoCard.getByText('暂定').getAttribute('title'), /200/);
+    assert.equal(await rankingCard.locator('tbody .fv-rk-tag').textContent(), '👑🧾 干饭省钱王');
+    assert.match(await ecoCard.textContent(), /我的干饭进度：425.0M \/ 1.0B \(42%\).*\$2.188235\/1M/);
+    const progressWidth = () => ecoCard.getByRole('progressbar').evaluate(el => el.firstChild.getBoundingClientRect().width / el.getBoundingClientRect().width);
+    assert(Math.abs(await progressWidth() - 0.425) < 0.001, 'the CSSOM progress fill is rendered under strict CSP');
+    for (const [width, columns] of [[1366, 4], [800, 2], [390, 1], [320, 1]]) await checkHallWidth(width, columns);
+    await checkRankColumns('dark');
+    economical.me = { total_tokens: 1200000000, qualified: true, is_leader: false, unit_price: '0.775000', gap_to_leader: '0.285000' };
+    await page.goto(rankingUrl('light')); await ecoCard.waitFor();
+    assert.match(await ecoCard.textContent(), /已满 1B！当前 \$0.775000\/1M（距榜首差 \$0.285000\/1M）/);
+    assert.equal(await progressWidth(), 1);
+    await checkHallWidth(320, 1);
+    await checkRankColumns('light');
+    economical.leader = { ...economical.leader, rank: 7, label: 'ga***@example.test', is_me: true, dual_honor: false };
+    economical.me = { ...economical.leader, qualified: true, is_leader: true };
+    economical.tentative = false;
+    await page.goto(rankingUrl('light')); await ecoCard.waitFor();
+    assert.match(await ecoCard.textContent(), /已满 1B 且暂居省钱榜首！当前 \$0.490000\/1M/);
+    assert.equal(await ecoCard.getByText('我', { exact: true }).count(), 1);
+    assert.equal(await rankingCard.locator('tbody .fv-rk-tag').textContent(), '🧾 省钱王');
+
+    // The month's two awards are a single irreversible choice, not two independent payouts.
+    const claimPath = '/_helper/api/portal/ranking/claim';
+    const claimBase = { month: '2026-10', choice_group: '2026-10:7', dual_honor: true, tokens: 2000000000, actual_cost: '980.00',
+      claim_expires_at: new Date(await mockNow() + 49.5 * 3600000).toISOString() };
+    const rankClaim = { ...claimBase, award_type: 'rank', award_id: 'rank-2', amount: '20.00', rank: 2 };
+    const ecoClaim = { ...claimBase, award_type: 'economical', award_id: 'economical', amount: '10.00', unit_price: '0.490000', rank: null };
+    pendingClaims = [ecoClaim, rankClaim];
+    const claimDialog = page.locator('dialog.fv-claim-dialog[open]');
+    const claimButton = page.getByRole('button', { name: '🎁 有奖励待领取', exact: true });
+    const claimOptions = claimDialog.getByRole('radio');
+    const claimNow = claimDialog.locator('.fv-claim-primary');
+    await page.goto(rankingUrl('dark')); await claimDialog.waitFor();
+    assert.match(await claimDialog.textContent(), /恭喜获得 2026年10月 月度奖励！.*干饭省钱王！.*现金奖励仅可二选一/);
+    assert.equal(await claimDialog.locator('.fv-claim-clock').textContent(), '⏳ 剩余 2 天 1 小时失效，逾期作废');
+    await page.clock.fastForward(3600000);
+    assert.equal(await claimDialog.locator('.fv-claim-clock').textContent(), '⏳ 剩余 2 天 0 小时失效，逾期作废');
+    assert.deepEqual(await claimDialog.evaluate(el => {
+      const panel = el.querySelector('.fv-claim-panel').getBoundingClientRect();
+      return [el, ...el.querySelectorAll('button, h2, p, time')].filter(node => {
+        const box = node.getBoundingClientRect();
+        return node.scrollWidth > node.clientWidth || (node !== el && box.width && (box.left < panel.left || box.right > panel.right));
+      }).map(node => [node.className, node.scrollWidth, node.clientWidth]);
+    }), [], 'claim text and controls fit at 320px (only the decorative aura extends beyond the panel)');
+    await claimDialog.getByRole('button', { name: '稍后再领' }).click();
+    await claimDialog.waitFor({ state: 'detached' });
+    await claimButton.click();
+    assert.equal(await claimOptions.count(), 2);
+    assert.equal(await claimOptions.last().getAttribute('aria-checked'), 'true', 'higher amount selected even when listed second');
+    await claimOptions.last().press('ArrowLeft');
+    assert.equal(await claimOptions.first().getAttribute('aria-checked'), 'true');
+    assert.equal(await claimNow.textContent(), '✨ 确认领取所选奖励（$10.00）');
+    await claimOptions.last().click();
+    assert.equal(await claimNow.textContent(), '✨ 确认领取所选奖励（$20.00）');
+    await claimOptions.first().click(); // Deliberately submit the lower amount instead of the default.
+    const posts = [];
+    let releaseClaim;
+    const heldClaim = new Promise(resolve => { releaseClaim = resolve; });
+    await page.route(url => url.pathname === claimPath, async route => {
+      posts.push([route.request().method(), route.request().postDataJSON()]);
+      await heldClaim;
+      pendingClaims = [];
+      await route.fulfill({ json: { ok: true, ...ecoClaim, forfeited_award_id: 'rank-2' } });
+    }, { times: 1 });
+    await claimNow.click();
+    await claimDialog.getByText('正在存入余额…').waitFor();
+    assert(await claimNow.isDisabled() && await claimOptions.first().isDisabled());
+    await page.keyboard.press('Escape');
+    assert(await claimDialog.isVisible(), 'cannot dismiss a pending payout');
+    releaseClaim();
+    await claimDialog.locator('.fv-claim-burst').waitFor();
+    assert.deepEqual(posts, [['POST', { month: '2026-10', award_id: 'economical' }]]);
+    assert.equal(await claimDialog.evaluate(el => el.classList.contains('is-claimed')), true);
+    assert.equal(await claimDialog.locator('.fv-claim-burst > span').count(), 24);
+    assert.equal(await claimDialog.locator('[style], style').count(), 0);
+    assert.match(await claimDialog.textContent(), /\+\$10.00.*已存入您的账户余额.*另一项奖励已自动放弃/);
+    const rankingRefresh = () => page.waitForResponse(response => new URL(response.url()).pathname === '/_helper/api/portal/ranking');
+    await Promise.all([rankingRefresh(), claimDialog.getByRole('button', { name: '🎊 开心收下' }).click()]);
+    await claimDialog.waitFor({ state: 'detached' }); await ecoCard.waitFor();
+    assert.equal(await claimButton.count(), 0, 'a fresh ranking read clears the pending CTA');
+
+    // A failed single claim stays in the dialog. Closing re-reads rather than repeating the POST or auto-opening again.
+    pendingClaims = [{ ...rankClaim, month: '2026-09', dual_honor: false, choice_group: null }, { ...ecoClaim, dual_honor: false, choice_group: null }];
+    await page.emulateMedia({ reducedMotion: 'reduce' });
+    await page.goto(rankingUrl('light')); await claimDialog.waitFor();
+    assert.equal(await claimOptions.count(), 0);
+    assert.match(await claimDialog.textContent(), /2026年10月.*拼单省钱王特别奖.*2.0B Token.*立即领取 \$10.00/);
+    assert.equal(await claimDialog.locator('.fv-claim-aura').evaluate(el => getComputedStyle(el).animationName), 'none');
+    assert.equal(await hall.locator('.fv-rk-podium-1').evaluate(el => getComputedStyle(el, '::after').animationName), 'none');
+    await page.route(url => url.pathname === claimPath, route => route.fulfill({ status: 502, json: { detail: '奖励入账结果不确定，已转为待人工核对，请勿重复点击' } }), { times: 1 });
+    await claimNow.click();
+    await claimDialog.getByRole('alert').waitFor();
+    assert.match(await claimDialog.getByRole('alert').textContent(), /待人工核对/);
+    assert.equal(await claimNow.isVisible(), false);
+    pendingClaims.pop();
+    pendingClaims[0].claim_expires_at = new Date(await mockNow() + 30000).toISOString();
+    await Promise.all([rankingRefresh(), page.keyboard.press('Escape')]);
+    await claimDialog.waitFor({ state: 'detached' });
+    await claimButton.waitFor();
+    assert.equal(await claimDialog.count(), 0);
+    await claimButton.click();
+    assert.match(await claimDialog.textContent(), /2026年9月.*月度消耗第 2 名.*立即领取 \$20.00/);
+    await page.clock.fastForward(60000);
+    assert.match(await claimDialog.getByRole('alert').textContent(), /已到期/);
+    assert(await claimNow.isDisabled());
+    pendingClaims = [];
+    await Promise.all([rankingRefresh(), page.keyboard.press('Escape')]);
+    await claimDialog.waitFor({ state: 'detached' });
+    await page.emulateMedia({ reducedMotion: 'no-preference' });
+    rankingAdmins = true; economical = { enabled: false };
+    await page.setViewportSize({ width: 390, height: 844 });
     // Pricing page: site-wide usage in the selected group, the credits it deducted and what they convert to here, how that
     // compares with the official prices, and those prices themselves. One merged wide table with a two-tier
     // header, a pinned model column and pagination; above it the conversion basis and a neutral summary that
@@ -2200,7 +2374,7 @@ async function checkPublicGuide(browser, backendOrigin, siteOrigin, guideAuth, h
       assert.equal(await menu().locator('a[href$="#operations"]').count(), 0);
     }
 
-    // Ranking through the real portal API: upstream's usage table plus one 预计奖励 column.
+    // Ranking through the real portal API: usage, unit prices, rewards and masked identities.
     const openRanking = async auth => {
       // The table already exists while loading, so wait for a data row; keep what the API returned.
       const pending = livePage.waitForResponse(response => new URL(response.url()).pathname === '/_helper/api/portal/ranking').catch(() => null);
@@ -2218,20 +2392,23 @@ async function checkPublicGuide(browser, backendOrigin, siteOrigin, guideAuth, h
     assert((await frameTitle()).includes('用户用量排名'), 'feature identity remains accessible through document title');
     for (const removed of ['月度奖项设置', '评选规则', '结算时间']) assert.equal(await menu().getByText(removed).count(), 0, `the old ${removed} panel is gone`);
     assert.deepEqual(await menu().locator('thead th').evaluateAll(nodes => nodes.map(node => node.textContent.replace('↓', '').trim())),
-      ['#', '用户', '请求数', '输入 Token', '输出 Token', '缓存 Token', '总 Token', '费用', '预计奖励'], 'the header copies upstream and appends the reward column');
+      ['#', '用户', '请求数', '输入 Token', '输出 Token', '缓存 Token', '总 Token', '费用', '单价 (/1M)', '预计奖励'], 'the header appends unit price and reward');
+    await checkPolicy(menu(), true);
     const official = await rankingRows(menu());
     const masked = ['ad***@example.test', 'al***@example.test', 'bo***@example.test', 'ca***@example.test', 'da***@example.test', 'fr***@example.test'];
     assert.deepEqual(official.map(row => row.user), [masked[0], masked[1] + '我', ...masked.slice(2)], 'ordinary viewers see masked labels, with Alice (user 7) marked as me');
     assert.deepEqual(await menu().locator('tbody .fv-rk-sticky-user').evaluateAll(cells => cells.map(cell => cell.title)), masked, 'the title preserves only the supplied masked label');
-    assert.deepEqual(await menu().locator('tbody .rounded-full').evaluateAll(nodes => nodes.map(node => node.textContent.trim())), ['1', '2', '3'], 'only the top three carry medal badges');
+    assert.deepEqual(await menu().locator('tbody .fv-rk-crown').evaluateAll(nodes => nodes.map(node => node.textContent.trim())), ['1', '2', '3'], 'only the top three carry medal badges');
     assert.deepEqual(official.map(row => row.reward), ['$30.00', '$20.00', '$10.00', '—', '—', '—'], 'reward badges belong to the official ranks');
     assert.deepEqual(official.map(row => [row.numbers[0].replace(/\D/g, ''), ...row.numbers.slice(1)]), [
       ['5000', '50.0M', '5.0M', '0', '55.0M', '$500.0000'],
       ['8200', '18.3M', '4.2M', '123.5K', '22.6M', '$245.8000'], ['6400', '31.0M', '2.0M', '1.0M', '34.0M', '$180.2400'], ['4100', '5.1M', '1.0M', '80.0K', '6.2M', '$128.6000'],
       ['900', '1.5M', '250.0K', '0', '1.8M', '$77.2500'], ['120', '300.0K', '20.0K', '0', '320.0K', '$12.5000']], 'numbers use the upstream formatting');
     assert((await menu().locator('#feature-main').textContent()).includes('共 6 位用户'), 'eligible users include the active administrator');
-    assert.match(await menu().locator('#feature-main section.card > div > p').textContent(), /^\d{1,2} 月用量排行 · 统计至 \d{1,2}月\d{1,2}日 23:59:59，月结后自动发放$/, 'the cutoff ends the statistics without promising a payout at that second');
+    assert.match(await menu().locator('#feature-main section.card > div > p').textContent(), /^\d{1,2} 月用量排行 · 统计至 \d{1,2}月\d{1,2}日 23:59:59，月结后可领取 · 管理员(?:不)?参与排名与获奖$/, 'the cutoff ends the statistics without promising an automatic payout');
     const ordinary = JSON.parse(ordinaryBody);
+    assert.deepEqual(official.map(row => row.unitPrice), ordinary.ranking.map(row => `$${row.unit_price}`));
+    assert.deepEqual(await menu().locator('.fv-rk-hall .fv-rk-name').allTextContents(), masked.slice(0, 3));
     assert(ordinary.ranking.every(row => Object.keys(row).every(key => !/^(user_id|username|email|cost|account_cost|tokens)$/.test(key))), 'ordinary rows carry no id, name, email or standard cost');
     assert(!/Alice|Bob|Carol|Dave|Erin|Frank|Administrator|[\w.+-]+@example\.test/i.test(ordinaryBody + await menu().locator('table').textContent()), 'ordinary ranking exposes neither usernames nor complete fixture addresses');
     assert.match(ordinary.rewards.settlement_at, /^\d{4}-\d{2}-\d{2}T23:59:59[+-]\d{2}:\d{2}$/);
@@ -2250,7 +2427,9 @@ async function checkPublicGuide(browser, backendOrigin, siteOrigin, guideAuth, h
     assert.deepEqual(named.map(row => row.user), admin.ranking.map((row, i) => `${fixtureEmails[i]}${row.user_id === 99 ? '我' : ''}#${row.user_id}`), 'the pinned identity shows the email to administrators even when the user has a name');
     assert.deepEqual(named.map(row => [row.rank, row.reward, ...row.numbers]), official.map(row => [row.rank, row.reward, ...row.numbers]), 'both viewers see the same ranks, rewards and numbers');
     assert.equal(await menu().locator('tbody td:nth-child(2)').first().getAttribute('title'), fixtureEmails[0], 'a truncated label stays available as the cell title');
-    assert.equal(await menu().getByText('我', { exact: true }).count(), 1, 'the administrator sees their own first-place row marked as me');
+    await checkPolicy(menu(), true);
+    assert.equal(await menu().locator('tbody').getByText('我', { exact: true }).count(), 1, 'the administrator sees their own first-place row marked as me');
+    assert.equal(await menu().locator('.fv-rk-podium-1').getByText('我', { exact: true }).count(), 1);
     // The catalog through the real portal API: only the viewer's active groups, names from the gateway,
     // facts from the public catalog, and never the ordinary key that read a listing.
     const openCatalogLive = async (auth, query = '') => {

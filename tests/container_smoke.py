@@ -312,10 +312,20 @@ asyncio.run(test())
         assert raw_get("/api/v1/admin/users/2")["balance"] == 0, "Preview changed a balance"
         result = request(f"/_helper/api/admin/automations/{reward_rule['id']}/run", "POST")
         assert result["executed"] == 3 and not result["errors"]
-        assert raw_get("/api/v1/admin/users/1")["balance"] == 30
+        assert all(item["status"] == "unclaimed" for item in result["actions"])
+        assert all(raw_get(f"/api/v1/admin/users/{uid}")["balance"] == 0 for uid in (1, 2, 4, 5))
+        pending, = request("/_helper/api/portal/ranking", headers=headers)["my_claims"]
+        assert pending["award_id"] == "rank-2" and pending["amount"] == "20.00"
+        claim = {"month": result["month"], "award_id": pending["award_id"]}
+        claim_path = "/_helper/api/portal/ranking/claim"
+        assert request(claim_path, "POST", claim, headers=headers)["ok"]
+        try:
+            request(claim_path, "POST", claim, headers=headers)
+            raise AssertionError("A reward was claimed twice")
+        except urllib.error.HTTPError as exc:
+            assert exc.code == 409
         assert raw_get("/api/v1/admin/users/2")["balance"] == 20
-        assert raw_get("/api/v1/admin/users/4")["balance"] == 10
-        assert raw_get("/api/v1/admin/users/5")["balance"] == 0
+        assert all(raw_get(f"/api/v1/admin/users/{uid}")["balance"] == 0 for uid in (1, 4, 5))
         assert request(f"/_helper/api/admin/automations/{reward_rule['id']}/run", "POST")["executed"] == 0
         request(f"/_helper/api/admin/automations/{reward_rule['id']}", "DELETE")
         cloned = request("/_helper/api/admin/automations", "POST", rewards)

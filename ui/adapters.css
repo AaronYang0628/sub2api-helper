@@ -380,6 +380,24 @@
   .more-settings > summary { @apply cursor-pointer select-none text-sm font-medium text-gray-700 dark:text-gray-300; }
   .more-settings-body { @apply mt-3 border-t border-gray-100 pt-3 dark:border-dark-700; }
   .more-settings-body > .field:last-child { @apply mb-0; }
+  #schedules-subscription-exchange .notice { @apply mb-4 px-3 py-2 text-xs leading-5; }
+  #schedules-subscription-exchange .card-header p { @apply text-xs; }
+  .exchange-fields, .exchange-orders { @apply min-w-0 text-sm; }
+  .exchange-fields .check-row, .exchange-offer .field { @apply mb-0; }
+  .exchange-fields > .notice, .exchange-fields > .button-group { @apply mt-4; }
+  .exchange-offer { @apply mt-4 grid min-w-0 grid-cols-2 items-end gap-3 border-t border-gray-100 pt-4 dark:border-dark-700 lg:grid-cols-12; }
+  .exchange-offer .field { @apply grid-cols-1 lg:col-span-2; }
+  .exchange-offer .field:first-child { @apply col-span-2 lg:col-span-5; }
+  .exchange-offer .field:nth-child(2) { @apply col-span-2 lg:col-span-3; }
+  .exchange-offer .field:nth-child(5) { @apply col-span-2 lg:col-span-9; }
+  .exchange-offer .button-group { @apply col-span-2 justify-between gap-3 lg:col-span-3 lg:min-h-10 lg:justify-end; }
+  .exchange-history-title { @apply border-t border-gray-100 px-6 py-4 text-sm font-medium dark:border-dark-700; }
+  .exchange-orders .table :is(th, td) { @apply px-3 py-3; }
+  .exchange-orders .table td { @apply align-top; }
+  .exchange-orders .table .code { @apply block w-28 break-all; }
+  .exchange-orders .table .name { @apply block max-w-40 whitespace-normal break-words; }
+  .exchange-actions { @apply flex flex-col items-start gap-1; }
+  .exchange-actions .button.link { @apply p-0 text-xs; }
   .reward-tiers { @apply mb-4 grid gap-3; }
   .reward-tier { @apply grid grid-cols-[minmax(0,1fr)_minmax(0,1fr)_auto] items-end gap-3; }
   .reward-tier .field { @apply mb-0; }

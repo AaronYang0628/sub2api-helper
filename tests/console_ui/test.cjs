@@ -22,6 +22,12 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
   const mailReady = () => legacyMail || smtpSaved || noLogin;
   const smtpSettings = () => ({ configured: mailReady(), source: legacyMail ? 'legacy' : 'upstream', problem: mailReady() ? null : 'password_missing', problem_text: mailReady() ? null : missingSecret, password_saved: smtpSaved });
   let schedules = [];
+  let nativeUI = false;
+  const exchangeGroup = { id: 18, group_name: '订阅 A', name: '订阅 A', platform: 'openai', status: 'active', subscription_type: 'subscription', daily_limit_usd: 5, weekly_limit_usd: 20, monthly_limit_usd: 60 };
+  const exchangeGroups = [exchangeGroup, { ...exchangeGroup, id: 19, status: 'disabled' }, { ...exchangeGroup, id: 20, subscription_type: 'standard' }];
+  let exchangeSettings = { enabled: false, offers: [] };
+  const exchangeOrder = { order_id: 'ab1234', user_id: 41, group_id: 18, group_name: '订阅 A', validity_days: 30, price: '12.50', will_reset: false,
+    status: 'needs_review', stage: 'deduct_uncertain', created_at: '2026-11-03T11:30:00Z', available_actions: ['retry_grant', 'mark_resolved'] };
   // Realistic audit history, newest first like store.audits(): 25 rows paginate 20 + 5.
   const auditEntries = Array.from({ length: 25 }, (_, index) => ({
     id: 25 - index, at: `2026-11-02T07:${String(59 - index).padStart(2, '0')}:00Z`,
@@ -149,7 +155,12 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
       { user_id: 102, rank: 2, amount: '30', actual_cost: '180.24', month: '2026-10', status: 'done', completed_at: '2026-11-01T00:02:00Z' },
       { user_id: 103, rank: 3, amount: '10', actual_cost: '128.60', month: '2026-10', status: 'needs_review', attempted_at: '2026-11-01T00:01:00Z', reason: 'fixture：发放结果未知，等待人工核对' }] },
     { month: '2026-09', start_date: '2026-09-01', end_date: '2026-09-30', timezone: 'Europe/London', rule_id: 'removed-rule', actions: [
-      { user_id: 104, rank: 1, amount: '50', month: '2026-09', status: 'skipped' }] }
+      { user_id: 104, rank: 1, amount: '50', month: '2026-09', status: 'skipped' }] },
+    { month: '2026-11', start_date: '2026-11-01', end_date: '2026-11-30', timezone: 'Europe/London', rule_id: '2', claim_expires_at: '2026-12-08T00:00:00Z', actions: [
+      { user_id: 105, rank: null, award_type: 'economical', amount: '10', unit_price: '0.25', dual_honor: true, status: 'forfeited', forfeited_at: '2026-12-02T02:30:00Z' },
+      { user_id: 106, rank: 2, award_type: 'rank', amount: '30', status: 'unclaimed', claim_expires_at: '2026-12-08T00:00:00Z' },
+      { user_id: 107, rank: 3, award_type: 'rank', amount: '10', status: 'expired', expired_at: '2026-12-08T00:00:00Z' },
+      { user_id: 105, rank: 1, award_type: 'rank', amount: '80', dual_honor: true, status: 'done', claimed_at: '2026-12-02T02:30:00Z' }] }
   ];
   const writes = [], errors = [], resources = [], pendingMetrics = [], requests = [];
   const labels = { benchmark: '智商检测', pricing: '模型价格统计', ranking: '用户用量排名', catalog: '可用模型', operations: '站点收支公开', guide: '使用前必读', polls: '公告投票' };
@@ -192,7 +203,7 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
       if (route === '/connection') result = { configured: true, upstream_url: 'https://api.example.test', public_url: publicOrigin };
       else if (route === '/status') {
         if (unverified) { code = 401; result = { detail: '未授权' }; }
-        else { const smtp = smtpSettings(); result = { upstream_url: 'https://api.example.test', public_url: publicOrigin, guide_public_url: guideAddress(), timezone: 'America/New_York', mail_configured: smtp.configured, mail_source: smtp.source, mail_problem: smtp.problem, mail_problem_text: smtp.problem_text, version: 'fixture', engine: { running: true } }; }
+        else { const smtp = smtpSettings(); result = { upstream_url: 'https://api.example.test', public_url: publicOrigin, guide_public_url: guideAddress(), timezone: 'America/New_York', native_ui: nativeUI, mail_configured: smtp.configured, mail_source: smtp.source, mail_problem: smtp.problem, mail_problem_text: smtp.problem_text, version: 'fixture', engine: { running: true } }; }
       }
       else if (route === '/guide') {
         extraHeaders.ETag = '"guide-revision"';
@@ -280,6 +291,16 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
       ];
       else if (route === '/group-ops') result = { groups: [{ id: 1, name: '同平台分组', status: 'active', platform: 'openai', subscription_type: 'standard', rate_multiplier: '1.2', model_count: 2 }], native_ui: true, campaigns: [], timezone: 'Asia/Shanghai' };
       else if (route === '/group-ops/campaigns') result = { campaigns: [] };
+      else if (route === '/subscription-exchange') {
+        if (req.method === 'PUT') exchangeSettings = { enabled: body.enabled, offers: body.offers.map((offer, i) => ({
+          ...offer, id: offer.id || `offer-${i + 1}`, group_name: exchangeGroup.name, platform: exchangeGroup.platform, stale: false })) };
+        result = { ...exchangeSettings, groups: exchangeGroups };
+      }
+      else if (route === '/subscription-exchange/orders') result = { orders: [exchangeOrder] };
+      else if (route === `/subscription-exchange/orders/${exchangeOrder.order_id}/reconcile` && req.method === 'POST') {
+        Object.assign(exchangeOrder, { status: 'done', stage: 'done', available_actions: [], reconcile_note: body.note });
+        result = { order: exchangeOrder };
+      }
       else if (route === '/groups') result = [
         { id: 1, name: '主力订阅分组', status: 'active', subscription_type: 'subscription', rate_multiplier: 1 },
         { id: 2, name: '超长名称测试订阅分组_' + 'G'.repeat(95), status: 'active', subscription_type: 'subscription', rate_multiplier: 1 }
@@ -1185,6 +1206,70 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
     await page.getByText('规则已启用', { exact: true }).waitFor();
     assert.equal(schedules[0].enabled, true);
 
+    // All four cards are on the same page, and a bookmark never remounts sibling drafts.
+    const exchange = page.locator('#schedules-subscription-exchange');
+    await exchange.getByRole('heading', { name: '余额兑换订阅' }).waitFor();
+    await exchange.getByText(/HELPER_NATIVE_UI=true/).waitFor();
+    await exchange.getByRole('heading', { name: '兑换与核对记录' }).waitFor();
+    assert.deepEqual(await page.locator('#main .card-header h2').allTextContents(), ['启停时段规则', '营销活动', '分组同步', '余额兑换订阅']);
+    await gotoPage('subscription-exchange');
+    assert.equal(await page.locator('#navigation .active').textContent(), '账号与分组');
+    await exchange.getByRole('checkbox', { name: '启用自助余额兑换订阅' }).check();
+    await exchange.getByRole('button', { name: '新增套餐' }).click();
+    const offer = exchange.locator('.exchange-offer');
+    const groupChoice = offer.locator('[name=group_id]');
+    assert.deepEqual(await groupChoice.locator('option').allTextContents(), ['请选择订阅分组', '订阅 A · openai · 日 $5 / 周 $20 / 月 $60']);
+    await groupChoice.selectOption('18');
+    await offer.locator('[name=title]').fill('月卡');
+    await offer.locator('[name=description]').fill('有效期内按日限额');
+    await offer.locator('[name=validity_days]').fill('31');
+    await offer.locator('[name=price]').fill('12.50');
+    confirmDialogs = false;
+    const leaveExchange = page.waitForEvent('dialog');
+    await page.locator('#navigation [href="#rules"]').click();
+    assert.match((await leaveExchange).message(), /余额兑换订阅/);
+    confirmDialogs = true;
+    await checkPhoneWidth('subscription exchange draft');
+    await campaignDraft.fill('营销草稿仍保留');
+    const syncDraft = page.locator('[data-group-mode=sync] [name=mode]');
+    await syncDraft.selectOption('mirror');
+    const beforeExchange = requests.length;
+    const exchangeSave = exchange.getByRole('button', { name: '保存套餐配置' });
+    await exchangeSave.click(); await page.getByText('套餐配置已保存', { exact: true }).waitFor();
+    const newOffer = { group_id: 18, title: '月卡', description: '有效期内按日限额', validity_days: 31, price: '12.50', enabled: true };
+    const offerWrites = () => writes.filter(w => w.path === '/_helper/api/admin/subscription-exchange' && w.method === 'PUT');
+    assert.deepEqual(offerWrites().at(-1).body, { enabled: true, offers: [newOffer] });
+    await offer.locator('[name=title]').fill('未提交的套餐草稿');
+    const order = exchange.getByRole('row').filter({ hasText: 'ab1234' });
+    assert.deepEqual(await order.getByRole('button').allTextContents(), ['复用原码补发', '标记已人工核对']);
+    await order.getByText('扣款结果不确定').waitFor();
+    await order.getByRole('button', { name: '标记已人工核对' }).click();
+    assert.equal(await dialog.locator('[name=confirm_deducted]').count(), 0, 'marking resolved does not assert a debit');
+    await dialog.getByRole('button', { name: '取消' }).click();
+    await order.getByRole('button', { name: '复用原码补发' }).click();
+    await dialog.locator('[name=note]').fill('已核对原站余额历史');
+    const confirmExchange = dialog.getByRole('button', { name: '确认处理' });
+    await confirmExchange.click();
+    assert(!writes.some(w => w.path.endsWith('/reconcile')), 'a debit must be verified before retrying a grant');
+    await dialog.getByRole('checkbox', { name: '我已在原站用户余额历史中核实该笔扣款已发生' }).check();
+    await confirmExchange.click(); await dialog.waitFor({ state: 'hidden' });
+    await order.getByText('已完成', { exact: true }).waitFor();
+    assert.equal(await order.getByRole('button').count(), 0);
+    assert.deepEqual(writes.filter(w => w.path.endsWith('/reconcile')).map(w => [w.method, w.path, w.body]),
+      [['POST', '/_helper/api/admin/subscription-exchange/orders/ab1234/reconcile', { action: 'retry_grant', note: '已核对原站余额历史', confirm_deducted: true }]]);
+    assert.equal(await offer.locator('[name=title]').inputValue(), '未提交的套餐草稿');
+    await offer.getByRole('checkbox', { name: '启用套餐' }).uncheck();
+    const secondSave = page.waitForResponse(r => r.url().endsWith('/subscription-exchange') && r.request().method() === 'PUT');
+    await exchangeSave.click(); await secondSave;
+    assert.deepEqual(offerWrites().at(-1).body.offers, [{ ...newOffer, id: 'offer-1', title: '未提交的套餐草稿', enabled: false }], 'editing keeps the server ID, not read-only metadata');
+    assert.equal(await campaignDraft.inputValue(), '营销草稿仍保留');
+    assert.equal(await syncDraft.inputValue(), 'mirror');
+    assert(!requests.slice(beforeExchange).some(r => ['/status', '/group-ops', '/schedules'].includes(r.path)), 'exchange never reloads adjacent sections');
+    nativeUI = true;
+    await page.reload(); await exchangeSave.waitFor();
+    assert.equal(await exchange.getByText(/HELPER_NATIVE_UI=true/).count(), 0);
+    nativeUI = false;
+
     // Idle reminders and reward/mark rules share a tab, but not a save path.
     const reminderRulesCard = page.locator('#main .card').filter({ has: page.getByRole('heading', { name: '闲置用户提醒规则', exact: true }) });
     requests.length = 0;
@@ -1499,12 +1584,14 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
     const previewCallsBefore = writes.filter(w => w.path.endsWith('/preview')).length;
     await automationsSection.getByRole('button', { name: '编辑', exact: true }).first().click();
     assert.equal(await dialog.locator('details.more-settings').evaluate(node => node.open), false);
+    const economical = dialog.locator('input[name=economical_enabled]');
+    assert.equal(await economical.isChecked(), false, 'legacy rules without the field must stay opted out');
     assert.equal(await dialog.locator('select[name="group_id"]').count(), 0, 'monthly editor has no subscription-group selector');
     assert.equal(await dialog.locator('input[name="multiplier"]').count(), 0, 'monthly editor has no multiplier input');
     assert.equal(writes.filter(w => w.path.endsWith('/preview')).length, previewCallsBefore, 'opening monthly rewards editor does not auto-request preview');
     await dialog.getByRole('button', { name: '加载预览', exact: true }).click();
     await dialog.locator('[data-automation-inline-preview] table').waitFor();
-    assert.equal(await dialog.locator('[data-automation-inline-preview] table').textContent(), '操作名次用户 ID奖励（USD）状态发放余额奖励110150待执行');
+    assert.equal(await dialog.locator('[data-automation-inline-preview] table').textContent(), '操作名次用户 ID奖励（USD）状态结算余额奖励110150待执行');
     await dialog.locator('input[name="reward_amount"]').first().fill('80');
     assert.equal(await dialog.locator('[data-automation-inline-preview] table').count(), 0, 'changing reward amount immediately clears stale preview table');
     await dialog.locator('[data-preview-stale]').waitFor();
@@ -1515,12 +1602,14 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
     assert.equal(automations[1].name, '旧月度奖励规则');
     assert.equal(automations[1].timezone, 'Europe/London', 'editing preserves the rule timezone');
     assert.equal(automations[1].rewards[0].amount, 80);
+    assert.equal(automations[1].economical_enabled, false);
     // Verify in-flight preview response is ignored if parameters are edited before it returns
     await automationsSection.getByRole('button', { name: '编辑', exact: true }).first().click();
     delayPreviewMs = 200;
     await dialog.getByRole('button', { name: '加载预览', exact: true }).click();
     await dialog.getByText('正在加载已保存规则的执行预览…', { exact: true }).waitFor();
-    await dialog.locator('input[name="reward_amount"]').first().fill('90');
+    assert.equal(await economical.isChecked(), false);
+    await economical.check();
     await dialog.locator('[data-preview-stale]').waitFor();
     await page.waitForTimeout(260);
     delayPreviewMs = 0;
@@ -1529,6 +1618,9 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
     await dialog.getByRole('button', { name: '取消', exact: true }).click();
     await automationsSection.getByRole('button', { name: /新建自动化/ }).click();
     assert.deepEqual(await dialog.locator('select[name="type"] option').allTextContents(), ['月度用量排名奖励', '余额低于今日消耗标色'], 'the multiplier type is no longer offered');
+    assert.equal(await economical.isChecked(), true, 'a new rule opts in to the economical award');
+    await dialog.getByText('启用「\u{1f48e} 最省用户」月度特别奖', { exact: true }).waitFor();
+    await dialog.getByText(/月用量 ≥ 1B Token.*结算后 7 天内点击领取/).waitFor();
     await dialog.locator('input[name="reward_amount"]').first().fill('75');
     await dialog.getByRole('button', { name: '保存', exact: true }).click();
     await page.getByText('自动化规则已保存', { exact: true }).waitFor();
@@ -1536,6 +1628,8 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
     assert.equal(automations[2].timezone, 'America/New_York', 'new automation uses configured default timezone');
     assert.equal(automations[2].name, '月度用量排名奖励', 'new automation uses the default name');
     assert.equal(automations[2].rewards[0].amount, 75);
+    assert.equal(automations[2].economical_enabled, true);
+    await automationsSection.getByText('7天点击领取 · 含最省用户奖', { exact: true }).waitFor();
     await automationsSection.getByRole('button', { name: '预览 / 执行', exact: true }).nth(1).click();
     await dialog.getByText('规则预览 · 月度用量排名奖励', { exact: true }).waitFor();
     await dialog.getByRole('button', { name: '关闭', exact: true }).first().click();
@@ -1582,6 +1676,15 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
     const customAutomationRow = automationRow('旧月度奖励规则');
     assert.equal(await customAutomationRow.count(), 1);
     assert.equal(await customAutomationRow.locator('td:first-child').textContent(), '旧月度奖励规则月度用量排名奖励', 'a custom name keeps the type label underneath it');
+    const rankingVisibility = modules.visibility.ranking;
+    modules.visibility.ranking = 'admin';
+    const claimWarning = automationsSection.locator('.notice.warning').filter({ hasText: '普通用户将无法领奖' });
+    await monthlyRows.getByRole('checkbox', { name: '已暂停' }).check();
+    await claimWarning.waitFor();
+    assert.equal(automations[2].economical_enabled, true, 'enabling from the list preserves the award');
+    await monthlyRows.getByRole('checkbox', { name: '已启用' }).uncheck();
+    await claimWarning.waitFor({ state: 'hidden' });
+    modules.visibility.ranking = rankingVisibility;
     // Rules keep rule configuration only: no settlement history request or card.
     const statisticsRequests = () => requests.map(r => r.path).filter(path => /^\/(analytics|settlements|benchmark)/.test(path));
     requests.length = 0; await gotoPage('rules'); await usersSection.waitFor(); await mailHistoryCardEl.waitFor(); await page.waitForLoadState('networkidle');
@@ -1609,12 +1712,19 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
     await records.locator('table').waitFor();
     await mainRegion.locator('.metric-ranking').waitFor();
     assert.equal(await records.getByText('正在读取结算记录…', { exact: true }).count(), 0, 'settlement records do not wait for metrics');
-    assert.equal(await records.locator('tbody tr').count(), 4, 'settlement history moved out of rules');
+    assert.equal(await records.locator('tbody tr').count(), 8, 'settlement history moved out of rules');
     assert.deepEqual([...new Set(requests.map(r => r.path))].sort(), ['/analytics/ranking', '/automations', '/settlements', '/status']);
-    assert((await rowText(0)).startsWith('2026-102026-10-01 — 2026-10-311#101$80$245.80已发放旧月度奖励规则'), 'latest month ranks first and resolves the originating rule');
-    assert.equal(await records.locator('tbody tr').first().locator('td').last().textContent(), '已核对余额记录');
-    assert((await rowText(2)).includes('3#103$10$128.60待人工核对旧月度奖励规则') && (await rowText(2)).includes('fixture：发放结果未知，等待人工核对'), 'uncertain payout keeps its manual-review status and reason');
-    assert((await rowText(3)).includes('已跳过') && (await rowText(3)).includes('规则 #removed-rule'), 'records of deleted rules keep the rule ID fallback');
+    assert.deepEqual((await records.locator('tbody tr td:nth-child(2)').allTextContents()).slice(0, 4),
+      ['第 1 名 · 双冠', '第 2 名', '第 3 名', '\u{1f48e} 最省用户（单价 $0.25/1M） · 双冠'], 'latest month ranks first, followed by the economical award');
+    assert.deepEqual((await records.locator('tbody .pill').allTextContents()).slice(0, 4), ['已领取', '待领取', '已过期', '已放弃（二选一）']);
+    const claimDeadline = await page.evaluate(at => new Date(at).toLocaleString('zh-CN', { hour12: false }), settlements[2].claim_expires_at);
+    assert.equal(await records.locator('tbody tr').nth(1).locator('td').nth(7).textContent(), `领取截止 ${claimDeadline}`);
+    assert((await rowText(4)).startsWith('2026-102026-10-01 — 2026-10-31第 1 名#101$80$245.80已发放旧月度奖励规则'), 'legacy snapshots keep the paid status and originating rule');
+    assert.equal(await records.locator('tbody tr').nth(4).locator('td').last().textContent(), '已核对余额记录');
+    const uncertainRow = records.locator('tbody tr').filter({ hasText: '#103' });
+    assert.deepEqual((await uncertainRow.locator('td').allTextContents()).slice(1, 6), ['第 3 名', '#103', '$10', '$128.60', '待人工核对']);
+    assert.match(await uncertainRow.textContent(), /旧月度奖励规则.*fixture：发放结果未知，等待人工核对/, 'uncertain payout keeps its rule and reason');
+    assert((await rowText(7)).includes('已跳过') && (await rowText(7)).includes('规则 #removed-rule'), 'records of deleted rules keep the rule ID fallback');
     await records.getByText('存在待核对的发放记录，这些记录不会自动重试。请先在 sub2api 核查余额变更记录，确认结果后再处理，避免重复奖励。', { exact: true }).waitFor();
     const pricing = page.locator('#business-costs');
     requests.length = 0; await gotoPage('costs');

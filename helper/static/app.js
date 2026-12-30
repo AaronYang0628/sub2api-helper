@@ -610,7 +610,8 @@ function editRule(item = {}) {
 const automationTypes = { monthly_rewards: '月度用量排名奖励', balance_below_usage: '余额低于今日消耗标色' };
 function automationPayload(item, enabled = item.enabled) {
   if (item.type === 'balance_below_usage') return { name: item.name, type: item.type, timezone: item.timezone, enabled, color: item.color || 'green' };
-  return { name: item.name, type: 'monthly_rewards', timezone: item.timezone, enabled, mode: item.mode, rewards: item.rewards.map(tier => ({ rank: tier.rank, amount: tier.amount })) };
+  return { name: item.name, type: 'monthly_rewards', timezone: item.timezone, enabled, mode: item.mode,
+    economical_enabled: item.economical_enabled === true, rewards: item.rewards.map(tier => ({ rank: tier.rank, amount: tier.amount })) };
 }
 async function editAutomation(item = {}) {
   const defaultZone = state.status.timezone || 'Asia/Shanghai';
@@ -629,7 +630,8 @@ async function editAutomation(item = {}) {
   function paintMonthly() {
     const nameInput = input('name', item.name || '', 'text', { maxlength: 100, placeholder: '默认：月度用量排名奖励' });
     const zoneInput = input('timezone', item.timezone || defaultZone, 'text', { required: true });
-    const mode = el('select', { name: 'mode' }, [['approval', '管理员预览后手动发放'], ['automatic', '每月 1 日自动发放']].map(([value, label]) => el('option', { value, ...((item.mode || 'automatic') === value ? { selected: true } : {}) }, label)));
+    const mode = el('select', { name: 'mode' }, [['approval', '管理员预览后手动结算'], ['automatic', '每月 1 日自动结算']].map(([value, label]) => el('option', { value, ...((item.mode || 'automatic') === value ? { selected: true } : {}) }, label)));
+    const economical = input('economical_enabled', 'yes', 'checkbox', { checked: !item.id || item.economical_enabled === true });
     const tiers = el('div', { class: 'reward-tiers-row' });
     for (const rank of [1, 2, 3]) {
       const tier = (item.rewards || []).find(value => value.rank === rank) || { rank, amount: 0 };
@@ -671,6 +673,7 @@ async function editAutomation(item = {}) {
     tiers.addEventListener('input', invalidateInlinePreview);
     tiers.addEventListener('change', invalidateInlinePreview);
     mode.addEventListener('change', invalidateInlinePreview);
+    economical.addEventListener('change', invalidateInlinePreview);
     zoneInput.addEventListener('input', invalidateInlinePreview);
     zoneInput.addEventListener('change', invalidateInlinePreview);
     const previewBox = el('div', { class: 'inline-preview', 'data-automation-inline-preview': 'true' },
@@ -685,6 +688,9 @@ async function editAutomation(item = {}) {
         field('规则时区', zoneInput)));
     details.replaceChildren(
       tiers,
+      el('div', { class: 'field' },
+        el('label', { class: 'check-row' }, economical, '启用「\u{1f48e} 最省用户」月度特别奖'),
+        el('small', {}, '月用量 ≥ 1B Token 且单价（实际消耗 ÷ 总 Token）最低的活跃用户获奖，奖励额度与第 3 名相同；若与前三名重合，用户领奖时二选一。结算后 7 天内点击领取，逾期失效。')),
       field('执行方式', mode),
       previewBox,
       moreSettings);
@@ -700,25 +706,35 @@ async function editAutomation(item = {}) {
       await api(`/automations${item.id ? `/${item.id}` : ''}`, item.id ? 'PUT' : 'POST', value); toast('自动化规则已保存');
       return;
     }
-    const value = { name: rawName, type: 'monthly_rewards', timezone, enabled: data.has('enabled') };
+    const value = { name: rawName, type: 'monthly_rewards', timezone, enabled: data.has('enabled'), economical_enabled: data.has('economical_enabled') };
     const ranks = data.getAll('reward_rank').map(Number), amounts = data.getAll('reward_amount').map(Number);
     if (!ranks.length) throw new Error('请至少配置一个奖励名次。');
     if (new Set(ranks).size !== ranks.length) throw new Error('奖励名次不能重复。');
     value.name = rawName || item.name || '月度用量排名奖励';
     Object.assign(value, { mode: data.get('mode'), rewards: ranks.map((rank, i) => ({ rank, amount: amounts[i] })) });
-    if (value.enabled && !confirm(`确认启用「${value.name}」？${value.mode === 'automatic' ? '规则将按月自动向用户余额发放奖励。' : '规则将按配置执行。'}`)) throw new Error('已取消保存。');
+    if (value.enabled && !confirm(`确认启用「${value.name}」？${automationScope(value)}，用户须在结算后 7 天内点击领取。`)) throw new Error('已取消保存。');
     await api(`/automations${item.id ? `/${item.id}` : ''}`, item.id ? 'PUT' : 'POST', value); toast('自动化规则已保存');
   }, '保存', 'automations');
 }
 function automationScope(item) {
   if (item.type === 'balance_below_usage') return '用户列表标色（不发信、不改余额）';
-  return item.mode === 'automatic' ? '月初自动余额奖励' : '管理员确认后余额奖励';
+  return item.mode === 'automatic' ? '月初自动结算' : '管理员确认后结算';
 }
-const automationFieldLabels = { id: '对象 ID', user_id: '用户 ID', email: '邮箱', username: '用户', rank: '名次', amount: '奖励（USD）', reward: '奖励（USD）', action: '操作', reason: '原因', error: '错误', detail: '详情', period: '结算月份', month: '结算月份', status: '状态', actual_cost: '实际费用（USD）', balance: '当前余额（USD）', spent: '今日总消耗（含订阅，USD）' };
+const automationFieldLabels = {
+  id: '对象 ID', user_id: '用户 ID', email: '邮箱', username: '用户', rank: '名次', amount: '奖励（USD）', reward: '奖励（USD）',
+  action: '操作', reason: '原因', error: '错误', detail: '详情', period: '结算月份', month: '结算月份', status: '状态',
+  actual_cost: '实际费用（USD）', balance: '当前余额（USD）', spent: '今日总消耗（含订阅，USD）',
+  award_id: '奖项 ID', award_type: '奖项类型', tokens: '总 Token', unit_price: '单价（USD / 1M Token）', dual_honor: '双冠',
+  choice_group: '二选一组别', claim_expires_at: '领取截止时间', claimed_at: '领取时间', expired_at: '过期时间', forfeited_at: '放弃时间'
+};
 function automationEntries(item) { return Object.entries(item).filter(([key]) => !['ledger_key', 'ownership', 'idempotency_key', 'snapshot', 'rule'].includes(key)); }
 function automationValue(key, value) {
-  const words = { credit_balance: '发放余额奖励', ready: '待执行', pending: '待核对', needs_review: '待人工核对', done: '已完成', skipped: '已跳过', error: '失败' };
+  const words = { credit_balance: '结算余额奖励', ready: '待执行', pending: '待核对', needs_review: '待人工核对', done: '已完成', skipped: '已跳过', error: '失败',
+    unclaimed: '待领取', forfeited: '已放弃（二选一）', expired: '已过期' };
   if (value === undefined || value === null) return '—';
+  if (key === 'award_type') return value === 'economical' ? '\u{1f48e} 最省用户' : value === 'rank' ? '用量排名' : value;
+  if (key === 'dual_honor') return value ? '是' : '否';
+  if (key.endsWith('_at')) return fmtTime(value);
   return typeof value === 'object' ? JSON.stringify(value) : Object.hasOwn(words, String(value)) ? words[value] : String(value);
 }
 function previewTable(items) {
@@ -747,15 +763,30 @@ async function previewAutomation(item) {
   } catch (error) { toast(errorText(error), true); }
 }
 function settlementContent(settlements, automations, error) {
-  const history = settlements.flatMap(settlement => (settlement.actions || []).map(action => ({ ...action, month: action.month || settlement.month, start_date: settlement.start_date, end_date: settlement.end_date, timezone: settlement.timezone, rule_id: settlement.rule_id }))).sort((a, b) => String(b.month).localeCompare(String(a.month)) || a.rank - b.rank);
+  const history = settlements.flatMap(settlement => (settlement.actions || []).map(action => ({
+    ...action, month: action.month || settlement.month, start_date: settlement.start_date, end_date: settlement.end_date,
+    timezone: settlement.timezone, rule_id: settlement.rule_id, settled_at: settlement.settled_at,
+    claim_expires_at: action.claim_expires_at || settlement.claim_expires_at
+  }))).sort((a, b) => String(b.month).localeCompare(String(a.month)) || (a.rank || 99) - (b.rank || 99));
   const hasUncertain = history.some(action => ['pending', 'needs_review'].includes(action.status));
-  const statuses = { ready: ['待发放', 'blue'], pending: ['待核对', 'amber'], needs_review: ['待人工核对', 'red'], done: ['已发放', 'green'], skipped: ['已跳过', ''] };
+  const statuses = {
+    ready: ['待发放', 'blue'], pending: ['待核对', 'amber'], needs_review: ['待人工核对', 'red'], skipped: ['已跳过', ''],
+    unclaimed: ['待领取', 'blue'], done: ['已领取', 'green'], forfeited: ['已放弃（二选一）', ''], expired: ['已过期', 'amber']
+  };
   const rows = history.map(action => {
-    const status = statuses[action.status] || [action.status || '未知', ''];
+    const status = action.status === 'done' && !action.claim_expires_at ? ['已发放', 'green'] : statuses[action.status] || [action.status || '未知', ''];
     const rule = automations.find(value => String(value.id) === String(action.rule_id));
-    return row([nameCell(action.month, `${action.start_date || ''} — ${action.end_date || ''}`), action.rank || '—', `#${action.user_id}`, `$${action.amount}`, action.actual_cost === undefined ? '—' : `$${action.actual_cost}`, pill(status[0], status[1]), nameCell(rule?.name || `规则 #${action.rule_id}`, action.timezone), fmtTime(action.completed_at || action.attempted_at), el('div', { class: 'wrap' }, action.error || action.reason || action.note || '—')]);
+    const economical = action.award_type === 'economical';
+    const award = economical ? '\u{1f48e} 最省用户' : action.rank ? `第 ${action.rank} 名` : '—';
+    const unit = economical && action.unit_price != null ? `（单价 $${action.unit_price}/1M）` : '';
+    const time = action.status === 'unclaimed' && action.claim_expires_at ? `领取截止 ${fmtTime(action.claim_expires_at)}`
+      : fmtTime(action.claimed_at || action.forfeited_at || action.expired_at || action.completed_at || action.attempted_at || action.settled_at);
+    return row([nameCell(action.month, `${action.start_date || ''} — ${action.end_date || ''}`),
+      `${award}${unit}${action.dual_honor ? ' · 双冠' : ''}`, `#${action.user_id}`, `$${action.amount}`,
+      action.actual_cost == null ? '—' : `$${action.actual_cost}`, pill(...status), nameCell(rule?.name || `规则 #${action.rule_id}`, action.timezone),
+      time, el('div', { class: 'wrap' }, action.error || action.reason || action.note || '—')]);
   });
-  return error ? el('div', { class: 'card-body' }, notice(`结算记录读取失败：${error}`, 'error')) : history.length ? [hasUncertain ? el('div', { class: 'card-body' }, notice('存在待核对的发放记录，这些记录不会自动重试。请先在 sub2api 核查余额变更记录，确认结果后再处理，避免重复奖励。', 'warning')) : null, table(['结算月份', '名次', '用户 ID', '奖励（USD）', '实际费用（USD）', '发放状态', '来源规则 / 时区', '最近处理时间', '备注'], rows)] : empty('暂无月度结算记录');
+  return error ? el('div', { class: 'card-body' }, notice(`结算记录读取失败：${error}`, 'error')) : history.length ? [hasUncertain ? el('div', { class: 'card-body' }, notice('存在待核对的发放记录，这些记录不会自动重试。请先在 sub2api 核查余额变更记录，确认结果后再处理，避免重复奖励。', 'warning')) : null, table(['结算月份', '名次 / 奖项', '用户 ID', '奖励（USD）', '实际费用（USD）', '发放状态', '来源规则 / 时区', '处理时间 / 领取截止', '备注'], rows)] : empty('暂无月度结算记录');
 }
 // Each card loads on its own: a slow or failed metric never hides the settlement records.
 // `refresh` promises only re-paint an already loaded card (e.g. rule names), never gate it.
@@ -2058,6 +2089,145 @@ async function schedulesPage() {
       ? table(['规则', '调度窗口', '时区', '开启日期', '管理范围', '启用状态', '操作'], scheduleRows)
       : empty('还没有启停时段规则'), button('＋  新建调度', () => editSchedule(), 'primary')))];
 }
+const exchangePath = '/subscription-exchange';
+function exchangeOffer(offer, groups, remove) {
+  const limit = amount => amount == null ? '—' : `$${amount}`;
+  const selected = groups.some(group => group.id === offer.group_id);
+  const group = el('select', { name: 'group_id', required: true },
+    el('option', { value: '' }, !selected && offer.group_id ? `${offer.group_name || `分组 #${offer.group_id}`}（已失效，请重新选择）` : '请选择订阅分组'),
+    groups.map(g => el('option', { value: g.id, selected: g.id === offer.group_id },
+      `${g.group_name || g.name} · ${g.platform || '—'} · 日 ${limit(g.daily_limit_usd)} / 周 ${limit(g.weekly_limit_usd)} / 月 ${limit(g.monthly_limit_usd)}`)));
+  const title = input('title', offer.title, 'text', { maxlength: 80, placeholder: '默认使用分组名称' });
+  const days = input('validity_days', offer.validity_days ?? 30, 'number', { required: true, min: 1, max: 3650 });
+  const price = input('price', offer.price, 'number', { required: true, min: .000001, max: 1000000, step: .000001, placeholder: '请输入金额' });
+  const description = input('description', offer.description, 'text', { maxlength: 240, placeholder: '默认使用分组说明' });
+  const enabled = input('enabled', 'yes', 'checkbox', { checked: offer.enabled ?? true });
+  const item = el('fieldset', { class: 'exchange-offer', 'aria-label': '兑换套餐' },
+    field('订阅分组', group), field('自定义标题（选填）', title), field('有效期（天）', days), field('扣款金额（USD）', price),
+    field('套餐说明（选填）', description), el('div', { class: 'button-group' },
+      el('label', { class: 'check-row' }, enabled, '启用套餐'), button('删除', () => remove(item), 'link danger')));
+  // The admin read model also carries upstream metadata; PUT accepts only the offer fields.
+  item.valueOfOffer = () => ({ id: offer.id, group_id: Number(group.value), title: title.value.trim(),
+    validity_days: Number(days.value), price: price.value, description: description.value.trim(), enabled: enabled.checked });
+  return item;
+}
+function exchangeForm(settings, saved) {
+  const groups = settings.groups.filter(g => g.subscription_type === 'subscription' && g.status === 'active');
+  const enabled = input('enabled', 'yes', 'checkbox', { checked: settings.enabled });
+  const offers = el('div');
+  const add = button('＋ 新增套餐', () => appendOffer({}).querySelector('select').focus());
+  const submit = el('button', { class: 'button primary', type: 'submit' }, '保存套餐配置');
+  const feedback = el('div', { class: 'form-error', role: 'alert' });
+  const controls = el('fieldset', { class: 'exchange-fields' },
+    el('label', { class: 'check-row' }, enabled, '启用自助余额兑换订阅'),
+    !groups.length ? notice('没有启用中的订阅分组，请先在原站设置。', 'warning') : null,
+    offers, el('div', { class: 'button-group' }, add, submit));
+  function updateLimit() { add.disabled = !groups.length || offers.childElementCount >= 32; }
+  function appendOffer(offer) {
+    const item = exchangeOffer(offer, groups, node => { node.remove(); updateLimit(); });
+    offers.append(item); updateLimit();
+    return item;
+  }
+  settings.offers.forEach(appendOffer);
+  updateLimit();
+  const form = el('form', {}, controls, feedback);
+  const draft = () => ({ enabled: enabled.checked, offers: Array.from(offers.children, item => item.valueOfOffer()) });
+  const initial = JSON.stringify(draft());
+  form.canLeave = () => !controls.disabled && (JSON.stringify(draft()) === initial || confirm('「余额兑换订阅」有未保存的套餐配置，确认放弃并离开？'));
+  form.addEventListener('submit', async event => {
+    event.preventDefault();
+    if (controls.disabled) return;
+    feedback.textContent = '';
+    controls.disabled = true;
+    try {
+      const data = await api(exchangePath, 'PUT', draft());
+      if (form.isConnected) { saved(data); toast('套餐配置已保存'); }
+    } catch (error) { feedback.textContent = errorText(error); }
+    finally { controls.disabled = false; }
+  });
+  return form;
+}
+const exchangeActions = {
+  retry_grant: ['复用原码补发', '将使用原兑换码补发订阅，不会再次扣款。'],
+  retry_revoke_and_grant: ['重试重置并补发', '如原订阅仍生效，将重置该订阅并使用原兑换码补发，不会再次扣款。'],
+  restore_old: ['恢复原订阅（手工退余额）', '只恢复原订阅，不会自动退款。请在原站核实并手工退还余额。'],
+  mark_resolved: ['标记已人工核对', '仅结束核对，不会补发、恢复订阅或退还余额。请先确认原站余额和订阅均已处理。']
+};
+function exchangeOrders(orders, reconcile) {
+  if (!orders.length) return el('p', { class: 'caption px-6 pb-4' }, '暂无兑换记录');
+  const statuses = { needs_review: ['待人工核对', 'amber'], done: ['已完成', 'green'], resolved: ['已人工核对', 'green'],
+    restored: ['已恢复原订阅', 'blue'], failed: ['失败', 'red'], deducting: ['扣款中', 'blue'], revoking: ['重置中', 'blue'],
+    granting: ['发放中', 'blue'], restoring: ['恢复中', 'blue'] };
+  const stages = { deduct_uncertain: '扣款结果不确定', deduct_rejected: '扣款被拒绝', revoke_failed: '重置失败', grant_failed: '发放未确认',
+    revoked_grant_failed: '已重置，发放未确认', restore_failed: '恢复未确认' };
+  return table(['订单号', '用户', '分组 / 天数', '扣款 USD', '是否重置', '状态 / 阶段', '时间', '操作'], orders.map(order => {
+    const actions = order.status === 'needs_review' ? (order.available_actions || []).filter(key => Object.hasOwn(exchangeActions, key)) : [];
+    const stage = stages[order.stage];
+    const status = el('div', {}, pill(...(statuses[order.status] || [order.status])),
+      stage ? el('span', { class: 'secondary' }, stage) : null,
+      order.reconcile_note ? el('span', { class: 'secondary wrap' }, order.reconcile_note) : null);
+    return row([el('span', { class: 'code' }, order.order_id), `用户 #${order.user_id}`,
+      nameCell(order.group_name || `分组 #${order.group_id}`, `${order.validity_days} 天`), `$${order.price}`, order.will_reset ? '是' : '否',
+      status, fmtTime(order.completed_at || order.created_at), actions.length ? el('div', { class: 'exchange-actions' },
+        actions.map(key => button(exchangeActions[key][0], () => reconcile(order, key), 'link'))) : '—']);
+  }));
+}
+function subscriptionExchangePage() {
+  const version = generation;
+  const settings = el('div', {}, '正在读取套餐…');
+  const history = el('fieldset', { class: 'exchange-orders' }, '正在读取兑换记录…');
+  const feedback = el('div', { role: 'alert', class: 'px-6' });
+  const node = card('余额兑换订阅', '在官方 /redeem 页面「兑换」按钮下方显示自助兑换入口，用户可用钱包余额新购或重置同组订阅', [
+    el('div', { class: 'card-body' }, !state.status?.native_ui ? notice('该入口依赖页内增强注入（HELPER_NATIVE_UI=true 且 Nginx 开启注入），当前未开启原生注入时 /redeem 页面不会显示此按钮。', 'warning') : null, settings),
+    el('h3', { class: 'exchange-history-title' }, '兑换与核对记录'), feedback, history]);
+  node.id = 'schedules-subscription-exchange';
+  const current = () => generation === version && authorized && node.isConnected;
+  node.canLeave = () => !history.disabled && $('form', settings)?.canLeave() !== false;
+  // The local order log remains usable if the upstream group directory is unavailable.
+  async function load(target, path, paint) {
+    try {
+      const data = await api(path);
+      if (current()) paint(data);
+    } catch (error) {
+      if (current()) target.replaceChildren(el('div', { class: 'button-group' }, notice(errorText(error), 'error'),
+        button('重试', () => load(target, path, paint), 'small')));
+    }
+  }
+  function showSettings(data) { settings.replaceChildren(exchangeForm(data, showSettings)); }
+  const loadOrders = () => load(history, `${exchangePath}/orders`, data => history.replaceChildren(exchangeOrders(data.orders, reconcile)));
+  function reconcile(order, action) {
+    const [title, warning] = exchangeActions[action];
+    const verify = order.stage === 'deduct_uncertain' && action !== 'mark_resolved';
+    modal(title, [
+      el('p', { class: 'code' }, `订单 ${order.order_id}`),
+      el('p', { class: 'mb-4 text-sm break-words' }, `用户 #${order.user_id} · ${order.group_name || `分组 #${order.group_id}`} · ${order.validity_days} 天 · $${order.price}`),
+      notice(warning, 'warning'), field('核对备注（选填）', input('note', '', 'text', { maxlength: 200 })),
+      verify ? el('label', { class: 'check-row' }, input('confirm_deducted', 'yes', 'checkbox', { required: true }), '我已在原站用户余额历史中核实该笔扣款已发生') : null
+    ], async form => {
+      const data = new FormData(form);
+      const payload = { action, note: data.get('note').trim() };
+      if (verify) payload.confirm_deducted = data.has('confirm_deducted');
+      history.disabled = true;
+      feedback.replaceChildren();
+      try {
+        await api(`${exchangePath}/orders/${encodeURIComponent(order.order_id)}/reconcile`, 'POST', payload);
+        if (current()) toast(action === 'restore_old' ? '原订阅已恢复，请在原站手工退还余额' : '兑换订单已处理');
+      } catch (error) {
+        if (current()) feedback.replaceChildren(notice(`订单 ${order.order_id} 处理未确认：${errorText(error)}。请先核对订单和原站记录，勿重复提交。`, 'error'));
+      } finally {
+        // Even a failed grant may change the stage. Re-read allowed actions, never replay a write.
+        history.disabled = false;
+        if (current()) {
+          history.replaceChildren('正在读取兑换记录…');
+          loadOrders();
+        }
+      }
+    }, '确认处理', false);
+  }
+  load(settings, exchangePath, showSettings);
+  loadOrders();
+  return [node];
+}
 async function mailPage() {
   const version = generation;
   const body = el('div', { class: 'card-body mail-settings' }, mailNotice());
@@ -2114,18 +2284,39 @@ async function automationsPage() {
   state.rules = reminders.value || [];
   const panels = [reminders.status === 'rejected' ? notice(`闲置提醒读取失败：${errorText(reminders.reason)}`, 'error') : remindersCard(state.rules)];
   if (automations.status === 'rejected') return [...panels, notice(`自动化规则读取失败：${errorText(automations.reason)}`, 'error')];
+  const claimNotice = el('div', { class: 'card-body', hidden: true, role: 'status' });
+  async function checkClaimEntry() {
+    const enabled = () => automations.value.some(item => item.type === 'monthly_rewards' && item.enabled);
+    claimNotice.hidden = true;
+    if (!enabled() || state.status?.native_ui) return;
+    try {
+      const modules = await api('/modules');
+      if (version !== generation || !enabled()) return;
+      state.modules = modules;
+      if (state.modules.ranking && state.modules.visibility?.ranking !== 'admin') return;
+      claimNotice.replaceChildren(notice('注意：月度奖励改为 7 天内用户点击领取；当前普通用户无法访问「用户用量排名」且未开启页内注入，请启用排名菜单并设为「用户端」，否则普通用户将无法领奖并在 7 天后过期。', 'warning'));
+    } catch (error) {
+      if (version !== generation || !enabled()) return;
+      claimNotice.replaceChildren(notice(`无法核对领奖入口，请确认「用户用量排名」已在用户端启用：${errorText(error)}`, 'warning'));
+    }
+    claimNotice.hidden = false;
+  }
+  checkClaimEntry();
   const autoRows = automations.value.map(item => row([
     // A rule named exactly after its type (the default name of the balance rule) shows that text once.
     nameCell(item.name, item.name !== (automationTypes[item.type] || item.type) ? automationTypes[item.type] || item.type : ''),
     item.type === 'balance_below_usage'
       ? el('span', { class: 'inline-flex items-center gap-1.5' }, '余额 < 今日总消耗（含订阅） → ', swatch(item.color || 'green'), tones[item.color] || tones.green)
-      : (item.rewards || []).map(t => `第 ${t.rank} 名 $${t.amount}`).join(' / '),
+      : nameCell((item.rewards || []).map(t => `第 ${t.rank} 名 $${t.amount}`).join(' / '),
+        `7天点击领取${item.economical_enabled === true ? ' · 含最省用户奖' : ''}`),
     pill(automationScope(item), 'blue'),
     item.type === 'balance_below_usage' ? '跟随原站' : item.timezone,
     switcher(item.enabled, async enabled => {
       if (enabled && !confirm(`确认启用「${item.name}」？作用范围：${automationScope(item)}。`)) throw new Error('已取消操作');
       await api(`/automations/${item.id}`, 'PUT', automationPayload(item, enabled));
+      if (version !== generation) return;
       item.enabled = enabled;
+      if (item.type === 'monthly_rewards') checkClaimEntry();
       toast(enabled ? '规则已启用' : '规则已暂停');
     }, item.enabled ? '已启用' : '已暂停'),
     el('div', { class: 'button-group' },
@@ -2137,9 +2328,9 @@ async function automationsPage() {
     el('a', { href: '#settlements', class: 'button ghost' }, '结算记录'),
     button('＋  新建自动化', () => editAutomation(), 'primary'));
   return [...panels, el('section', { id: 'rules-automations', class: 'rules-section' },
-    card('余额标色与月度奖励', `共 ${autoRows.length} 条规则`, autoRows.length
+    card('余额标色与月度奖励', `共 ${autoRows.length} 条规则`, [claimNotice, autoRows.length
       ? table(['规则', '触发条件 / 奖励', '作用范围', '时区', '启用状态', '操作'], autoRows)
-      : empty('还没有自动化规则'), actions))];
+      : empty('还没有自动化规则')], actions))];
 }
 function analyticsPage() {
   const gallery = el('div');
@@ -2473,7 +2664,7 @@ function fallbackPage() {
 // document; following one must not discard drafts, restart a poll or repeat GETs.
 const routes = {
   rules: { rules: mailPage, 'mail-history': () => [mailHistoryCard(generation)], automations: automationsPage, smtp: smtpPage },
-  schedules: { schedules: schedulesPage, groups: () => helperGroupOps.page() },
+  schedules: { schedules: schedulesPage, groups: () => helperGroupOps.page(), 'subscription-exchange': subscriptionExchangePage },
   analytics: { analytics: analyticsPage },
   rewards: { rewards: () => [rankingMetricsCard(generation)], settlements: settlementsPage },
   business: { business: businessPage },
@@ -2484,6 +2675,7 @@ const routes = {
 };
 const bookmarks = {
   'reward-rules': ['rules', '#rules-automations'], 'group-sync': ['schedules', '[data-group-mode="sync"]'],
+  'subscription-exchange': ['schedules', '#schedules-subscription-exchange'],
   pricing: ['business', '#business-pricing'], operations: ['business', '#business-operations'], costs: ['business', '#business-costs'],
   menu: ['modules', '#system-menu'], audit: ['system', '#system-audit'], overview: ['system', null],
 };
@@ -2657,7 +2849,7 @@ window.addEventListener('hashchange', () => {
     if ($('#connect').disabled || (showCredentialForm && $('#connection-key').value && !confirm('放弃尚未提交的管理员 Key？'))) return false;
     if (editor.open && editor.querySelector('form') && !confirm('放弃当前编辑并离开？')) return false;
     if (pageController?.canLeave?.() === false) return false;
-    for (const node of main.querySelectorAll('.group-ops, #system-accent, #system-menu, #system-mail form')) {
+    for (const node of main.querySelectorAll('.group-ops, #schedules-subscription-exchange, #system-accent, #system-menu, #system-mail form')) {
       if (node.canLeave?.() === false) return false;
     }
     return true;

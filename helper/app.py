@@ -31,7 +31,8 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from . import __version__
 from .audit_api import install_audit_api
-from .automation import reward_amount_text
+from .automation import (CLAIM_TTL_DAYS, ECONOMICAL_MIN_TOKENS, ClaimError, pick_economical_winner,
+                         reward_amount_text, rule_economical_enabled, unit_price_per_million, unit_price_text)
 from .balance_marks import BalanceFlagDismiss, WalletDirectory, project_user, project_users
 from .benchmark import run_benchmark
 from .config import Config
@@ -57,8 +58,11 @@ from .operations_api import install_operations_api
 from .polls import install_polls
 from .pricing_catalog import CustomPrices, PriceCatalog, PriceComparison, admin_models, console_analytics
 from .email_templates import builtin_templates, resolve_template, set_builtin, template_color
-from .schemas import AUTOMATION_FIELDS, Appearance, Automation, Benchmark, BenchmarkSelection, Connection, Email, EmailTemplate, ModelSyncRequest, Modules, PriceBasis, PricingSettings, ReminderTest, Rule, Schedule, Session, SmtpPassword, Toggle, UpdatePolicy, UserStatus
+from .schemas import (AUTOMATION_FIELDS, Appearance, Automation, Benchmark, BenchmarkSelection, Connection, Email,
+                      EmailTemplate, ModelSyncRequest, Modules, MonthlyRewardClaim, PriceBasis, PricingSettings,
+                      ReminderTest, Rule, Schedule, Session, SmtpPassword, Toggle, UpdatePolicy, UserStatus)
 from .store import Store
+from .subscription_exchange import install_subscription_exchange
 from .upstream import Upstream, UpstreamError, USER_BREAKDOWN_LIMIT, localized_group_name, safe_locale
 
 BASELINE = json.loads((Path(__file__).resolve().parent.parent / "docs/upstream-baseline.json").read_text())["reviewed_commit"]
@@ -69,7 +73,7 @@ ACCOUNT_FIELDS = {"id", "name", "platform", "type", "status", "schedulable", "gr
 USER_FIELDS = {"id", "username", "email", "role", "status", "last_used_at", "last_active_at", "created_at"}
 HELPER_API_ROOTS = {"status", "appearance", "connection", "accounts", "schedules", "users", "rules", "reminder-marks", "mail-history", "mail-summaries", "email-templates", "modules", "audit", "groups",
                     "automations", "settlements", "analytics", "benchmark", "gallery", "portal", "compatibility", "menu-settings", "smtp-settings", "pricing-settings", "pricing-models", "price-comparison", "operations", "guide",
-                    "polls", "group-costs", "group-ops"}
+                    "polls", "group-costs", "group-ops", "subscription-exchange"}
 ADMIN_SESSION_COOKIE = "helper_admin_session"
 ADMIN_SESSION_TTL = 7 * 24 * 3600
 _REAL_WALL_TIME = time.time
@@ -91,6 +95,48 @@ def mask_identity(value: object) -> str | None:
     if at and local and masked.endswith(local):
         return "***"
     return masked + at + domain
+
+
+def _ranking_label(user, rank, *, is_admin, complete):
+    email, username = user.get("email"), user.get("username")
+    if is_admin:
+        return next((v for v in (email, username) if isinstance(v, str) and v.strip()), f"用户 #{user['id']}")
+    # A token leader outside the cost table has no known rank. Never substitute their ID.
+    base = f"用户 #{rank}" if rank is not None else "最省用户"
+    label = mask_identity(email) or mask_identity(username) or base
+    if label.strip().lower() not in complete:
+        return label
+    # A mask, even the fallback itself, may be another (possibly unlisted) user's full identity.
+    domain = label.partition("@")[2]
+    if domain and ("***@" + domain).lower() not in complete:
+        return "***@" + domain
+    label = base
+    for suffix in range(2, len(complete) + 2):
+        if label not in complete:
+            break
+        label = f"{base}-{suffix}"
+    return label
+
+
+def _unit_price(item):
+    if item["total_tokens"] > 0 and item["actual_cost"] > 0:
+        return unit_price_text(item["actual_cost"], item["total_tokens"])
+    return None
+
+
+def _economical_progress(item, winner):
+    if item is None:
+        return None
+    tokens, cost = item["total_tokens"], item["actual_cost"]
+    qualified = tokens >= ECONOMICAL_MIN_TOKENS and cost > 0
+    is_leader = winner is not None and winner[2] == item["user_id"]
+    gap = None
+    if qualified and winner and not is_leader:
+        # Subtract before rounding, especially when the displayed prices are equal.
+        difference = unit_price_per_million(cost, tokens) - unit_price_per_million(winner[0], winner[1])
+        gap = f"{difference:.6f}"
+    return {"total_tokens": tokens, "actual_cost": cost, "unit_price": _unit_price(item),
+            "qualified": qualified, "is_leader": is_leader, "gap_to_leader": gap}
 
 
 def _session_hash(token: str) -> str:
@@ -469,9 +515,9 @@ def create_app(config=None, upstream=None, store=None, mailer=None, background=T
         return await verify_native(authorization[7:], request.headers.get("user-agent", ""))
 
     async def native_user(request: Request, authorization: str = Header(default="")):
-        """Any signed-in active member, for routes that only read what belongs to that
-        identity. The verified JWT is handed back for the caller's own user-scoped
-        upstream requests; nothing here grants access to an administrator route."""
+        """Any signed-in active member, for actions scoped to their own identity.
+        The verified JWT is handed back for the caller's own user-scoped upstream
+        requests; nothing here grants access to an administrator route."""
         # A site's active tabs can share the same reverse-proxy address. The
         # announcement poll must not consume the row actions' authentication budget.
         category = 'native.campaigns' if request.url.path.rstrip('/') == '/_helper/api/native/campaigns' else 'native.auth'
@@ -814,6 +860,7 @@ def create_app(config=None, upstream=None, store=None, mailer=None, background=T
     async def status(request: Request):
         mail = await engine.mail_status()
         return {"upstream_url": config.sub2api_url, "timezone": config.timezone,
+                "native_ui": config.native_ui,
                 "mail_configured": mail["configured"], "mail_source": mail["source"],
                 "mail_problem": mail["problem"], "mail_problem_text": mail["problem_text"],
                 "public_url": config.public_url, "guide_public_url": public_guide_url(request),
@@ -1534,8 +1581,13 @@ def create_app(config=None, upstream=None, store=None, mailer=None, background=T
 
     def automation_data(value, old=None):
         data = value.model_dump(mode="json", include=set(AUTOMATION_FIELDS[value.type]))
-        monthly_changed = bool(old and value.type == "monthly_rewards" and any(
-            old.get(field) != data.get(field) for field in ("timezone", "mode", "rewards")))
+        monthly_changed = False
+        if old is not None and value.type == "monthly_rewards":
+            # The schema default applies only on creation, not when older clients edit a legacy rule.
+            if "economical_enabled" not in value.model_fields_set:
+                data["economical_enabled"] = rule_economical_enabled(old)
+            monthly_changed = (rule_economical_enabled(old) != rule_economical_enabled(data)
+                               or any(old.get(field) != data.get(field) for field in ("timezone", "mode", "rewards")))
         if value.enabled and (not (old or {}).get("enabled") or monthly_changed):
             data["enabled_at"] = datetime.now(timezone.utc).isoformat()
         return data
@@ -1558,14 +1610,20 @@ def create_app(config=None, upstream=None, store=None, mailer=None, background=T
     async def settlement_history():
         # Retain visibility into uncertain payouts even after the month changes
         # or the originating rule has been removed.
-        if not config.sub2api_url:
-            return []
-        instance = hashlib.sha256(config.sub2api_url.rstrip("/").encode()).hexdigest()[:24]
-        prefix = f"automation:monthly_rewards:{instance}:"
-        fields = {"user_id", "rank", "amount", "actual_cost", "month", "note", "status", "reason", "error", "attempted_at", "completed_at"}
+        async with mutations:
+            if not config.sub2api_url:
+                return []
+            engine.automation.expire_unclaimed_rewards()
+            instance = hashlib.sha256(config.sub2api_url.rstrip("/").encode()).hexdigest()[:24]
+            snapshots = store.ledger_list(f"automation:monthly_rewards:{instance}:")
+        keys = ("month", "start_date", "end_date", "timezone", "rule_id", "settled_at", "claim_expires_at",
+                "claim_ttl_days", "ranking_admins")
+        fields = {"award_id", "award_type", "user_id", "rank", "amount", "actual_cost", "tokens", "unit_price",
+                  "dual_honor", "choice_group", "month", "note", "status", "reason", "error", "attempted_at",
+                  "completed_at", "claimed_at", "claim_expires_at", "expired_at", "forfeited_at"}
         rows = []
-        for snapshot in store.ledger_list(prefix).values():
-            rows.append({**{k: snapshot.get(k) for k in ("month", "start_date", "end_date", "timezone", "rule_id")},
+        for snapshot in snapshots.values():
+            rows.append({**{k: snapshot.get(k) for k in keys},
                          "actions": [{k: v for k, v in action.items() if k in fields} for action in snapshot.get("actions", [])]})
         return sorted(rows, key=lambda row: row.get("month", ""), reverse=True)
 
@@ -1810,8 +1868,13 @@ def create_app(config=None, upstream=None, store=None, mailer=None, background=T
         now = (now or datetime.now(timezone.utc)).astimezone(ZoneInfo(zone))
         boundary = (now.replace(day=1, hour=0, minute=0, second=0, microsecond=0) + timedelta(days=32)).replace(day=1)
         amounts = {int(item["rank"]): item["amount"] for item in rule.get("rewards", []) if "rank" in item}
+        economical = rule_economical_enabled(rule)
         return {
             "rewards": [{"rank": rank, "amount": str(amounts.get(rank, 0))} for rank in (1, 2, 3)],
+            "economical_enabled": economical,
+            "economical_min_tokens": ECONOMICAL_MIN_TOKENS,
+            "economical_amount": str(amounts.get(3, 0)) if economical else "0",
+            "claim_ttl_days": CLAIM_TTL_DAYS,
             "timezone": zone,
             "mode": rule.get("mode", "automatic"),
             # This is the statistics cutoff shown to users (统计至月末 23:59:59). The engine still
@@ -1872,39 +1935,53 @@ def create_app(config=None, upstream=None, store=None, mailer=None, background=T
 
     @portal_api.get("/ranking")
     async def portal_ranking(identity=Depends(portal)):
-        include_admins = module_access("ranking", identity)["ranking_admins"]
+        module_access("ranking", identity)
         now = datetime.now(timezone.utc)
         summary = rewards_summary(now)
         zone = summary["timezone"] if summary else config.timezone
         first, today = month_window(zone, now)
         result = await upstream.user_breakdown(first.isoformat(), today.isoformat(), timezone=zone)
+        check_portal_binding(identity["generation"])
+        truncated = len(result) >= USER_BREAKDOWN_LIMIT
+        eco_enabled = bool(summary and summary["economical_enabled"])
+        token_rows = []
+        # An uncapped breakdown already includes everyone with usage. Only a capped cost table
+        # can omit a high-volume, low-cost candidate for the separate efficiency award.
+        if eco_enabled and truncated:
+            token_rows = await upstream.user_breakdown(first.isoformat(), today.isoformat(), timezone=zone,
+                                                       sort_by="total_tokens")
+            check_portal_binding(identity["generation"])
         all_users = [user for user in await upstream.list_users() if isinstance(user, dict)]
+        me = identity["profile"].get("id")
+        my_claims = []
+        async with mutations:
+            check_portal_binding(identity["generation"])
+            include_admins = module_access("ranking", identity)["ranking_admins"]
+            if config.sub2api_url and type(me) is int and me > 0:
+                my_claims = engine.automation.pending_claims_for_user(me)
         roles = ("user", "admin") if include_admins else ("user",)
         users = {user["id"]: user for user in all_users if user.get("role") in roles and user.get("status") == "active"
                  and type(user.get("id")) is int}
         is_admin = identity["profile"].get("role") == "admin"
-        me = identity["profile"].get("id")
+        complete = set() if is_admin else {value.strip().lower() for user in all_users
+                                           for value in (user.get("email"), user.get("username"))
+                                           if isinstance(value, str) and value.strip()}
         amounts = {item["rank"]: item["amount"] for item in summary["rewards"]} if summary else {}
         # The rank is fixed here in the settlement order (automation._reward_plan); the browser may
         # only re-sort the display. A capped upstream list can still hide eligible users: upstream cuts
         # after ORDER BY actual_cost DESC with no tie-break, so rows sharing the cut-off cost may have
         # omitted peers that the settlement ranks higher. Their reward cannot be promised yet.
-        truncated = len(result) >= USER_BREAKDOWN_LIMIT
         cut_cost = result[-1]["actual_cost"] if truncated else None
         ordered = sorted((item for item in result if item["user_id"] in users),
                          key=lambda item: (-item["actual_cost"], -item["total_tokens"], item["user_id"]))
         rows = []
-        for item in ordered:
-            rank, user_id = len(rows) + 1, item["user_id"]
-            user = users.get(user_id, {})
-            if is_admin:
-                label = next((value for value in (user.get("email"), user.get("username")) if isinstance(value, str) and value.strip()), f"用户 #{user_id}")
-            else:
-                email = user.get("email") if user else item.get("email")
-                label = mask_identity(email) or mask_identity(user.get("username")) or f"用户 #{rank}"
+        by_user = {}
+        for rank, item in enumerate(ordered, 1):
+            user_id = item["user_id"]
+            label = _ranking_label(users[user_id], rank, is_admin=is_admin, complete=complete)
             row = {"rank": rank, "label": label, "requests": item["requests"], "input_tokens": item["input_tokens"],
                    "output_tokens": item["output_tokens"], "cache_tokens": item["cache_tokens"], "total_tokens": item["total_tokens"],
-                   "actual_cost": item["actual_cost"], "is_me": user_id == me}
+                   "actual_cost": item["actual_cost"], "unit_price": _unit_price(item), "is_me": user_id == me}
             if is_admin:
                 row["user_id"] = user_id
             # A provisional display value only: zero-spend rows and ranks without an amount are not settlement
@@ -1916,28 +1993,69 @@ def create_app(config=None, upstream=None, store=None, mailer=None, background=T
                 # The page shows these ranks as provisional: no medal, reward 暂定.
                 row["tentative"] = True
             rows.append(row)
-        if not is_admin and rows:
-            # The masked label of one user can coincide with the complete address or name of another
-            # user, even an unlisted one (abigail@x is masked to ab***@x, which may be somebody else's real address).
-            # No complete identity may ever appear in the response.
-            complete = {value.strip().lower() for user in all_users
-                        for value in (user.get("email"), user.get("username")) if isinstance(value, str) and value.strip()}
-            for row in rows:
-                label = row["label"]
-                if label.strip().lower() in complete:
-                    base = f"用户 #{row['rank']}"
-                    domain = label.partition("@")[2]
-                    label = "***@" + domain if domain else base
-                    if label.lower() in complete:
-                        label = base
-                        # Each collision consumes a distinct full identity, so this loop is bounded.
-                        for suffix in range(2, len(complete) + 2):
-                            if label not in complete:
-                                break
-                            label = f"{base}-{suffix}"
-                row["label"] = label
+            by_user[user_id] = row
+
+        economical = {"enabled": eco_enabled, "min_tokens": ECONOMICAL_MIN_TOKENS, "amount": None,
+                      "tentative": False, "leader": None, "me": None}
+        if eco_enabled:
+            eco_amount = Decimal(summary["economical_amount"])
+            if eco_amount > 0:
+                economical["amount"] = reward_amount_text(eco_amount)
+            economical["tentative"] = (len(token_rows) >= USER_BREAKDOWN_LIMIT
+                                       and token_rows[-1]["total_tokens"] >= ECONOMICAL_MIN_TOKENS)
+            pool = {item["user_id"]: item for item in ordered}
+            for item in token_rows:
+                if item["user_id"] in users:
+                    pool.setdefault(item["user_id"], item)
+            winner = pick_economical_winner((Decimal(str(item["actual_cost"])), item["total_tokens"], uid)
+                                            for uid, item in pool.items())
+            economical["me"] = _economical_progress(pool.get(me), winner)
+            if winner:
+                cost, tokens, uid = winner
+                row = by_user.get(uid)
+                dual_honor = bool(row and row["reward"] and eco_amount > 0)
+                if row:
+                    row["is_economical"] = True
+                    if dual_honor:
+                        row["dual_honor"] = True
+                label = row["label"] if row else _ranking_label(users[uid], None, is_admin=is_admin, complete=complete)
+                leader = {"label": label, "rank": row["rank"] if row else None, "total_tokens": tokens,
+                          "actual_cost": pool[uid]["actual_cost"], "unit_price": unit_price_text(cost, tokens),
+                          "is_me": uid == me, "dual_honor": dual_honor}
+                if is_admin:
+                    leader["user_id"] = uid
+                economical["leader"] = leader
         return {"start_date": first.isoformat(), "end_date": today.isoformat(), "timezone": zone,
-                "ranking": rows, "rewards": summary, "truncated": truncated}
+                "ranking": rows, "rewards": summary, "truncated": truncated, "ranking_admins": include_admins,
+                "claim_ttl_days": CLAIM_TTL_DAYS, "economical": economical, "my_claims": my_claims}
+
+    async def claim_reward(identity, value, *, via_portal):
+        async with mutations:
+            check_portal_binding(identity["generation"])
+            if via_portal:
+                module_access("ranking", identity)
+            try:
+                return await engine.automation.claim_reward(identity["profile"]["id"], value.month, value.award_id)
+            except ClaimError as exc:
+                raise HTTPException(exc.status_code, exc.detail) from None
+
+    @portal_api.post("/ranking/claim")
+    async def portal_reward_claim(value: MonthlyRewardClaim, request: Request, identity=Depends(portal)):
+        limit(request, "portal.reward_claim", 20)
+        return await claim_reward(identity, value, via_portal=True)
+
+    @app.get("/_helper/api/native/rewards/pending")
+    async def native_pending_rewards(request: Request, identity=Depends(native_user)):
+        limit(request, "native.rewards", 60)
+        async with mutations:
+            check_portal_binding(identity["generation"])
+            claims = engine.automation.pending_claims_for_user(identity["profile"]["id"])
+            return {"claims": claims, "claim_ttl_days": CLAIM_TTL_DAYS}
+
+    @app.post("/_helper/api/native/rewards/claim")
+    async def native_reward_claim(value: MonthlyRewardClaim, request: Request, identity=Depends(native_user)):
+        limit(request, "native.reward_claim", 20)
+        return await claim_reward(identity, value, via_portal=False)
 
     @portal_api.post("/benchmark")
     async def portal_benchmark(value: BenchmarkSelection, request: Request, identity=Depends(portal)):
@@ -2165,6 +2283,8 @@ def create_app(config=None, upstream=None, store=None, mailer=None, background=T
     group_costs.install(admin_api, admin, upstream, public_pricing_groups, mutations, limit, lambda: binding_generation[0])
     install_group_ops(app, admin_api, engine, store, upstream, lambda: config, admin, native_user, limit,
                       lambda: binding_generation[0])
+    install_subscription_exchange(app, admin_api, engine, store, upstream, lambda: config, admin, native_user, limit,
+                                  lambda: binding_generation[0])
     model_latency = ModelLatency(
         upstream, lambda: ((config.sub2api_url or '').strip().rstrip('/'), binding_generation[0]), lambda: config.timezone)
     install_model_latency(admin_api, model_latency, admin)

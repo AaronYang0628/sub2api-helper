@@ -4,6 +4,7 @@ from datetime import datetime, timedelta, timezone
 import hashlib
 import json
 import re
+from threading import Lock
 from urllib.parse import parse_qs, urlsplit
 
 ACCOUNT = {"id": 1, "name": "夜间免费账号", "platform": "openai", "status": "active", "schedulable": False}
@@ -13,10 +14,14 @@ USERS = [
     {"id": 4, "username": "second-user", "email": "second@example.invalid", "role": "user", "status": "active"},
     {"id": 5, "username": "third-user", "email": "third@example.invalid", "role": "user", "status": "active"},
 ]
-GROUP = {"id": 3, "name": "订阅分组", "status": "active", "subscription_type": "subscription",
+GROUP = {"id": 3, "name": "订阅分组", "status": "active", "subscription_type": "subscription", "is_exclusive": False,
          "rate_multiplier": 1, "daily_limit_usd": 100, "weekly_limit_usd": 100, "monthly_limit_usd": 100}
+MUTATIONS = Lock()
 BALANCES = {1: 0, 2: 0, 4: 0, 5: 0}
 BALANCE_NOTES = {}
+SUBSCRIPTIONS = {}
+REVOKED = {}
+REDEEMED = {}
 SETTINGS = {"smtp_host": "", "smtp_port": 587, "smtp_username": "", "smtp_from_email": "", "smtp_from_name": "",
             "smtp_use_tls": True, "session_binding_enabled": False, "custom_menu_items": [
     {"id": "existing-docs", "label": "原有文档", "url": "https://example.invalid", "visibility": "user", "sort_order": 0, "icon_svg": ""}
@@ -79,10 +84,39 @@ class Handler(BaseHTTPRequestHandler):
             data = self.page(USERS)
         elif re.fullmatch(r"/api/v1/admin/users/\d+/balance", path):
             uid = int(path.split("/")[-2])
-            assert self.headers.get("Idempotency-Key") and body["operation"] == "add"
-            BALANCE_NOTES[self.headers["Idempotency-Key"]] = body.get("notes")
-            BALANCES[uid] += body["balance"]
-            data = {"id": uid, "balance": BALANCES[uid]}
+            assert self.command == "POST" and self.headers.get("Idempotency-Key") and body["operation"] in ("add", "subtract")
+            delta = body["balance"] if body["operation"] == "add" else -body["balance"]
+            with MUTATIONS:
+                if BALANCES[uid] + delta < 0:
+                    return self.reply(500, {})
+                BALANCE_NOTES[self.headers["Idempotency-Key"]] = body.get("notes")
+                BALANCES[uid] += delta
+                data = {"id": uid, "balance": BALANCES[uid]}
+        elif re.fullmatch(r"/api/v1/admin/users/\d+/subscriptions", path):
+            assert self.command == "GET"
+            uid = int(path.split("/")[-2])
+            with MUTATIONS:
+                data = [row for row in SUBSCRIPTIONS.values() if row["user_id"] == uid]
+        elif re.fullmatch(r"/api/v1/admin/subscriptions/\d+/(revoke|restore)", path):
+            assert self.command == "POST"
+            sid = int(path.split("/")[-2])
+            source, target = (SUBSCRIPTIONS, REVOKED) if path.endswith("/revoke") else (REVOKED, SUBSCRIPTIONS)
+            with MUTATIONS:
+                if sid not in source:
+                    return self.reply(404, {})
+                data = target[sid] = source.pop(sid)
+        elif path == "/api/v1/admin/redeem-codes/create-and-redeem":
+            assert self.command == "POST" and self.headers.get("Idempotency-Key")
+            assert body["type"] == "subscription" and body["value"] == body["validity_days"]
+            with MUTATIONS:
+                if body["code"] not in REDEEMED:
+                    now = datetime.now(timezone.utc)
+                    sid = max([0, *SUBSCRIPTIONS, *REVOKED]) + 1
+                    SUBSCRIPTIONS[sid] = {"id": sid, "user_id": body["user_id"], "group_id": body["group_id"],
+                                          "status": "active", "starts_at": now.isoformat(),
+                                          "expires_at": (now + timedelta(days=body["validity_days"])).isoformat()}
+                    REDEEMED[body["code"]] = SUBSCRIPTIONS[sid]
+                data = REDEEMED[body["code"]]
         elif re.fullmatch(r"/api/v1/admin/users/\d+", path):
             uid = int(path.split("/")[-1])
             data = next(user for user in USERS if user["id"] == uid)
@@ -124,8 +158,11 @@ class Handler(BaseHTTPRequestHandler):
             data = SETTINGS
         elif path.endswith("/system/version"):
             data = {"version": "0.2.22"}
-        elif path == "/api/v1/user/profile":
-            data = USERS[0] if self.headers.get("Authorization") == "Bearer fixture-admin-jwt" else USERS[1]
+        elif path in ("/api/v1/user/profile", "/api/v1/auth/me"):
+            user = USERS[0] if self.headers.get("Authorization") == "Bearer fixture-admin-jwt" else USERS[1]
+            data = {**user, "balance": BALANCES[user["id"]]}
+            if path == "/api/v1/auth/me":
+                data["run_mode"] = "standard"
         elif path == "/api/v1/groups/available":
             if self.headers.get("Authorization") != "Bearer fixture-user-jwt":
                 return self.reply(401, {})
@@ -154,6 +191,10 @@ class Handler(BaseHTTPRequestHandler):
                                   (2, "private@example.invalid", 6, 60, 12, 30, 0.006),
                                   (4, "second@example.invalid", 3, 30, 6, 15, 0.003))],
                     "start_date": query.get("start_date", [""])[0], "end_date": query.get("end_date", [""])[0]}
+            sort_by = query.get("sort_by", ["actual_cost"])[0]
+            assert sort_by in ("actual_cost", "total_tokens")
+            data["users"].sort(key=lambda row: row[sort_by], reverse=True)
+            data["users"] = data["users"][:int(query.get("limit", ["200"])[0])]
         elif path.endswith("/users-ranking"):
             data = {"ranking": [{"user_id": 2, "username": "private-user", "email": "private@example.invalid",
                                  "requests": 10, "tokens": 120, "actual_cost": 0.01}]}

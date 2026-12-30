@@ -180,6 +180,12 @@ class Engine:
                 except Exception as exc:
                     self.status['last_error'] = type(exc).__name__
                     self.store.audit('recurring_cost', 'local', 'error', type(exc).__name__)
+            # Previously settled rewards expire even if the rule was disabled or deleted.
+            try:
+                self.automation.expire_unclaimed_rewards(now)
+            except Exception as exc:
+                self.status["last_error"] = type(exc).__name__
+                self.store.audit("automation.reward.expire", "tick", "error", type(exc).__name__)
             # Rewards keep the tick's settlement time. The native user list's 'today'
             # is live, so a slow mail phase must not backdate a balance scan.
             for phase, args in ((self._schedules, (now,)), (self._rules, (now,)), (self._automations, (now, fixed_time))):

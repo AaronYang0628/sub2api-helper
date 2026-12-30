@@ -42,10 +42,11 @@
   <text x="72" y="190" class="tag">不碰主站，给 sub2api 补上定时、邮件与运营面板。</text>
   <text x="72" y="224" class="tag" style="font-size:19px">A zero-touch sidecar for sub2api — schedules, mail, rewards and insight pages.</text>
   <g>
-    <rect class="chip" x="72" y="262" width="132" height="40" rx="20"/><text class="chipt" x="138" y="288" text-anchor="middle">账号定时</text>
-    <rect class="chip" x="216" y="262" width="132" height="40" rx="20"/><text class="chipt" x="282" y="288" text-anchor="middle">邮件提醒</text>
-    <rect class="chip" x="360" y="262" width="132" height="40" rx="20"/><text class="chipt" x="426" y="288" text-anchor="middle">月度奖励</text>
-    <rect class="chip" x="504" y="262" width="132" height="40" rx="20"/><text class="chipt" x="570" y="288" text-anchor="middle">价格对比</text>
-    <rect class="chip" x="648" y="262" width="132" height="40" rx="20"/><text class="chipt" x="714" y="288" text-anchor="middle">运营流水</text>
+    <rect class="chip" x="72" y="262" width="116" height="40" rx="20"/><text class="chipt" x="130" y="288" text-anchor="middle">账号定时</text>
+    <rect class="chip" x="198" y="262" width="116" height="40" rx="20"/><text class="chipt" x="256" y="288" text-anchor="middle">营销活动</text>
+    <rect class="chip" x="324" y="262" width="116" height="40" rx="20"/><text class="chipt" x="382" y="288" text-anchor="middle">月度奖励</text>
+    <rect class="chip" x="450" y="262" width="116" height="40" rx="20"/><text class="chipt" x="508" y="288" text-anchor="middle">价格回本</text>
+    <rect class="chip" x="576" y="262" width="116" height="40" rx="20"/><text class="chipt" x="634" y="288" text-anchor="middle">余额换订阅</text>
+    <rect class="chip" x="702" y="262" width="116" height="40" rx="20"/><text class="chipt" x="760" y="288" text-anchor="middle">智商画廊</text>
   </g>
 </svg>

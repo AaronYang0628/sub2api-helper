@@ -68,6 +68,8 @@ function shell({ native = true, open = true, child = origin, frame = setup, dark
           gallery: { groups: [{ config_id: 1, group_id: 1, key_id: 1, model: 'model-test', name: '主力', api_format: 'chat' }] },
           'gallery/options': { groups: [{ id: 1, name: '主力', platform: 'openai' }], keys: [{ id: 1, group_id: 1, name: '测评' }] },
           'gallery/comparison': { config: null, round: null }, settlements: [],
+          'subscription-exchange': { enabled: false, groups: [], offers: [] },
+          'subscription-exchange/orders': { orders: [] },
           'analytics/ranking': { ranking: [{ username: '测试用户', requests: 12, tokens: 200, actual_cost: 1 }] } };
         if (Object.hasOwn(data, name)) return route.fulfill({ json: data[name] });
       }
@@ -127,7 +129,7 @@ function shell({ native = true, open = true, child = origin, frame = setup, dark
     for (const [hash, ready, selectors] of [
       ['analytics', '[data-gallery-config-id]', ['#gallery-configs .card', '#gallery-comparison', '#gallery-preview', '#gallery-logs']],
       ['rewards', '.metric-ranking', ['[data-block=rewards] > .card', '#rewards-settlements .card']],
-      ['schedules', '[name=source_id]', ['#rules-schedules .card', '[data-group-mode=campaign] > .card', '[data-group-mode=sync] > .card']],
+      ['schedules', '[name=source_id]', ['#rules-schedules .card', '[data-group-mode=campaign] > .card', '[data-group-mode=sync] > .card', '#schedules-subscription-exchange']],
       ['rules', '.mail-templates', ['#rules-users .card', '#mail-history-card', '#rules-automations .card', '#system-mail .card']],
     ]) {
       await frame.locator(`#navigation a[href="#${hash}"]`).click();

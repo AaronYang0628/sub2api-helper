@@ -11,8 +11,10 @@ Values a legacy rule already applied upstream are not touched either way.
 """
 
 from datetime import datetime, timedelta, timezone
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal, InvalidOperation, localcontext
+from functools import cmp_to_key
 import hashlib
+import re
 from zoneinfo import ZoneInfo
 
 from .balance_marks import exact as _exact, money as _money
@@ -21,6 +23,18 @@ from .store import BALANCE_RULE_TYPE, BALANCE_USAGE_BASIS
 from .upstream import UpstreamError
 
 BALANCE_REFRESH_SECONDS = 300
+ECONOMICAL_MIN_TOKENS = 1_000_000_000
+CLAIM_TTL_DAYS = 7
+_MONTH = re.compile(r"[0-9]{4}-(?:0[1-9]|1[0-2])")
+_INELIGIBLE = "Winner is no longer an active eligible user; no replacement"
+_CHOICE_TAKEN = "双料获奖仅可二选一，您已领取另一项奖励"
+
+
+class ClaimError(Exception):
+    def __init__(self, status_code, detail):
+        super().__init__(detail)
+        self.status_code = status_code
+        self.detail = detail
 
 
 def _now(value=None):
@@ -65,6 +79,52 @@ def reward_note(month, rank, amount):
     return f"{year}年{int(number)}月 月度消耗第 {rank} 名，奖励 ${reward_amount_text(amount)}"
 
 
+def rule_economical_enabled(rule):
+    # A schema default is for new plans only. Never expand a stored plan's budget on upgrade.
+    return rule.get("economical_enabled") is True
+
+
+def unit_price_per_million(actual_cost, total_tokens) -> Decimal:
+    return _number(actual_cost) * 1_000_000 / _number(total_tokens, positive=True)
+
+
+def unit_price_text(actual_cost, total_tokens):
+    price = unit_price_per_million(actual_cost, total_tokens)
+    return f"{price:.6f}" if 0 < price < Decimal("0.0001") else f"{price:.4f}"
+
+
+def pick_economical_winner(candidates):
+    """Return the cheapest (Decimal cost, token count, user ID), without rounding ratios."""
+    def compare(a, b):
+        cost_a, tokens_a, uid_a = a
+        cost_b, tokens_b, uid_b = b
+        # Both products must be exact even if the inputs exceed the default 28 digits.
+        with localcontext() as ctx:
+            ctx.prec = max(len(cost_a.as_tuple().digits) + len(str(tokens_b)),
+                           len(cost_b.as_tuple().digits) + len(str(tokens_a)))
+            left, right = cost_a * tokens_b, cost_b * tokens_a
+        if left != right:
+            return -1 if left < right else 1
+        if tokens_a != tokens_b:
+            return tokens_b - tokens_a
+        return uid_a - uid_b
+
+    eligible = ((_number(cost), tokens, uid) for cost, tokens, uid in candidates
+                if tokens >= ECONOMICAL_MIN_TOKENS and cost > 0)
+    return min(eligible, key=cmp_to_key(compare), default=None)
+
+
+def economical_reward_note(month, tokens, actual_cost, amount):
+    if not _MONTH.fullmatch(month):
+        raise ValueError("Invalid reward month")
+    year, number = month.split("-")
+    note = (f"{year}年{int(number)}月 最省用户奖励（单价 ${unit_price_text(actual_cost, tokens)}/1M），"
+            f"奖励 ${reward_amount_text(amount)}")
+    if len(note) > 200:
+        raise ValueError("Reward note is too long")
+    return note
+
+
 def settlement_period(now, timezone_name="Asia/Shanghai"):
     local = _now(now).astimezone(ZoneInfo(timezone_name))
     boundary = local.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
@@ -79,7 +139,7 @@ class AutomationEngine:
         self.upstream = upstream
 
     def _instance(self):
-        address = getattr(self.upstream, "base_url", "").rstrip("/")
+        address = self._site()
         if not address:
             raise ValueError("No upstream instance is configured")
         return hashlib.sha256(address.encode()).hexdigest()[:24]
@@ -189,7 +249,8 @@ class AutomationEngine:
         month, start, end, boundary = settlement_period(now, rule.get("timezone", "Asia/Shanghai"))
         key = self._reward_key(month)
         snapshot = self.store.ledger_get(key)
-        if snapshot is None:
+        frozen = snapshot is not None
+        if not frozen:
             rewards = rule.get("rewards", [{"rank": 1, "amount": 0}, {"rank": 2, "amount": 0}, {"rank": 3, "amount": 0}])
             amounts = {_id(item.get("rank")): _number(item.get("amount")) for item in rewards}
             if len(rewards) != 3 or set(amounts) != {1, 2, 3}:
@@ -209,43 +270,100 @@ class AutomationEngine:
                     continue
                 user = await self.upstream.get_user(user_id)
                 if _reward_eligible(user, user_id, include):
-                    eligible.append((spending, _number(row.get("tokens", 0)), user_id))
-            eligible.sort(key=lambda item: (-item[0], -item[1], item[2]))
+                    tokens = row.get("tokens", 0)
+                    if type(tokens) is not int or tokens < 0:
+                        raise ValueError("Invalid monthly token count")
+                    eligible.append((spending, tokens, user_id))
+            eligible.sort(key=lambda item: (item[0].copy_negate(), -item[1], item[2]))
             winners = []
-            for rank, (spending, _, user_id) in enumerate(eligible[:3], 1):
-                winners.append({"action": "credit_balance", "user_id": user_id, "rank": rank, "amount": str(amounts[rank]),
+            for rank, (spending, tokens, user_id) in enumerate(eligible[:3], 1):
+                winners.append({"action": "credit_balance", "user_id": user_id, "award_id": f"rank-{rank}",
+                                "award_type": "rank", "rank": rank, "amount": str(amounts[rank]), "tokens": tokens,
                                 "note": reward_note(month, rank, amounts[rank]),
                                 "actual_cost": str(spending), "month": month, "status": "ready" if amounts[rank] else "skipped",
                                 "idempotency_key": "helper-monthly-" + hashlib.sha256(f"{key}:{user_id}".encode()).hexdigest()})
+            if rule_economical_enabled(rule) and amounts[3] > 0:
+                winner = pick_economical_winner(eligible)
+                if winner is not None:
+                    spending, tokens, user_id = winner
+                    award = {"action": "credit_balance", "user_id": user_id, "award_id": "economical",
+                             "award_type": "economical", "rank": None, "amount": str(amounts[3]),
+                             "actual_cost": str(spending), "tokens": tokens, "unit_price": unit_price_text(spending, tokens),
+                             "note": economical_reward_note(month, tokens, spending, amounts[3]),
+                             "month": month, "status": "ready",
+                             "idempotency_key": "helper-monthly-" + hashlib.sha256(f"{key}:economical:{user_id}".encode()).hexdigest()}
+                    for other in winners:
+                        if other["user_id"] == user_id and other["status"] == "ready":
+                            for choice in (other, award):
+                                choice.update(dual_honor=True, choice_group=f"{month}:{user_id}")
+                    winners.append(award)
             snapshot = {"month": month, "start_date": start, "end_date": end, "timezone": rule.get("timezone", "Asia/Shanghai"),
                         "settlement_at": boundary.isoformat(), "rule_id": rule.get("id"), "ranking_admins": include, "actions": winners}
         if not isinstance(snapshot, dict) or not isinstance(snapshot.get("actions"), list):
             raise ValueError("Settlement snapshot is invalid")
         return {"type": "monthly_rewards", "rule_id": rule.get("id"), "month": month,
                 "start_date": snapshot["start_date"], "end_date": snapshot["end_date"], "actions": [dict(a) for a in snapshot["actions"]],
-                "snapshot": snapshot, "ledger_key": key, "frozen": self.store.ledger_get(key) is not None, "skipped": [], "errors": []}
+                "snapshot": snapshot, "ledger_key": key, "frozen": frozen, "skipped": [], "errors": []}
 
     async def _run_rewards(self, rule, now):
         plan = await self._reward_plan(rule, now)
         snapshot = plan["snapshot"]
-        if not plan["frozen"] and not any(_number(a["amount"]) > 0 for a in snapshot["actions"]):
-            plan["executed"] = 0
-            plan["skipped"].append({"reason": "No positive reward is payable; no settlement snapshot was consumed"})
-            return plan
-        # The winners and amounts become immutable before the first financial call.
-        if not plan["frozen"]:
-            self.store.ledger_set(plan["ledger_key"], snapshot)
         plan["executed"] = 0
-        for index, award in enumerate(snapshot["actions"]):
-            if award["status"] in {"done", "skipped"}:
+        if not plan["frozen"]:
+            if not any(_number(a["amount"]) > 0 for a in snapshot["actions"]):
+                plan["skipped"].append({"reason": "No positive reward is payable; no settlement snapshot was consumed"})
+                return plan
+            await self._settle_claims(plan, now)
+        else:
+            if "claim_expires_at" in snapshot:
+                self.expire_unclaimed_rewards(now)
+                snapshot = plan["snapshot"] = self.store.ledger_get(plan["ledger_key"])
+            for award in snapshot["actions"]:
+                if award["status"] in {"pending", "needs_review"}:
+                    plan["errors"].append(f"Reward for user {award['user_id']} requires manual balance-history review; it will not be replayed")
+            if "claim_expires_at" not in snapshot:
+                await self._resume_legacy_rewards(plan, now)
+        plan["actions"] = [dict(a) for a in snapshot["actions"]]
+        return plan
+
+    async def _settle_claims(self, plan, now):
+        snapshot = plan["snapshot"]
+        # Read all winners first. A failed lookup must not consume the month's snapshot,
+        # nor can two awards for the same user see different eligibility decisions.
+        eligible = {}
+        for award in snapshot["actions"]:
+            uid = award["user_id"]
+            if award["status"] == "ready" and uid not in eligible:
+                try:
+                    user = await self.upstream.get_user(uid)
+                except Exception as exc:
+                    plan["errors"].append(f"Reward eligibility {uid}: {type(exc).__name__}")
+                    return
+                eligible[uid] = _reward_eligible(user, uid, snapshot.get("ranking_admins") is True)
+
+        expires = (now + timedelta(days=CLAIM_TTL_DAYS)).isoformat()
+        snapshot.update(settled_at=now.isoformat(), claim_expires_at=expires, claim_ttl_days=CLAIM_TTL_DAYS)
+        for award in snapshot["actions"]:
+            if award["status"] != "ready":
                 continue
-            if award["status"] in {"pending", "needs_review"}:
-                plan["errors"].append(f"Reward for user {award['user_id']} requires manual balance-history review; it will not be replayed")
+            if not eligible[award["user_id"]]:
+                award.update(status="skipped", reason=_INELIGIBLE)
+                continue
+            award.update(status="unclaimed", claim_expires_at=expires)
+            plan["executed"] += 1  # Settlement counts claimable awards, not transfers.
+        self.store.ledger_set(plan["ledger_key"], snapshot)
+        self.store.audit("automation.reward.settled", plan["month"], detail=f"unclaimed={plan['executed']}")
+
+    async def _resume_legacy_rewards(self, plan, now):
+        # Only pre-upgrade, already-frozen direct payments may finish automatically.
+        snapshot = plan["snapshot"]
+        for award in snapshot["actions"]:
+            if award["status"] != "ready":
                 continue
             try:
                 user = await self.upstream.get_user(award["user_id"])
                 if not _reward_eligible(user, award["user_id"], snapshot.get("ranking_admins") is True):
-                    award.update(status="skipped", reason="Winner is no longer an active eligible user; no replacement")
+                    award.update(status="skipped", reason=_INELIGIBLE)
                     self.store.ledger_set(plan["ledger_key"], snapshot)
                     continue
             except Exception as exc:
@@ -267,5 +385,114 @@ class AutomationEngine:
             self.store.ledger_set(plan["ledger_key"], snapshot)
             self.store.audit("automation.reward", award["user_id"], detail=f"month={plan['month']} rank={award['rank']} amount={award['amount']}")
             plan["executed"] += 1
-        plan["actions"] = [dict(a) for a in snapshot["actions"]]
-        return plan
+
+    def _reward_snapshots(self):
+        if not self._site():
+            return {}
+        return self.store.ledger_list(self._reward_key(""))
+
+    def expire_unclaimed_rewards(self, now=None) -> int:
+        now = _now(now)
+        count = 0
+        for key, snapshot in self._reward_snapshots().items():
+            expires = parse_time(snapshot.get("claim_expires_at"))
+            if expires is None or now < expires:
+                continue
+            expired = [a for a in snapshot.get("actions", []) if a.get("status") == "unclaimed"]
+            if not expired:
+                continue
+            for award in expired:
+                award.update(status="expired", expired_at=now.isoformat())
+            self.store.ledger_set(key, snapshot)
+            count += len(expired)
+            for award in expired:
+                self.store.audit("automation.reward.expired", str(award["user_id"]),
+                                 detail=f"month={snapshot['month']} award={award['award_id']}")
+        return count
+
+    def pending_claims_for_user(self, user_id: int, now=None) -> list[dict]:
+        """Owner-only projection. Like claims and ticks, run under the scheduler lock."""
+        self.expire_unclaimed_rewards(now)
+        claims = []
+        for snapshot in self._reward_snapshots().values():
+            if parse_time(snapshot.get("claim_expires_at")) is None:
+                continue
+            for award in snapshot.get("actions", []):
+                if award.get("user_id") != user_id or award.get("status") != "unclaimed":
+                    continue
+                claims.append({"month": snapshot["month"], "award_id": award["award_id"],
+                               "award_type": award["award_type"], "rank": award.get("rank"),
+                               "amount": reward_amount_text(award["amount"]), "actual_cost": award.get("actual_cost"),
+                               "tokens": award.get("tokens"), "unit_price": award.get("unit_price"),
+                               "dual_honor": bool(award.get("dual_honor")),
+                               "choice_group": f"month:{snapshot['month']}" if award.get("choice_group") else None,
+                               "settled_at": snapshot.get("settled_at"), "claim_expires_at": snapshot["claim_expires_at"],
+                               "note": award.get("note")})
+        return sorted(claims, key=lambda a: (a["month"], -(a["rank"] or 4)), reverse=True)
+
+    async def claim_reward(self, user_id: int, month: str, award_id: str, now=None) -> dict:
+        """The caller must hold Engine._tick_lock across the eligibility and credit requests."""
+        now = _now(now)
+        self.expire_unclaimed_rewards(now)
+        if not isinstance(month, str) or not _MONTH.fullmatch(month):
+            raise ClaimError(422, "月份格式应为 YYYY-MM")
+        if not self._site():
+            raise ClaimError(404, "未找到可领取的奖励记录")
+        key = self._reward_key(month)
+        snapshot = self.store.ledger_get(key) or {}
+        actions = snapshot.get("actions", [])
+        target = next((a for a in actions if a.get("award_id") == award_id and a.get("user_id") == user_id), None)
+        if target is None:
+            raise ClaimError(404, "未找到可领取的奖励记录")
+        status = target.get("status")
+        if status == "expired":
+            raise ClaimError(410, "该月度奖励已超过 7 天领取期限并失效")
+        if status == "done":
+            raise ClaimError(409, "该奖励已领取，无需重复操作")
+        if status == "forfeited":
+            raise ClaimError(409, _CHOICE_TAKEN)
+        if status in {"pending", "needs_review"}:
+            raise ClaimError(409, "该奖励正在核对中，请勿重复领取")
+        if status != "unclaimed" or parse_time(snapshot.get("claim_expires_at")) is None:
+            raise ClaimError(409, "该奖励当前不可领取")
+
+        group = target.get("choice_group")
+        siblings = [a for a in actions if group and a.get("choice_group") == group and a is not target]
+        if any(a.get("status") in {"pending", "done", "needs_review"} for a in siblings):
+            raise ClaimError(409, _CHOICE_TAKEN)
+        try:
+            user = await self.upstream.get_user(user_id)
+        except Exception:
+            raise ClaimError(502, "暂时无法核实领奖资格，请稍后重试") from None
+        if not _reward_eligible(user, user_id, snapshot.get("ranking_admins") is True):
+            for award in (target, *siblings):
+                if award.get("status") == "unclaimed":
+                    award.update(status="skipped", reason=_INELIGIBLE)
+            self.store.ledger_set(key, snapshot)
+            raise ClaimError(403, "当前账号已不满足领奖资格")
+
+        # A single durable intent also closes the other choice. Even a cancellation
+        # or an ambiguous upstream failure must leave both awards non-replayable.
+        target.update(status="pending", attempted_at=now.isoformat())
+        forfeited = None
+        for sibling in siblings:
+            if sibling.get("status") == "unclaimed":
+                sibling.update(status="forfeited", forfeited_at=now.isoformat(), reason="双料获奖二选一，用户已选择领取另一项奖励")
+                forfeited = sibling["award_id"]
+        self.store.ledger_set(key, snapshot)
+        detail = f"month={month} award={award_id} amount={target['amount']}"
+        try:
+            await self.upstream.add_balance(user_id, float(_number(target["amount"], positive=True)),
+                                            target["idempotency_key"], note=target.get("note"))
+        except Exception as exc:
+            target.update(status="needs_review", error=type(exc).__name__)
+            self.store.ledger_set(key, snapshot)
+            self.store.audit("automation.reward.claim", str(user_id), "error", detail + " outcome requires review")
+            raise ClaimError(502, "奖励入账结果不确定，已转为待人工核对，请勿重复点击") from None
+        target.update(status="done", claimed_at=now.isoformat(), completed_at=now.isoformat())
+        self.store.ledger_set(key, snapshot)
+        self.store.audit("automation.reward.claim", str(user_id), detail=detail)
+        return {"ok": True, "month": month, "award_id": award_id, "award_type": target["award_type"],
+                "rank": target.get("rank"), "amount": reward_amount_text(target["amount"]),
+                "claimed_at": target["claimed_at"], "dual_honor": bool(target.get("dual_honor")),
+                "forfeited_award_id": forfeited}
