@@ -20,6 +20,10 @@ upstream style source, adapters, build configuration, and license notices so it
 can be regenerated or replaced. Other third-party packages retain their own
 licenses in their installed distributions.
 
+## Model fingerprint CLI
+
+The image includes [Dubias / lmfpd 0.0.1798611342410](https://www.npmjs.com/package/lmfpd/v/0.0.1798611342410) (MIT, copyright 2026 xqy2006), including its bundled reference data. The unmodified package license is in `/app/fpd/node_modules/lmfpd/LICENSE` in the image. The CLI and its dependencies are locked in `fpd/package-lock.json`. In addition to the license files retained in the installed packages, see [component notices](LICENSES/lmfpd-components.txt) for code embedded in the CLI, Yoga, and the Noto Sans CJK SC Light font used for image prompts. The image also includes Node.js 22.22.1 with its license and third-party notices in `/app/LICENSES/node.txt`.
+
 ## Model latency chart
 
 `helper/static/model-latency.js` adapts the chart layout and options from [TokenUsageTrend.vue, sub2api v0.2.30](https://github.com/Wei-Shaw/sub2api/blob/bbdd6de93857a7c3c1a678488f9a963ba4406896/frontend/src/components/charts/TokenUsageTrend.vue) ([LGPL-3.0-or-later](LICENSES/sub2api-LGPL-3.0.txt)). The UI build copies `helper/static/chart.umd.js` unmodified from [Chart.js 4.5.1](https://github.com/chartjs/Chart.js/tree/v4.5.1) ([MIT](LICENSES/chart.js-MIT.txt)). The UMD bundle identifies its embedded [@kurkle/color as 0.3.2](https://github.com/kurkle/color) ([MIT](LICENSES/kurkle-color-MIT.txt)).

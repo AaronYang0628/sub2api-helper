@@ -107,6 +107,10 @@ jobs:
           node site/build.mjs
           node tests/pages_ui/test.cjs
       - run: docker build --label "org.opencontainers.image.revision=$GITHUB_SHA" -t sub2api-helper:test .
+      - name: Check packaged fingerprint CLI with a loopback-only model fixture
+        run: |
+          docker run --rm --network none -v "$PWD/tests/test_fingerprint_cli.py:/fixtures/test_cli.py:ro" \
+            sub2api-helper:test python -c 'import sys,unittest; sys.path.insert(0,"/fixtures"); import test_cli; assert test_cli.cli.available(); unittest.main(module=test_cli, argv=["tests", "BundledCliTests"])'
       - run: python tests/container_smoke.py sub2api-helper:test
       - name: Verify ingress isolation and native UI rollback
         run: |

@@ -9,15 +9,19 @@ from __future__ import annotations
 import asyncio
 from datetime import date, datetime, timezone
 from decimal import Decimal
+from email.utils import parsedate_to_datetime
 import json
 import math
 import re
+from time import monotonic
 from typing import Any
 from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import httpx
 
+_MONTHLY_PATHS = {"trend": "/api/v1/admin/dashboard/users-trend", "groups": "/api/v1/admin/dashboard/groups",
+                  "stats": "/api/v1/admin/usage/stats", "logs": "/api/v1/admin/usage"}
 # Upstream caps user-breakdown at this many rows; a capped list may be incomplete.
 USER_BREAKDOWN_LIMIT = 200
 USER_BREAKDOWN_COUNTS = ("requests", "input_tokens", "output_tokens", "cache_tokens", "total_tokens")
@@ -37,11 +41,26 @@ LOCALE_PATTERN = re.compile(r"[A-Za-z]{2,8}(-[A-Za-z0-9]{1,8})*")
 class UpstreamError(RuntimeError):
     """An upstream failure whose detail is safe to show in the helper UI."""
 
-    def __init__(self, detail: str, status: int = 502):
+    def __init__(self, detail: str, status: int = 502, *, retry_after: int | None = None):
         super().__init__(detail)
         self.detail = detail
         self.status = status
         self.status_code = status
+        self.retry_after = retry_after
+
+
+def _rate_limit(seconds: int) -> UpstreamError:
+    return UpstreamError(f"sub2api 请求过于频繁，请在 {seconds} 秒后重试", 429, retry_after=seconds)
+
+
+def _retry_seconds(header: str) -> int:
+    # sub2api sends integer seconds. Proxies may use an HTTP-date instead.
+    if re.fullmatch(r"[0-9]{1,9}", header):
+        return max(1, int(header))
+    try:
+        return max(1, math.ceil((parsedate_to_datetime(header) - datetime.now(timezone.utc)).total_seconds()))
+    except (TypeError, ValueError, OverflowError):
+        return 60  # upstream's panel rate-limit window; never echo untrusted headers
 
 
 def _setting(config: Any, *names: str, default: Any = None) -> Any:
@@ -122,6 +141,21 @@ class Upstream:
             raise ValueError("sub2api 地址必须是没有用户名、密码或查询参数的 HTTP(S) 地址")
         self._owns_client = client is None
         self.client = client or httpx.AsyncClient(timeout=httpx.Timeout(30.0, connect=10.0), follow_redirects=False)
+        self.binding_generation = 0
+        self.probe_groups = None
+        self.probe_resources = None
+        self.probe_owns = None
+        self._read_limit = None
+        from .monthly_usage import MonthlyUsage
+        self._monthly = MonthlyUsage(self)
+
+    def _check_usage_limit(self):
+        # Back off aggregation only, not unrelated scheduling, claims or writes.
+        if self._read_limit:
+            site, generation, until = self._read_limit
+            remaining = math.ceil(until - monotonic())
+            if (site, generation) == (self.base_url, self.binding_generation) and remaining > 0:
+                raise _rate_limit(remaining)
 
     async def request(
         self,
@@ -142,6 +176,7 @@ class Upstream:
         if not path.startswith("/") or path.startswith("//") or parsed.scheme or parsed.netloc or parsed.query or parsed.fragment or "\\" in path or "%" in path or ".." in path.split("/"):
             raise ValueError("上游请求必须使用固定的本地 API 路径")
         admin_request = path.startswith("/api/v1/admin/")
+        binding = (self.base_url, self.binding_generation)
         if admin_request and token is not None:
             raise ValueError("管理员 API 与用户凭证不能混用")
         if admin_request and not self.admin_key:
@@ -149,8 +184,9 @@ class Upstream:
         if token is not None and not token.strip():
             raise UpstreamError("缺少用户凭证", 401)
         if headers:
-            if not admin_request or set(name.lower() for name in headers) != {"idempotency-key"} or len(headers) != 1:
-                raise ValueError("仅允许管理员请求显式设置 Idempotency-Key")
+            create_key = path == '/api/v1/keys' and method == 'POST' and token is not None
+            if not (admin_request or create_key) or set(name.lower() for name in headers) != {"idempotency-key"} or len(headers) != 1:
+                raise ValueError("仅允许管理请求或创建本人密钥时显式设置 Idempotency-Key")
             for value in headers.values():
                 self._idempotency_key(value)
         try:
@@ -173,13 +209,23 @@ class Upstream:
         except httpx.HTTPError:
             # Exception strings can contain URLs or credentials. Do not echo.
             raise UpstreamError("无法连接 sub2api，请检查服务地址、网络及证书") from None
+        if response.status_code == 429:
+            seconds = _retry_seconds(response.headers.get("Retry-After", "").strip())
+            usage_read = (path in _MONTHLY_PATHS.values() or path == '/api/v1/admin/dashboard/user-breakdown'
+                          or re.fullmatch(r"/api/v1/admin/users(?:/[0-9]+)?", path))
+            if (usage_read and method == "GET"
+                    and binding == (self.base_url, self.binding_generation)):
+                until = monotonic() + seconds
+                if self._read_limit and self._read_limit[:2] == binding:
+                    until = max(until, self._read_limit[2])
+                self._read_limit = (*binding, until)
+            raise _rate_limit(seconds)
         if not 200 <= response.status_code < 300:
             messages = {
                 401: "sub2api 拒绝认证，请检查凭证是否有效",
                 403: "sub2api API Key 权限不足，无法执行此操作",
                 404: "sub2api 接口或对象不存在，请检查版本兼容性",
                 423: "sub2api 管理员尚未完成部署与运营确认，请在上游管理界面完成确认",
-                429: "sub2api 请求过于频繁，请稍后重试",
             }
             raise UpstreamError(messages.get(response.status_code, f"sub2api 请求失败（HTTP {response.status_code}）"), response.status_code)
         try:
@@ -199,8 +245,11 @@ class Upstream:
         items: list[dict[str, Any]] = []
         seen: set[int] = set()
         expected_total: int | None = None
+        binding = self.base_url, self.binding_generation
         for page in range(1, 1001):
             payload = await self.request("GET", path, params={"page": page, "page_size": 100, **filters}, token=token)
+            if binding != (self.base_url, self.binding_generation):
+                raise UpstreamError('分页期间原站连接发生变化，请刷新后重试', 409)
             if not isinstance(payload, dict) or not isinstance(payload.get("items"), list) or type(payload.get("total")) is not int or payload["total"] < 0:
                 raise UpstreamError("sub2api 分页响应不兼容，已停止操作以避免遗漏对象")
             if expected_total is None:
@@ -302,36 +351,43 @@ class Upstream:
                 result.update(outcome)
         return result
 
+    async def _monthly_read(self, resource: str, params: dict[str, Any]) -> Any:
+        self._check_usage_limit()
+        try:
+            return await self.request("GET", _MONTHLY_PATHS[resource], params=params, exact=True)
+        except UpstreamError as exc:
+            if exc.status == 403:
+                permission = "dashboard.read" if resource in ("trend", "groups") else "usage.read"
+                raise UpstreamError(f"无法核实月度用量，请检查 sub2api 管理员 Key 的 {permission} 权限", 403) from None
+            if exc.status == 404:
+                raise UpstreamError("当前 sub2api 版本不支持月度用量统计所需的接口，请检查版本兼容性", 404) from None
+            raise
+
     async def monthly_spending(self, start_date: str, end_date: str, timezone: str, include_admins: bool = False) -> list[dict[str, Any]]:
-        """Complete current eligible-user ranking, not the truncated top-50 API.
-
-        One aggregate request per eligible active user, with at most
-        four requests in flight. Any incomplete response aborts the snapshot.
-        """
-        params = {**self._dates(start_date, end_date), "timezone": timezone, "nocache": "true"}
-        ZoneInfo(timezone)
+        """Only the reconciled usage may be reused; eligibility is from a fresh directory."""
+        self._check_usage_limit()
+        binding = self.base_url, self.binding_generation
         users = await self.list_users()
-        if any(user.get("role") not in {"admin", "user"} or user.get("status") not in {"active", "disabled"} for user in users):
+        if binding != (self.base_url, self.binding_generation):
+            raise UpstreamError("统计期间原站连接发生变化，请重新统计月度用量")
+        if any(user.get("role") not in ("admin", "user") or user.get("status") not in ("active", "disabled") for user in users):
             raise UpstreamError("sub2api 用户资格字段缺失或不兼容，已停止月度结算")
-        users = [user for user in users if user["status"] == "active" and (user["role"] == "user" or include_admins)]
-        semaphore = asyncio.Semaphore(4)
+        usage = await self._monthly.read(start_date, end_date, timezone, len(users), live=False)
+        rows = []
+        for user in users:
+            total = usage.get(user["id"])
+            if (total and total.cost > 0 and user["status"] == "active" and (user["role"] == "user" or include_admins)):
+                rows.append({"user_id": user["id"], "role": user["role"], "status": user["status"],
+                             "username": user.get("username", ""), "email": user.get("email", ""),
+                             "actual_cost": total.cost, "requests": total.requests, "tokens": total.tokens})
+        return rows
 
-        async def aggregate(user: dict[str, Any]) -> dict[str, Any]:
-            async with semaphore:
-                stats = await self.request("GET", "/api/v1/admin/usage/stats", params={**params, "user_id": user["id"]})
-            if not isinstance(stats, dict):
-                raise UpstreamError("sub2api 用户月消费汇总响应不兼容")
-            cost = stats.get("total_actual_cost")
-            requests, tokens = stats.get("total_requests"), stats.get("total_tokens")
-            if not self._finite_number(cost) or cost < 0 or type(requests) is not int or requests < 0 or type(tokens) is not int or tokens < 0:
-                raise UpstreamError("sub2api 用户月消费汇总缺少有效金额或用量，已停止结算")
-            return {"user_id": user["id"], "username": user.get("username", ""), "email": user.get("email", ""), "actual_cost": cost, "requests": requests, "tokens": tokens}
-
-        outcomes = await asyncio.gather(*(aggregate(user) for user in users), return_exceptions=True)
-        for outcome in outcomes:
-            if isinstance(outcome, BaseException):
-                raise outcome
-        return [row for row in outcomes if row["actual_cost"] > 0]
+    async def ranking_usage(self, start_date: str, end_date: str, timezone: str,
+                            users: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """All users with non-probe usage; portal applies its own eligibility and masking."""
+        usage = await self._monthly.read(start_date, end_date, timezone, len(users), live=True)
+        return [{"user_id": uid, "actual_cost": total.cost, "total_tokens": total.tokens, "requests": total.requests}
+                for uid, total in usage.items() if total.requests]
 
     async def add_balance(self, user_id: int, amount: float, idempotency_key: str, note: str | None = None) -> Any:
         """Issue one credit attempt. Callers must persist an intent BEFORE use.
@@ -466,6 +522,7 @@ class Upstream:
         the caller must treat a capped list as possibly incomplete. Only
         whitelisted fields leave this adapter: never cost or account_cost.
         """
+        self._check_usage_limit()
         if sort_by not in ("actual_cost", "total_tokens"):
             raise ValueError("用户用量排序字段无效")
         zone = timezone or self.timezone
@@ -683,7 +740,8 @@ class Upstream:
         """One bounded OpenAI-compatible request, authenticated by a user key."""
         return await self.request("POST", "/v1/chat/completions", token=api_key, json={"model": model, "messages": [{"role": "user", "content": prompt}], "max_tokens": 256, "stream": False})
 
-    async def _benchmark_keys(self, admin_user_id: int | None = None) -> list[dict[str, Any]]:
+    async def model_key_owner(self, admin_user_id: int | None = None) -> int:
+        binding = self.base_url, self.binding_generation
         # The compliance status belongs to the authenticated key's actual admin
         # actor. Do not guess an administrator from a user list or supplied ID.
         status = await self.request("GET", "/api/v1/admin/compliance")
@@ -695,11 +753,47 @@ class Upstream:
             raise UpstreamError("无法确认管理凭证对应的管理员身份，已停止模型检测")
         if admin_user_id is not None and admin_user_id != owner_id:
             raise UpstreamError("所选管理员与管理凭证对应身份不一致", 403)
+        if binding != (self.base_url, self.binding_generation):
+            raise UpstreamError('原站连接已变更，请重试', 409)
         owner = await self.get_user(owner_id)
-        if not isinstance(owner, dict) or owner.get("id") != owner_id or owner.get("role") != "admin" or owner.get("status") != "active":
+        if binding != (self.base_url, self.binding_generation):
+            raise UpstreamError('原站连接已变更，请重试', 409)
+        if (not isinstance(owner, dict) or type(owner.get('id')) is not int or owner['id'] != owner_id
+                or owner.get('role') != 'admin' or owner.get('status') != 'active'):
             raise UpstreamError("管理凭证对应用户不是有效管理员，已停止模型检测", 403)
+        return owner_id
+
+    def _business_keys(self, keys, owner_id):
+        groups, reserved = self.probe_resources() if self.probe_resources else (set(), set())
+        return [k for k in self._usable_benchmark_keys(keys, owner_id)
+                if k['group_id'] not in groups and k['id'] not in reserved]
+
+    async def _benchmark_keys(self, admin_user_id: int | None = None) -> list[dict[str, Any]]:
+        owner_id = await self.model_key_owner(admin_user_id)
         keys = await self._list(f"/api/v1/admin/users/{owner_id}/api-keys")
-        return self._usable_benchmark_keys(keys, owner_id)
+        return self._business_keys(keys, owner_id)
+
+    async def probe_key(self, key_id: int, group_id: int, owner_id: int) -> str:
+        """Resolve only a registered group/key pair. Do not scan all of an admin's keys per probe."""
+        self._id(key_id)
+        self._id(group_id)
+        self._id(owner_id)
+        if not self.probe_owns or not self.probe_owns(owner_id, group_id, key_id):
+            raise UpstreamError('指纹验证资源未登记或归属不符', 409)
+        binding = self.base_url, self.binding_generation
+        await self.model_key_owner(owner_id)
+        page = await self.request('GET', f'/api/v1/admin/groups/{group_id}/api-keys',
+                                  params={'page': 1, 'page_size': 2})
+        if binding != (self.base_url, self.binding_generation) or not self.probe_owns(owner_id, group_id, key_id):
+            raise UpstreamError('原站连接或测试资源已变更，请重试', 409)
+        rows = page.get('items') if isinstance(page, dict) else None
+        if (isinstance(rows, list) and len(rows) == 1 and isinstance(rows[0], dict)
+                and type(page.get('total')) is int and page['total'] == 1
+                and type(rows[0].get('id')) is int and rows[0]['id'] == key_id
+                and type(rows[0].get('user_id')) is int and rows[0].get('group_id') == group_id
+                and self._usable_benchmark_keys(rows, owner_id) and '*' not in rows[0]['key']):
+            return rows[0]['key']
+        raise UpstreamError('无法核实指纹验证专用 Key，请检查测试分组和密钥', 409)
 
     @staticmethod
     def _usable_benchmark_keys(keys: list[dict[str, Any]], owner_id: int) -> list[dict[str, Any]]:
@@ -752,7 +846,7 @@ class Upstream:
         if type(owner_id) is not int or owner_id <= 0 or owner.get("status") != "active":
             raise UpstreamError("当前用户身份无效或已被禁用，已停止模型检测", 401)
         keys = await self._list("/api/v1/keys", token=token)
-        return self._usable_benchmark_keys(keys, owner_id)
+        return self._business_keys(keys, owner_id)
 
     async def user_benchmark_keys(self, token: str) -> list[dict[str, Any]]:
         """Selectable ordinary keys belonging to the verified embedded user."""

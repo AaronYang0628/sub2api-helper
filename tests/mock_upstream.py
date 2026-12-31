@@ -18,6 +18,7 @@ GROUP = {"id": 3, "name": "订阅分组", "status": "active", "subscription_type
          "rate_multiplier": 1, "daily_limit_usd": 100, "weekly_limit_usd": 100, "monthly_limit_usd": 100}
 MUTATIONS = Lock()
 BALANCES = {1: 0, 2: 0, 4: 0, 5: 0}
+MONTHLY_COSTS = {1: 120, 2: 100, 4: 80, 5: 60}
 BALANCE_NOTES = {}
 SUBSCRIPTIONS = {}
 REVOKED = {}
@@ -132,9 +133,19 @@ class Handler(BaseHTTPRequestHandler):
             if self.command == "PUT":
                 GROUP.update(body)
             data = GROUP
-        elif path == "/api/v1/admin/usage/stats":
+        elif path == "/api/v1/admin/dashboard/users-trend":
+            start, end = query["start_date"][0], query["end_date"][0]
+            data = {"start_date": start, "end_date": end, "granularity": query["granularity"][0],
+                    "trend": [{"user_id": uid, "date": start[:7], "actual_cost": amount, "requests": 10, "tokens": 100}
+                              for uid, amount in MONTHLY_COSTS.items()][:int(query["limit"][0])]}
+        elif path == "/api/v1/admin/dashboard/groups":
             uid = int(query["user_id"][0])
-            data = {"total_actual_cost": {1: 120, 2: 100, 4: 80, 5: 60}[uid], "total_requests": 10, "total_tokens": 100}
+            data = {"start_date": query["start_date"][0], "end_date": query["end_date"][0],
+                    "groups": [{"group_id": 3, "actual_cost": MONTHLY_COSTS[uid], "requests": 10, "total_tokens": 100}]}
+        elif path == "/api/v1/admin/usage/stats":
+            assert "user_id" not in query and query["nocache"] == ["true"]
+            data = {"total_actual_cost": sum(MONTHLY_COSTS.values()), "total_requests": len(MONTHLY_COSTS) * 10,
+                    "total_tokens": len(MONTHLY_COSTS) * 100}
         elif path.endswith("/compliance"):
             data = {"required": False, "acknowledgement": {"admin_user_id": 1}}
         elif path.endswith("/api-keys") or path == "/api/v1/keys":

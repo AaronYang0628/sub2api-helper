@@ -309,7 +309,9 @@
     const credential = token(), kind = currentKind();
     const locale = path.startsWith(EXCHANGE) && exchangeLocale();
     if (!credential) throw new Error('请先登录 sub2api。');
-    const controller = new AbortController(), timer = setTimeout(() => controller.abort(), 15000);
+    // First-time provisioning verifies the group, account and Key in several upstream round trips.
+    const timeout = path.endsWith('/fingerprint/confirm') ? 60000 : 15000;
+    const controller = new AbortController(), timer = setTimeout(() => controller.abort(), timeout);
     // A caller may abandon a read it no longer waits for; an answer that still comes back changes nothing.
     const abandon = () => controller.abort();
     signal?.addEventListener('abort', abandon);
@@ -328,7 +330,7 @@
         if (response.status === 429) { const retry = response.headers.get('Retry-After'); detail = /^\d+$/.test(retry || '') ? `操作过于频繁，请 ${retry} 秒后重试。` : '操作过于频繁，请稍后再试。'; }
         // A notice can appear above any list. Its access errors belong to the
         // poll, not to the scheduling or mail buttons underneath the popup.
-        if (!path.startsWith('/native/') && (kind === 'accounts' || kind === 'users') && !signal?.aborted && currentKind() === kind && token() === credential && (response.status === 401 || response.status === 403)) { state.phase = 'error'; state.error = detail; scheduleScan(); }
+        if (!path.startsWith('/native/') && !path.includes('/fingerprint') && (kind === 'accounts' || kind === 'users') && !signal?.aborted && currentKind() === kind && token() === credential && (response.status === 401 || response.status === 403)) { state.phase = 'error'; state.error = detail; scheduleScan(); }
         throw Object.assign(new Error(detail), { status: response.status });
       }
       return data;
@@ -349,7 +351,7 @@
   function checkIdentity() {
     const credential = token();
     if (state.observedToken !== credential) {
-      stopCampaigns(); clearRedeem(); clearClaims();
+      stopCampaigns(); clearRedeem(); clearClaims(); clearResources();
       if (state.observedToken) revokeNativeSession(state.observedToken);
       if (state.useKey && state.useKey.credential !== credential) clearUseKey();
       closeDialog(); state.observedToken = credential; state.key = ''; state.phase = 'idle';
@@ -624,6 +626,138 @@
       .replaceAll('{last_used_at}', user.last_used_at || '暂无记录')
       .replaceAll('{balance}', balance);
   }
+  // This panel is a sibling of the schedule form. Its preview never saves a schedule,
+  // and a shared (read-only) time window doesn't prevent managing this account's test.
+  function fingerprintPanel(view, id, submit) {
+    const path = `/accounts/${id}/fingerprint`, identity = state.observedToken;
+    const summary = element('summary', {}, '定时指纹验证');
+    const status = element('div', { class: 'helper-fp-status', 'aria-live': 'polite' });
+    const notice = element('div', { class: 'helper-fp-notice' });
+    const panel = element('details', { class: 'helper-native-fingerprint' }, summary);
+    const live = () => view.current() && panel.isConnected && currentKind() === 'accounts' && token() === identity;
+    const model = input('model', '', 'text', { required: true, autocomplete: 'off', maxlength: 150 });
+    const expected = input('expected', '', 'text', { placeholder: '默认同请求模型', autocomplete: 'off', maxlength: 150 });
+    const select = (name, options) => element('select', { class: 'input', name },
+      options.map(([value, label]) => element('option', { value }, label)));
+    const api = select('api', [['responses', 'Responses'], ['cc', 'Chat Completions'], ['message', 'Messages'], ['gemini', 'Gemini']]);
+    const method = select('method', [['text', '文字指纹'], ['image', '图片指纹（需视觉能力）'], ['double', '连续两轮文字复测']]);
+    const interval = select('interval_minutes', [30, 60, 120, 360, 720, 1440].map(n => [n, n === 30 ? '30 分钟' : `${n / 60} 小时`]));
+    const controls = element('div', { class: 'helper-native-shared-actions' });
+    const fields = element('fieldset', { class: 'helper-native-form', hidden: true },
+      element('div', { class: 'helper-native-two' }, field('请求模型', model), field('预期指纹', expected, '可指定参考库中的模型名。')),
+      element('div', { class: 'helper-native-two' }, field('接口协议', api), field('验证间隔', interval)),
+      field('验证方法', method), message('定时验证中，指纹不匹配或置信度低于 95% 将停止整个账号的新调度。无有效结果时仅提示。'), controls);
+    panel.append(element('div', { class: 'helper-native-more-body' }, status, fields, notice));
+    let data, busy = false, timer;
+    const primary = (text, action) => button(text, action, 'btn btn-primary btn-sm');
+    const secondary = (text, action) => button(text, action, 'btn btn-secondary btn-sm');
+    const time = at => formatMailTime(at) || '暂无';
+    function render(result) {
+      if (typeof result?.enabled !== 'boolean' || typeof result.isolated !== 'boolean') throw new Error('指纹验证状态不完整。');
+      if (!data) {
+        model.value = result.model || '';
+        expected.value = result.expected === result.model ? '' : result.expected || '';
+        api.value = result.api || 'responses'; method.value = result.method || 'text'; interval.value = result.interval_minutes || 30;
+      }
+      data = result;
+      const { enabled, isolated, resource, last, running } = data;
+      const mode = enabled ? '已启用' : '未启用';
+      summary.textContent = `定时指纹验证 · ${mode}${isolated ? ' · 已隔离' : ''}`;
+      const named = (name, id) => (name || '未创建') + (id ? `（#${id}）` : '');
+      const lines = [element('div', {}, `定时验证：${mode} · 下次：${time(data.next_at)}`),
+        element('div', {}, `单账号分组：${named(resource?.group_name, resource?.group_id)}`),
+        element('div', {}, `专用普通 Key：${named(resource?.key_name, resource?.key_id)}`)];
+      if (last) {
+        const label = { passed: '通过', failed: '未通过', error: '未能验证' }[last.status] || '未知';
+        const probability = Number.isFinite(last.probability) ? `${+(last.probability * 100).toFixed(6)}%` : '';
+        const source = last.manual === true ? '试测' : last.manual === false ? '定时验证' : '';
+        lines.push(element('div', {}, `上次${source}：${[time(last.at), label, last.prediction, probability, last.message].filter(Boolean).join(' · ')}`));
+      } else lines.push(element('div', {}, '上次：暂无验证记录'));
+      status.replaceChildren(element('div', { class: 'helper-native-summary' }, lines));
+      if (resource && !resource.ready) {
+        const stage = { creating_group: '测试组创建结果不明', group_created: '已创建测试组', binding_account: '账号绑定待确认',
+          account_bound: '已绑定账号', creating_key: 'Key 创建结果不明', key_created: '已创建 Key', binding_key: 'Key 绑定待确认',
+          disabling_key: 'Key 停用待确认', key_disabled: '未绑定的 Key 已停用' }[resource.stage];
+        status.append(message(`资源尚未就绪（${stage || '待核对'}）。请先核对原站的分组和 Key，切勿重复创建。`, 'warning'));
+      }
+      if (isolated) status.append(message(`Helper 已隔离此账号。${data.stop_unconfirmed ? '原站停止调度尚未确认，请立即核对调度开关！' : '请核对原站调度开关。'}停用验证或保存启停时段均不会解除隔离。`, 'error'));
+      if (running) status.append(loadingMessage('正在验证，完成后将自动更新结果…'));
+      fields.hidden = false;
+      controls.replaceChildren();
+      if (!running && !isolated) controls.append(secondary('立即验证', () => preview('test')),
+        primary(enabled ? '更新定时验证' : resource?.ready ? '启用定时验证' : '创建专属测试组并启用', () => preview('enable')));
+      if (enabled) controls.append(secondary('停用验证', () => confirmChange('disable')));
+      if (isolated) controls.append(secondary('解除隔离', () => confirmChange('release')));
+    }
+    function poll() {
+      clearTimeout(timer);
+      if (live() && panel.open && data?.running && !busy && !notice.childElementCount) {
+        timer = setTimeout(() => { if (document.hidden) poll(); else load(); }, 5000);
+      }
+    }
+    async function load(operation = '', body) {
+      if (!live() || busy || (!operation && !panel.open)) return;
+      busy = fields.disabled = true;
+      clearTimeout(timer);
+      notice.replaceChildren(loadingMessage(operation ? '正在提交，请勿重复操作…' : '正在读取指纹验证状态…'));
+      try {
+        const result = await request(path + operation, operation ? 'POST' : 'GET', body);
+        if (!live()) return;
+        notice.replaceChildren();
+        if (operation === '/preview') showPreview(result, body);
+        else {
+          render(result);
+          fields.disabled = false;
+          if (operation && !result.running) notice.append(message('指纹验证设置已更新。', 'success'));
+        }
+      } catch (error) {
+        if (!live()) return;
+        const unknown = operation && operation !== '/preview' && (!error.status || error.status >= 500);
+        notice.replaceChildren(message(unknown ? '无法确认操作结果，请先重新读取状态并核对资源，勿重复提交。' : errorMessage(error), 'error'),
+          secondary('重新读取状态', () => load()));
+        if (operation === '/preview') fields.disabled = false;
+      } finally { busy = false; poll(); }
+    }
+    function preview(action) {
+      if (fields.disabled) return;
+      if (!model.value.trim()) { model.value = ''; model.reportValidity(); return; }
+      load('/preview', { model: model.value.trim(), expected: expected.value.trim() || model.value.trim(), api: api.value,
+        method: method.value, interval_minutes: Number(interval.value), action });
+    }
+    function confirmBox(label, lines, action) {
+      fields.disabled = true;
+      clearTimeout(timer);
+      const back = secondary('返回修改', () => { notice.replaceChildren(); fields.disabled = false; poll(); });
+      notice.replaceChildren(element('div', { class: 'helper-native-shared' }, lines.map(text => element('p', {}, text)),
+        element('div', { class: 'helper-native-shared-actions' }, back, primary(label, action))));
+      back.focus();
+    }
+    function showPreview(result, settings) {
+      if (!result?.token || typeof result.ready !== 'boolean' || !Array.isArray(result.original_groups) ||
+          !result.group_name || !result.key_name || result.requests !== (settings.method === 'double' ? 6 : 3)) {
+        throw new Error('预览信息不完整，请重新预览。');
+      }
+      const test = settings.action === 'test';
+      confirmBox(test ? '确认付费验证一次' : '确认启用定时验证', [
+        `账号 #${id} · ${settings.model} → ${settings.expected} · ${method.selectedOptions[0].textContent} · ${api.selectedOptions[0].textContent}`,
+        `保留原分组：${result.original_groups.map(n => '#' + n).join('、') || '无'}。${result.ready ? '复用' : '准备'}专属测试组「${result.group_name}」和普通 Key「${result.key_name}」。请勿同时在原站编辑此账号。`,
+        `${test ? '仅本次' : `每 ${settings.interval_minutes} 分钟验证一次，每次`}最多发出 ${result.requests} 次模型请求，消耗真实额度并占用账号并发。`,
+        test ? '本次只显示结果，不改变定时设置或调度。' : '指纹不匹配或置信度低于 95% 时，停止整个账号的新调度，需手动解除隔离。',
+      ], () => load('/confirm', { token: result.token }));
+    }
+    function confirmChange(action) {
+      const release = action === 'release';
+      confirmBox(release ? '确认解除隔离' : '确认停用验证', [release
+        ? `解除账号 #${id} 的隔离后按原启停时段恢复调度，可能立即接收请求。`
+        : '停用定时验证会保留测试组和 Key，不会解除已有隔离。'], () => load('/' + action));
+    }
+    panel.addEventListener('toggle', () => {
+      submit.textContent = panel.open ? '保存启停时段' : '保存设置';
+      if (panel.open && !data) load(); else poll();
+    });
+    view.dialog.addEventListener('close', () => clearTimeout(timer), { once: true });
+    return panel;
+  }
   async function accountDialog(id) {
     const view = openDialog('账号定时调度');
     // The row is read again after a save under the identity that opened this dialog, and no other.
@@ -765,7 +899,7 @@
         } catch (error) { if (view.current()) { feedback.textContent = errorMessage(error); feedback.hidden = false; } }
         finally { submit.disabled = readOnly || (useRule.checked && !enabledSchedules.length); saved(); }
       });
-      view.body.replaceChildren(form);
+      view.body.replaceChildren(form, fingerprintPanel(view, id, submit));
       view.footer.replaceChildren(button('取消', closeDialog), submit);
     } catch (error) { if (view.current()) { view.body.replaceChildren(message(errorMessage(error), 'error')); view.footer.replaceChildren(button('关闭', closeDialog)); } }
   }
@@ -960,8 +1094,13 @@
       event.preventDefault(); event.stopPropagation();
       if (currentKind() !== kind || state.phase !== 'ready' || !token() || token() !== state.observedToken) return;
       // A reused row is checked and opened by the ID it shows now, never by the one it was drawn with.
-      const id = currentRowID(action);
+      const id = kind === 'accounts' ? rowPlanID(action) : currentRowID(action);
       if (id && (kind !== 'groups' || anchored(id))) open(id);
+      else if (kind === 'accounts') {
+        const view = openDialog('无法确认账号 ID');
+        view.body.replaceChildren(message('请在原站列设置中显示 ID，刷新列表后再设置定时。', 'warning'));
+        view.footer.replaceChildren(button('关闭', closeDialog));
+      }
     });
     info.group.append(action);
   }
@@ -978,6 +1117,160 @@
     if (!hint) { hint = element('p', { class: 'helper-native-message px-4 py-3', 'data-helper-native-mobile-hint': 'true', role: 'status' }, text); container.prepend(hint); }
     else if (hint.textContent !== text) hint.textContent = text;
     for (const old of previous) if (old !== hint) old.remove();
+  }
+  // Fingerprint resources are a list preference, not an access check. Only the
+  // administrator's verified IDs may be folded. Neither names nor key text identify rows.
+  let resources = null;
+  const FOLDED = 'data-helper-fp-folded';
+  function clearResourcePage(view) {
+    for (const node of view.folded) node.removeAttribute(FOLDED);
+    view.folded.clear();
+    view.bar.remove(); view.page = null; view.expanded = false; view.interrupted = false;
+    restoreAll(view);
+  }
+  function clearResources() {
+    if (!resources) return;
+    resources.controller.abort(); clearResourcePage(resources); resources = null;
+  }
+  function scanResources(kind, credential) {
+    if (!credential || !['accounts', 'keys', 'groups'].includes(kind) || pageHidden) return clearResources();
+    if (resources?.kind !== kind) clearResources();
+    if (!resources) {
+      const toggle = button('', () => { view.expanded = !view.expanded; view.interrupted = false; scheduleScan(); }, 'btn btn-secondary btn-sm');
+      const note = message('');
+      const view = resources = { kind, toggle, note, controller: new AbortController(), ids: new Map(), folded: new Set(),
+        bar: element('div', { class: 'helper-fp-bar' }, toggle, note) };
+      request('/native/fingerprint-resources', 'GET', undefined, view.controller.signal).then(data => {
+        if (resources !== view || currentKind() !== kind || token() !== credential || !Array.isArray(data?.items)) return;
+        for (const item of data.items) {
+          // Another administrator can see the group but doesn't own its Key.
+          const target = kind === 'accounts' ? item?.account_id : kind === 'keys' ? item?.key_id : item?.group_id;
+          if ([target, item?.account_id, item?.group_id].every(n => Number.isSafeInteger(n) && n > 0)) view.ids.set(String(target), item.group_id);
+        }
+        scheduleScan();
+      }).catch(() => { /* Non-admin /keys and older helpers retain the official list. */ });
+    }
+    if (resources.ids.size) drawResources(resources);
+  }
+  function resourceRowID(row) {
+    if (row.matches('tr')) return guideRowID(row, validID(row.dataset.rowId));
+    const field = row.querySelector(':scope > div > [data-field="id"]');
+    if (field?.children.length !== 2 || field.closest('[hidden], [aria-hidden="true"]') || (!row.hasAttribute(FOLDED) && !visible(field))) return null;
+    return validID(field.lastElementChild.textContent.trim().match(/^#?([1-9]\d*)$/)?.[1]);
+  }
+  function resourcePage(view) {
+    const roots = [...document.querySelectorAll(TABLE)].filter(visible);
+    if (roots.length !== 1) return null;
+    const root = roots[0];
+    const table = root.querySelector('.table-wrapper > table');
+    const desktop = table && visible(table);
+    const cards = !desktop && root.querySelector('[data-field]')?.parentElement?.parentElement?.parentElement;
+    if (!desktop && !cards) return null;
+    const list = desktop ? [...(table.tBodies[0]?.rows || [])] : [...cards.children].filter(n => n.querySelector('[data-field]'));
+    if (!list.length || (desktop && !list.some(row => row.matches('[data-row-id], [data-index]') || row.querySelector('[data-test="select-row"]')))) return null;
+    const entries = list.map(row => ({ row, id: resourceRowID(row) }));
+    const ids = entries.map(e => e.id);
+    const page = { root, signature: `${desktop ? 'table' : 'cards'}:${ids.join(',')}`, entries, matches: [] };
+    if (view.kind === 'accounts') {
+      // v0.2.33's GroupBadge usually omits the ID. Leave that badge intact;
+      // never fall back to its label or touch the account editor's selections.
+      for (const { row, id } of entries) {
+        const group = view.ids.get(id);
+        if (group) page.matches.push(...row.querySelectorAll(`.relative.max-w-56 > .flex.flex-wrap > span[data-group-id="${group}"]`));
+      }
+      return page;
+    }
+    if (desktop && (list.length > 100 || list.some((row, i) => row.hasAttribute('aria-hidden') ||
+        (row.hasAttribute('data-index') && row.dataset.index !== String(i))))) page.warning = '列表使用虚拟滚动';
+    else if (ids.includes(null) || new Set(ids).size !== ids.length) page.warning = '无法核实所有行的 ID';
+    if (page.warning) return page;
+    page.matches = entries.filter(e => view.ids.has(e.id)).map(e => e.row);
+    if (!page.matches.length) return page;
+    if (view.kind === 'keys') {
+      const all = (desktop ? table : cards).querySelectorAll(desktop
+        ? 'thead input[type="checkbox"][data-test="select-all"]' : 'input[type="checkbox"][data-test="select-all-mobile"]');
+      page.all = all[0]; page.list = desktop ? table : cards;
+      if (all.length !== 1 || (page.all.disabled && page.all !== view.disabledAll) || !visible(page.all)
+          || page.list.querySelectorAll('[data-test="select-row"]').length !== entries.length) page.warning = '无法确认全选范围';
+      for (const entry of entries) {
+        const boxes = entry.row.querySelectorAll('input[type="checkbox"][data-test="select-row"]');
+        entry.box = boxes[0];
+        if (boxes.length !== 1 || entry.box.disabled || (!view.folded.has(entry.row) && !visible(entry.box))) page.warning = '无法确认全选范围';
+        else if (view.ids.has(entry.id) && entry.box.checked) page.warning = '测试密钥已选中';
+      }
+    }
+    return page;
+  }
+  function updateAll(all, entries) {
+    all.checked = entries.length > 0 && entries.every(e => e.box.checked);
+    all.indeterminate = !all.checked && entries.some(e => e.box.checked);
+  }
+  function restoreAll(view) {
+    if (view.disabledAll) { view.disabledAll.disabled = false; view.disabledAll = null; }
+    if (view.selection) {
+      const { all, entries, list } = view.selection;
+      if (all.isConnected && list.contains(all) && entries.every(e => list.contains(e.box) && resourceRowID(e.row) === e.id)
+          && list.querySelectorAll('[data-test="select-row"]').length === entries.length) updateAll(all, entries);
+      view.selection = null;
+    }
+  }
+  function drawResources(view, interrupted = false) {
+    const page = resourcePage(view);
+    if (!page || (!page.matches.length && !page.warning)) return clearResourcePage(view);
+    if (view.page !== page.signature || view.bar.parentElement !== page.root) {
+      clearResourcePage(view); view.page = page.signature; page.root.prepend(view.bar);
+    }
+    if (interrupted) {
+      view.interrupted = view.expanded = true;
+      if (page.all && !page.warning) updateAll(page.all, page.entries);
+    }
+    if (page.warning) view.expanded = true;
+    const folded = new Set(view.expanded ? [] : page.matches);
+    for (const node of view.folded) if (!folded.has(node)) node.removeAttribute(FOLDED);
+    for (const node of folded) if (!node.hasAttribute(FOLDED)) node.setAttribute(FOLDED, '');
+    view.folded = folded;
+    if (page.all && folded.size) {
+      const shown = page.entries.filter(e => !folded.has(e.row));
+      if (!shown.length) { page.all.disabled = true; view.disabledAll = page.all; }
+      updateAll(page.all, shown); view.selection = page;
+    } else restoreAll(view);
+    const label = page.warning ? '测试资源已展开' : `${folded.size ? '显示' : '收起'}测试资源（本页 ${page.matches.length} 条）`;
+    const note = page.warning ? `${page.warning}，已展开测试资源，请核对后再操作。`
+      : view.interrupted ? '列表已变化，已中止全选并展开测试资源，请核对后再操作。'
+      : view.kind !== 'accounts' && folded.size === page.entries.length ? '本页全部为测试资源，可展开查看或翻页。'
+      : view.selection ? '全选仅作用于本页可见的业务密钥。' : '';
+    view.toggle.disabled = !!page.warning;
+    view.toggle.setAttribute('aria-expanded', String(view.expanded));
+    if (view.toggle.textContent !== label) view.toggle.textContent = label;
+    if (view.note.textContent !== note) view.note.textContent = note;
+  }
+  // DataTable.vue's @change selects even the folded rows. While folded, drive
+  // only its per-row handlers, giving Vue a tick to publish each new selectedKeys.
+  async function selectVisibleKeys(event) {
+    const view = resources, input = event.target;
+    if (view?.kind !== 'keys' || !view.ids.size || !input.matches?.('input[type="checkbox"]') || !input.closest(TABLE)) return;
+    scheduleScan();
+    const prior = view.selection;
+    if (!prior || !prior.root.contains(input) || !input.matches('thead input, [data-test="select-all-mobile"]')) return;
+    event.stopImmediatePropagation();
+    if (view.selecting) return;
+    // Vue may have replaced the header or recycled rows since the last animation frame.
+    const page = resourcePage(view);
+    if (input !== prior.all || input !== page?.all || page.warning || page.signature !== prior.signature
+        || page.entries.some((e, i) => e.box !== prior.entries[i].box)) return drawResources(view, true);
+    const checked = input.checked;
+    view.selecting = true;
+    try {
+      for (const { row, id, box } of page.entries) {
+        if (view.ids.has(id) || box.checked === checked) continue;
+        if (resources !== view || currentKind() !== 'keys' || token() !== state.observedToken) return;
+        if (!row.contains(box) || !visible(box) || box.disabled || resourceRowID(row) !== id) return drawResources(view, true);
+        box.click();
+        await Promise.resolve();
+        if (resources !== view) return;
+        if (box.checked !== checked) return drawResources(view, true);
+      }
+    } finally { view.selecting = false; scheduleScan(); }
   }
   // ---- Account schedule marks -------------------------------------------------------------------
   // An account run by one valid, enabled plan, its own window or a shared rule, is marked in its row:
@@ -1038,7 +1331,7 @@
     event.preventDefault(); event.stopPropagation(); tipHide();
     if (currentKind() !== 'accounts' || state.phase !== 'ready' || !token() || token() !== state.observedToken) return;
     // As for the 定时 action: a reused row is opened by the ID it shows now.
-    const id = currentRowID(event.currentTarget);
+    const id = rowPlanID(event.currentTarget);
     if (id) accountDialog(id);
   }
   function reconcilePlans(usable) {
@@ -1713,6 +2006,7 @@
     state.scheduled = false;
     const kind = currentKind(), credential = checkIdentity(), key = `${kind || ''}:${credential}`;
     if (kind === 'redeem') scanRedeem(); else clearRedeem();
+    scanResources(kind, credential);
     const availableRows = kind && kind !== 'redeem' ? rows() : [];
     const groups = new Set(availableRows.map(info => info.group));
     for (const node of document.querySelectorAll('[data-helper-native-action]')) {
@@ -1730,7 +2024,7 @@
     }
     if (state.key !== key) {
       state.key = key; state.phase = credential ? 'loading' : 'error'; state.error = '请先登录 sub2api。';
-      // Guide routes authorize the clicked row themselves; opening either list needs no Helper data.
+      // Guide routes authorize the clicked row themselves; they need no administrator status.
       if (kind === 'keys' || kind === 'groups') state.phase = credential ? 'ready' : 'idle';
       // The account list needs only the default timezone; mail readiness is the users page's cost.
       else if (credential) request(kind === 'accounts' ? '/status?include_mail=false' : '/status').then(data => { if (state.key === key) { state.status = data; state.phase = 'ready'; scheduleScan(); } }).catch(error => { if (state.key === key) { state.phase = 'error'; state.error = errorMessage(error); scheduleScan(); } });
@@ -1766,6 +2060,7 @@
   observeUpdateChecks();
   const observer = new MutationObserver(scheduleScan);
   observer.observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ['data-row-id', 'hidden', 'aria-hidden'] });
+  document.addEventListener('change', selectVisibleKeys, true);
   document.addEventListener('click', observeUseKey, true);
   document.addEventListener('click', observeMoreMenu, true);
   // The note on an account plan mark: shown to a pointer that rests on it and to a keyboard that focuses it.
@@ -1773,6 +2068,7 @@
   document.addEventListener('scroll', tipFollow, true);
   function onNavigation() {
     // Invalidate immediately, even if the router returns to accounts before the next frame.
+    clearResources();
     if (redeemMount && currentKind() !== 'redeem') clearRedeem();
     if (state.useKey && currentKind() !== 'keys') clearUseKey();
     if (plans.key && currentKind() !== 'accounts') { plansFor(''); reconcilePlans([]); }
@@ -1786,7 +2082,7 @@
   window.addEventListener('popstate', onNavigation);
   window.addEventListener('resize', scheduleScan);
   window.addEventListener('storage', event => { if (event.key === 'auth_token' || event.key === null) { closeDialog(); checkIdentity(); scheduleScan(); } });
-  window.addEventListener('pagehide', () => { pageHidden = true; stopCampaigns(); life.away = true; lifecycle(false); clearUseKey(); checkIdentity(); });
+  window.addEventListener('pagehide', () => { pageHidden = true; stopCampaigns(); life.away = true; lifecycle(false); clearUseKey(); clearResources(); checkIdentity(); });
   window.addEventListener('pageshow', () => { pageHidden = false; resumeClaims(); scheduleScan(); });
   document.addEventListener('submit', observeBalanceForm, true);
   // Coming back to the page reads the list again; being hidden or gone stops the minute timer.

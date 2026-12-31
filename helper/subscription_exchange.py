@@ -126,17 +126,9 @@ def _directory(rows):
 
 
 def _live(group):
+    # A published offer authorizes purchase, not model access. Sub2api's
+    # allowed_groups is for standard groups, not subscription eligibility.
     return group.get('status') == 'active' and group.get('subscription_type') == 'subscription'
-
-
-def _visible(group, profile):
-    if not _live(group):
-        return False
-    if group.get('is_exclusive') is False:
-        return True
-    allowed = profile.get('allowed_groups')
-    return (group.get('is_exclusive') is True and isinstance(allowed, list)
-            and any(_valid_id(gid) and gid == group['id'] for gid in allowed))
 
 
 def _metadata(group, locale=None):
@@ -304,7 +296,7 @@ class SubscriptionExchange:
         offers = []
         for offer in settings['offers']:
             group = groups.get(offer['group_id'], {})
-            if not offer['enabled'] or not _visible(group, user):
+            if not offer['enabled'] or not _live(group):
                 continue
             state = _subscription(rows, uid, group['id'], now)
             offers.append({k: offer[k] for k in ('id', 'group_id', 'title', 'validity_days', 'price')}
@@ -347,11 +339,11 @@ class SubscriptionExchange:
             raise HTTPException(409, '仅标准模式支持余额兑换订阅')
         groups = _directory(await self._read(binding, self.upstream.list_groups))
         group = groups.get(offer['group_id'], {})
-        if not _visible(group, identity['profile']):
+        if not _live(group):
             raise HTTPException(409, CHANGED)
         rows = await self._read(binding, self.upstream.list_user_subscriptions, uid)
         user = _profile(await self._read(binding, self.upstream.get_user, uid), uid)
-        if not _visible(group, user) or offer != self._offer(offer_id, quote):
+        if offer != self._offer(offer_id, quote):
             raise HTTPException(409, CHANGED)
         state = _subscription(rows, uid, offer['group_id'], _now())
         if state.status == 'suspended':

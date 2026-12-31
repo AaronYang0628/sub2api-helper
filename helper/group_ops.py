@@ -200,7 +200,9 @@ def install_group_ops(app, router, engine, store, upstream, config, admin, nativ
         check_binding(binding)
         rows = await upstream.list_groups()
         check_binding(binding)
-        return {row['id']: row for row in rows}
+        # The same directory gates both the choices and IDs submitted to either preview.
+        reserved = engine.fingerprints.reserved()[0] if engine.fingerprints else set()
+        return {row['id']: row for row in rows if row['id'] not in reserved}
 
     @router.get(ROOT)
     async def groups(binding=Depends(stamp), actor=Depends(admin)):

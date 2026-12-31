@@ -277,6 +277,8 @@ def install_native_api(app, store, upstream, mailer, engine, config_provider, na
     @app.put(prefix + "/accounts/{account_id}/schedule")
     async def put_schedule(value: NativeSchedule, account_id: int = Path(gt=0), actor=Depends(native_admin)):
         async with engine._tick_lock:
+            if engine.fingerprints:
+                engine.fingerprints.guard(account_id)
             row = await account(account_id)
             plan, conflict, shared_plan = ownership(account_id)
             now = datetime.now(timezone.utc)

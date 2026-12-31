@@ -40,6 +40,7 @@ from .credentials import CredentialVault, SMTP_SETTING
 from .cost_items import CostEdit, CostSettings, SchedulePreview, SkipPeriod
 from .operations import CashbookError
 from .engine import Engine, eligible_user, reminder_mail
+from .fingerprints import Fingerprints, install_fingerprints
 from .gallery import Gallery, GalleryError
 from .gallery_api import install_gallery_api
 from .gallery_generation import LEGACY_OUTPUT_TOKENS, GenerationFailure, generate_artwork
@@ -260,6 +261,11 @@ def create_app(config=None, upstream=None, store=None, mailer=None, background=T
 
     binding_generation = [0]  # bumped by every rebind; a read that began under an older one is dropped
 
+    probes = engine.fingerprints = Fingerprints(engine, lambda: config, lambda: binding_generation[0])
+    upstream.probe_groups = probes.groups_by_owner
+    upstream.probe_resources = probes.reserved
+    upstream.probe_owns = probes.resources.owns
+
     async def generate_gallery_work(job):
         # The key is read from, and the paid request is then sent to, one binding of this helper.
         # Both are fixed before the first await: the request keeps the captured config whatever a
@@ -297,6 +303,7 @@ def create_app(config=None, upstream=None, store=None, mailer=None, background=T
         for task in tasks:
             with suppress(asyncio.CancelledError):
                 await task
+        await probes.close()
         await gallery.close()
         await upstream.close()
         await price_catalog.close()
@@ -313,6 +320,9 @@ def create_app(config=None, upstream=None, store=None, mailer=None, background=T
 
     @app.exception_handler(UpstreamError)
     async def upstream_error(request, exc):
+        if exc.status == 429 and exc.retry_after and '/automations/' in request.url.path:
+            return JSONResponse(status_code=429, content={"detail": exc.detail},
+                                headers={"Retry-After": str(exc.retry_after)})
         return JSONResponse(status_code=502, content={"detail": str(exc)})
 
     @app.exception_handler(GalleryError)
@@ -596,7 +606,8 @@ def create_app(config=None, upstream=None, store=None, mailer=None, background=T
         else:
             rows = await upstream.available_group_rows(identity["token"], accept_language=safe_locale(locale))
         check_portal_binding(identity["generation"])
-        return rows
+        reserved, _ = probes.reserved()
+        return [row for row in rows if row.get('id') not in reserved]
 
     def menu_parent_origin(candidate=None):
         candidate = candidate or config
@@ -975,6 +986,8 @@ def create_app(config=None, upstream=None, store=None, mailer=None, background=T
                 # Counted even when the same address and key are entered again: a read held
                 # across A, B and back to A still holds a key read from B.
                 binding_generation[0] += 1
+                upstream.binding_generation = binding_generation[0]
+                probes.invalidate()
                 engine.invalidate_mail_status()
                 config = newconfig
                 now_wall = _wall_time()
@@ -1026,6 +1039,8 @@ def create_app(config=None, upstream=None, store=None, mailer=None, background=T
     @admin_api.post("/accounts/{account_id}/schedulable", dependencies=[Depends(admin)])
     async def account_toggle(value: Toggle, account_id: int = ApiPath(gt=0)):
         async with mutations:
+            if value.schedulable:
+                probes.guard(account_id)
             for plan in store.list("schedules"):
                 if plan.get("enabled") and account_id in plan["account_ids"]:
                     raise HTTPException(409, "账号由定时计划管理，请先停用计划再手动操作")
@@ -1214,6 +1229,18 @@ def create_app(config=None, upstream=None, store=None, mailer=None, background=T
         if content is None:
             raise HTTPException(404, "找不到该记录或未留存正文")
         return content
+
+    @admin_api.delete("/mail-history/{history_id}", dependencies=[Depends(admin)])
+    async def delete_mail_history(request: Request, history_id: int = ApiPath(gt=0, le=2**63 - 1)):
+        limit(request, "mail.history_delete", 60)
+        generation = binding_generation[0]
+        async with mutations:
+            if generation != binding_generation[0] or not config.sub2api_url:
+                raise HTTPException(409, "上游连接已变更，请刷新后重试")
+            if not store.delete_mail_history(config.sub2api_url, history_id):
+                raise HTTPException(404, "找不到该邮件发送记录")
+            store.audit("mail.history_delete", str(history_id))
+            return {"ok": True}
 
     @admin_api.get("/mail-summaries", dependencies=[Depends(admin)])
     async def mail_summaries():
@@ -1674,9 +1701,10 @@ def create_app(config=None, upstream=None, store=None, mailer=None, background=T
     def public_pricing_groups(rows):
         # /groups/available can include authorized exclusive and subscribed groups. Missing
         # DTO fields are not evidence that a group is public, even for an administrator.
+        reserved, _ = probes.reserved()
         return [{key: row.get(key) for key in ("id", "name", "platform", "subscription_type")}
                 for row in rows if isinstance(row, dict) and type(row.get("id")) is int and 0 < row["id"] < 2**63
-                and row.get("status") == "active" and row.get("subscription_type") == "standard"
+                and row["id"] not in reserved and row.get("status") == "active" and row.get("subscription_type") == "standard"
                 and row.get("is_exclusive") is False]
 
     def pricing_selection(groups, requested_id):
@@ -1757,6 +1785,8 @@ def create_app(config=None, upstream=None, store=None, mailer=None, background=T
 
             try:
                 groups = await upstream.list_groups()
+                reserved, _ = probes.reserved()
+                groups = [g for g in groups if g.get('id') not in reserved]
                 # Supplements matter only where they render: the catalog and the price
                 # comparison never list a subscription group, so its lineup is not read here.
                 active = [group for group in groups
@@ -1945,17 +1975,33 @@ def create_app(config=None, upstream=None, store=None, mailer=None, background=T
         truncated = len(result) >= USER_BREAKDOWN_LIMIT
         eco_enabled = bool(summary and summary["economical_enabled"])
         token_rows = []
-        # An uncapped breakdown already includes everyone with usage. Only a capped cost table
-        # can omit a high-volume, low-cost candidate for the separate efficiency award.
-        if eco_enabled and truncated:
+        all_users = [user for user in await upstream.list_users() if isinstance(user, dict)]
+        check_portal_binding(identity['generation'])
+        adjusted = probes.groups_by_owner()
+        if adjusted:
+            # Rebuild the order BEFORE truncation: removing an admin's test traffic can
+            # promote a user who did not appear anywhere in the original top 200.
+            totals = await upstream.ranking_usage(first.isoformat(), today.isoformat(), zone, all_users)
+            check_portal_binding(identity['generation'])
+            breakdown = {row['user_id']: row for row in result}
+            result = []
+            for total in totals:
+                split = breakdown.get(total['user_id'], {})
+                # Never display a mixture of business totals and pre-adjustment token splits.
+                same = (split.get('total_tokens') == total['total_tokens'] and split.get('requests') == total['requests'])
+                fields = {k: split.get(k) if same else None for k in ('input_tokens', 'output_tokens', 'cache_tokens')}
+                result.append(total | fields)
+        elif eco_enabled and truncated:
+            # A capped cost table can omit a high-volume, low-cost candidate.
             token_rows = await upstream.user_breakdown(first.isoformat(), today.isoformat(), timezone=zone,
                                                        sort_by="total_tokens")
             check_portal_binding(identity["generation"])
-        all_users = [user for user in await upstream.list_users() if isinstance(user, dict)]
         me = identity["profile"].get("id")
         my_claims = []
         async with mutations:
             check_portal_binding(identity["generation"])
+            if probes.groups_by_owner() != adjusted:
+                raise HTTPException(409, '测试组发生变化，请刷新排行榜')
             include_admins = module_access("ranking", identity)["ranking_admins"]
             if config.sub2api_url and type(me) is int and me > 0:
                 my_claims = engine.automation.pending_claims_for_user(me)
@@ -1971,12 +2017,14 @@ def create_app(config=None, upstream=None, store=None, mailer=None, background=T
         # only re-sort the display. A capped upstream list can still hide eligible users: upstream cuts
         # after ORDER BY actual_cost DESC with no tie-break, so rows sharing the cut-off cost may have
         # omitted peers that the settlement ranks higher. Their reward cannot be promised yet.
-        cut_cost = result[-1]["actual_cost"] if truncated else None
+        cut_cost = result[-1]["actual_cost"] if truncated and not adjusted else None
         ordered = sorted((item for item in result if item["user_id"] in users),
                          key=lambda item: (-item["actual_cost"], -item["total_tokens"], item["user_id"]))
+        if adjusted:
+            truncated = len(ordered) > USER_BREAKDOWN_LIMIT
         rows = []
         by_user = {}
-        for rank, item in enumerate(ordered, 1):
+        for rank, item in enumerate(ordered[:USER_BREAKDOWN_LIMIT], 1):
             user_id = item["user_id"]
             label = _ranking_label(users[user_id], rank, is_admin=is_admin, complete=complete)
             row = {"rank": rank, "label": label, "requests": item["requests"], "input_tokens": item["input_tokens"],
@@ -2235,6 +2283,7 @@ def create_app(config=None, upstream=None, store=None, mailer=None, background=T
         limit(request, "compatibility", 2)
         return await check_compatibility()
 
+    install_fingerprints(app, probes, native_admin, limit)
     install_native_api(app, store, upstream, mailer, engine, lambda: config, native_admin, limit, wallet_directory)
     install_polls(app, admin_api, portal_api, store, upstream, lambda: config.sub2api_url,
                   native_admin, native_user, admin, portal, module_access, limit, lambda: binding_generation[0])
@@ -2275,7 +2324,7 @@ def create_app(config=None, upstream=None, store=None, mailer=None, background=T
                            for model in models]}
 
     install_gallery_api(admin_api, portal_api, gallery, upstream, lambda: config, admin, portal, module_access, limit,
-                        named_groups, binding_generation=lambda: binding_generation[0])
+                        named_groups, binding_generation=lambda: binding_generation[0], reserved=probes.reserved)
     book = install_operations_api(admin_api, portal_api, store, upstream, lambda: config, admin, portal, module_access, limit)
     costs = CostSettings(store, book, lambda: config.sub2api_url, price_basis)
     engine.costs = costs

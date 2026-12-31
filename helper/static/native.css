@@ -340,3 +340,19 @@ tr.helper-native-tone:hover > td { background-color: var(--tone-hover) !importan
 .helper-native-spinner { flex: none; width: 1rem; height: 1rem; border: 2px solid currentColor; border-top-color: transparent; border-radius: 9999px; opacity: 0.7; animation: helper-native-spin 0.8s linear infinite; }
 @keyframes helper-native-spin { to { transform: rotate(360deg); } }
 @media (prefers-reduced-motion: reduce) { .helper-native-spinner { animation-duration: 2.4s; } }
+
+/* The fingerprint panel and the list preference belong only to the native bridge. */
+.helper-native-dialog .helper-native-fingerprint { margin-top: 1rem; padding-top: 1rem; border-top: 1px solid #e2e8f0; overflow-wrap: anywhere; }
+.dark .helper-native-dialog .helper-native-fingerprint { border-color: #334155; }
+.helper-native-fingerprint > summary { cursor: pointer; font-size: .875rem; font-weight: 600; color: #334155; }
+.dark .helper-native-fingerprint > summary { color: #e2e8f0; }
+.helper-native-fingerprint :is(fieldset, .helper-native-more-body) { min-width: 0; grid-template-columns: minmax(0,1fr); }
+.helper-native-fingerprint :is(.helper-fp-status, .helper-fp-notice) { display: grid; gap: .625rem; font-size: .875rem; }
+.helper-native-fingerprint :is(.helper-fp-status, .helper-fp-notice):empty, .helper-native-fingerprint fieldset[hidden] { display: none; }
+.helper-native-fingerprint .helper-native-message { font-size: .75rem; }
+.helper-native-fingerprint .helper-native-shared { color: #78350f; }
+.dark .helper-native-fingerprint .helper-native-shared { color: #fde68a; }
+.helper-native-fingerprint .btn { max-width: 100%; white-space: normal; }
+.table-page-layout .table-scroll-container [data-helper-fp-folded] { display: none !important; }
+.table-page-layout .table-scroll-container > .helper-fp-bar { flex: none; display: flex; flex-wrap: wrap; align-items: center; gap: .5rem 1rem; padding: .625rem 1rem; }
+.table-page-layout .helper-fp-bar .helper-native-message { font-size: .75rem; }

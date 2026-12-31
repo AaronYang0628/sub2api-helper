@@ -61,7 +61,9 @@
 | 分组列表/详情 | `GET /api/v1/admin/groups`、`GET /api/v1/admin/groups/:id` | 完整分页；`rate_multiplier` 和日/周/月额度上限；可用模型页取 active 分组的 `id,name,platform` |
 | 营销活动与分组同步 | `PUT /api/v1/admin/groups/:id` | 仅标准模式完整管理权限。营销只写 `rate_multiplier`；同步仅写 `model_pricing`，显式勾选时可附 `description`。不使用用户专属倍率接口。原站按 ID 读改写整行且会规范化部分字段，没有 If-Match；写前复查、写后回读，不能防止原站并发改写。仅有 `groups.models.write` 的受限 Key 只能改白名单。 |
 | 今日模型性能 | `GET /api/v1/admin/usage` | 今日起止日期、时区，`sort_by=created_at&sort_order=asc&exact_total=true`，每页 1000 条；取 `items[].id,created_at,model,request_type,first_token_ms,duration_ms,output_tokens` 与 `total,page_size,total_is_lower_bound`。以首次返回的精确 `total` 为本轮范围；总数仅为下界、分页短缺、整页重复、日期越界或字段不兼容时整体报错，不展示部分结果。零记录时 `items` 为 `[]`。已核实至 v0.2.33 |
-| 完整用户月消费 | `GET /api/v1/admin/usage/stats?user_id=...` | 显式月起止日期、时区、`nocache=true`；`total_actual_cost,total_requests,total_tokens` |
+| 月奖统计与核对 | `GET /api/v1/admin/dashboard/users-trend`、`GET /api/v1/admin/usage/stats`、`GET /api/v1/admin/dashboard/groups` | 规则时区、自然月起止日期。按用户汇总趋势，再以 `nocache=true` 的全站总额、请求和 Token 核对；仅对测试资源所属管理员核对分组。 |
+| 指纹检测资源 | `POST /api/v1/admin/groups`、`GET/PUT /api/v1/admin/accounts/:id`、`POST /api/v1/keys`、`PUT /api/v1/admin/api-keys/:id` | 账号分组 `group_ids` 为全量替换，按顺序从 1 写入优先级，不允许猜测或重排。只有创建/核验本人的普通 Key 和停用确认未绑定的新 Key 用本人 JWT，管理调用不附带 JWT。绑定新 Key 时上游给持有人追加专属组权限。 |
+| 指纹验证和停调度 | `GET /api/v1/admin/accounts?group=…`、`GET /api/v1/admin/groups/:id/api-keys`、`GET /api/v1/admin/usage?api_key_id=…`、`POST /api/v1/admin/accounts/:id/schedulable` | 专属组只允许一个账号、一把专用普通 Key。验证前后读取精确总数及最新记录，复核每轮 3 条新增记录的请求、组、账号、用户和模型。只改 `schedulable`，普通连通性成功不能解除隔离。 |
 | 今日总消耗（标色规则） | `GET /api/v1/settings/public`、`POST /api/v1/admin/dashboard/users-usage` | v0.2.33 原站用户列表的只读查询。无凭据读取 `server_timezone`；完整分页读取普通启用用户，按 `user_ids` 默认每批 100 人，超过 2,000 人时扩大单批，使每轮查询最多 20 批、最多 4 批并发。该只读 POST 也计入上游管理 Key 的重查询限额（默认 60 次/分钟），额外请求或更低的站点限额仍可能触发 429。取 `data.stats[ID].today_actual_cost`（已含钱包与订阅，不再汇总 `by_platform` 或取近 30 天的 `total_actual_cost`）。不传日期或时区；跨原站午夜、缺少时区、用户或金额等异常时不发布新快照。受限管理 Key 需 `users.read`、`users.balance.read`、`dashboard.read` |
 | 余额奖励（用户 7 天点击领取） | `POST /api/v1/admin/users/:id/balance` | `balance` 为增加额、`operation:add`、月结快照中的备注 `notes`（年月、名次或最省用户单价、奖励金额）和 `Idempotency-Key`；仅在获奖用户点击领奖后触发，结算冻结阶段不写入 |
 | `/redeem` 余额自助兑换订阅 | `POST /api/v1/admin/users/:id/balance`（`operation:subtract`）、`GET /api/v1/admin/users/:id/subscriptions`、`POST /api/v1/admin/subscriptions/:id/revoke`、`POST /api/v1/admin/subscriptions/:id/restore`、`POST /api/v1/admin/redeem-codes/create-and-redeem` | 仅在 `run_mode=standard` 且 `session_binding_enabled=false` 时开放。扣款使用原子 `subtract`（注意上游余额不足返回 HTTP 500，任何 `5xx`/超时均冻结待人工核对，不重试）；同组已有活跃订阅时须用户勾选确认后先 `revoke` 重置再以服务端独立随机唯一码 `create-and-redeem`（`type=subscription`）全新发放；`suspended` 订阅返回 409 拒绝；异常恢复提供补发与 `restore`，绝不自动调用 `operation:add` 退款 |
@@ -140,7 +142,9 @@ Helper 仅从上游读取管理设置和订单列表，不请求支付凭证、�
 
 门户排名页读取的是 `dashboard/user-breakdown`（`limit` 上限 200，含输入、输出、缓存 token 拆分）：取规则时区的本自然月至今数据，日界使用同一时区；Helper 仅保留符合当前 `ranking_admins` 开关的启用用户（默认包括管理员）。普通访客看到的行不含用户 ID 或角色，掩码避免与整个目录中的完整邮箱或用户名重合；管理员查看本人行时仍有 `is_me=true`。榜单按与结算相同的顺序（`actual_cost DESC, total_tokens DESC, user_id ASC`）在服务端固定名次，浏览器只能改变展示的排序。行内奖励是按当前名次与规则金额给出的预计值（零消费行与金额为零的名次没有奖励；金额按规则原值显示，至少两位、最多六位小数，不做四舍五入），响应中的 `settlement_at`（月末 23:59:59）只是统计截止时间，不是保证到账的时刻。上游结果达到 200 行时接口返回 `truncated=true`（按过滤前的上游行数判断），页面改为提示“已列出 N 位用户，榜单可能不完整”，即使截断出的行里没有可评奖用户也照常提示。上游只按 `actual_cost DESC` 截断、没有并列次序，因此被截断时与末行费用相同的行名次无法确定：接口对这些行返回 `tentative=true` 且不给奖励，页面不显示名次徽章，奖励一栏显示“暂定”。`user_id` 为 0 的无归属用量行（上游 `COALESCE(ul.user_id, 0)`）是合法数据，由资格过滤丢弃。该榜单只用于展示，不用于入账。
 
-月度结算不使用这两个榜单接口。助手完整分页读取当前用户后，对每个启用的普通用户，以及 `ranking_admins=true` 时启用的管理员，调用带月起止日期、时区的 `usage/stats` 汇总，并以实际扣除 `total_actual_cost` 生成完整候选列表；不奖励零消费用户。每次结算需要约 N 个读取请求，最多四个并发；缺失资格字段或任何汇总失败会中止整个快照。首次入账前同时冻结开关、名单与金额；恢复未完成的结算只认快照，旧快照缺少该字段按关闭处理。每笔发放前按冻结的开关重读获奖者资格，不再符合条件则跳过，不递补。全局开关不影响自动闲置提醒，也不写上游菜单。
+月结不使用展示榜单。`monthly_usage.py` 以规则时区查询 `GET /api/v1/admin/dashboard/users-trend`（`granularity=month`，`limit` 指不同用户数，给已删除用户留余量，满额扩大后重查），按 ID 合并数据库时区产生的相邻月份分桶。先用同期间全站 `GET /api/v1/admin/usage/stats?nocache=true` 对账请求数、总 Token 和实际费用，再按完整用户目录筛选启用、正消费且符合 `ranking_admins` 的用户。预览与执行可复用 30 秒内已核对的统计，但不缓存资格；仅复查实际得主。目录、时间窗口或总量有误不冻结；上游 429 遵循 `Retry-After`，无有效值按 60 秒冷却，不重试余额写入。新结算冻结名单、金额和管理员参与开关，7 天内由本人领取，复查资格后才入账。已冻结的快照仍按原记录执行。
+
+登记过指纹测试组的站点，使用同期间 `GET /api/v1/admin/dashboard/groups?user_id=…` 按测试 Key 所属管理员核对各组，排除登记的组后再排序。本月榜也先按全量计算，再取 200 行；`user-breakdown` 此时仅补充能核对的分项 Token。上游趋势和分组接口末日固定加 24 小时，夏令时变化的末日另按 `GET /api/v1/admin/usage` 自然日精确分页校正，仅该特殊日最多读取 10,000 条，超出上限或无法完整核对时不结算。无夏令时的时区（如 Asia/Shanghai）没有这一明细上限。
 
 奖励使用 `operation:add`，不读取旧余额后使用 `set`，避免覆盖同时发生的真实计费扣款。`balance` 是增加额，`notes` 在首次入账前与名单和金额一起冻结；缺少备注的旧快照沿用旧的固定奖励标识，不重算备注；同一奖励的 payload、用户、金额和幂等 Key 必须保持不变。管理员加余额可能触发上游的 `admin_recharge_rebate_enabled` 邀请返利设置；当前接口没有单次禁止返利的参数。
 
@@ -148,7 +152,7 @@ Helper 仅从上游读取管理设置和订单列表，不请求支付凭证、�
 
 因此自动发奖必须先在助手持久化不可变月结快照及每笔唯一意图，再发送**一次**入账请求，成功后记录结果。超时、网络异常、非成功响应或助手在请求前后崩溃导致结果不明时，不得因为同一个幂等 Key 而自动重试；应保留“待人工核对”状态。上游余额流水 notes 的出现可辅助证明已发奖，但流水缺失不能证明未入账，因为上游记录流水失败可能被忽略。成功/不明奖励的永久本地台账不能随规则删除、修改奖励金额或重启而清除。适配器不实施任何自动重试。
 
-上游读取全站用量需要 `usage.read`，增加余额需要 `users.balance.write`。即使权限允许，助手也应保持冻结资格、正金额和完整榜单快照检查。只有余额接口的成功状态并不授予读取用户余额/资料的额外权限。
+月奖预览与执行需要 `users.read`、`dashboard.read` 和 `usage.read`，增加余额需要 `users.balance.write`。即使权限允许，助手也应保持冻结资格、正金额和完整榜单快照检查。只有余额接口的成功状态并不授予读取用户余额/资料的额外权限。
 
 旧版 Helper 不认识运营流水菜单及显示位置；更早的版本也不认识 `ranking_admins` 或成本付款字段。回滚前须停机并保留含新流水、订单关联、更正历史和密钥的当前卷，在另一卷恢复升级前的配套备份供旧镜像使用。恢复不会撤销上游操作，重开自动化前先核对期间的发奖及发送记录。详见[部署与回滚](deployment.md#升级与回滚)。
 

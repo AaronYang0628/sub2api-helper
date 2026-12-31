@@ -106,6 +106,7 @@ class Engine:
         self._site = site
         self.costs = None  # injected by the app; the local cost phase needs no Upstream
         self.campaigns = None
+        self.fingerprints = None
         self._rule_mail_cache = None
         self._stop = asyncio.Event()
         self._tick_lock = asyncio.Lock()
@@ -194,6 +195,9 @@ class Engine:
                 except Exception as exc:
                     self.status["last_error"] = type(exc).__name__
                     self.store.audit(phase.__name__.strip("_"), "upstream", "error", type(exc).__name__)
+            if self.fingerprints is not None:
+                # Reserve one due test; the actual CLI work runs outside the mutation lock.
+                self.fingerprints.tick(fixed_time or datetime.now(timezone.utc))
             self.status["last_tick_at"] = now.isoformat()
         return self.status.copy()
 
@@ -210,9 +214,14 @@ class Engine:
 
     async def _schedules(self, now):
         schedules = [s for s in self.store.list("schedules") if s.get("enabled", False)]
-        if not schedules:
+        isolated = self.fingerprints.holds() if self.fingerprints else {}
+        if not schedules and not isolated:
             return
         accounts = {int(a["id"]): a for a in await self.upstream.list_accounts()}
+        # A fingerprint stop outlives the time window and even disabling the probe. Reconcile
+        # against a fresh read, including after a restart between the intent and the POST.
+        for account_id, hold in isolated.items():
+            await self.fingerprints.reconcile_stop(account_id, hold, accounts.get(account_id, {}).get('schedulable'))
         # API enforces one enabled schedule per account; fail closed on corrupt data.
         owners = {}
         conflicts = set()
@@ -229,6 +238,8 @@ class Engine:
                 self._error("schedules", schedule, now, exc)
                 continue
             for account_id in schedule.get("account_ids", []):
+                if account_id in isolated:
+                    continue
                 try:
                     if account_id in conflicts:
                         raise ValueError("Account has conflicting schedules")

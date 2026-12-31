@@ -107,7 +107,7 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
     { id: '1', name: '旧订阅倍率规则', type: 'subscription_multiplier', timezone: 'Europe/London', enabled: false, group_id: 88, expires_within_days: 2, remaining_fraction_gt: 0.5, quota_period: 'month', multiplier: 0.5, scope: 'user_group', restore_on_exit: false },
     { id: '2', name: '旧月度奖励规则', type: 'monthly_rewards', timezone: 'Europe/London', enabled: false, mode: 'approval', rewards: [{ rank: 1, amount: 50 }, { rank: 2, amount: 30 }, { rank: 3, amount: 10 }] }
   ];
-  let delayPreviewMs = 0, holdMetrics = false, failSettlements = false, holdCompatibility = false, failAudit = false, auditGate = null;
+  let delayPreviewMs = 0, limitAutomation = false, holdMetrics = false, failSettlements = false, holdCompatibility = false, failAudit = false, auditGate = null;
   let metricRows = 12, metricCoverage = 'ok';
   let pricingSettings = { cost_items: [], model_prices: {} }, pricingConflict = false;
   const groupSnapshot = { groups: [{ id: 1, name: '按量分组' }, { id: 2, name: '公开备用' }], items: [], allocations: [],
@@ -380,6 +380,11 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
       else if (route === '/automations' || route.startsWith('/automations/')) {
         const parts = route.split('/');
         if (req.method === 'GET') result = automations.filter(item => ['monthly_rewards', 'balance_below_usage'].includes(item.type));
+        else if (limitAutomation && req.method === 'POST' && ['preview', 'run'].includes(parts[3])) {
+          code = 429;
+          extraHeaders['Retry-After'] = '42';
+          result = { detail: parts[3] === 'preview' ? 'sub2api 请求过于频繁' : '请在 42 秒后重试' };
+        }
         else if (req.method === 'POST' && parts[3] === 'preview') {
           if (delayPreviewMs > 0) await new Promise(resolve => setTimeout(resolve, delayPreviewMs));
           const item = automations.find(a => String(a.id) === parts[2]);
@@ -409,6 +414,11 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
         // Only the mail half is cleared: a live balance flag keeps its own colour and its own action.
         result = { ok: true, cleared: Boolean(mailState[id] || reminderMarks[id]), reminded: Boolean(mailState[id]?.reminded), count: mailState[id]?.count || 0 };
         delete mailState[id]; delete reminderMarks[id];
+      }
+      else if (req.method === 'DELETE' && /^\/mail-history\/\d+$/.test(route)) {
+        const index = mailHistoryEntries.findIndex(entry => entry.id === Number(route.split('/')[2]));
+        if (index < 0) { code = 404; result = { detail: '找不到该邮件发送记录' }; }
+        else { mailHistoryEntries.splice(index, 1); result = { ok: true }; }
       }
       else if (route === '/mail-history/25') result = { subject: '测试主题 #25', body: '您好 user-1\n<img src=x>内容按纯文本展示' };
       else if (route === '/mail-history') {
@@ -1577,19 +1587,67 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
     await gotoPage('mail-history'); // read the new message, not a stale cached list
     await mailHistoryCardEl.getByText('显示第 1 到 20 条，共 27 条', { exact: true }).waitFor();
 
+    // Repeated clicks in one task cannot get ahead of the in-flight guard, even on localhost.
+    const clickTwice = async control => assert.equal(await control.evaluate(button => {
+      button.click(); button.click(); return button.disabled;
+    }), true);
+    const deleteMail = id => mailHistoryCardEl.getByRole('row').filter({ has: page.getByText(`测试主题 #${id}`, { exact: true }) })
+      .getByRole('button', { name: '删除', exact: true });
+    const mailSize = mailHistoryCardEl.getByRole('combobox', { name: '每页条数', exact: true });
+    await smtpDraft.fill('保留相邻邮件服务草稿');
+    requests.length = 0;
+    confirmDialogs = false;
+    const deletePrompt = page.waitForEvent('dialog');
+    await deleteMail(25).click();
+    assert.match((await deletePrompt).message(), /记录 #25.*\n.*加密正文.*不会撤回或重发.*用户标记.*提醒台账.*审计/);
+    assert.equal(requests.length, 0, 'cancelling deletion never reads or deletes the body');
+    confirmDialogs = true;
+    await clickTwice(deleteMail(25));
+    await mailHistoryCardEl.getByText('显示第 1 到 20 条，共 26 条', { exact: true }).waitFor();
+    assert.equal(await mailHistoryCardEl.getByRole('button', { name: '查看内容' }).count(), 0);
+    await mailKindSelect.selectOption('manual');
+    await mailHistoryCardEl.getByText('显示第 1 到 12 条，共 12 条', { exact: true }).waitFor();
+    await mailSize.selectOption('10');
+    await mailHistoryCardEl.getByText('显示第 1 到 10 条，共 12 条', { exact: true }).waitFor();
+    await mailHistoryCardEl.getByRole('button', { name: '下一页' }).click();
+    await mailHistoryCardEl.getByText('显示第 11 到 12 条，共 12 条', { exact: true }).waitFor();
+    await deleteMail(3).click();
+    await mailHistoryCardEl.getByText('显示第 11 到 11 条，共 11 条', { exact: true }).waitFor();
+    await deleteMail(2).click();
+    await mailHistoryCardEl.getByText('显示第 1 到 10 条，共 10 条', { exact: true }).waitFor();
+    assert.equal(await mailKindSelect.inputValue(), 'manual');
+    assert.equal(await mailSize.inputValue(), '10');
+    assert.deepEqual(requests.filter(r => r.method !== 'GET').map(r => [r.method, r.path]),
+      [['DELETE', '/mail-history/25'], ['DELETE', '/mail-history/3'], ['DELETE', '/mail-history/2']]);
+    assert(requests.every(r => r.method === 'DELETE' || r.path === '/mail-history'), 'only mail history is reloaded');
+    assert.equal(await smtpDraft.inputValue(), '保留相邻邮件服务草稿');
+
     await page.goto(origin + '/_helper/setup#automations'); await automationsSection.getByText('旧月度奖励规则', { exact: true }).waitFor();
     assert.equal(await automationsSection.getByText('旧订阅倍率规则', { exact: true }).count(), 0, 'retired multiplier rows are hidden from the console list');
     assert.equal(await automationsSection.getByRole('button', { name: '编辑', exact: true }).count(), 1, 'only the monthly rule offers an editor');
     assert.equal(automations.filter(item => item.type === 'subscription_multiplier').length, 1, 'the legacy fixture row stays in the backing store');
-    const previewCallsBefore = writes.filter(w => w.path.endsWith('/preview')).length;
+    const previewCount = () => writes.filter(w => w.path.endsWith('/preview')).length;
+    const previewCallsBefore = previewCount();
+    const monthlyPreview = automationsSection.getByRole('button', { name: '预览 / 执行', exact: true }).first();
+    const inlinePreview = dialog.getByRole('button', { name: '加载预览', exact: true });
+    const cooldownMessage = 'sub2api 请求过于频繁（42 秒后可重试）';
+    limitAutomation = true;
+    await clickTwice(monthlyPreview);
+    await page.locator('#toast').getByText(cooldownMessage, { exact: true }).waitFor();
+    assert.equal(previewCount(), previewCallsBefore + 1);
+    assert.equal(await monthlyPreview.isEnabled(), true);
     await automationsSection.getByRole('button', { name: '编辑', exact: true }).first().click();
     assert.equal(await dialog.locator('details.more-settings').evaluate(node => node.open), false);
     const economical = dialog.locator('input[name=economical_enabled]');
     assert.equal(await economical.isChecked(), false, 'legacy rules without the field must stay opted out');
     assert.equal(await dialog.locator('select[name="group_id"]').count(), 0, 'monthly editor has no subscription-group selector');
     assert.equal(await dialog.locator('input[name="multiplier"]').count(), 0, 'monthly editor has no multiplier input');
-    assert.equal(writes.filter(w => w.path.endsWith('/preview')).length, previewCallsBefore, 'opening monthly rewards editor does not auto-request preview');
-    await dialog.getByRole('button', { name: '加载预览', exact: true }).click();
+    assert.equal(previewCount(), previewCallsBefore + 1, 'opening monthly rewards editor does not auto-request preview');
+    await clickTwice(inlinePreview);
+    await dialog.getByText(cooldownMessage, { exact: true }).waitFor();
+    assert.equal(previewCount(), previewCallsBefore + 2);
+    limitAutomation = false;
+    await inlinePreview.click();
     await dialog.locator('[data-automation-inline-preview] table').waitFor();
     assert.equal(await dialog.locator('[data-automation-inline-preview] table').textContent(), '操作名次用户 ID奖励（USD）状态结算余额奖励110150待执行');
     await dialog.locator('input[name="reward_amount"]').first().fill('80');
@@ -1613,6 +1671,7 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
     await dialog.locator('[data-preview-stale]').waitFor();
     await page.waitForTimeout(260);
     delayPreviewMs = 0;
+    assert.equal(await inlinePreview.isDisabled(), true, 'late preview cannot re-enable a dirty form');
     assert.equal(await dialog.locator('[data-automation-inline-preview] table').count(), 0, 'late in-flight preview response is ignored after parameter edit');
     assert.equal(writes.filter(w => w.path.endsWith('/run')).length, 0, 'no execute endpoint called during in-flight preview cancellation');
     await dialog.getByRole('button', { name: '取消', exact: true }).click();
@@ -1682,6 +1741,17 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
     await monthlyRows.getByRole('checkbox', { name: '已暂停' }).check();
     await claimWarning.waitFor();
     assert.equal(automations[2].economical_enabled, true, 'enabling from the list preserves the award');
+    await monthlyRows.getByRole('button', { name: '预览 / 执行' }).click();
+    const executeRewards = dialog.getByRole('button', { name: '确认执行', exact: true });
+    await executeRewards.waitFor();
+    limitAutomation = true;
+    await clickTwice(executeRewards);
+    await dialog.getByRole('alert').getByText('请在 42 秒后重试', { exact: true }).waitFor();
+    assert.equal(writes.filter(w => w.path.endsWith('/run')).length, 1, 'execution is never automatically retried');
+    limitAutomation = false;
+    await dialog.getByRole('button', { name: '关闭', exact: true }).first().click();
+    assert.equal(await smtpDraft.inputValue(), '保留相邻邮件服务草稿');
+    await smtpDraft.fill('');
     await monthlyRows.getByRole('checkbox', { name: '已启用' }).uncheck();
     await claimWarning.waitFor({ state: 'hidden' });
     modules.visibility.ranking = rankingVisibility;

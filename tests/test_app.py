@@ -1853,6 +1853,39 @@ class AppTests(unittest.TestCase):
         self.assertNotIn("role", admin_view["economical"]["leader"])
         self.assertNotIn("is_admin", admin_view["ranking"][2])
 
+    def test_test_group_adjustment_rebuilds_full_order_without_leaking_splits_or_identity(self):
+        self.enable_modules(ranking=True, ranking_admins=True)
+        self.monthly_rewards(economical_enabled=True)
+        self.upstream.users.extend({'id': uid, 'role': 'user', 'status': 'active'} for uid in range(1000, 1198))
+        # Before adjustment, Alice (7) is outside the cost top 200. Removing probe-only
+        # usage drops the admin below Alice and leaves their ordinary traffic intact.
+        source = self.upstream.usage[0]
+        self.upstream.usage = [self.upstream.usage[2], source] + [
+            source | {'user_id': uid, 'actual_cost': 2} for uid in range(1000, 1198)]
+        totals = [{k: row[k] for k in ('user_id', 'requests', 'total_tokens', 'actual_cost')}
+                  for row in self.upstream.usage[1:]]
+        totals += [dict(user_id=7, requests=2, total_tokens=10**9, actual_cost=1),
+                   dict(user_id=99, requests=1, total_tokens=3000, actual_cost=0.25)]
+        self.upstream.ranking_usage = AsyncMock(return_value=totals)
+        self.app.state.engine.fingerprints.resources.inventory = lambda: [{'group_id': 18, 'owner_id': 99}]
+        path = '/_helper/api/portal/ranking'
+        response = self.client.get(path, headers=self.portal())
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertNotIn('user_id', response.text)
+        self.assertNotIn('alice@example.test', response.text)
+        body = response.json()
+        self.assertTrue(body['truncated'])
+        self.assertEqual(len(body['ranking']), 200)
+        last = body['ranking'][-1]
+        self.assertTrue(last['is_me'] and last['is_economical'])
+        self.assertIsNone(last['input_tokens'])
+        self.assertEqual(body['ranking'][0]['input_tokens'], 5000)
+        self.assertEqual(body['economical']['leader']['rank'], 200)
+        self.assertFalse(body['economical']['tentative'])
+        totals.pop(0)
+        admin = self.client.get(path, headers=self.portal('admin-jwt')).json()['ranking'][-1]
+        self.assertEqual((admin['user_id'], admin['actual_cost'], admin['input_tokens']), (99, .25, None))
+
     def test_economical_progress_without_payable_prize_or_qualifier(self):
         self.enable_modules(ranking=True, ranking_admins=False)
         self.monthly_rewards(economical_enabled=True, rewards=("30", "20", "0"))

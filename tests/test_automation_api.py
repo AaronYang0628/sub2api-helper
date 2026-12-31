@@ -17,7 +17,7 @@ import httpx
 from helper.app import create_app
 from helper.config import Config
 from helper.store import Store
-from helper.upstream import Upstream
+from helper.upstream import Upstream, UpstreamError
 
 if __package__:
     from . import mock_upstream
@@ -97,6 +97,16 @@ class AutomationApiTests(unittest.TestCase):
 
     def update(self, item_id, value):
         return self.client.put(f"/_helper/api/admin/automations/{item_id}", headers=self.auth, json=value)
+
+    def test_upstream_cooldown_reaches_both_monthly_actions(self):
+        rule = self.create(rewards(enabled=True))
+        for action in ('preview', 'run'):
+            getattr(self.worker, action).side_effect = UpstreamError('请在 37 秒后重试', 429, retry_after=37)
+            response = self.client.post(f"/_helper/api/admin/automations/{rule['id']}/{action}", headers=self.auth)
+            self.assertEqual(response.status_code, 429)
+            self.assertEqual(response.headers['Retry-After'], '37')
+            self.assertEqual(response.json()['detail'], '请在 37 秒后重试')
+        self.assertEqual(self.store.ledger_list('automation:'), {})
 
     def test_automation_routes_require_management_auth(self):
         saved = self.create()
@@ -550,6 +560,8 @@ class MemberFinancialApiTests(unittest.TestCase):
         self.assertFalse(mock_upstream.BALANCE_NOTES)
 
     def test_subscription_exchange_through_admin_and_native_routes(self):
+        # Official subscription groups default to exclusive. The member has no prior grant.
+        self.enterContext(patch.dict(mock_upstream.GROUP, {'is_exclusive': True}))
         mock_upstream.BALANCES[2] = 25
         root = "/_helper/api/admin/subscription-exchange"
         native = "/_helper/api/native/subscription-exchange"

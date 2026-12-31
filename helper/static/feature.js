@@ -621,9 +621,9 @@ function rankingRow(item) {
       node('div', { class: 'fv-rk-identity' }, rankingName(item), item.user_id ? node('span', { class: RK_USER_ID }, `#${item.user_id}`) : null),
       item.is_economical ? node('span', { class: 'fv-rk-tag' }, item.dual_honor ? '👑🧾 干饭省钱王' : '🧾 省钱王') : null),
     node('td', { class: RK_NUM }, Number(item.requests).toLocaleString()),
-    node('td', { class: RK_NUM }, compact(item.input_tokens)),
-    node('td', { class: RK_NUM }, compact(item.output_tokens)),
-    node('td', { class: RK_NUM }, compact(item.cache_tokens)),
+    ['input_tokens', 'output_tokens', 'cache_tokens'].map(key => item[key] == null
+      ? node('td', { class: RK_NUM, title: '已排除指纹验证用量，暂无可核对的分项数据' }, '—')
+      : node('td', { class: RK_NUM }, compact(item[key]))),
     node('td', { class: RK_TOTAL }, compact(item.total_tokens)),
     node('td', { class: RK_COST }, `$${Number(item.actual_cost).toFixed(4)}`),
     node('td', { class: RK_NUM }, item.unit_price == null ? '—' : `$${item.unit_price}`),

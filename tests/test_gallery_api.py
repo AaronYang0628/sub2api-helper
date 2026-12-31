@@ -1011,6 +1011,18 @@ class GalleryApiTests(unittest.TestCase):
         self.assertEqual(response.status_code, 404, response.text)
         self.assertEqual(self.upstream.available_calls, [])
 
+    def test_dedicated_probe_resources_are_not_selectable_for_artwork(self):
+        self.app.state.engine.fingerprints.resources.inventory = lambda: [{'group_id': 4, 'key_id': 41}]
+        url = '/_helper/api/admin/gallery'
+        data = self.client.get(url + '/options', headers=self.auth).json()
+        self.assertEqual([g['id'] for g in data['groups']], [3, 5])
+        self.assertEqual([k['id'] for k in data['keys']], [31])
+        for group, key in ((3, 41), (4, 31), (4, 41)):
+            result = self.client.post(url + '/test', headers=self.auth,
+                                      json={'group_id': group, 'key_id': key, 'model': 'offline'})
+            self.assertEqual(result.status_code, 409)
+        self.assertFalse(self.generated or self.upstream.key_lookups)
+
     def test_admin_options_include_official_groups_even_before_keys_or_gallery_config_exist(self):
         self.assertEqual(self.client.get("/_helper/api/admin/gallery/options").status_code, 401)
         self.assertEqual(self.client.get("/_helper/api/admin/gallery/options", headers=self.portal()).status_code, 401)

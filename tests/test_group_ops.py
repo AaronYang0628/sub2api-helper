@@ -99,6 +99,16 @@ class GroupOperationsTests(unittest.TestCase):
         draft = self.post('/campaigns/preview', self.sale | overrides)
         return self.post('/campaigns/confirm', {'token': draft['token']})['campaign']
 
+    def test_probe_group_not_selectable_for_pricing_or_marketing_by_id(self):
+        self.app.state.engine.fingerprints.resources.inventory = lambda: [{'group_id': 2, 'key_id': 10}]
+        self.upstream.groups[1]['name'] = self.upstream.groups[2]['name']
+        visible = self.client.get(ROOT, headers=self.auth).json()['groups']
+        self.assertEqual([r['id'] for r in visible], [1, 3, 4, 5])
+        self.post('/campaigns/preview', self.sale, 409)
+        self.post('/sync/preview', self.sync, 409)
+        self.post('/sync/preview', self.sync | {'source_id': 2, 'group_ids': [1]}, 409)
+        self.assertEqual(self.upstream.writes, [])
+
     def test_admin_only_sanitized_directory_and_validation(self):
         self.assertEqual(self.client.get(ROOT).status_code, 401)
         self.assertEqual(self.client.get(ROOT + '/campaigns', headers=self.member).status_code, 401)

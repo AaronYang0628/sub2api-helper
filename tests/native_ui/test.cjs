@@ -35,7 +35,7 @@ const { chromium } = requireDependency(process.env.HELPER_PLAYWRIGHT_PATH || 'pl
   // Run the exact read-only self-check an operator can use on an existing deployment.
   const guide = await fs.readFile(path.join(root, 'docs/native-list-troubleshooting.md'), 'utf8');
   const probe = guide.match(/```js\n([\s\S]*?)\n```/)[1];
-  const calls = [], schedules = new Map();
+  const calls = [], resourceReads = [], schedules = new Map(), fingerprint = { items: [] };
   let emailRateLimit = false, statusFailure = false, enhancementEnabled = true;
   let mailProblem = null;
   // Group key guides as the Helper serves them: notes alone are {text}, a document is answered as saved.
@@ -108,7 +108,14 @@ const { chromium } = requireDependency(process.env.HELPER_PLAYWRIGHT_PATH || 'pl
         const rawBuffer = Buffer.concat(chunks), raw = rawBuffer.toString('utf8');
         // Only JSON requests parse as JSON; picture uploads arrive as the image file itself.
         const body = raw && (request.headers['content-type'] || '').includes('application/json') ? JSON.parse(raw) : undefined;
-        calls.push({ path: url.pathname + url.search, method: request.method, body, authorization: request.headers.authorization, ui: request.headers['x-admin-ui-request'], headers: JSON.stringify(request.headers) });
+        const call = { path: url.pathname + url.search, method: request.method, body, authorization: request.headers.authorization, ui: request.headers['x-admin-ui-request'], headers: JSON.stringify(request.headers) };
+        // A separate, strictly read-only list lookup. Keep the guide suite's exact
+        // allowlist for key and group requests, and audit every lookup below.
+        if (call.path === '/_helper/api/native/fingerprint-resources') {
+          resourceReads.push({ ...call, bytes: rawBuffer.length });
+          return call.authorization === 'Bearer fixture-admin-jwt' ? send(200, { items: fingerprint.items }) : send(403, { detail: '需要管理员身份' });
+        }
+        calls.push(call);
         assert.equal(request.headers['x-admin-ui-request'], '1');
         if (url.pathname === '/_helper/api/session/revoke') return send(200, { ok: true });
         // A member reads the guide of the key of a group, with her own session only. The answer
@@ -130,6 +137,7 @@ const { chromium } = requireDependency(process.env.HELPER_PLAYWRIGHT_PATH || 'pl
           return item ? send(200, { src: item.src }) : send(404, { detail: '图片不存在' });
         }
         if (!['Bearer fixture-admin-jwt', 'Bearer fixture-admin-two'].includes(request.headers.authorization)) return send(403, { detail: '需要管理员身份' });
+        if (fingerprint.reply && url.pathname.startsWith('/_helper/api/accounts/1/fingerprint')) return fingerprint.reply(call, send);
         // Only an administrator, as for every other management route of the Helper.
         const groupImageUpload = url.pathname.match(/^\/_helper\/api\/native\/groups\/(\d+)\/key-guide\/images$/);
         if (groupImageUpload) {
@@ -479,12 +487,12 @@ const { chromium } = requireDependency(process.env.HELPER_PLAYWRIGHT_PATH || 'pl
     await page.locator('tr[data-row-id="1"]').getByRole('button', { name: '编辑', exact: true }).click();
     assert.equal(await page.evaluate(() => fixture.nativeClicks), 1, 'native table actions continue working after rollback');
     assert.equal(schedules.get(1).name, '自定义夜间计划', 'saved backend schedule remains active after UI rollback');
-    const apiCallsBefore = calls.length;
+    const apiCallsBefore = calls.length + resourceReads.length;
     enhancementEnabled = true; // New documents can be injected; the existing SPA still cannot.
     await page.getByRole('button', { name: '原生用户', exact: true }).click();
     const plain = { usersPage: true, injected: false, started: false, desktopRowMarker: true, mobileFields: false, mobileIdField: false, mailButton: false, retry: false, mobileHint: false };
     assert.deepEqual(await page.evaluate(probe), plain, 'unmodified first document stays unmodified on SPA navigation');
-    assert.equal(calls.length, apiCallsBefore, 'read-only check needs no Helper API');
+    assert.equal(calls.length + resourceReads.length, apiCallsBefore, 'read-only check needs no Helper API');
     await page.route('**/_helper/native.js', route => route.abort());
     await page.reload(); assert.deepEqual(await page.evaluate(probe), { ...plain, injected: true }, 'script tag alone is not proof of execution');
     await page.unroute('**/_helper/native.js');
@@ -889,9 +897,16 @@ const { chromium } = requireDependency(process.env.HELPER_PLAYWRIGHT_PATH || 'pl
       await slow.close();
       userMailsMap.delete(21);
     }
+    const fingerprintChecks = await require('./fingerprint.cjs')({ page, origin, calls, resourceReads, fingerprint, dialog, close, schedules });
+    assert(resourceReads.length > 0);
+    for (const read of resourceReads) {
+      assert.deepEqual([read.method, read.ui, read.bytes], ['GET', '1', 0]);
+      assert(['Bearer fixture-admin-jwt', 'Bearer fixture-admin-two', 'Bearer fixture-user-jwt'].includes(read.authorization));
+      assert(!read.headers.includes('synthetic-not-a-real-key'));
+    }
     assert.deepEqual(browserDialogs, [], 'native flows use explicit modal buttons, no browser confirm');
     assert.equal(await page.evaluate(() => window.fetch === window.fixtureOriginalFetch && XMLHttpRequest.prototype.open === window.fixtureOriginalXHROpen && XMLHttpRequest.prototype.send === window.fixtureOriginalXHRSend), true, 'navigation/logout must keep native fetch/XHR unchanged');
     assert.deepEqual(errors, []);
-    console.log(JSON.stringify({ passed: true, screenshots: directory, apiCalls: calls.length, checks: ['unmanaged read makes zero writes', 'explicit all-day/window saves', 'foreign plan read-only', 'virtual row current-ID lookup', 'observer dedupe/no polling', 'SPA route changes', 'fresh selected user only', 'untrusted labels text-only', '429 no retry', 'dialogs have no console launcher or extra session', 'identity change closes dialog and revokes session', 'explicit best-effort session revoke', 'no business fetch/XHR interception', 'regular user denied', 'mobile visible ID only', 'transient failure explicit retry', 'dark/mobile modal bounds', 'no browser confirm', ...guideChecks, ...planChecks, 'native /admin/users yellow highlight (light/dark/mobile/recycle/identity/recheck)', 'balance mark: refresh after the official form, minute timer, hidden/focus lifecycle, expiry, separate clears, stale and failed actions', 'balance mark: recharge restores the mail colour underneath, foreground refresh survives a read in flight, stale answers never repaint, slow form still read at the deadline'] }, null, 2));
+    console.log(JSON.stringify({ passed: true, screenshots: directory, apiCalls: calls.length + resourceReads.length, checks: ['unmanaged read makes zero writes', 'explicit all-day/window saves', 'foreign plan read-only', 'virtual row current-ID lookup', 'observer dedupe/no polling', 'SPA route changes', 'fresh selected user only', 'untrusted labels text-only', '429 no retry', 'dialogs have no console launcher or extra session', 'identity change closes dialog and revokes session', 'explicit best-effort session revoke', 'no business fetch/XHR interception', 'regular user denied', 'mobile visible ID only', 'transient failure explicit retry', 'dark/mobile modal bounds', 'no browser confirm', ...guideChecks, ...planChecks, ...fingerprintChecks, 'native /admin/users yellow highlight (light/dark/mobile/recycle/identity/recheck)', 'balance mark: refresh after the official form, minute timer, hidden/focus lifecycle, expiry, separate clears, stale and failed actions', 'balance mark: recharge restores the mail colour underneath, foreground refresh survives a read in flight, stale answers never repaint, slow form still read at the deadline'] }, null, 2));
   } finally { await browser.close(); await new Promise(resolve => server.close(resolve)); }
 })().catch(error => { console.error(error); process.exitCode = 1; });

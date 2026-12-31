@@ -513,6 +513,11 @@
   async function helperApi(endpoint, method, data, query, raw) {
     const path = '/_helper/api/' + endpoint;
     if (endpoint === 'session/revoke' && method === 'POST') return { ok: true };
+    if (endpoint === 'native/fingerprint-resources' && method === 'GET') return { items: [] };
+    if (/^accounts\/\d+\/fingerprint/.test(endpoint)) {
+      if (method === 'GET') return { enabled: false, isolated: false, running: false, threshold: 95, resource: null };
+      return bad('静态演示不创建测试资源，也不会调用模型。', 409);
+    }
     if (endpoint === 'status') return { timezone: 'Asia/Shanghai', mail_configured: true, mail_problem_text: null };
     // key_guides.py: an administrator keeps a guide per group; a member reads the guide of the group
     // their own key is bound to, and never names a group.

@@ -59,6 +59,7 @@ const html = `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
         calls.push([request.method(), request.headers().authorization]);
         return route.fulfill({ json: { now, items } });
       }
+      if (url === origin + '/_helper/api/native/fingerprint-resources' && request.method() === 'GET') return route.fulfill({ json: { items: [] } });
       if (url === origin + '/_helper/api/native/rewards/pending') return route.fulfill({ json: { claims: [], claim_ttl_days: 7 } });
       if (url === origin + '/_helper/api/session/revoke' && request.method() === 'POST') return route.fulfill({ status: 204 });
       if (url === origin + '/dashboard') return route.fulfill({ contentType: 'text/html', body: html });

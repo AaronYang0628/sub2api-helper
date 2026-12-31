@@ -1,0 +1,409 @@
+"""Offline v0.2.33 adapter contracts for fingerprint provisioning and attribution."""
+
+import asyncio
+from copy import deepcopy
+import json
+import unittest
+from unittest.mock import patch
+
+import httpx
+
+from helper.fingerprint_resources import ProbeResources
+from helper.store import Store
+from helper.upstream import Upstream, UpstreamError
+
+
+ADMIN = '/api/v1/admin'
+KEYS = '/api/v1/keys'
+GROUPS = ADMIN + '/groups'
+ACCOUNTS = ADMIN + '/accounts'
+JWT = 'fixture-session'
+MODEL = 'probe-model'
+
+
+def account(aid, ids):
+    return dict(id=aid, status='active', schedulable=True, platform='openai', group_ids=ids,
+                account_groups=[dict(account_id=aid, group_id=gid, priority=i) for i, gid in enumerate(ids, 1)])
+
+
+class FingerprintResourceTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.site, self.generation = 'https://fixture.invalid', 1
+        self.store = Store(':memory:')
+        self.addCleanup(self.store.close)
+        client = httpx.AsyncClient(transport=httpx.MockTransport(self.handle))
+        self.addAsyncCleanup(client.aclose)
+        self.upstream = Upstream({'upstream_url': self.site, 'admin_key': 'fixture-admin'}, client)
+        self.resources = self.reopen()
+        self.upstream.probe_owns = lambda *ids: self.resources.owns(*ids)
+        self.upstream.probe_resources = lambda: ({r['group_id'] for r in self.resources.inventory()},
+                                                  {r['key_id'] for r in self.resources.inventory()})
+        self.accounts = {42: account(42, [9, 3]), 43: account(43, [9])}
+        self.groups = {9: {'id': 9, 'name': 'shared'}, 3: {'id': 3, 'name': 'business'}}
+        self.keys = {5: dict(id=5, name='business', group_id=9, user_id=1, key='ordinary', status='active')}
+        self.writes, self.reads, self.usage = [], [], []
+        self.owner, self.role, self.mode = 1, 'admin', 'standard'
+        self.intercept = lambda method, path, data: None
+        self.bind_error = False
+
+    def reopen(self):
+        return ProbeResources(self.store, self.upstream, lambda: self.site, lambda: self.generation)
+
+    async def handle(self, request):
+        path, method, query = request.url.path, request.method, request.url.params
+        if path.startswith(ADMIN + '/'):
+            self.assertEqual(request.headers.get('x-api-key'), 'fixture-admin')
+            self.assertNotIn('authorization', request.headers)
+        else:
+            self.assertTrue(path.startswith(KEYS) or path == '/api/v1/auth/me')
+            self.assertNotIn('x-api-key', request.headers)
+            self.assertEqual(request.headers.get('authorization'), 'Bearer ' + JWT)
+
+        def page(rows):
+            rows = list(rows)
+            size = int(query['page_size'])
+            return dict(page=1, page_size=size, total=len(rows), items=rows[:size])
+
+        if path == ACCOUNTS + '/check-mixed-channel':
+            self.assertEqual(json.loads(request.content)['group_ids'], [9, 3])
+            return httpx.Response(200, json={'code': 0, 'data': {'has_risk': True}})
+        if method != 'GET':
+            body = json.loads(request.content)
+            self.writes.append((method, path, body))
+            self.assertFalse(self.resources.inventory()[0]['ready'])  # persisted intent before each mutation
+        else:
+            self.reads.append(path)
+        if path == '/api/v1/auth/me':
+            data = dict(id=1, role=self.role, run_mode=self.mode)
+        elif path == ADMIN + '/compliance':
+            data = dict(required=False, acknowledgement=dict(admin_user_id=self.owner))
+        elif path == ADMIN + '/users/1':
+            data = dict(id=1, role=self.role, status='active')
+        elif path == ACCOUNTS + '/42':
+            if method == 'PUT':
+                self.assertEqual(body, {'group_ids': [9, 3, 10]})
+                self.accounts[42] = account(42, body['group_ids'])
+            data = self.accounts[42]
+        elif path == ACCOUNTS and query['group'] == 'ungrouped':
+            data = page(r for r in self.accounts.values() if not r.get('group_ids'))
+        elif path == ACCOUNTS:
+            self.assertEqual((query['group'], query['lite']), ('10', 'true'))
+            data = page(r for r in self.accounts.values() if 10 in r['group_ids'])
+        elif path == GROUPS and method == 'POST':
+            self.assertEqual(body, dict(name='指纹测试-A42', platform='openai', is_exclusive=True,
+                                        subscription_type='standard', rate_multiplier=1))
+            data = self.groups[10] = dict(body, id=10, status='active', fallback_group_id=None,
+                                          fallback_group_id_on_invalid_request=None,
+                                          model_routing_enabled=False, model_routing=None)
+        elif path == GROUPS:
+            data = page(self.groups.values())
+        elif path == GROUPS + '/10':
+            data = self.groups[10]
+        elif path == GROUPS + '/10/api-keys':
+            data = page(k for k in self.keys.values() if k['group_id'] == 10)
+        elif path == KEYS and method == 'POST':
+            self.assertRegex(request.headers.get('Idempotency-Key', ''), '^helper-fpd-[0-9a-f]{64}$')
+            self.assertEqual(body, {'name': '指纹测试-A42'})
+            data = self.keys[6] = dict(id=6, user_id=1, name=body['name'], key='fixture-probe',
+                                       group_id=None, status='active')
+        elif path == KEYS or path == ADMIN + '/users/1/api-keys':
+            data = page(self.keys.values())
+        elif path == KEYS + '/6':
+            if method == 'PUT':
+                self.assertEqual(body, {'status': 'inactive'})
+                self.keys[6].update(body)
+            data = self.keys[6]
+        elif path == ADMIN + '/api-keys/6' and method == 'PUT':
+            self.assertEqual(body, {'group_id': 10})
+            if not self.bind_error:
+                self.keys[6].update(body)
+            data = dict(api_key=self.keys[6], auto_granted_group_access=True, granted_group_id=10)
+        elif path == ADMIN + '/usage':
+            self.assertEqual(dict(query), dict(page='1', page_size='4', sort_by='id', sort_order='desc',
+                                               api_key_id='6', exact_total='true'))
+            data = page(reversed(self.usage))
+        else:
+            self.fail(f'unexpected {method} {path}')
+        data = deepcopy(data)
+        error = self.intercept(method, path, data)
+        if error or (self.bind_error and path == ADMIN + '/api-keys/6'):
+            return httpx.Response(error or 503, text='fixture-probe')
+        return httpx.Response(200, json={'code': 0, 'data': data})
+
+    async def preview(self):
+        return await self.resources.preview(42, 1, JWT)
+
+    async def prepare(self, preview=None):
+        info = preview or await self.preview()
+        return await self.resources.prepare(42, 1, JWT, info['revision'])
+
+    def add_usage(self, n=3):
+        for i in range(n):
+            uid = 107 + len(self.usage) * 7
+            self.usage.append(dict(id=uid, request_id=f'local:{uid}', user_id=1, account_id=42,
+                                   api_key_id=6, group_id=10, model=MODEL, upstream_model='provider-internal'))
+
+    async def test_preview_preserves_business_bindings_and_reuses_registered_ids_only(self):
+        original = deepcopy((self.accounts, self.groups, self.keys))
+        plan = await self.preview()
+        self.assertEqual(plan, await self.preview())
+        self.assertEqual(plan['original_groups'], [9, 3])
+        self.assertFalse(plan['ready'])
+        self.assertFalse(self.writes or self.resources.inventory())
+        row = await self.prepare(plan)
+        self.assertEqual(row, dict(account_id=42, owner_id=1, group_id=10, key_id=6, group_name='指纹测试-A42',
+                                   key_name='指纹测试-A42', ready=True, stage='ready'))
+        self.assertEqual(self.accounts[42]['account_groups'][:2], original[0][42]['account_groups'])
+        self.assertEqual(self.accounts[43], original[0][43])
+        self.assertEqual(self.groups[9], original[1][9])
+        self.assertEqual(self.keys[5], original[2][5])
+        self.resources = self.reopen()
+        self.assertEqual(self.resources.inventory(), [row])
+        self.assertEqual(await self.prepare(), row)
+        with self.assertRaises(UpstreamError):
+            await self.prepare(plan)
+        self.assertEqual(len(self.writes), 4)
+        for secret in ('fixture-probe', 'fixture-admin', JWT, 'ordinary'):
+            self.assertNotIn(secret, repr((plan, row, self.store.ledger_list(''))))
+        self.site += '/other'
+        self.assertEqual(self.resources.inventory(), [])
+        with self.assertRaises(UpstreamError):
+            await self.resources.begin(42, MODEL)
+
+    async def test_actor_permissions_and_incomplete_or_reordered_bindings(self):
+        for field, invalid in [('owner', 2), ('owner', True), ('mode', 'simple'), ('role', 'user')]:
+            with self.subTest(field=field), patch.object(self, field, invalid), self.assertRaises(UpstreamError):
+                await self.preview()
+        for change in ({'priority': 0}, {'priority': True}, {'account_id': 43}, {'group_id': 3}):
+            with patch.dict(self.accounts[42]['account_groups'][0], change), self.assertRaises(UpstreamError):
+                await self.preview()
+        for change in ({'account_groups': []}, {'group_ids': None}, {'group_ids': [9, 9]}, {'platform': 'composite'}):
+            with patch.dict(self.accounts[42], change), self.assertRaises(UpstreamError):
+                await self.preview()
+        self.intercept = lambda m, p, d: 403 if p == ADMIN + '/compliance' else None
+        with self.assertRaises(UpstreamError) as denied:
+            await self.prepare()
+        self.assertEqual(denied.exception.status, 403)
+        self.assertFalse(self.writes)
+
+    async def test_omitted_empty_membership_requires_independent_ungrouped_confirmation(self):
+        del self.accounts[42]['group_ids'], self.accounts[42]['account_groups']
+        self.assertEqual((await self.preview())['original_groups'], [])
+        self.intercept = lambda m, p, d: d.update(items=[], total=0) if p == ACCOUNTS else None
+        with self.assertRaises(UpstreamError):
+            await self.preview()
+        self.assertFalse(self.writes)
+
+    async def test_mixed_channel_warning_precedes_any_write(self):
+        self.accounts[42]['platform'] = 'anthropic'
+        with self.assertRaisesRegex(UpstreamError, '混合渠道'):
+            await self.preview()
+        self.assertFalse(self.writes)
+
+    async def test_dedicated_key_cannot_be_used_for_normal_models(self):
+        await self.prepare()
+        self.assertEqual([r['id'] for r in await self.upstream.admin_model_keys()], [5])
+        self.assertEqual([r['id'] for r in await self.upstream.benchmark_keys()], [5])
+        with self.assertRaises(UpstreamError):
+            await self.upstream.benchmark_key(6, 10)
+        with self.assertRaises(UpstreamError):
+            await self.upstream.probe_key(5, 9, 1)
+        with self.assertRaises(UpstreamError):
+            await self.upstream.probe_key(6, 10, 2)
+        self.assertEqual(await self.upstream.probe_key(6, 10, 1), self.keys[6]['key'])
+        self.keys[6]['group_id'] = 9
+        self.assertEqual([r['id'] for r in await self.upstream.benchmark_keys()], [5])
+
+    async def test_no_adoption_of_same_name_or_existing_key(self):
+        with patch.dict(self.groups[9], name='指纹测试-A42'), self.assertRaises(UpstreamError):
+            await self.prepare()
+        self.assertFalse(self.resources.inventory() or self.writes)
+        def substitute(method, path, data):
+            if path == KEYS and method == 'POST':
+                data['id'] = 5
+        self.intercept = substitute
+        with self.assertRaises(UpstreamError):
+            await self.prepare()
+        self.assertIsNone(self.resources.inventory()[0]['key_id'])
+        self.assertEqual(len(self.writes), 3)
+        self.assertEqual(self.keys[5]['group_id'], 9)
+
+    async def test_revision_and_immediate_prewrite_read_prevent_business_group_overwrite(self):
+        info = await self.preview()
+        self.accounts[42] = account(42, [3, 9])
+        with self.assertRaises(UpstreamError):
+            await self.prepare(info)
+        self.assertFalse(self.writes)
+        self.accounts[42] = account(42, [9, 3])
+        def change(method, path, data):
+            if path == GROUPS and method == 'POST':
+                self.accounts[42] = account(42, [9, 3, 8])
+        self.intercept = change
+        with self.assertRaises(UpstreamError):
+            await self.prepare(info)
+        self.assertEqual(len(self.writes), 1)
+        self.assertEqual(self.resources.inventory()[0]['group_id'], 10)
+        with self.assertRaises(UpstreamError):
+            await self.prepare()
+        self.assertEqual(len(self.writes), 1)
+
+    async def test_uncertain_group_never_adopted_or_recreated(self):
+        self.intercept = lambda m, p, d: 503 if p == GROUPS and m == 'POST' else None
+        with self.assertRaises(UpstreamError):
+            await self.prepare()
+        self.resources = self.reopen()
+        self.assertIsNone(self.resources.inventory()[0]['group_id'])
+        with self.assertRaisesRegex(UpstreamError, '重复创建'):
+            await self.prepare()
+        self.assertEqual(len(self.writes), 1)
+
+    async def test_cancelled_key_readback_cleans_up_without_swallowing_cancellation(self):
+        def cancel_once(method, path, data):
+            if path == KEYS + '/6':
+                self.intercept = lambda m, p, d: None
+                raise asyncio.CancelledError()
+        self.intercept = cancel_once
+        with self.assertRaises(asyncio.CancelledError):
+            await self.prepare()
+        self.assertEqual(self.keys[6]['status'], 'inactive')
+        self.assertEqual(self.resources.inventory()[0]['stage'], 'key_disabled')
+
+    async def test_uncertain_create_never_replayed_after_restart(self):
+        self.intercept = lambda m, p, d: 503 if p == KEYS and m == 'POST' else None
+        with self.assertRaisesRegex(UpstreamError, '停用'):
+            await self.prepare()
+        self.resources = self.reopen()
+        self.assertFalse(self.resources.inventory()[0]['ready'])
+        with self.assertRaisesRegex(UpstreamError, '停用'):
+            await self.prepare()
+        self.assertEqual(len(self.writes), 3)
+
+    async def test_interrupted_account_and_key_binds_resume_only_from_readback(self):
+        for path in (ACCOUNTS + '/42', ADMIN + '/api-keys/6'):
+            self.intercept = lambda m, p, d: 503 if p == path and m == 'PUT' else None
+            with self.assertRaises(UpstreamError):
+                await self.prepare()
+            self.resources = self.reopen()
+        self.assertTrue((await self.prepare())['ready'])
+        self.assertEqual(len(self.writes), 4)
+
+    async def test_failed_key_binding_disables_only_confirmed_unbound_key(self):
+        self.bind_error = True
+        with self.assertRaisesRegex(UpstreamError, '已停用'):
+            await self.prepare()
+        self.assertEqual(self.keys[6]['status'], 'inactive')
+        self.assertEqual(self.keys[5]['status'], 'active')
+        self.assertEqual(self.resources.inventory()[0]['stage'], 'key_disabled')
+        with self.assertRaises(UpstreamError):
+            await self.prepare()
+        self.assertEqual(len(self.writes), 5)
+
+    async def test_never_disable_or_rebind_if_key_moved(self):
+        def moved(method, path, data):
+            if path == KEYS + '/6':
+                data['group_id'] = 9
+        self.intercept = moved
+        with self.assertRaisesRegex(UpstreamError, '原站核对'):
+            await self.prepare()
+        self.assertEqual(len(self.writes), 3)
+
+    async def test_generation_change_during_remote_read_stops_all_further_calls(self):
+        def rebind(method, path, data):
+            if path == GROUPS + '/10':
+                self.generation += 1
+        self.intercept = rebind
+        with self.assertRaises(UpstreamError):
+            await self.prepare()
+        self.assertEqual(self.reads[-1], GROUPS + '/10')
+        self.assertEqual(len(self.writes), 1)
+
+    async def test_routing_fallback_mixed_members_and_unschedulable_account_are_blocked(self):
+        await self.prepare()
+        for change in ({'fallback_group_id': 9}, {'fallback_group_id_on_invalid_request': 3}, {'is_exclusive': False},
+                       {'platform': 'composite'}, {'model_routing_enabled': True}, {'account_count': 2},
+                       {'rate_multiplier': True}, {'subscription_type': 'subscription'}):
+            with patch.dict(self.groups[10], change), self.assertRaises(UpstreamError):
+                await self.resources.begin(42, MODEL)
+        with patch.dict(self.keys, {7: dict(self.keys[6], id=7)}), self.assertRaises(UpstreamError):
+            await self.resources.begin(42, MODEL)
+        with patch.dict(self.accounts[42], schedulable=False), self.assertRaises(UpstreamError):
+            await self.resources.begin(42, MODEL)
+        with patch.dict(self.keys[6], user_id=2), self.assertRaises(UpstreamError):
+            await self.resources.begin(42, MODEL)
+        with patch.dict(self.keys[6], quota=1, quota_used=1), self.assertRaises(UpstreamError):
+            await self.prepare()
+        key, evidence = await self.resources.begin(42, MODEL)
+        self.assertEqual(key, 'fixture-probe')
+        self.add_usage()
+        self.accounts[43] = account(43, [9, 10])
+        with self.assertRaises(UpstreamError):
+            await self.resources.verify(evidence)
+        self.assertEqual(len(self.writes), 4)
+
+    async def test_round_exact_usage_handles_history_delayed_logging_and_repeat(self):
+        await self.prepare()
+        self.add_usage(15)
+        _, evidence = await self.resources.begin(42, MODEL)
+        self.add_usage(2)
+        with patch('helper.fingerprint_resources.asyncio.sleep', side_effect=lambda _: self.add_usage(1)) as sleep:
+            await self.resources.verify(evidence)
+            self.assertEqual(sleep.await_count, 1)
+        _, next_round = await self.resources.begin(42, MODEL)
+        self.add_usage()
+        await self.resources.verify(next_round)
+        with self.assertRaises(UpstreamError):
+            await self.resources.verify(evidence)
+        self.assertNotIn(MODEL, repr(self.store.ledger_list('')))
+
+    async def test_last_account_check_rejects_membership_or_schedulability_changes(self):
+        await self.prepare()
+        _, evidence = await self.resources.begin(42, MODEL)
+        self.add_usage()
+        await self.resources.verify(evidence)
+        await self.resources.before_stop(evidence)
+        for change in ({'schedulable': False}, account(42, [3, 10])):
+            with patch.dict(self.accounts[42], change), self.assertRaises(UpstreamError):
+                await self.resources.before_stop(evidence)
+
+    async def test_round_rejects_wrong_or_ambiguous_usage_and_site_changes(self):
+        await self.prepare()
+        self.add_usage(1)
+        _, evidence = await self.resources.begin(42, MODEL)
+        self.add_usage()
+        for change in ({'api_key_id': 7}, {'user_id': True}, {'model': 'unrelated'}, {'group_id': 9},
+                       {'account_id': 43}, {'id': self.usage[1]['id']}, {'request_id': self.usage[1]['request_id']}):
+            with self.subTest(change=change), patch.dict(self.usage[-1], change), self.assertRaises(UpstreamError):
+                await self.resources.verify(evidence)
+        with patch.dict(self.usage[0], id=100), self.assertRaises(UpstreamError):
+            await self.resources.verify(evidence)
+        self.usage.pop()
+        with patch('helper.fingerprint_resources.asyncio.sleep') as sleep, self.assertRaises(UpstreamError):
+            await self.resources.verify(evidence)
+        self.assertLessEqual(sleep.await_count, 5)
+        self.reads.clear()
+        self.generation += 1
+        with self.assertRaises(UpstreamError):
+            await self.resources.verify(evidence)
+        self.assertFalse(self.reads)
+
+    async def test_invalid_page_or_fourth_delayed_log_prevents_attribution(self):
+        await self.prepare()
+        _, evidence = await self.resources.begin(42, MODEL)
+        self.add_usage()
+        for change in ({'total_is_lower_bound': True}, {'total': 4}, {'page': 2}):
+            self.intercept = lambda m, p, d: d.update(change) if p == ADMIN + '/usage' else None
+            with self.assertRaises(UpstreamError):
+                await self.resources.verify(evidence)
+        def replaced(method, path, data):
+            if path == GROUPS + '/10':
+                self.usage[-1]['id'] += 1
+        self.intercept = replaced
+        with self.assertRaises(UpstreamError):
+            await self.resources.verify(evidence)
+
+        def extra(method, path, data):
+            if path == GROUPS + '/10':
+                self.add_usage(1)
+        self.intercept = extra
+        with self.assertRaises(UpstreamError):
+            await self.resources.verify(evidence)

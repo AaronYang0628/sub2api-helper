@@ -373,7 +373,7 @@ class AutomationTests(unittest.IsolatedAsyncioTestCase):
                 self.upstream.reads.clear()
                 self.upstream.credit_writes.clear()
                 def change_after_snapshot(uid, count):
-                    if uid == 99 and count == 2:
+                    if uid == 99 and count == 1:
                         self.upstream.users[uid].update(changes)
                 self.upstream.before_user_read = change_after_snapshot
                 report = await self.engine.run(self.rewards(), NOW.replace(month=month))
@@ -482,7 +482,7 @@ class AutomationTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_frozen_winner_becoming_disabled_is_skipped_without_replacement(self):
         def disable(user_id, count):
-            if user_id == 1 and count >= 2:
+            if user_id == 1 and count >= 1:
                 self.upstream.users[1]["status"] = "disabled"
         self.upstream.before_user_read = disable
         report = await self.engine.run(self.rewards(), NOW)
@@ -582,7 +582,7 @@ class AutomationTests(unittest.IsolatedAsyncioTestCase):
     async def test_dual_honor_claim_closes_other_choice_before_credit(self):
         self.upstream.spending[1]["tokens"] = ECONOMICAL_MIN_TOKENS
         report = await self.engine.run(self.rewards(economical_enabled=True), NOW)
-        self.assertEqual(self.upstream.reads[2], 2, "one eligibility recheck for both awards")
+        self.assertEqual(self.upstream.reads[2], 1, "one eligibility recheck for both awards")
         self.assertEqual(self.upstream.credit_writes, [])
         claims = self.engine.pending_claims_for_user(2, NOW)
         self.assertEqual([a["award_id"] for a in claims], ["rank-2", "economical"])
@@ -656,7 +656,7 @@ class AutomationTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_eligibility_read_failures_do_not_freeze_or_consume_claim(self):
         def fail_recheck(uid, count):
-            if uid == 3 and count == 2:
+            if uid == 3 and count == 1:
                 raise UpstreamError("unavailable")
 
         self.upstream.before_user_read = fail_recheck

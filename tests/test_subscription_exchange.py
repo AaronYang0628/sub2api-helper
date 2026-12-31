@@ -202,8 +202,10 @@ class SubscriptionExchangeTests(unittest.IsolatedAsyncioTestCase):
         self.api.rows = [subscription(), subscription(group_id=5, status='suspended', id=39)]
         view = await self.exchange.list_member_offers(self.identity, 'en-US')
         self.assertEqual(view['balance'], '25.13')
-        self.assertEqual([o['group_id'] for o in view['offers']], [3, 5])
-        live, suspended = view['offers']
+        self.assertEqual([o['group_id'] for o in view['offers']], [3, 4, 5, 9])
+        live, exclusive, suspended, missing_flag = view['offers']
+        self.assertEqual(exclusive['subscription_status'], 'none')
+        self.assertFalse(missing_flag['will_reset'])
         self.assertEqual(set(live), {'id', 'group_id', 'group_name', 'platform', 'title', 'description',
                                     'validity_days', 'price', 'daily_limit_usd', 'weekly_limit_usd',
                                     'monthly_limit_usd', 'subscription_status', 'current_expires_at',
@@ -216,20 +218,31 @@ class SubscriptionExchangeTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(suspended['blocked_reason'])
         for private in ('never-return', 'private-group-data', 'member-jwt', 'allowed_groups', 'user_id', 'is_exclusive'):
             self.assertNotIn(private, json.dumps(view))
-        with self.error(409):
-            await self.quote('4')
+        for unavailable in ('6', '7', '8', 'not-listed'):
+            with self.subTest(offer=unavailable), self.error(409):
+                await self.quote(unavailable)
         with self.error(409, '暂停'):
             await self.quote('5')
-        self.identity['profile']['allowed_groups'] = [4]
-        self.api.user['allowed_groups'] = [4]
         view = await self.exchange.list_member_offers(self.identity, 'en-US,zh')
-        self.assertEqual([o['group_id'] for o in view['offers']], [3, 4, 5])
         self.assertEqual(view['offers'][0]['group_name'], '订阅组')
-        q = await self.quote('4')
-        self.api.user['allowed_groups'] = []
-        with self.error(409):
-            await self.redeem(q)
         self.assert_writes()
+
+    async def test_exclusive_subscription_is_purchasable_without_prior_group_access(self):
+        self.api.groups[0]['is_exclusive'] = True
+        self.api.groups.append(GROUP | {'id': 4, 'is_exclusive': True})  # never listed by the operator
+        self.identity['profile']['balance'] = self.api.user['balance'] = '0'
+        view = await self.exchange.list_member_offers(self.identity)
+        self.assertEqual([o['group_id'] for o in view['offers']], [3])
+        with self.error(400, '余额不足'):
+            await self.quote()
+        self.assert_writes()
+        self.identity['profile']['balance'] = self.api.user['balance'] = '20'
+        q = await self.quote()
+        self.assertFalse(q['will_reset'])
+        self.assertTrue((await self.redeem(q))['ok'])
+        self.assert_writes('deduct', 'grant')
+        self.assertEqual(self.api.user['allowed_groups'], [])
+        self.assertEqual(self.api.rows[0]['group_id'], 3)
 
     async def test_invalid_balances_and_wrong_ownership_fail_closed(self):
         self.identity['profile'].pop('balance')

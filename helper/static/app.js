@@ -142,7 +142,13 @@ async function api(path, method = 'GET', body, options = {}) {
       disconnected();
     }
     const detail = data?.detail || data?.message || `请求失败 (${response.status})`;
-    throw Object.assign(new Error(typeof detail === 'string' ? detail : JSON.stringify(detail)), { status: response.status });
+    let message = typeof detail === 'string' ? detail : JSON.stringify(detail);
+    const retry = response.headers.get('Retry-After');
+    if (retry && path.startsWith('/automations/') && !/\d+\s*(秒|分钟)/.test(message)) {
+      const seconds = /^\d+$/.test(retry) ? Number(retry) : Math.ceil((Date.parse(retry) - Date.now()) / 1000);
+      if (Number.isSafeInteger(seconds) && seconds > 0) message += `（${seconds} 秒后可重试）`;
+    }
+    throw Object.assign(new Error(message), { status: response.status });
   }
   return options.etag ? { data, etag: response.headers.get('etag') } : data;
 }
@@ -639,33 +645,26 @@ async function editAutomation(item = {}) {
     }
     const previewContent = el('div', { class: 'inline-preview-body' },
       null);
-    let previewEpoch = 0;
     let previewDirty = false;
     const loadInlinePreview = async () => {
-      if (!item.id) return;
-      if (previewDirty) {
-        previewContent.replaceChildren(el('p', { class: 'caption', 'data-preview-stale': 'true' }, '规则参数已修改，请保存后重新预览。'));
-        return;
-      }
-      const reqEpoch = ++previewEpoch;
+      if (!previewButton || previewButton.disabled) return;
+      previewButton.disabled = true;
       previewContent.replaceChildren(el('p', { class: 'caption' }, '正在加载已保存规则的执行预览…'));
       try {
         const preview = await api(`/automations/${item.id}/preview`, 'POST');
-        if (reqEpoch !== previewEpoch || previewDirty) return;
+        if (previewDirty) return;
         const actions = Array.isArray(preview.actions) ? preview.actions : [];
         const period = preview.period || preview.month;
         previewContent.replaceChildren(
           period ? el('p', { class: 'caption' }, `结算周期：${typeof period === 'object' ? JSON.stringify(period) : period}（按已保存规则计算）`) : null,
           previewTable(actions));
       } catch (error) {
-        if (reqEpoch !== previewEpoch || previewDirty) return;
-        previewContent.replaceChildren(el('p', { class: 'form-error' }, errorText(error)));
-      }
+        if (!previewDirty) previewContent.replaceChildren(el('p', { class: 'form-error' }, errorText(error)));
+      } finally { previewButton.disabled = previewDirty; }
     };
     const previewButton = item.id ? button('加载预览', loadInlinePreview, 'small') : null;
     const invalidateInlinePreview = () => {
       if (!item.id) return;
-      previewEpoch++;
       previewDirty = true;
       if (previewButton) previewButton.disabled = true;
       previewContent.replaceChildren(el('p', { class: 'caption', 'data-preview-stale': 'true' }, '规则参数已修改，请保存后重新预览。'));
@@ -743,24 +742,45 @@ function previewTable(items) {
   const keys = [...new Set(values.flatMap(item => automationEntries(item).map(([key]) => key)))];
   return table(keys.map(key => automationFieldLabels[key] || key), values.map(item => row(keys.map(key => el('span', {}, automationValue(key, item[key]))))));
 }
-async function previewAutomation(item) {
+async function previewAutomation(item, trigger) {
+  if (trigger.disabled) return;
+  trigger.disabled = true;
   try {
     const preview = await api(`/automations/${item.id}/preview`, 'POST');
+    if (!trigger.isConnected || editor.open) return; // Never replace a newer editor or its draft.
     const actions = Array.isArray(preview.actions) ? preview.actions : [];
     const skipped = Array.isArray(preview.skipped) ? preview.skipped : [];
     const errors = Array.isArray(preview.errors) ? preview.errors : [];
     const period = preview.period || preview.month;
     const body = el('div', { class: 'dialog-body automation-preview' }, notice(`作用范围：${automationScope(item)}。本次预览 ${actions.length} 个动作，跳过 ${skipped.length} 条${errors.length ? `，另有 ${errors.length} 条检查错误` : ''}。`), preview.frozen ? notice('本月名单和金额已冻结，按原结算记录处理；修改规则不会重复发奖。', 'warning') : null, preview.truncated ? notice('今天有消耗的用户数量已达到上游明细的上限，结果可能不完整。', 'warning') : null, period ? el('p', { class: 'caption' }, `结算周期：${typeof period === 'object' ? JSON.stringify(period) : period}`) : null, el('h3', { class: 'preview-title' }, '拟执行的变更'), previewTable(actions), skipped.length ? [el('h3', { class: 'preview-title' }, '跳过的记录'), previewTable(skipped)] : null, errors.length ? [el('h3', { class: 'preview-title' }, '无法完成检查的记录'), previewTable(errors)] : null);
     const footer = el('div', { class: 'dialog-footer' }, button('关闭', () => editor.close()));
+    const runError = el('div', { class: 'form-error', role: 'alert' });
     if (item.enabled && actions.length) footer.append(button('确认执行', async event => {
+      const control = event.currentTarget;
+      if (control.disabled) return;
       const detail = actions.slice(0, 12).map(a => typeof a === 'object' ? automationEntries(a).map(([k, v]) => `${automationFieldLabels[k] || k}: ${automationValue(k, v)}`).join('，') : String(a)).join('\n');
       if (!confirm(`确认执行「${item.name}」？\n作用范围：${automationScope(item)}\n共 ${actions.length} 个动作：\n${detail}${actions.length > 12 ? '\n其余动作详见预览表。' : ''}\n执行前将重新校验条件。`)) return;
-      const control = event.currentTarget; control.disabled = true;
-      try { const result = await api(`/automations/${item.id}/run`, 'POST'); toast('执行已完成，请查看结果与执行记录。'); body.append(el('h3', { class: 'preview-title' }, '执行结果'), notice(`已执行 ${result.executed || 0} 个动作，${(result.errors || []).length} 条错误。`, result.errors?.length ? 'warning' : 'success'), ...(result.actions?.length ? [previewTable(result.actions)] : []), ...(result.errors?.length ? [previewTable(result.errors)] : [])); control.remove(); } catch (error) { toast(errorText(error), true); control.disabled = false; }
+      control.disabled = true;
+      runError.remove();
+      try {
+        const result = await api(`/automations/${item.id}/run`, 'POST');
+        toast('执行已完成，请查看结果与执行记录。');
+        body.append(el('h3', { class: 'preview-title' }, '执行结果'), notice(`已执行 ${result.executed || 0} 个动作，${(result.errors || []).length} 条错误。`, result.errors?.length ? 'warning' : 'success'), ...(result.actions?.length ? [previewTable(result.actions)] : []), ...(result.errors?.length ? [previewTable(result.errors)] : []));
+        control.remove();
+      } catch (error) {
+        if (editor.open && editor.contains(body)) {
+          runError.textContent = errorText(error);
+          body.append(runError);
+          runError.scrollIntoView({ block: 'nearest' });
+        } else if (trigger.isConnected) toast(errorText(error), true);
+        control.disabled = false;
+      }
     }, 'primary'));
     if (!item.enabled) body.append(notice('此规则尚未启用。可先核对预览内容，启用规则后再执行。', 'warning'));
     editor.replaceChildren(el('div', { class: 'dialog-header' }, el('h2', {}, `规则预览 · ${item.name}`), button('✕', () => editor.close(), 'ghost', { 'aria-label': '关闭' })), body, footer); editor.showModal();
-  } catch (error) { toast(errorText(error), true); }
+  } catch (error) {
+    if (trigger.isConnected) toast(errorText(error), true);
+  } finally { trigger.disabled = false; }
 }
 function settlementContent(settlements, automations, error) {
   const history = settlements.flatMap(settlement => (settlement.actions || []).map(action => ({
@@ -1954,7 +1974,7 @@ function filterControl(select) {
   return el('div', { class: 'history-select' }, select, helperIcon('chevronRight'));
 }
 function mailHistoryCard(version) {
-  const view = { page: 1, size: 20, kind: 'all', total: 0, maxId: null, rows: [], loading: true, error: '', seq: 0, failedPage: 1, failedSize: 20 };
+  const view = { page: 1, size: 20, kind: 'all', total: 0, maxId: null, rows: [], loading: true, error: '', seq: 0 };
   const subtitleText = el('span');
   const bodyWrap = el('div', { class: 'audit-body' }, el('div', { class: 'loading' }, el('span', { class: 'spinner' }), '正在读取邮件发送记录…'));
   const pagerWrap = el('div', { class: 'audit-pager' });
@@ -1983,13 +2003,27 @@ function mailHistoryCard(version) {
       if (current()) content.replaceChildren(notice(errorText(error), 'error'));
     }
   }
+  async function deleteHistory(item, control) {
+    if (control.disabled || !confirm(`确认删除邮件发送记录 #${item.id}？\n仅删除 Helper 中的记录和已留存的加密正文，无法恢复。不会撤回或重发邮件，也不影响用户标记、提醒台账和审计记录。`)) return;
+    control.disabled = true;
+    try {
+      await api(`/mail-history/${item.id}`, 'DELETE');
+      if (version !== generation || !node.isConnected) return;
+      toast('邮件发送记录已删除');
+      await loadPage(view.page, view.size);
+    } catch (error) {
+      if (version === generation) toast(errorText(error), true);
+    } finally { control.disabled = false; }
+  }
   function mailTable(rows) {
-    return table(['时间', '用户', '类型', '规则 / 主题', '内容'], rows.map(item => row([
+    return table(['时间', '用户', '类型', '规则 / 主题', '操作'], rows.map(item => row([
       fmtTime(item.at),
       nameCell(item.recipient || '—', item.username ? `${item.username} · #${item.user_id}` : item.user_id != null ? `#${item.user_id}` : ''),
       mailHistoryBadge(item.kind),
       el('div', { class: 'wrap' }, nameCell(item.subject || '—', item.rule_name || (item.kind === 'manual_native' ? '原站页内发送' : ''))),
-      item.has_content ? button('查看内容', () => showContent(item), 'link') : el('span', { class: 'caption' }, '未留存正文')
+      el('div', { class: 'button-group' },
+        item.has_content ? button('查看内容', () => showContent(item), 'link') : el('span', { class: 'caption' }, '未留存正文'),
+        button('删除', event => deleteHistory(item, event.currentTarget), 'link danger'))
     ])));
   }
   function paint() {
@@ -1997,7 +2031,7 @@ function mailHistoryCard(version) {
     subtitleText.textContent = view.error || view.loading || !view.total ? '' : `共 ${view.total} 条记录`;
     subtitleLine.hidden = !subtitleText.textContent;
     bodyWrap.replaceChildren(view.error
-      ? el('div', { class: 'card-body' }, notice(`邮件发送记录读取失败：${view.error}`, 'error'), button('重试', () => loadPage(view.failedPage, view.failedSize), 'small'))
+      ? el('div', { class: 'card-body' }, notice(`邮件发送记录读取失败：${view.error}`, 'error'), button('重试', () => loadPage(view.page, view.size), 'small'))
       : view.rows.length ? mailTable(view.rows) : empty('暂无邮件发送记录'));
     paintPager();
     if (refocus) pagerWrap.querySelector('[aria-current="page"]')?.focus({ preventScroll: true });
@@ -2024,9 +2058,9 @@ function mailHistoryCard(version) {
   }
   async function loadPage(page, size, clamped = false) {
     const request = ++view.seq;
+    // A delete can finish while a new filter or page is loading. Refresh the latest selection.
+    view.page = page;
     view.size = size;
-    view.failedPage = page;
-    view.failedSize = size;
     bodyWrap.classList.add('is-loading');
     bodyWrap.setAttribute('aria-busy', 'true');
     pagerWrap.classList.add('is-loading');
@@ -2120,6 +2154,7 @@ function exchangeForm(settings, saved) {
   const feedback = el('div', { class: 'form-error', role: 'alert' });
   const controls = el('fieldset', { class: 'exchange-fields' },
     el('label', { class: 'check-row' }, enabled, '启用自助余额兑换订阅'),
+    el('p', { class: 'caption' }, '启用的套餐面向所有已登录用户开放购买，包括专属订阅组。仅供指定用户使用的套餐请勿启用。'),
     !groups.length ? notice('没有启用中的订阅分组，请先在原站设置。', 'warning') : null,
     offers, el('div', { class: 'button-group' }, add, submit));
   function updateLimit() { add.disabled = !groups.length || offers.childElementCount >= 32; }
@@ -2320,7 +2355,7 @@ async function automationsPage() {
       toast(enabled ? '规则已启用' : '规则已暂停');
     }, item.enabled ? '已启用' : '已暂停'),
     el('div', { class: 'button-group' },
-      button('预览 / 执行', () => previewAutomation(item), 'link'),
+      button('预览 / 执行', event => previewAutomation(item, event.currentTarget), 'link'),
       button('编辑', () => editAutomation(item), 'link'),
       button('删除', () => { if (confirm(`确认删除「${item.name}」？已冻结的结算记录会保留。`)) run(() => api(`/automations/${item.id}`, 'DELETE'), '规则已删除', 'automations'); }, 'link danger'))
   ]));

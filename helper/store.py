@@ -441,6 +441,13 @@ class Store:
                 return None
             return self._mail_vault().open_mail(scope_key, history_id, row["content_sealed"])
 
+    def delete_mail_history(self, scope, history_id) -> bool:
+        """Remove only the archived message, never its user marks or reminder ledger."""
+        with self._lock, self._db:
+            scope_key, _ = self._mail_scope(scope, bind=False)
+            return self._db.execute("DELETE FROM mail_history WHERE scope=? AND id=?",
+                                    (scope_key, history_id)).rowcount == 1
+
     def record_mail(self, *, scope="", kind, user_id, recipient="", username="",
                     rule_id=None, rule_name="", subject="", body=None, actor_id=None, at=None,
                     tone=None, tone_label=""):

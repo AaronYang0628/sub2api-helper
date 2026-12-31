@@ -166,7 +166,7 @@ class AutomationEngine:
                 self.store.update("automations", rule["id"], attempt | {"last_error": "; ".join(errors) or None})
                 results.append(result)
             except Exception as exc:
-                detail = type(exc).__name__
+                detail = exc.detail if not balance_rule and isinstance(exc, UpstreamError) else type(exc).__name__
                 self.store.update("automations", rule["id"], attempt | {"last_error": detail})
                 self.store.audit("automation.tick", rule["id"], "error", detail)
                 results.append({"rule_id": rule["id"], "errors": [detail], "executed": 0})
@@ -260,6 +260,7 @@ class AutomationEngine:
             if not isinstance(rows, list):
                 raise ValueError("Monthly spending list is incomplete")
             eligible, seen = [], set()
+            directory = None
             for row in rows:
                 user_id = _id(row.get("user_id"))
                 if user_id in seen:
@@ -268,7 +269,14 @@ class AutomationEngine:
                 spending = _number(row.get("actual_cost"))
                 if spending <= 0:
                     continue
-                user = await self.upstream.get_user(user_id)
+                if "role" in row and "status" in row:
+                    user = {"id": user_id, "role": row["role"], "status": row["status"]}
+                else:
+                    # Older adapters return usage only. Recheck the directory
+                    # once, never issue a detail read for each candidate.
+                    if directory is None:
+                        directory = {u["id"]: u for u in await self.upstream.list_users()}
+                    user = directory.get(user_id)
                 if _reward_eligible(user, user_id, include):
                     tokens = row.get("tokens", 0)
                     if type(tokens) is not int or tokens < 0:
@@ -337,6 +345,8 @@ class AutomationEngine:
                 try:
                     user = await self.upstream.get_user(uid)
                 except Exception as exc:
+                    if isinstance(exc, UpstreamError) and exc.status == 429:
+                        raise  # No intent yet. Surface Retry-After and defer settlement.
                     plan["errors"].append(f"Reward eligibility {uid}: {type(exc).__name__}")
                     return
                 eligible[uid] = _reward_eligible(user, uid, snapshot.get("ranking_admins") is True)

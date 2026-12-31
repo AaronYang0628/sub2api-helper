@@ -450,6 +450,9 @@ class UpstreamTests(unittest.IsolatedAsyncioTestCase):
         def handler(request):
             if request.url.path.endswith("/users"):
                 return success({"total": 1, "items": [{"id": 1, "role": "user", "status": "active"}]})
+            if request.url.path.endswith("/users-trend"):
+                return success({"start_date": "2026-10-01", "end_date": "2026-10-31", "granularity": "month",
+                                "trend": [{"user_id": 1, "date": "2026-10", "requests": 5, "tokens": 9, "actual_cost": 1}]})
             return success({"total_actual_cost": 10 ** 400, "total_requests": 5, "total_tokens": 9})
 
         adapter = await self.use_adapter(handler)
@@ -624,13 +627,19 @@ class UpstreamTests(unittest.IsolatedAsyncioTestCase):
             paths.append(request.url.path)
             if request.url.path == "/api/v1/admin/users":
                 return success({"total": 53, "items": [{"id": user_id, "role": "admin" if user_id == 1 else "user", "status": "disabled" if user_id == 2 else "active"} for user_id in range(1, 54)]})
-            self.assertEqual(request.url.path, "/api/v1/admin/usage/stats")
             self.assertEqual(request.url.params["timezone"], "Asia/Shanghai")
             self.assertEqual(request.url.params["start_date"], "2026-10-01")
             self.assertEqual(request.url.params["end_date"], "2026-10-31")
+            self.assertNotIn("user_id", request.url.params)
+            if request.url.path == "/api/v1/admin/dashboard/users-trend":
+                self.assertEqual(request.url.params["granularity"], "month")
+                self.assertGreater(int(request.url.params["limit"]), 53)
+                return success({"start_date": "2026-10-01", "end_date": "2026-10-31", "granularity": "month",
+                                "trend": [{"date": "2026-10", "user_id": uid, "requests": 5, "tokens": 9,
+                                           "actual_cost": uid} for uid in range(1, 54)]})
+            self.assertEqual(request.url.path, "/api/v1/admin/usage/stats")
             self.assertEqual(request.url.params["nocache"], "true")
-            uid = int(request.url.params["user_id"])
-            return success({"total_actual_cost": uid, "total_requests": 5, "total_tokens": 9})
+            return success({"total_actual_cost": sum(range(1, 54)), "total_requests": 5 * 53, "total_tokens": 9 * 53})
 
         adapter = await self.use_adapter(handler)
         rows = await adapter.monthly_spending("2026-10-01", "2026-10-31", "Asia/Shanghai")

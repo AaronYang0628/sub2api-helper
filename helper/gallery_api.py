@@ -190,7 +190,7 @@ def project_comparison(data, allowed, visible_ids):
 
 
 def install_gallery_api(admin_api, portal_api, gallery, upstream, config_provider, admin, portal, module_access, limit,
-                        named_groups, binding_generation=lambda: 0):
+                        named_groups, binding_generation=lambda: 0, reserved=lambda: (set(), set())):
     async def binding():
         # Capture before the auth dependency awaits its upstream checks.
         return config_provider().sub2api_url, binding_generation()
@@ -238,6 +238,9 @@ def install_gallery_api(admin_api, portal_api, gallery, upstream, config_provide
     @admin_api.post("/gallery/test", status_code=202, dependencies=[Depends(admin)])
     async def test_generation(value: GalleryTest, request: Request):
         limit(request, "gallery.run", 5)
+        groups, keys = reserved()
+        if value.group_id in groups or value.key_id in keys:
+            raise HTTPException(409, '指纹验证专用资源不能用于画廊')
         return await gallery.start_test(value.group_id, value.model_dump(exclude={"group_id", "prompt"}), value.prompt)
 
     @admin_api.get("/gallery/test/{test_id}", dependencies=[Depends(admin)])
@@ -262,7 +265,10 @@ def install_gallery_api(admin_api, portal_api, gallery, upstream, config_provide
 
         (groups, group_error), (keys, key_error) = await asyncio.gather(
             catalog(upstream.list_groups), catalog(upstream.benchmark_keys))
-        return {"groups": [{key: row.get(key) for key in ("id", "name", "platform", "status")} for row in groups],
+        hidden, reserved_keys = reserved()
+        keys = [item for item in keys if item.get('id') not in reserved_keys and item.get('group_id') not in hidden]
+        return {"groups": [{key: row.get(key) for key in ("id", "name", "platform", "status")} for row in groups
+                           if row.get('id') not in hidden],
                 "keys": keys, "group_error": group_error, "key_error": key_error}
 
     @admin_api.get("/gallery/feed", dependencies=[Depends(binding), Depends(admin)])
