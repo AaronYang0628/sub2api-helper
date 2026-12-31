@@ -2,7 +2,7 @@
 'use strict';
 const assert = require('node:assert/strict');
 
-module.exports = async function run({ page, origin, calls, resourceReads, fingerprint, dialog, close, schedules }) {
+module.exports = async function run({ page, origin, calls, resourceReads, fingerprint, dialog, close, schedules, directory }) {
   const frames = () => page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
   const row = id => page.locator(`tr[data-row-id="${id}"]`);
   const bar = page.locator('.helper-fp-bar'), toggle = bar.getByRole('button');
@@ -13,13 +13,16 @@ module.exports = async function run({ page, origin, calls, resourceReads, finger
   const operations = () => calls.slice(start).filter(c => c.path.startsWith(path)).map(c => [c.method, c.path.slice(path.length), c.body]);
   const resource = { ready: true, group_name: 'Gemini 分组', key_name: '密钥 1', group_id: 4, key_id: 2, stage: 'ready' };
   fingerprint.items = [{ account_id: 1, group_id: 4, key_id: null, group_name: resource.group_name }];
-  let state = { enabled: false, model: '', expected: '', api: 'responses', method: 'text', interval_minutes: 30, threshold: 95,
+  const mismatch = { at: '2026-12-31T05:40:00Z', status: 'failed', manual: true, prediction: 'gpt-5.6-luna', probability: 0.99974487, message: '模型指纹不符' };
+  const models = [{ id: 'gpt-6.3-astra', supported: true }, { id: 'gpt-5.6-luna', supported: true }, { id: 'alias', supported: false }];
+  let state = { enabled: false, model: '', api: 'responses', method: 'text', interval_minutes: 30, threshold: 95,
     isolated: false, running: false, last: null, next_at: null, resource: null };
-  let preview, count = 0;
+  let preview, count = 0, items = models;
   fingerprint.reply = ({ path: url, body }, send) => {
     switch (url.slice(path.length)) {
+      case '/models': return items ? send(200, { items }) : send(502, { detail: '模拟模型读取失败' });
       case '':
-        if (state.running) state = { ...state, running: false, last: { at: '2026-11-01T00:00:00Z', status: 'failed', manual: true, prediction: '<img src=x>', probability: 0.94, message: '指纹不符' } };
+        if (state.running) state = { ...state, running: false, last: { ...mismatch, model: preview.model } };
         break;
       case '/preview':
         preview = body;
@@ -43,44 +46,72 @@ module.exports = async function run({ page, origin, calls, resourceReads, finger
   assert.equal(await panel.evaluate(n => n.open), false);
   assert.deepEqual(operations(), [], 'opening a schedule does not load or run a fingerprint test');
   await panel.locator('summary').click();
-  await panel.getByLabel('请求模型').fill('probe-model');
+  const picker = panel.getByRole('combobox', { name: '请求模型' });
+  const trial = panel.getByRole('button', { name: '立即验证' });
+  const result = panel.locator('.helper-fp-result');
+  await picker.locator('option[value="alias"]').waitFor({ state: 'attached' });
+  assert.equal(await picker.locator('option[value="alias"]').isDisabled(), true);
+  assert.equal(await panel.locator('input[name=model], [name=expected]').count(), 0);
+  assert.equal(await trial.isDisabled(), true, 'no implicit model choice');
+  await picker.selectOption('gpt-6.3-astra');
   assert.equal(await dialog.locator('.modal-footer button[type=submit]').isDisabled(), true, 'shared schedule stays read-only');
   assert.equal(await panel.getByLabel('验证间隔').inputValue(), '30');
-  assert.deepEqual(operations(), [['GET', '', undefined]]);
+  assert.deepEqual(operations(), [['GET', '', undefined], ['GET', '/models', undefined]]);
   await click('立即验证');
   await panel.getByText(/最多发出 3 次模型请求/).waitFor();
-  assert.deepEqual(operations().at(-1), ['POST', '/preview', { action: 'test', model: 'probe-model', expected: 'probe-model', api: 'responses', method: 'text', interval_minutes: 30 }]);
+  assert.deepEqual(operations().at(-1), ['POST', '/preview', { action: 'test', model: 'gpt-6.3-astra', api: 'responses', method: 'text', interval_minutes: 30 }]);
   assert.match(await panel.innerText(), /#3、#5/);
   await click('返回修改');
-  assert.equal(operations().length, 2, 'backing out costs nothing');
-  await panel.getByLabel('预期指纹').fill('reference');
+  assert.equal(operations().length, 3, 'backing out of provisioning costs nothing');
   await panel.getByLabel('验证方法').selectOption('double');
   await panel.getByLabel('接口协议').selectOption('cc');
   await click('立即验证');
   await panel.getByText(/最多发出 6 次模型请求/).waitFor();
-  assert.equal(await panel.getByLabel('请求模型').isDisabled(), true);
-  await panel.getByRole('button', { name: '确认付费验证一次' }).evaluate(button => { button.click(); button.click(); });
-  await panel.getByText(/正在验证/).waitFor();
+  assert.equal(await picker.isDisabled(), true);
+  await panel.getByRole('button', { name: '创建测试资源并验证' }).evaluate(button => { button.click(); button.click(); });
+  await panel.getByText(/正在验证，完成后/).waitFor();
   assert.deepEqual(operations().at(-1), ['POST', '/confirm', { token: `one-use-${count}` }]);
-  await panel.getByText(/指纹不符/).waitFor({ timeout: 10000 });
+  await result.getByText('试测未通过 · 模型指纹不符').waitFor({ timeout: 10000 });
   assert.equal(operations().filter(([, op]) => op === '/confirm').length, 1);
-  assert.equal(await panel.locator('img').count(), 0);
-  assert.match(await panel.innerText(), /上次试测：.*94%/);
-  assert.equal(await panel.getByLabel('预期指纹').inputValue(), 'reference', 'a test and its poll preserve the draft');
+  assert.equal(await result.getAttribute('data-tone'), 'failed');
+  assert.equal(await result.evaluate(n => getComputedStyle(n).backgroundColor), 'rgb(254, 242, 242)');
+  assert.deepEqual(await result.locator('dd').allTextContents(), ['gpt-6.3-astra', 'gpt-5.6-luna', '99.974487%']);
+  assert.match(await result.innerText(), /试测未改变账号调度/);
+  assert.equal(await picker.inputValue(), 'gpt-6.3-astra', 'a test and its poll preserve the draft');
+  await dialog.screenshot({ path: `${directory}/fingerprint-mismatch.png` });
+  await picker.selectOption('gpt-5.6-luna');
+  assert.equal(await result.locator('dd').first().textContent(), 'gpt-6.3-astra', 'draft is not the recorded request');
+  await picker.selectOption('gpt-6.3-astra');
+  const beforeDirect = operations().length;
+  await trial.evaluate(button => { button.click(); button.click(); });
+  await panel.getByText(/正在验证，完成后/).waitFor();
+  assert.equal(await result.count(), 0, 'a previous failure cannot be mistaken for the pending test');
+  assert.deepEqual(operations().slice(beforeDirect).map(([, op]) => op), ['/preview', '/confirm'], 'one click reuses the existing resources with no payment prompt');
+  await panel.locator('summary').getByText('上次试测未通过').waitFor({ timeout: 10000 });
+  assert.equal(operations().filter(([, op]) => op === '/models').length, 1, 'polling never re-fetches the model picker');
   await panel.getByLabel('验证方法').selectOption('image');
   await panel.getByLabel('验证间隔').selectOption('720');
   await panel.getByLabel('接口协议').selectOption('gemini');
   await click('启用定时验证');
   await panel.getByText(/每 720 分钟/).waitFor();
-  assert.deepEqual(operations().at(-1), ['POST', '/preview', { action: 'enable', model: 'probe-model', expected: 'reference', api: 'gemini', method: 'image', interval_minutes: 720 }]);
+  assert.deepEqual(operations().at(-1), ['POST', '/preview', { action: 'enable', model: 'gpt-6.3-astra', api: 'gemini', method: 'image', interval_minutes: 720 }]);
   assert.match(await panel.innerText(), /复用专属测试组/);
   assert.match(await panel.innerText(), /95%.*停止整个账号/);
   await click('确认启用定时验证');
   await panel.getByText(/定时验证：已启用/).waitFor();
   await close();
   state.isolated = state.stop_unconfirmed = true;
-  await open(); await panel.locator('summary').click();
+  state.last = { ...mismatch, manual: false, prediction: '<img src=x>' };
+  fingerprint.summary = { enabled: true, isolated: true, stop_unconfirmed: true, last: { status: 'failed', manual: false } };
+  items = null;
+  await open();
+  await panel.locator('summary').getByText('隔离中 · 停调度待确认').waitFor();
+  await panel.locator('summary').click();
   await panel.getByText(/已隔离此账号。原站停止调度尚未确认/).waitFor();
+  await panel.getByText('模拟模型读取失败').waitFor();
+  assert.equal(await result.locator('dd').first().textContent(), '未记录', 'do not infer the request from saved settings');
+  assert.equal(await panel.locator('img').count(), 0);
+  assert.doesNotMatch(await result.innerText(), /本次试测/);
   await click('停用验证'); await click('确认停用验证');
   await panel.getByText(/定时验证：未启用/).waitFor();
   assert.equal(state.isolated, true);
@@ -88,11 +119,43 @@ module.exports = async function run({ page, origin, calls, resourceReads, finger
   await panel.getByRole('button', { name: '启用定时验证' }).waitFor();
   assert.deepEqual(operations().slice(-2), [['POST', '/disable', undefined], ['POST', '/release', undefined]]);
   assert(!calls.slice(start).some(c => c.method === 'PUT'), 'fingerprint actions never save the schedule');
+  assert.equal(await trial.isDisabled(), true);
+  items = [];
+  await click('重新读取模型');
+  await panel.getByText('原站未返回该账号的模型。').waitFor();
+  assert.equal(await trial.isDisabled(), true);
+  items = models;
+  await click('重新读取模型');
+  await picker.locator('option[value="alias"]').waitFor({ state: 'attached' });
+  assert.equal(await picker.inputValue(), 'gpt-6.3-astra');
   await close();
+  fingerprint.summary = { enabled: false, last: { status: 'failed', manual: true } };
+  state.last = { ...mismatch, model: 'very-long-model-name-'.repeat(6) };
+  await open();
+  await panel.locator('summary').getByText('上次试测未通过').waitFor();
+  await panel.locator('summary').click();
+  await result.waitFor();
+  const viewport = page.viewportSize();
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.evaluate(() => document.documentElement.classList.add('dark'));
+  await frames();
+  assert.equal(await result.evaluate(n => getComputedStyle(n).color), 'rgb(254, 202, 202)');
+  assert(await dialog.locator('.modal-body').evaluate(n => n.scrollWidth <= n.clientWidth + 1), 'model IDs wrap on narrow screens');
+  await page.evaluate(() => document.documentElement.classList.remove('dark'));
+  await page.setViewportSize(viewport);
+  await close();
+  fingerprint.summary = undefined;
   state.resource = { ...resource, ready: false, stage: 'key_disabled' };
+  state.last = { status: 'error', manual: false, message: '无法归属' };
   await open(); await panel.locator('summary').click();
   await panel.getByText(/未绑定的 Key 已停用/).waitFor();
+  assert.equal(await result.getAttribute('data-tone'), 'error');
   assert.match(await panel.innerText(), /密钥 1（#2）/);
+  await close();
+  state.last = { ...mismatch, status: 'passed', message: '指纹匹配', model: mismatch.prediction };
+  await open(); await panel.locator('summary').click();
+  await result.getByText('试测通过').waitFor();
+  assert.equal(await result.getAttribute('data-tone'), 'passed');
   await close();
   // An AccountGroupsCell badge without an actual group ID is ambiguous, even on
   // the right account. Neither another account nor an editor may be affected.
@@ -208,7 +271,7 @@ module.exports = async function run({ page, origin, calls, resourceReads, finger
   assert.equal(await mobileSelect.evaluate(n => n.indeterminate), true, 'original selection semantics restored');
   assert.equal(resourceReads.length, before + 4);
   assert.deepEqual(await page.evaluate(() => fixture.keyReads()), []);
-  return ['fingerprint preview, explicit paid test, status refresh, independent enable/disable/release',
+  return ['account model picker, one-click fingerprint test, failure/unknown/pass states, independent enable/disable/release',
     'ID-only folding, ambiguous account badges, pagination, session and route cleanup',
     'controlled select-all on desktop/mobile, selected test key and virtualized/ambiguous list fallbacks'];
 };

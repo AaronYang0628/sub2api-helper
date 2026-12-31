@@ -259,6 +259,8 @@
     book: 'M12 5.5c-3-2-6-2-9-1v14c3-1 6-1 9 1 3-2 6-2 9-1v-14c-3-1-6-1-9 1Zm0 0v14',
     card: 'M2.25 8.25h19.5M2.25 10.5h19.5M6.75 15h3.75M5.25 4.5h13.5a3 3 0 0 1 3 3v9a3 3 0 0 1-3 3H5.25a3 3 0 0 1-3-3v-9a3 3 0 0 1 3-3Z',
     trophy: 'M6 3h12v6a6 6 0 1 1-12 0V3Zm0 2H2v2a5 5 0 0 0 5 5m11-7h4v2a5 5 0 0 1-5 5m-5 3v4m-4 2h8m-6-2h4',
+    alert: 'M12 9v4m0 3h.01M10.3 4.2 2.6 18a2 2 0 0 0 1.7 3h15.4a2 2 0 0 0 1.7-3L13.7 4.2a2 2 0 0 0-3.4 0Z',
+    check: 'M9 12l2 2 4-5m6 3a9 9 0 1 1-18 0 9 9 0 0 1 18 0Z',
     x: 'M6 18L18 6M6 6l12 12',
   };
   function element(tag, properties = {}, ...children) {
@@ -628,15 +630,17 @@
   }
   // This panel is a sibling of the schedule form. Its preview never saves a schedule,
   // and a shared (read-only) time window doesn't prevent managing this account's test.
-  function fingerprintPanel(view, id, submit) {
+  function fingerprintPanel(view, id, submit, initial) {
     const path = `/accounts/${id}/fingerprint`, identity = state.observedToken;
     const summary = element('summary', {}, '定时指纹验证');
     const status = element('div', { class: 'helper-fp-status', 'aria-live': 'polite' });
     const notice = element('div', { class: 'helper-fp-notice' });
     const panel = element('details', { class: 'helper-native-fingerprint' }, summary);
     const live = () => view.current() && panel.isConnected && currentKind() === 'accounts' && token() === identity;
-    const model = input('model', '', 'text', { required: true, autocomplete: 'off', maxlength: 150 });
-    const expected = input('expected', '', 'text', { placeholder: '默认同请求模型', autocomplete: 'off', maxlength: 150 });
+    const model = element('select', { class: 'input', name: 'model', required: true, disabled: true });
+    const modelNote = element('div', { class: 'helper-fp-notice' });
+    const modelField = field('请求模型', model);
+    modelField.append(modelNote);
     const select = (name, options) => element('select', { class: 'input', name },
       options.map(([value, label]) => element('option', { value }, label)));
     const api = select('api', [['responses', 'Responses'], ['cc', 'Chat Completions'], ['message', 'Messages'], ['gemini', 'Gemini']]);
@@ -644,50 +648,115 @@
     const interval = select('interval_minutes', [30, 60, 120, 360, 720, 1440].map(n => [n, n === 30 ? '30 分钟' : `${n / 60} 小时`]));
     const controls = element('div', { class: 'helper-native-shared-actions' });
     const fields = element('fieldset', { class: 'helper-native-form', hidden: true },
-      element('div', { class: 'helper-native-two' }, field('请求模型', model), field('预期指纹', expected, '可指定参考库中的模型名。')),
-      element('div', { class: 'helper-native-two' }, field('接口协议', api), field('验证间隔', interval)),
-      field('验证方法', method), message('定时验证中，指纹不匹配或置信度低于 95% 将停止整个账号的新调度。无有效结果时仅提示。'), controls);
+      element('div', { class: 'helper-native-two' }, modelField, field('接口协议', api)),
+      element('div', { class: 'helper-native-two' }, field('验证方法', method), field('验证间隔', interval)),
+      message('立即验证只试测，不改调度。定时验证发现模型不符或置信度低于 95% 时，会停止整个账号的新调度。无有效结果时仅提示。'), controls);
     panel.append(element('div', { class: 'helper-native-more-body' }, status, fields, notice));
     let data, busy = false, timer;
     const primary = (text, action) => button(text, action, 'btn btn-primary btn-sm');
     const secondary = (text, action) => button(text, action, 'btn btn-secondary btn-sm');
     const time = at => formatMailTime(at) || '暂无';
+    const test = secondary('立即验证', () => preview('test'));
+    const enable = primary('启用定时验证', () => preview('enable'));
+    function updateSelection() {
+      test.disabled = enable.disabled = model.disabled || !model.value || model.selectedOptions[0]?.disabled;
+    }
+    model.addEventListener('change', updateSelection);
+    async function loadModels() {
+      if (!live()) return;
+      modelNote.replaceChildren();
+      model.disabled = true;
+      model.replaceChildren(element('option', { value: '' }, '正在读取账号模型…'));
+      updateSelection();
+      try {
+        const { items } = await request(path + '/models');
+        if (!live()) return;
+        if (!Array.isArray(items) || items.some(item => typeof item?.id !== 'string' || !item.id || typeof item.supported !== 'boolean')) {
+          throw new Error('账号模型列表不完整。');
+        }
+        const saved = data.needs_reselection ? '' : data.model || data.last?.model;
+        const available = items.filter(item => item.supported);
+        model.replaceChildren(element('option', { value: '', disabled: true }, available.length ? '请选择模型' : '暂无可验证模型'),
+          ...items.map(item => element('option', { value: item.id, disabled: !item.supported },
+            item.supported ? item.id : `${item.id}（指纹库未收录）`)));
+        model.value = available.some(item => item.id === saved) ? saved : '';
+        model.disabled = !available.length;
+        if (!available.length) modelNote.append(message(items.length ? '指纹库尚未收录该账号的模型。' : '原站未返回该账号的模型。', 'warning'));
+        else if (data.model && saved && !model.value) modelNote.append(message('原模型已不可验证，请重新选择。', 'warning'));
+      } catch (error) {
+        if (!live()) return;
+        model.replaceChildren(element('option', { value: '' }, '无法读取账号模型'));
+        modelNote.append(message(errorMessage(error), 'error'));
+      }
+      if (model.disabled) modelNote.append(secondary('重新读取模型', loadModels));
+      updateSelection();
+    }
+    const modeLabel = job => !job.enabled ? '未启用' : job.needs_reselection ? '已暂停' : '已启用';
+    function renderSummary(job) {
+      const { last, isolated, running } = job;
+      summary.textContent = `定时指纹验证 · ${modeLabel(job)}`;
+      const failed = last?.status === 'failed';
+      const flag = isolated ? (job.stop_unconfirmed ? '隔离中 · 停调度待确认' : '已隔离')
+        : running ? '正在验证' : failed ? `上次${last.manual ? '试测' : '验证'}未通过`
+        : last?.status === 'error' ? '上次无有效结果' : job.needs_reselection ? '请重选模型' : '';
+      if (flag) summary.append(element('span', { class: 'helper-fp-flag', 'data-tone': isolated || failed && !running ? 'failed' : running ? 'running' : 'error' }, flag));
+    }
+    if (initial) renderSummary(initial);
+    function resultBox(last) {
+      const passed = last.status === 'passed', failed = last.status === 'failed';
+      const source = last.manual === true ? '试测' : last.manual === false ? '定时验证' : '验证';
+      const label = passed ? '通过' : failed ? '未通过' : '无有效结果';
+      const title = `${source}${label}${failed && last.message ? ' · ' + last.message : ''}`;
+      const box = element('div', { class: 'helper-fp-result', 'data-tone': passed ? 'passed' : failed ? 'failed' : 'error' },
+        element('div', { class: 'helper-fp-heading' }, element('strong', {}, icon(passed ? 'check' : 'alert'), title),
+          element('time', {}, time(last.at))));
+      if (!passed && !failed && last.message) box.append(element('p', {}, last.message));
+      const details = element('dl');
+      const add = (key, value) => details.append(element('dt', {}, key), element('dd', {}, value));
+      add('请求模型', last.model || '未记录');
+      if (last.prediction) add('识别模型', last.prediction);
+      if (Number.isFinite(last.probability)) add('识别置信度', `${+(last.probability * 100).toFixed(6)}%`);
+      box.append(details);
+      if (last.manual) box.append(element('p', {}, '本次试测未改变账号调度。'));
+      else if (failed && !data.isolated) box.append(element('p', {}, '当前未隔离此账号。'));
+      return box;
+    }
     function render(result) {
       if (typeof result?.enabled !== 'boolean' || typeof result.isolated !== 'boolean') throw new Error('指纹验证状态不完整。');
-      if (!data) {
-        model.value = result.model || '';
-        expected.value = result.expected === result.model ? '' : result.expected || '';
-        api.value = result.api || 'responses'; method.value = result.method || 'text'; interval.value = result.interval_minutes || 30;
-      }
+      const first = !data, runningChanged = data && !!data.running !== !!result.running;
       data = result;
+      if (first) {
+        api.value = result.api || 'responses'; method.value = result.method || 'text'; interval.value = result.interval_minutes || 30;
+        loadModels();
+      }
       const { enabled, isolated, resource, last, running } = data;
-      const mode = enabled ? '已启用' : '未启用';
-      summary.textContent = `定时指纹验证 · ${mode}${isolated ? ' · 已隔离' : ''}`;
+      renderSummary(data);
       const named = (name, id) => (name || '未创建') + (id ? `（#${id}）` : '');
-      const lines = [element('div', {}, `定时验证：${mode} · 下次：${time(data.next_at)}`),
+      const lines = [element('div', {}, `定时验证：${modeLabel(data)} · 下次：${time(data.next_at)}`),
         element('div', {}, `单账号分组：${named(resource?.group_name, resource?.group_id)}`),
         element('div', {}, `专用普通 Key：${named(resource?.key_name, resource?.key_id)}`)];
-      if (last) {
-        const label = { passed: '通过', failed: '未通过', error: '未能验证' }[last.status] || '未知';
-        const probability = Number.isFinite(last.probability) ? `${+(last.probability * 100).toFixed(6)}%` : '';
-        const source = last.manual === true ? '试测' : last.manual === false ? '定时验证' : '';
-        lines.push(element('div', {}, `上次${source}：${[time(last.at), label, last.prediction, probability, last.message].filter(Boolean).join(' · ')}`));
-      } else lines.push(element('div', {}, '上次：暂无验证记录'));
-      status.replaceChildren(element('div', { class: 'helper-native-summary' }, lines));
+      status.replaceChildren();
+      if (running) status.append(loadingMessage('正在验证，完成后将自动更新结果…'));
+      if (isolated) status.append(message(`Helper 已隔离此账号。${data.stop_unconfirmed ? '原站停止调度尚未确认，请立即核对调度开关！' : '已确认停止新调度。'}停用验证不会解除隔离。`, 'error'));
+      if (!running && last) status.append(resultBox(last));
+      else if (!running) lines.push(element('div', {}, '上次：暂无验证记录'));
+      if (data.needs_reselection) status.append(message('旧配置的请求模型与判定模型不同，已暂停自动验证。请重新选择模型并保存定时验证。', 'warning'));
+      status.append(element('div', { class: 'helper-native-summary' }, lines));
       if (resource && !resource.ready) {
         const stage = { creating_group: '测试组创建结果不明', group_created: '已创建测试组', binding_account: '账号绑定待确认',
           account_bound: '已绑定账号', creating_key: 'Key 创建结果不明', key_created: '已创建 Key', binding_key: 'Key 绑定待确认',
           disabling_key: 'Key 停用待确认', key_disabled: '未绑定的 Key 已停用' }[resource.stage];
         status.append(message(`资源尚未就绪（${stage || '待核对'}）。请先核对原站的分组和 Key，切勿重复创建。`, 'warning'));
       }
-      if (isolated) status.append(message(`Helper 已隔离此账号。${data.stop_unconfirmed ? '原站停止调度尚未确认，请立即核对调度开关！' : '请核对原站调度开关。'}停用验证或保存启停时段均不会解除隔离。`, 'error'));
-      if (running) status.append(loadingMessage('正在验证，完成后将自动更新结果…'));
       fields.hidden = false;
       controls.replaceChildren();
-      if (!running && !isolated) controls.append(secondary('立即验证', () => preview('test')),
-        primary(enabled ? '更新定时验证' : resource?.ready ? '启用定时验证' : '创建专属测试组并启用', () => preview('enable')));
+      if (!running && !isolated) {
+        enable.textContent = enabled ? '更新定时验证' : resource?.ready ? '启用定时验证' : '创建专属测试组并启用';
+        controls.append(test, enable);
+      }
       if (enabled) controls.append(secondary('停用验证', () => confirmChange('disable')));
       if (isolated) controls.append(secondary('解除隔离', () => confirmChange('release')));
+      if (panel.open && runningChanged) summary.scrollIntoView({ block: 'start' });
     }
     function poll() {
       clearTimeout(timer);
@@ -701,15 +770,24 @@
       clearTimeout(timer);
       notice.replaceChildren(loadingMessage(operation ? '正在提交，请勿重复操作…' : '正在读取指纹验证状态…'));
       try {
-        const result = await request(path + operation, operation ? 'POST' : 'GET', body);
+        let result = await request(path + operation, operation ? 'POST' : 'GET', body);
         if (!live()) return;
-        notice.replaceChildren();
-        if (operation === '/preview') showPreview(result, body);
-        else {
-          render(result);
-          fields.disabled = false;
-          if (operation && !result.running) notice.append(message('指纹验证设置已更新。', 'success'));
+        if (operation === '/preview') {
+          if (!result?.token || typeof result.ready !== 'boolean' || !Array.isArray(result.original_groups) ||
+              !result.group_name || !result.key_name || result.requests !== (body.method === 'double' ? 6 : 3)) {
+            throw new Error('预览信息不完整，请重新预览。');
+          }
+          if (body.action !== 'test' || !result.ready) return showPreview(result, body);
+          // Keep the same busy lock and single-use token through both requests.
+          if (!panel.open) { notice.replaceChildren(); fields.disabled = false; return; }
+          operation = '/confirm';
+          result = await request(path + operation, 'POST', { token: result.token });
+          if (!live()) return;
         }
+        notice.replaceChildren();
+        render(result);
+        fields.disabled = false;
+        if (operation && !result.running) notice.append(message('指纹验证设置已更新。', 'success'));
       } catch (error) {
         if (!live()) return;
         const unknown = operation && operation !== '/preview' && (!error.status || error.status >= 500);
@@ -719,9 +797,8 @@
       } finally { busy = false; poll(); }
     }
     function preview(action) {
-      if (fields.disabled) return;
-      if (!model.value.trim()) { model.value = ''; model.reportValidity(); return; }
-      load('/preview', { model: model.value.trim(), expected: expected.value.trim() || model.value.trim(), api: api.value,
+      if (fields.disabled || model.disabled || !model.value || model.selectedOptions[0].disabled) return;
+      load('/preview', { model: model.value, api: api.value,
         method: method.value, interval_minutes: Number(interval.value), action });
     }
     function confirmBox(label, lines, action) {
@@ -733,13 +810,9 @@
       back.focus();
     }
     function showPreview(result, settings) {
-      if (!result?.token || typeof result.ready !== 'boolean' || !Array.isArray(result.original_groups) ||
-          !result.group_name || !result.key_name || result.requests !== (settings.method === 'double' ? 6 : 3)) {
-        throw new Error('预览信息不完整，请重新预览。');
-      }
       const test = settings.action === 'test';
-      confirmBox(test ? '确认付费验证一次' : '确认启用定时验证', [
-        `账号 #${id} · ${settings.model} → ${settings.expected} · ${method.selectedOptions[0].textContent} · ${api.selectedOptions[0].textContent}`,
+      confirmBox(test ? '创建测试资源并验证' : '确认启用定时验证', [
+        `账号 #${id} · ${settings.model} · ${method.selectedOptions[0].textContent} · ${api.selectedOptions[0].textContent}`,
         `保留原分组：${result.original_groups.map(n => '#' + n).join('、') || '无'}。${result.ready ? '复用' : '准备'}专属测试组「${result.group_name}」和普通 Key「${result.key_name}」。请勿同时在原站编辑此账号。`,
         `${test ? '仅本次' : `每 ${settings.interval_minutes} 分钟验证一次，每次`}最多发出 ${result.requests} 次模型请求，消耗真实额度并占用账号并发。`,
         test ? '本次只显示结果，不改变定时设置或调度。' : '指纹不匹配或置信度低于 95% 时，停止整个账号的新调度，需手动解除隔离。',
@@ -899,7 +972,7 @@
         } catch (error) { if (view.current()) { feedback.textContent = errorMessage(error); feedback.hidden = false; } }
         finally { submit.disabled = readOnly || (useRule.checked && !enabledSchedules.length); saved(); }
       });
-      view.body.replaceChildren(form, fingerprintPanel(view, id, submit));
+      view.body.replaceChildren(form, fingerprintPanel(view, id, submit, data.fingerprint));
       view.footer.replaceChildren(button('取消', closeDialog), submit);
     } catch (error) { if (view.current()) { view.body.replaceChildren(message(errorMessage(error), 'error')); view.footer.replaceChildren(button('关闭', closeDialog)); } }
   }

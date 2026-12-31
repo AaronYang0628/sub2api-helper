@@ -272,7 +272,12 @@ def install_native_api(app, store, upstream, mailer, engine, config_provider, na
         async with engine._tick_lock:
             row = await account(account_id)
             plan, conflict, shared_plan = ownership(account_id)
-            return describe(row, plan, conflict, shared_plan)
+            result = describe(row, plan, conflict, shared_plan)
+            if engine.fingerprints:
+                summary = engine.fingerprints.describe(account_id, summary=True)
+                if summary:
+                    result['fingerprint'] = summary
+            return result
 
     @app.put(prefix + "/accounts/{account_id}/schedule")
     async def put_schedule(value: NativeSchedule, account_id: int = Path(gt=0), actor=Depends(native_admin)):

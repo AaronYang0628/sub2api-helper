@@ -515,6 +515,11 @@
     if (endpoint === 'session/revoke' && method === 'POST') return { ok: true };
     if (endpoint === 'native/fingerprint-resources' && method === 'GET') return { items: [] };
     if (/^accounts\/\d+\/fingerprint/.test(endpoint)) {
+      if (method === 'GET' && endpoint.endsWith('/models')) {
+        const account = accounts.find(item => item.id === Number(endpoint.split('/')[1]));
+        const models = { openai: ['gpt-6.3-astra', 'gpt-5.6-luna'], anthropic: ['claude-sonnet-5.6'], gemini: ['gemini-4-neon'] };
+        return { items: (models[account?.platform] || []).map(id => ({ id, supported: true })) };
+      }
       if (method === 'GET') return { enabled: false, isolated: false, running: false, threshold: 95, resource: null };
       return bad('静态演示不创建测试资源，也不会调用模型。', 409);
     }

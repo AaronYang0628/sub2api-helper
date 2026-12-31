@@ -275,6 +275,14 @@ class Upstream:
     async def list_accounts(self) -> list[dict[str, Any]]:
         return await self._list("/api/v1/admin/accounts", lite="true")
 
+    async def account_model_ids(self, account_id: int) -> list[str]:
+        """Request-side IDs from the native account test picker, not a group's gateway catalog."""
+        rows = await self.request("GET", f"/api/v1/admin/accounts/{self._id(account_id)}/models")
+        if not isinstance(rows, list) or any(not isinstance(row, dict) or not isinstance(row.get('id'), str)
+                                             for row in rows):
+            raise UpstreamError('sub2api 账号模型列表响应不兼容')
+        return list(dict.fromkeys(row['id'] for row in rows))
+
     async def list_users(self) -> list[dict[str, Any]]:
         return await self._list("/api/v1/admin/users", include_subscriptions="false")
 

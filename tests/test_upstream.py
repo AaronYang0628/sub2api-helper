@@ -34,6 +34,20 @@ class UpstreamTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([item["id"] for item in await adapter.list_accounts()], [1, 2, 3])
         self.assertEqual(pages, [1, 2, 3])
 
+    async def test_model_picker_reads_only_the_selected_account_request_ids(self):
+        def handler(request):
+            self.assertEqual((request.method, request.url.path), ('GET', '/api/v1/admin/accounts/23/models'))
+            self.assertEqual(request.headers['x-api-key'], adapter.admin_key)
+            self.assertNotIn('authorization', request.headers)
+            return success(rows)
+
+        adapter = await self.use_adapter(handler)
+        rows = [{'id': 'model-a', 'display_name': 'Model A', 'metadata': 'private'}, {'id': 'model-a'}, {'id': 'b'}]
+        self.assertEqual(await adapter.account_model_ids(23), ['model-a', 'b'])
+        for rows in (None, {'items': []}, [{'display_name': 'not an id'}], [{'id': 42}]):
+            with self.assertRaises(UpstreamError):
+                await adapter.account_model_ids(23)
+
     async def test_empty_list(self):
         adapter = await self.use_adapter(lambda request: success({"items": [], "total": 0}))
         self.assertEqual(await adapter.list_users(), [])

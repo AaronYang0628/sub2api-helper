@@ -26,7 +26,7 @@ else:
 
 
 NOW = datetime(2027, 1, 1, 9, 30, tzinfo=timezone.utc)
-FORM = dict(model='alias', expected='reference', method='text', api='responses', interval_minutes=30, action='enable')
+FORM = dict(model='reference', method='text', api='responses', interval_minutes=30, action='enable')
 RESOURCE = dict(account_id=2, owner_id=99, group_id=77, key_id=35, ready=True,
                 stage='ready', group_name='exclusive', key_name='dedicated')
 SCHEDULE = dict(name='business hours', account_ids=[2], enabled=True, start='09:00', end='18:00', timezone='UTC')
@@ -37,6 +37,7 @@ def mocks(case, service):
     case.enterContext(patch('helper.fingerprint_cli.reference_ids', return_value={'reference', 'other'}))
     case.enterContext(patch('helper.fingerprints._now', return_value=NOW))
     case.run_cli = case.enterContext(patch('helper.fingerprint_cli.run_probe', return_value=('reference', 0.95)))
+    service.upstream.account_model_ids = AsyncMock(return_value=['reference', 'other', 'not-in-bank'])
     service.resources.preview = AsyncMock(return_value=RESOURCE | {'original_groups': [3], 'revision': 'fresh'})
     service.resources.prepare = AsyncMock(return_value=RESOURCE)
     service.resources.inventory = Mock(return_value=[RESOURCE])
@@ -115,7 +116,9 @@ class JobTests(unittest.IsolatedAsyncioTestCase):
         self.api.set_schedulable.side_effect = TimeoutError('private data')
         state = await self.run_due()
         self.assertTrue(state['isolated'] and state['stop_unconfirmed'])
-        self.run_cli.assert_awaited_with(self.site.sub2api_url, 'only-test-key', 'alias', 'responses', image=True)
+        self.run_cli.assert_awaited_with(self.site.sub2api_url, 'only-test-key', 'reference', 'responses', image=True)
+        self.assertEqual(state['last']['model'], 'reference')
+        self.assertEqual(state['last']['message'], '模型指纹不符')
         self.assertNotIn('private data', repr(state))
         self.target['schedulable'] = False  # upstream actually applied the POST
         await self.engine.tick(NOW)
@@ -141,19 +144,52 @@ class JobTests(unittest.IsolatedAsyncioTestCase):
     async def test_manual_test_never_overwrites_timer_or_isolates(self):
         await self.setup_job()
         original = self.service.describe(2)
-        self.run_cli.return_value = ('other', 0.25)
+        self.run_cli.return_value = ('reference', 0.99974487)
         await self.setup_job(action='test', method='image', model='other')
         await self.service.worker
         state = self.service.describe(2)
         self.assertEqual(state['last']['status'], 'failed')
         self.assertTrue(state['last']['manual'])
+        self.assertEqual(state['last']['message'], '模型指纹不符')
+        self.assertEqual((state['model'], state['last']['model'], state['last']['prediction']), ('reference', 'other', 'reference'))
+        self.run_cli.assert_awaited_once_with(self.site.sub2api_url, 'only-test-key', 'other', 'responses', image=True)
         self.assertEqual({k:v for k,v in state.items() if k != 'last'}, {k:v for k,v in original.items() if k != 'last'})
         self.api.set_schedulable.assert_not_awaited()
         self.assertNotIn('only-test-key', repr(self.store.audits()) + repr(state))
 
+    async def test_legacy_alias_is_paused_until_reselected_same_name_jobs_continue(self):
+        await self.setup_job()
+        saved = self.service.jobs()['2']['settings']
+        self.assertNotIn('expected', saved)
+        self.service._save(2, settings=saved | {'expected': 'reference'})
+        self.assertEqual((await self.run_due())['last']['status'], 'passed')
+        self.service._save(2, settings=saved | {'expected': 'other'})
+        state = self.service.describe(2)
+        self.assertTrue(state['needs_reselection'])
+        self.assertNotIn('expected', state)
+        self.assertIsNone(state['next_at'])
+        self.service.tick(NOW + timedelta(hours=2))
+        self.assertIsNone(self.service.worker)
+        self.api.set_schedulable.assert_not_awaited()
+        await self.setup_job(model='other')
+        self.assertFalse(self.service.describe(2)['needs_reselection'])
+        self.run_cli.return_value = ('other', 1.0)
+        self.assertEqual((await self.run_due())['last']['status'], 'passed')
+
+    async def test_model_removed_after_enabling_does_not_bill_or_isolate(self):
+        await self.setup_job()
+        self.api.account_model_ids.return_value = ['other']
+        state = await self.run_due()
+        self.assertEqual(state['last']['status'], 'error')
+        self.assertEqual(state['last']['model'], 'reference')
+        self.assertIn('模型列表', state['last']['message'])
+        self.service.resources.begin.assert_not_awaited()
+        self.run_cli.assert_not_awaited()
+        self.api.set_schedulable.assert_not_awaited()
+
     async def test_unknown_model_no_result_and_expired_key_do_not_stop(self):
         with self.assertRaises(HTTPException):
-            await self.setup_job(expected='not-in-bank')
+            await self.setup_job(model='not-in-bank')
         self.service.resources.prepare.assert_not_awaited()
         await self.setup_job()
         self.run_cli.side_effect = [TimeoutError(), ProbeError('raw response'), ('other', None),
@@ -223,8 +259,33 @@ class FingerprintApiTests(unittest.TestCase):
         self.service = self.app.state.engine.fingerprints
         mocks(self, self.service)
 
+    def test_picker_scope_unsupported_models_and_forged_selection(self):
+        self.api.account_model_ids.return_value = ['reference', 'not-in-bank', '*', 'model-*', '<img>']
+        models = self.client.get(self.route + '/models', headers=self.auth)
+        self.assertEqual(models.json(), {'items': [{'id': 'reference', 'supported': True},
+                                                   {'id': 'not-in-bank', 'supported': False}]})
+        self.api.account_model_ids.assert_awaited_once_with(2)
+        self.client.get(self.route, headers=self.auth)
+        self.api.account_model_ids.assert_awaited_once()
+        for extra in ({'expected': 'other'}, {'model': 'other'}, {'model': 'not-in-bank'}):
+            response = self.client.post(self.route + '/preview', headers=self.auth, json=FORM | extra)
+            self.assertEqual(response.status_code, 422)
+        self.service.resources.preview.assert_not_awaited()
+        self.service.resources.prepare.assert_not_awaited()
+        self.run_cli.assert_not_awaited()
+
+    def test_collapsed_schedule_reports_failure_even_when_models_unavailable(self):
+        old = dict(status='failed', manual=True, prediction='other', probability=0.99974487)
+        self.service._save(2, last=old)
+        self.api.account_model_ids.side_effect = UpstreamError('列表不可用')
+        schedule = self.client.get('/_helper/api/accounts/2/schedule', headers=self.auth)
+        self.assertEqual(schedule.json()['fingerprint']['last'], {'status': 'failed', 'manual': True})
+        self.api.account_model_ids.assert_not_awaited()
+        self.assertEqual(self.client.get(self.route + '/models', headers=self.auth).status_code, 502)
+        self.assertEqual(self.client.get(self.route, headers=self.auth).json()['last'], old)
+
     def test_verified_admin_and_single_use_confirmation(self):
-        for path in (self.route, self.inventory):
+        for path in (self.route, self.inventory, self.route + '/models'):
             self.assertEqual(self.client.get(path).status_code, 401)
             self.assertEqual(self.client.get(path, headers={'Authorization': 'Bearer ' + 'ordinary-jwt'}).status_code, 403)
             self.assertEqual(self.client.get(path, headers=self.console).status_code, 401)

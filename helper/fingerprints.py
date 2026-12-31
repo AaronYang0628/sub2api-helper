@@ -31,7 +31,6 @@ STOPPED = '账号已被指纹验证隔离，请先在「定时 → 定时指纹�
 
 class Selection(Input):
     model: str = Field(pattern=MODEL)
-    expected: str = Field(pattern=MODEL)
     api: Literal['responses', 'cc', 'message', 'gemini']
     method: Literal['text', 'image', 'double']
     interval_minutes: Literal[30, 60, 120, 360, 720, 1440]
@@ -68,6 +67,12 @@ class Fingerprints:
     def jobs(self):
         return self.store.get_setting(self._key(), {})
 
+    @staticmethod
+    def _needs_reselection(job):
+        # An old A → B rule must not silently become an A → A isolation rule.
+        settings = job.get('settings', {})
+        return 'expected' in settings and settings['expected'] != settings.get('model')
+
     def _save(self, account_id, **patch):
         jobs = self.jobs()
         item = jobs.setdefault(str(account_id), {})
@@ -94,13 +99,21 @@ class Fingerprints:
         return ({r['group_id'] for r in rows if r.get('group_id')},
                 {r['key_id'] for r in rows if r.get('key_id')})
 
-    def describe(self, account_id):
+    def describe(self, account_id, *, summary=False):
         job = self.jobs().get(str(account_id), {})
+        state = {'enabled': bool(job.get('enabled')), 'needs_reselection': self._needs_reselection(job),
+                 'running': self.running_id == account_id, 'isolated': bool(job.get('isolated')),
+                 'stop_unconfirmed': bool(job.get('stop_unconfirmed'))}
+        last = job.get('last')
+        if summary:
+            # Flag failures on the collapsed panel without reading resources or fetching models.
+            if not job and not state['running']:
+                return None
+            return {**state, 'last': {k: last.get(k) for k in ('status', 'manual')} if last else None}
         resource = next((r for r in self.resources.inventory() if r['account_id'] == account_id), None)
-        return {**job.get('settings', {}), 'enabled': bool(job.get('enabled')), 'threshold': 95,
-                'running': self.running_id == account_id, 'isolated': bool(job.get('isolated')),
-                'stop_unconfirmed': bool(job.get('stop_unconfirmed')),
-                'last': job.get('last'), 'next_at': job.get('next_at'),
+        settings = job.get('settings', {})
+        return {**state, **{k: settings[k] for k in ('model', 'api', 'method', 'interval_minutes') if k in settings},
+                'threshold': 95, 'last': last, 'next_at': None if state['needs_reselection'] else job.get('next_at'),
                 'resource': {k: resource.get(k) for k in ('stage', 'ready', 'group_id', 'key_id',
                                                          'group_name', 'key_name')} if resource else None}
 
@@ -145,7 +158,7 @@ class Fingerprints:
             await self.upstream.set_schedulable(account_id, desired)
             if (await self._account(account_id))['schedulable'] != desired:
                 raise HTTPException(502, '调度恢复未确认，仍保留指纹隔离，请核对原站')
-        next_at = self._next(now, job['settings']) if job.get('enabled') else None
+        next_at = self._next(now, job['settings']) if job.get('enabled') and not self._needs_reselection(job) else None
         self._save(account_id, isolated=False, stop_unconfirmed=False, next_at=next_at, revision=secrets.token_hex(12))
         self.store.audit('fingerprint.release', account_id, detail=f'actor={actor_id} schedulable={desired}')
 
@@ -159,14 +172,23 @@ class Fingerprints:
         self._save(account_id, enabled=False, next_at=None, revision=secrets.token_hex(12))
         self.store.audit('fingerprint.disable', account_id, detail=f'actor={actor_id}')
 
+    async def models(self, account_id):
+        binding = self.site(), self.generation()
+        ids = await self.upstream.account_model_ids(account_id)
+        if binding != (self.site(), self.generation()):
+            raise UpstreamError('连接已变更，请重新打开账号', 409)
+        return [model for model in ids if re.fullmatch(MODEL, model)]
+
     async def preview(self, account_id, actor_id, jwt, selection):
         self.guard(account_id)
         if not fingerprint_cli.available():
             raise HTTPException(503, '当前 Helper 未安装指纹检测工具，请使用包含 lmfpd 的镜像')
-        if selection.expected not in fingerprint_cli.reference_ids():
-            raise HTTPException(422, '预期指纹不在当前 lmfpd 参考库中，请填写库中的模型 ID。')
+        if selection.model not in fingerprint_cli.reference_ids():
+            raise HTTPException(422, '当前指纹库尚未收录该模型，请重新选择。')
         binding = self.site(), self.generation()
         revision = self.jobs().get(str(account_id), {}).get('revision')
+        if selection.model not in await self.models(account_id):
+            raise HTTPException(422, '该账号不支持所选模型，请重新打开账号选择。')
         info = await self.resources.preview(account_id, actor_id, jwt)
         now = time.monotonic()
         self.previews = {k: v for k, v in self.previews.items() if v[0] > now}
@@ -205,7 +227,7 @@ class Fingerprints:
         due = []
         for uid, job in self.jobs().items():
             at = parse_time(job.get('next_at'))
-            if not job.get('enabled') or job.get('isolated') or not at or at > now:
+            if not job.get('enabled') or job.get('isolated') or self._needs_reselection(job) or not at or at > now:
                 continue
             if at < self.started_at:
                 # Missed during downtime: advance, don't replay a paid request.
@@ -238,8 +260,10 @@ class Fingerprints:
 
         probe = settings['method']
         try:
-            if settings['expected'] not in fingerprint_cli.reference_ids():
-                raise UpstreamError('当前检测库不包含预期指纹，请重新选择；未改变调度')
+            if settings['model'] not in fingerprint_cli.reference_ids():
+                raise UpstreamError('当前指纹库尚未收录该模型，请重新选择。')
+            if settings['model'] not in await self.models(account_id):
+                raise UpstreamError('该模型已不在账号的模型列表中，请重新选择。')
             for _ in range(2 if probe == 'double' else 1):
                 if not current():
                     return
@@ -255,7 +279,7 @@ class Fingerprints:
                         or not 0 <= probability <= 1):
                     raise ValueError('unranked')
                 await self.resources.verify(evidence)
-                mismatch = prediction != settings['expected']
+                mismatch = prediction != settings['model']
                 failed = mismatch or probability < THRESHOLD
                 result = {'status': 'failed' if failed else 'passed', 'prediction': prediction,
                           'probability': probability, 'message': '模型指纹不符' if mismatch else
@@ -279,7 +303,7 @@ class Fingerprints:
                     if not current():
                         return
                     changes.update(isolated=True, next_at=None, stop_unconfirmed=True)
-            result.update(at=_now().isoformat(), manual=manual)
+            result.update(at=_now().isoformat(), manual=manual, model=settings['model'])
             self._save(account_id, last=result, **changes)
             self.store.audit('fingerprint.result', account_id, 'error' if result['status'] == 'error' else 'ok',
                              f"manual={manual} method={probe} result={result['status']}")
@@ -313,6 +337,13 @@ def install_fingerprints(app, service, native_admin, limit):
     @app.get(ROOT)
     async def read(account_id: int = Path(gt=0, lt=2**53), identity=Depends(identify)):
         return service.describe(account_id)
+
+    @app.get(ROOT + '/models')
+    async def models(account_id: int = Path(gt=0, lt=2**53), identity=Depends(identify)):
+        bank = fingerprint_cli.reference_ids()
+        if not fingerprint_cli.available() or not bank:
+            raise HTTPException(503, '当前 Helper 缺少指纹检测工具或参考库，请检查安装。')
+        return {'items': [{'id': model, 'supported': model in bank} for model in await service.models(account_id)]}
 
     @app.post(ROOT + '/preview')
     async def preview(value: Selection, request: Request, account_id: int = Path(gt=0, lt=2**53), actor=Depends(identify)):

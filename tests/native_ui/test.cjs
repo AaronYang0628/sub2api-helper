@@ -193,6 +193,7 @@ const { chromium } = requireDependency(process.env.HELPER_PLAYWRIGHT_PATH || 'pl
           const inShared = value?.mode === 'rule' && value?.schedule_id === 10;
           return send(200, {
             account_id: id === 99 ? 100 : id,
+            fingerprint: id === 1 ? fingerprint.summary : undefined,
             account_name: id === 33 ? '循环复用后的账号' : '示例账号 ' + id,
             schedulable: observed.get(id) ?? false,
             managed: !!value && (value.mode === 'window' || inShared),
@@ -897,7 +898,7 @@ const { chromium } = requireDependency(process.env.HELPER_PLAYWRIGHT_PATH || 'pl
       await slow.close();
       userMailsMap.delete(21);
     }
-    const fingerprintChecks = await require('./fingerprint.cjs')({ page, origin, calls, resourceReads, fingerprint, dialog, close, schedules });
+    const fingerprintChecks = await require('./fingerprint.cjs')({ page, origin, calls, resourceReads, fingerprint, dialog, close, schedules, directory });
     assert(resourceReads.length > 0);
     for (const read of resourceReads) {
       assert.deepEqual([read.method, read.ui, read.bytes], ['GET', '1', 0]);
