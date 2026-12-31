@@ -163,6 +163,21 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
       { user_id: 105, rank: 1, award_type: 'rank', amount: '80', dual_honor: true, status: 'done', claimed_at: '2026-12-02T02:30:00Z' }] }
   ];
   const writes = [], errors = [], resources = [], pendingMetrics = [], requests = [];
+  const fpTime = '2026-12-31T05:40:00Z';
+  const fpAccounts = Array.from({ length: 13 }, (_, i) => ({ account_id: i + 1, account_name: `测试账号 ${i + 1}`, platform: 'openai',
+    status: 'active', schedulable: true, enabled: false, isolated: false, running: false, actions: [], version: `v${i}` }));
+  const fpPlan = { model: 'gpt-6.3-astra', method: 'text', api: 'responses', interval_minutes: 30, enabled: true,
+    next_at: '2026-12-31T06:10:00Z', actions: ['disable'], resource: { ready: true } };
+  const fpLast = { model: fpPlan.model, status: 'passed', prediction: fpPlan.model, probability: 0.98, manual: false,
+    message: '指纹匹配', at: fpTime, method: 'text', round: 1, api: 'responses', elapsed_ms: 15780 };
+  Object.assign(fpAccounts[1], fpPlan, { last: fpLast });
+  Object.assign(fpAccounts[2], fpPlan, { schedulable: false, last: fpLast, last_skip: { at: '2026-12-31T06:00:00Z', message: '账号未开启调度，已跳过本次验证' } });
+  Object.assign(fpAccounts[4], fpPlan, { last: { at: fpTime, status: 'error', model: fpPlan.model, method: 'double', api: 'cc',
+    elapsed_ms: 18000, round: 2, manual: true, message: '有效样本 2/3 · 第 3 条响应未完整结束' } });
+  Object.assign(fpAccounts[11], fpPlan, { account_name: '主力线路', isolated: true, schedulable: false, actions: ['release', 'disable'], next_at: null,
+    last: { ...fpLast, status: 'failed', prediction: 'gpt-5.6-luna', message: '模型指纹不符', probability: 0.99974487 },
+    alert: { status: 'needs_review', total: 2, sent: 1, message: '邮件投递结果不明，请人工核对' } });
+  let fpAction = '', fpFailure = false;
   const labels = { benchmark: '智商检测', pricing: '模型价格统计', ranking: '用户用量排名', catalog: '可用模型', operations: '站点收支公开', guide: '使用前必读', polls: '公告投票' };
   const guideDefaults = JSON.parse(await fs.readFile(path.join(root, 'helper/guide-content.json'), 'utf8'));
   let handbook = structuredClone(guideDefaults);
@@ -308,6 +323,19 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
       else if (route === '/gallery') result = { groups: [71, 72].map(config_id => ({ config_id, group_id: 1, name: '主力订阅分组', model: `model-${config_id}`, key_id: 14, enabled: false, running: false, api_format: 'chat' })), timezone: 'Asia/Shanghai' };
       else if (route === '/gallery/options') result = { groups: [{ id: 1, name: '主力订阅分组' }], keys: [{ id: 14, group_id: 1, name: '画廊测试 Key' }], group_error: null, key_error: null };
       else if (route === '/gallery/comparison') result = { config: null, round: null };
+      else if (route === '/fingerprints') {
+        if (fpFailure) { code = 502; result = { detail: '账号目录不可用' }; }
+        else result = { items: fpAccounts, native_ui: true, site_origin: origin };
+      } else if (route === '/fingerprints/2/preview') {
+        assert.equal(body.version, fpAccounts[1].version);
+        fpAction = body.action;
+        result = { token: 'mock-confirmation', message: '仅修改此账号的验证计划，不开启调度。' };
+      } else if (route === '/fingerprints/2/confirm') {
+        assert.deepEqual(body, { token: 'mock-confirmation' });
+        const enabled = fpAction === 'resume';
+        Object.assign(fpAccounts[1], { enabled, version: 'after-' + fpAction, actions: [enabled ? 'disable' : 'resume'], next_at: enabled ? fpPlan.next_at : null });
+        result = { ok: true };
+      }
       else if (route === '/settlements') { if (failSettlements) { code = 503; result = { detail: '结算记录暂不可用' }; } else result = settlements; }
       else if (route === '/pricing-models') {
         if (catalogFailed) { code = 503; result = { detail: '模型清单请求失败' }; }
@@ -1221,7 +1249,7 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
     await exchange.getByRole('heading', { name: '余额兑换订阅' }).waitFor();
     await exchange.getByText(/HELPER_NATIVE_UI=true/).waitFor();
     await exchange.getByRole('heading', { name: '兑换与核对记录' }).waitFor();
-    assert.deepEqual(await page.locator('#main .card-header h2').allTextContents(), ['启停时段规则', '营销活动', '分组同步', '余额兑换订阅']);
+    assert.deepEqual(await page.locator('#main .card-header h2').allTextContents(), ['启停时段规则', '营销活动', '分组描述同步', '余额兑换订阅']);
     await gotoPage('subscription-exchange');
     assert.equal(await page.locator('#navigation .active').textContent(), '账号与分组');
     await exchange.getByRole('checkbox', { name: '启用自助余额兑换订阅' }).check();
@@ -1532,6 +1560,11 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
     assert.deepEqual(requests.map(r => r.method + ' ' + r.path), ['GET /mail-history'], 'mail history pagination never calls render()');
     assert.match(requests[0].search, /page=2&page_size=20&kind=all&max_id=26/);
     const mailKindSelect = mailHistoryCardEl.getByRole('combobox', { name: '邮件类型', exact: true });
+    mailHistoryEntries.push({ id: 27, user_id: 99, recipient: 'admin@example.test', kind: 'fingerprint_alert', subject: '指纹告警：账号 #12 触发隔离', at: fpTime });
+    await mailKindSelect.selectOption('fingerprint_alert');
+    await mailHistoryCardEl.locator('.pill.red', { hasText: '指纹告警' }).waitFor();
+    assert.equal(await mailHistoryCardEl.locator('tbody tr').count(), 1);
+    mailHistoryEntries.pop();
     requests.length = 0;
     await mailKindSelect.selectOption('idle_reminder');
     await mailHistoryCardEl.getByText('显示第 1 到 7 条，共 7 条', { exact: true }).waitFor();
@@ -1764,7 +1797,7 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
     assert.equal(await automationsSection.count(), 1); await gotoPage('automations');
     assert.equal(await automationsSection.getByRole('link', { name: '结算记录', exact: true }).getAttribute('href'), '#settlements', 'rules link to the relocated settlement history');
 
-    // 智商检测 keeps the gallery only: no fixed-question self-test and no statistics.
+    // Gallery and fingerprints share the tab, without reintroducing fixed-question tests or usage scans.
     requests.length = 0; await page.goto(origin + '/_helper/setup#analytics'); await page.locator('.helper-gallery-admin-catalog').waitFor(); await page.waitForLoadState('networkidle');
     assert.equal(await page.locator('#main .benchmark-form, #main .secondary-analytics').count(), 0, 'fixed-question self-test and statistics sections removed from 智商检测');
     assert.equal(await page.locator('#main').getByText('固定题', { exact: false }).count(), 0, 'no self-test wording remains');
@@ -1773,7 +1806,62 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
     const galleryConfigs = page.locator('[data-gallery-group-id="1"] [data-gallery-config-id]');
     await galleryConfigs.nth(1).waitFor();
     assert.equal(await galleryConfigs.count(), 2, 'both model configs appear in the same upstream group');
-    await page.screenshot({ path: path.join(directory, 'analytics-gallery-only.png'), fullPage: true });
+    const fp = page.locator('#fingerprint-admin');
+    const fpRow = id => fp.locator(`[data-fp-account="${id}"]`);
+    await fpRow(12).waitFor();
+    const gallerySearch = page.locator('[name=gallery_search]');
+    await gallerySearch.fill('model-71');
+    await page.locator('#gallery-configs a[href="#fingerprints"]').click();
+    await page.waitForFunction(() => location.hash === '#fingerprints');
+    assert.equal(await fp.locator('tbody tr').first().getAttribute('data-fp-account'), '12');
+    assert.equal(await fpRow(12).getByRole('link').getAttribute('href'), '/admin/accounts#helper-fingerprint-12');
+    assert.equal(await fpRow(12).getByRole('link').getAttribute('rel'), 'noopener noreferrer');
+    assert.match(await fp.locator('.card-header').innerText(), /已隔离 1.*待核对 1.*最近跳过 1.*无有效结果 1/);
+    assert.match(await fpRow(3).innerText(), /未调度[\s\S]*本轮已跳过/);
+    assert.equal(requests.filter(r => r.path === '/fingerprints').length, 1);
+    const fpViewport = page.viewportSize();
+    await page.setViewportSize({ width: 1360, height: 1050 });
+    await fp.screenshot({ path: path.join(directory, 'fingerprints.png') });
+    await page.setViewportSize(fpViewport);
+    await fpRow(12).getByRole('button', { name: '详情' }).click();
+    await dialog.getByText(/已发送 1\/2/).waitFor();
+    assert.match(await dialog.innerText(), /99\.974487%/);
+    await dialog.getByRole('button', { name: '完成' }).click();
+    await fp.getByLabel('指纹验证状态').selectOption('error');
+    assert.equal(await fp.locator('tbody tr').count(), 1);
+    await fpRow(5).getByRole('button', { name: '详情' }).click();
+    assert.match(await dialog.innerText(), /有效样本 2\/3 · 第 3 条响应未完整结束/);
+    assert.match(await dialog.innerText(), /第 2 轮 · 18 秒/);
+    await checkPhoneWidth('指纹检测详情');
+    await dialog.getByRole('button', { name: '完成' }).click();
+    await fp.getByLabel('指纹验证状态').selectOption('all');
+    await fp.getByRole('button', { name: '下一页' }).click();
+    assert.equal(await fp.locator('tbody tr').count(), 3);
+    await fp.getByLabel('搜索账号或模型').fill('测试账号 2');
+    assert.equal(await fp.locator('tbody tr').count(), 1);
+    const fpCommand = async (label, accept) => {
+      confirmDialogs = accept;
+      const confirmed = page.waitForEvent('dialog');
+      await fpRow(2).getByRole('button', { name: label }).click();
+      assert.match((await confirmed).message(), /测试账号 2 #2/);
+      await page.waitForFunction(() => !document.querySelector('#fingerprint-admin [inert]'));
+    };
+    await fpCommand('停用验证', false);
+    assert.equal(requests.filter(r => r.path.endsWith('/2/confirm')).length, 0);
+    await fpCommand('停用验证', true);
+    await fpRow(2).getByText('已停用', { exact: true }).waitFor();
+    fpFailure = true;
+    await fpCommand('恢复原计划', true);
+    await fp.getByText('账号目录不可用').waitFor();
+    assert.equal(await fp.locator('tbody tr').count(), 0);
+    fpFailure = false;
+    await fp.getByRole('button', { name: '重试' }).click();
+    await fpRow(2).getByText('已启用', { exact: true }).waitFor();
+    assert.equal(await gallerySearch.inputValue(), 'model-71');
+    assert.equal(requests.filter(r => r.path === '/gallery').length, 1);
+    assert.equal(requests.filter(r => r.path.startsWith('/fingerprints/') && r.path.endsWith('/confirm')).length, 2);
+    await gallerySearch.fill('');
+    await fp.getByLabel('搜索账号或模型').fill('');
 
     // The split views must not request each other's data, even when an endpoint is unavailable.
     const mainRegion = page.locator('#main'), records = page.locator('#rewards-settlements');
@@ -2326,6 +2414,10 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
     await page.setViewportSize({ width: 390, height: 844 }); await page.evaluate(() => document.documentElement.classList.add('dark'));
     await page.goto(origin + '/_helper/setup#analytics'); await page.locator('.helper-gallery-admin-catalog').waitFor(); await page.waitForLoadState('networkidle');
     assert.equal(await page.locator('#main .benchmark-form, #main .secondary-analytics').count(), 0);
+    await fpRow(12).waitFor();
+    await fp.getByLabel('指纹验证状态').selectOption('isolated');
+    assert(await fp.locator('.table-wrap').evaluate(node => node.scrollWidth <= node.clientWidth));
+    await fp.screenshot({ path: path.join(directory, 'fingerprints-mobile-dark.png') });
     await page.screenshot({ path: path.join(directory, 'analytics-mobile-dark.png'), fullPage: true });
 
     // Legacy hashes: automation configuration stays in rules; the relocated history keeps a deep link.

@@ -371,8 +371,8 @@
     controls.addEventListener('change', invalidate);
     showPlatform();
     let saved = draft();
-    const title = sync ? '分组同步' : '营销活动';
-    const descriptionText = sync ? '以同平台分组为来源同步模型定价，先预览每个目标的变更。' : '限时倍率优惠：选择参与分组和倍率减值，预览后再确认活动。';
+    const title = sync ? '分组描述同步' : '营销活动';
+    const descriptionText = sync ? '同步同平台分组的模型定价，勾选后同时复制默认描述。请先预览每个目标的价格变更。' : '限时倍率优惠：选择参与分组和倍率减值，预览后再确认活动。';
     return { node: card(title, descriptionText, el('div', { class: 'card-body go-stack' }, controls, output)),
       invalidate, invalidatePreview, refreshFigures, dirty: () => draft() !== saved };
   }
@@ -385,7 +385,7 @@
       /* The local activity log does not require an upstream connection. */
     }
     const campaignRoot = el('fieldset', { class: 'group-ops', 'data-group-mode': 'campaign', 'aria-label': '营销活动' });
-    const syncRoot = el('fieldset', { class: 'group-ops', 'data-group-mode': 'sync', 'aria-label': '分组同步' });
+    const syncRoot = el('fieldset', { class: 'group-ops', 'data-group-mode': 'sync', 'aria-label': '分组描述同步' });
     const zone = data?.timezone || state.status.timezone;
     const clock = new Intl.DateTimeFormat('zh-CN', { timeZone: zone, dateStyle: 'medium', timeStyle: 'medium', hour12: false });
     const log = el('div', { class: 'go-log' });
@@ -411,7 +411,7 @@
     const campaignForm = data?.groups.length ? editor(data, { sync: false, clock, root: campaignRoot, write, requestApi, signal: previews.signal }) : null;
     const syncForm = data?.groups.length ? editor(data, { sync: true, clock, root: syncRoot, write, requestApi, signal: previews.signal }) : null;
     campaignRoot.canLeave = () => !campaignForm?.dirty() || confirm('「营销活动」有未保存的更改，确认放弃并离开？');
-    syncRoot.canLeave = () => !syncForm?.dirty() || confirm('「分组同步」有未保存的更改，确认放弃并离开？');
+    syncRoot.canLeave = () => !syncForm?.dirty() || confirm('「分组描述同步」有未保存的更改，确认放弃并离开？');
 
     async function refreshDirectory() {
       if ((!campaignForm && !syncForm) || !connected()) return;
@@ -500,7 +500,7 @@
       el('h3', {}, '活动列表'), logHint), warning, log));
     campaignRoot.append(campaignCard);
     syncRoot.append(
-      syncForm?.node || fallbackCard('分组同步', '以同平台分组为来源同步模型定价，先预览每个目标的变更。', '分组目录暂时无法读取，请稍后重试。'));
+      syncForm?.node || fallbackCard('分组描述同步', '同步同平台分组的模型定价，勾选后同时复制默认描述。请先预览每个目标的价格变更。', '分组目录暂时无法读取，请稍后重试。'));
     if (data) paint(data.campaigns);
     else await readCampaigns();
 

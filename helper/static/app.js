@@ -1963,8 +1963,10 @@ const MAIL_HISTORY_KINDS = [
   ['idle_reminder', '闲置提醒'],
   ['reminder_test', '测试提醒'],
   ['manual', '手工邮件'],
+  ['fingerprint_alert', '指纹告警'],
 ];
 function mailHistoryBadge(kind) {
+  if (kind === 'fingerprint_alert') return pill('指纹告警', 'red');
   if (kind === 'idle_reminder') return pill('闲置提醒', 'amber');
   if (kind === 'reminder_test') return pill('测试提醒', 'blue');
   if (kind === 'manual_console' || kind === 'manual_native' || kind === 'manual') return pill('手工邮件');
@@ -2370,6 +2372,12 @@ async function automationsPage() {
 function analyticsPage() {
   const gallery = el('div');
   pageController = helperGalleryAdmin(gallery, { request: api });
+  const add = gallery.querySelector('#gallery-configs .card-header > button');
+  if (add) {
+    const actions = el('div', { class: 'button-group' }, el('a', { href: '#fingerprints', class: 'button small' }, '指纹检测'));
+    add.replaceWith(actions);
+    actions.append(add);
+  }
   return [gallery];
 }
 function mailStatusLine(configured, source, problemText) {
@@ -2700,7 +2708,7 @@ function fallbackPage() {
 const routes = {
   rules: { rules: mailPage, 'mail-history': () => [mailHistoryCard(generation)], automations: automationsPage, smtp: smtpPage },
   schedules: { schedules: schedulesPage, groups: () => helperGroupOps.page(), 'subscription-exchange': subscriptionExchangePage },
-  analytics: { analytics: analyticsPage },
+  analytics: { analytics: analyticsPage, fingerprints: fingerprintAdminPage },
   rewards: { rewards: () => [rankingMetricsCard(generation)], settlements: settlementsPage },
   business: { business: businessPage },
   modules: { modules: modulesPage },

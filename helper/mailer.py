@@ -1,8 +1,12 @@
 """Resolve SMTP at delivery time; only a read-only status snapshot may be cached."""
 
 import asyncio
+from email.errors import HeaderParseError
+from email.headerregistry import Address
 from email.message import EmailMessage
 from email.utils import formataddr, parseaddr
+import ipaddress
+import re
 import smtplib
 import ssl
 from time import monotonic
@@ -46,6 +50,27 @@ SEND_FAILED = "SMTP 发送失败，请检查配置；未更改用户状态"
 
 # What the gateway itself reports for a setting that was never touched.
 SMTP_DEFAULTS = {"smtp_host": "", "smtp_username": "", "smtp_from_email": "", "smtp_from_name": "", "smtp_port": 587, "smtp_use_tls": False}
+
+
+def valid_test_recipient(recipient):
+    if not isinstance(recipient, str) or not 1 <= len(recipient) <= 254 or not recipient.isprintable():
+        return False
+    try:
+        address = Address(addr_spec=recipient)
+        if not address.username or not address.domain or address.addr_spec != recipient:
+            return False
+        # A single RFC 5322 header address can still have an invalid SMTP destination.
+        domain = address.domain
+        if domain.startswith("[") and domain.endswith("]"):
+            literal = domain[1:-1]
+            if literal.lower().startswith("ipv6:"):
+                return "%" not in literal and bool(ipaddress.IPv6Address(literal[5:]))
+            return bool(ipaddress.IPv4Address(literal))
+        host = domain.encode("idna").decode("ascii")
+        return len(host) <= 253 and all(re.fullmatch(r"[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?", label)
+                                        for label in host.split("."))
+    except (ValueError, IndexError, HeaderParseError):
+        return False
 
 
 def _project(settings):

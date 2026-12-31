@@ -189,15 +189,18 @@ class Engine:
                 self.store.audit("automation.reward.expire", "tick", "error", type(exc).__name__)
             # Rewards keep the tick's settlement time. The native user list's 'today'
             # is live, so a slow mail phase must not backdate a balance scan.
+            accounts = None
             for phase, args in ((self._schedules, (now,)), (self._rules, (now,)), (self._automations, (now, fixed_time))):
                 try:
-                    await phase(*args)
+                    snapshot = await phase(*args)
+                    if phase == self._schedules:
+                        accounts = snapshot
                 except Exception as exc:
                     self.status["last_error"] = type(exc).__name__
                     self.store.audit(phase.__name__.strip("_"), "upstream", "error", type(exc).__name__)
             if self.fingerprints is not None:
                 # Reserve one due test; the actual CLI work runs outside the mutation lock.
-                self.fingerprints.tick(fixed_time or datetime.now(timezone.utc))
+                self.fingerprints.tick(fixed_time or datetime.now(timezone.utc), accounts)
             self.status["last_tick_at"] = now.isoformat()
         return self.status.copy()
 
@@ -258,6 +261,7 @@ class Engine:
                 self._error("schedules", schedule, now, "; ".join(errors))
             else:
                 self.store.update("schedules", schedule["id"], {"last_run_at": now.isoformat(), "last_error": None})
+        return accounts  # Reuse confirmed closures; probes still re-read before dispatch.
 
     async def _rules(self, now):
         rules = [r for r in self.store.list("rules") if r.get("enabled", False)]

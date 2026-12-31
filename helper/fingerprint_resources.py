@@ -5,7 +5,9 @@ import hashlib
 import json
 from contextlib import suppress
 from dataclasses import dataclass
+from datetime import datetime, timezone
 
+from .engine import parse_time
 from .upstream import UpstreamError
 
 
@@ -25,6 +27,43 @@ def _id(value):
 
 def _matches(value, expected):
     return _id(value) and value == expected
+
+
+class ProbePaused(UpstreamError):
+    """A confirmed, non-billable skip only when raised *before* dispatch."""
+
+    def __init__(self, reason):
+        super().__init__(f'{reason}，当前不可验证', 409)
+        self.reason = reason
+
+
+def check_dispatch(account, account_id, now):
+    """Only trust explicit scheduling facts. Unknown/error is not a normal pause."""
+    if (not isinstance(account, dict) or not _matches(account.get('id'), account_id)
+            or type(account.get('schedulable')) is not bool):
+        raise UpstreamError('无法确认目标账号的调度状态，请核对原站账号权限', 409)
+    status = account.get('status')
+    if status in ('inactive', 'disabled'):
+        raise ProbePaused('账号已停用')
+    if status != 'active':
+        raise UpstreamError('账号状态异常，请在原站核对', 409)
+    if not account['schedulable']:
+        raise ProbePaused('账号未开启调度')
+    for field, reason in (('temp_unschedulable_until', '账号暂不可调度'),
+                          ('overload_until', '账号处于过载保护期'),
+                          ('rate_limit_reset_at', '账号处于限流冷却期')):
+        if account.get(field) is not None:
+            until = parse_time(account[field])
+            if until is None:
+                raise UpstreamError('无法确认账号调度恢复时间，请在原站核对', 409)
+            if now < until:
+                raise ProbePaused(reason)
+    # The full account DTO uses Unix seconds here, unlike the cooldown timestamps.
+    if account.get('auto_pause_on_expired') is True and account.get('expires_at') is not None:
+        if type(account['expires_at']) is not int:
+            raise UpstreamError('无法确认账号到期时间，请在原站核对', 409)
+        if account['expires_at'] <= now.timestamp():
+            raise ProbePaused('账号到期自动暂停')
 
 
 def _digest(value):
@@ -103,9 +142,10 @@ class ProbeResources:
 
     async def _account(self, binding, account_id, running=False):
         account = await self._request(binding, 'GET', f'{_ACCOUNTS}/{account_id}')
-        if (not isinstance(account, dict) or not _matches(account.get('id'), account_id)
-                or account.get('status') != 'active' or type(account.get('schedulable')) is not bool
-                or (running and not account['schedulable'])):
+        if running:
+            check_dispatch(account, account_id, datetime.now(timezone.utc))
+        elif (not isinstance(account, dict) or not _matches(account.get('id'), account_id)
+              or account.get('status') != 'active' or type(account.get('schedulable')) is not bool):
             raise UpstreamError('无法确认目标账号已启用或可调度，已停止指纹验证', 409)
         platform = account.get('platform')
         if not isinstance(platform, str) or not platform.strip() or platform.strip().lower() == 'composite':
@@ -309,8 +349,18 @@ class ProbeResources:
         await self._check_target(binding, row)
         return await self._resolve_key(binding, row)
 
-    async def _check_target(self, binding, row):
-        if await self._account(binding, row['account_id'], running=True) != (
+    async def validate_resume(self, account_id, owner_id):
+        """Check existing resources without provisioning or requiring an open time window."""
+        binding = self._binding()
+        row = self._load(binding, account_id)
+        if not row or row['stage'] != 'ready' or not _matches(row['owner_id'], owner_id):
+            raise UpstreamError('专用测试资源未就绪或管理员归属已变更，请在原站核对', 409)
+        await self._check_target(binding, row, running=False)
+        await self._routing(binding, row)
+        await self._resolve_key(binding, row)
+
+    async def _check_target(self, binding, row, *, running=True):
+        if await self._account(binding, row['account_id'], running=running) != (
                 row['platform'], row['original_groups'] + [row['group_id']]):
             raise UpstreamError(_GROUP_ERROR, 409)
 

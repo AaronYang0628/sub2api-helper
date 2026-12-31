@@ -18,7 +18,8 @@ from pydantic import Field
 
 from . import fingerprint_cli
 from .engine import in_window, parse_time
-from .fingerprint_resources import ProbeResources
+from .fingerprint_alerts import FingerprintAlerts
+from .fingerprint_resources import ProbePaused, ProbeResources, check_dispatch
 from .schemas import Input
 from .upstream import UpstreamError
 
@@ -53,6 +54,7 @@ class Fingerprints:
         self.config = config
         self.generation = generation
         self.resources = ProbeResources(self.store, self.upstream, self.site, generation)
+        self.alerts = FingerprintAlerts(engine, self.site, generation)
         self.previews = {}
         self.worker = None
         self.running_id = None
@@ -99,21 +101,38 @@ class Fingerprints:
         return ({r['group_id'] for r in rows if r.get('group_id')},
                 {r['key_id'] for r in rows if r.get('key_id')})
 
+    def state(self, account_id, job):
+        return {'enabled': job.get('enabled') is True, 'needs_reselection': self._needs_reselection(job),
+                'running': self.running_id == account_id, 'isolated': bool(job.get('isolated')),
+                'stop_unconfirmed': bool(job.get('stop_unconfirmed'))}
+
+    def alert_summary(self, job, summaries=None):
+        if job.get('alert_id'):
+            return (self.alerts.summaries() if summaries is None else summaries).get(job['alert_id'])
+        if 'alert_id' in job:  # Explicit null means enqueue failed, unlike a pre-upgrade hold.
+            return {'status': 'failed', 'sent': 0, 'total': 0, 'message': '告警未能入队，请人工核对'}
+        return None
+
     def describe(self, account_id, *, summary=False):
         job = self.jobs().get(str(account_id), {})
-        state = {'enabled': bool(job.get('enabled')), 'needs_reselection': self._needs_reselection(job),
-                 'running': self.running_id == account_id, 'isolated': bool(job.get('isolated')),
-                 'stop_unconfirmed': bool(job.get('stop_unconfirmed'))}
+        state = self.state(account_id, job)
         last = job.get('last')
         if summary:
             # Flag failures on the collapsed panel without reading resources or fetching models.
             if not job and not state['running']:
                 return None
-            return {**state, 'last': {k: last.get(k) for k in ('status', 'manual')} if last else None}
+            hint = {**state, 'last': {k: last.get(k) for k in ('status', 'manual')} if last else None}
+            if job.get('last_skip'):
+                hint['last_skip'] = {'at': job['last_skip']['at']}
+                if last:
+                    hint['last']['at'] = last.get('at')
+            return hint
         resource = next((r for r in self.resources.inventory() if r['account_id'] == account_id), None)
         settings = job.get('settings', {})
         return {**state, **{k: settings[k] for k in ('model', 'api', 'method', 'interval_minutes') if k in settings},
-                'threshold': 95, 'last': last, 'next_at': None if state['needs_reselection'] else job.get('next_at'),
+                'threshold': 95, 'last': last, 'last_skip': job.get('last_skip'),
+                'alert': self.alert_summary(job),
+                'next_at': None if state['needs_reselection'] else job.get('next_at'),
                 'resource': {k: resource.get(k) for k in ('stage', 'ready', 'group_id', 'key_id',
                                                          'group_name', 'key_name')} if resource else None}
 
@@ -123,6 +142,15 @@ class Fingerprints:
                 or type(row.get('schedulable')) is not bool):
             raise UpstreamError('无法确认账号调度状态，请核对原站账号权限')
         return row
+
+    async def _dispatch_target(self, account_id):
+        binding = self.site(), self.generation()
+        account = await self._account(account_id)
+        if binding != (self.site(), self.generation()):
+            raise UpstreamError('连接已变更，请重新打开账号', 409)
+        check_dispatch(account, account_id, _now())
+        # Never carry the upstream account DTO (it may contain credentials) into a job.
+        return account.get('name') if isinstance(account.get('name'), str) else ''
 
     async def reconcile_stop(self, account_id, hold, schedulable):
         if schedulable is True:
@@ -187,6 +215,8 @@ class Fingerprints:
             raise HTTPException(422, '当前指纹库尚未收录该模型，请重新选择。')
         binding = self.site(), self.generation()
         revision = self.jobs().get(str(account_id), {}).get('revision')
+        if selection.action == 'test':
+            await self._dispatch_target(account_id)
         if selection.model not in await self.models(account_id):
             raise HTTPException(422, '该账号不支持所选模型，请重新打开账号选择。')
         info = await self.resources.preview(account_id, actor_id, jwt)
@@ -210,6 +240,8 @@ class Fingerprints:
         manual = selection.action == 'test'
         if self.running_id == account_id or (manual and self.worker is not None):
             raise HTTPException(409, '已有正在进行的指纹验证，请稍后再试')
+        if manual:
+            await self._dispatch_target(account_id)
         resource = await self.resources.prepare(account_id, actor_id, jwt, revision)
         if not resource.get('ready'):
             raise HTTPException(409, '测试资源未就绪，请在原站核对')
@@ -218,33 +250,91 @@ class Fingerprints:
             self._start(account_id, settings, job.get('revision'), manual=True)
         else:
             self._save(account_id, settings=settings, enabled=True, revision=secrets.token_hex(12),
-                       next_at=self._next(_now(), settings))
+                       next_at=self._next(_now(), settings), last_skip=None)
         self.store.audit('fingerprint.' + selection.action, account_id, detail=f'actor={actor_id}')
 
-    def tick(self, now):
-        if not self.config().native_ui or not self.site() or self.worker is not None:
-            return
-        due = []
-        for uid, job in self.jobs().items():
+    @staticmethod
+    def _skip(now, reason):
+        return {'at': now.isoformat(), 'message': f'{reason}，已跳过本次验证'}
+
+    def _due(self, jobs, now):
+        for uid, job in jobs.items():
             at = parse_time(job.get('next_at'))
-            if not job.get('enabled') or job.get('isolated') or self._needs_reselection(job) or not at or at > now:
-                continue
+            if (job.get('enabled') is True and not job.get('isolated') and not self._needs_reselection(job)
+                    and at and at <= now):
+                yield at, int(uid), job
+
+    def tick(self, now, accounts=None):
+        if not self.site():
+            return
+        self.alerts.kick()  # Independent of the probe slot, including recovery after restart.
+        if not self.config().native_ui or self.worker is not None:
+            return
+        jobs = self.jobs()
+        due = list(self._due(jobs, now))
+        if not due:
+            return
+        binding = self.site(), self.generation()
+        if accounts is None and sum(at >= self.started_at for at, _, _ in due) > 1:
+            # The schedule phase didn't need a directory. Fetch it outside the tick lock.
+            self._spawn(self._select_batch(now, binding))
+        else:
+            selected = self._reserve(jobs, due, now, accounts)
+            if selected:
+                account_id, job = selected
+                self._start(account_id, job['settings'], job['revision'], manual=False)
+
+    async def _select_batch(self, now, binding):
+        try:
+            accounts = {a['id']: a for a in await self.upstream.list_accounts()}
+        except UpstreamError:
+            # No trustworthy batch hints: the first due target still needs its own fresh check.
+            accounts = None
+        async with self.engine._tick_lock:
+            if binding != (self.site(), self.generation()) or not self.config().native_ui:
+                return
+            jobs = self.jobs()  # A save/disable may have completed during pagination.
+            selected = self._reserve(jobs, self._due(jobs, now), now, accounts)
+            if not selected:
+                return
+            self.running_id, job = selected
+        await self._run(self.running_id, job['settings'], job['revision'], False, binding)
+
+    def _reserve(self, jobs, due, now, accounts):
+        # Batch-advance known pauses, not merely the first one. A directory can rule out
+        # a dispatch, but can never authorize it. Unknowns require a target read in _run.
+        selected = None
+        changed = False
+        for at, account_id, job in sorted(due):
             if at < self.started_at:
-                # Missed during downtime: advance, don't replay a paid request.
-                self._save(uid, next_at=self._next(now, job['settings']))
+                job.update(next_at=self._next(now, job['settings']), last_skip=self._skip(now, '错过原计划时间'))
+                changed = True
                 continue
-            due.append((at, int(uid), job))
-        if due:
-            # Oldest first, at most one slot per engine tick even if many accounts are due.
-            _, account_id, job = min(due)
-            self._save(account_id, next_at=self._next(now, job['settings']))
-            self._start(account_id, job['settings'], job['revision'], manual=False)
+            if accounts and account_id in accounts:
+                try:
+                    check_dispatch(accounts[account_id], account_id, now)
+                except ProbePaused as exc:
+                    job.update(next_at=self._next(now, job['settings']), last_skip=self._skip(now, exc.reason))
+                    changed = True
+                    continue
+                except UpstreamError:
+                    pass
+            if selected is None:
+                selected = account_id, job
+                job['next_at'] = self._next(now, job['settings'])
+                changed = True
+        if changed:
+            self.store.set_setting(self._key(), jobs)
+        return selected
+
+    def _spawn(self, coroutine):
+        self.worker = asyncio.create_task(coroutine)
+        self.worker.add_done_callback(self._finished)
 
     def _start(self, account_id, settings, revision, *, manual):
         binding = self.site(), self.generation()
         self.running_id = account_id
-        self.worker = asyncio.create_task(self._run(account_id, settings, revision, manual, binding))
-        self.worker.add_done_callback(self._finished)
+        self._spawn(self._run(account_id, settings, revision, manual, binding))
 
     def _finished(self, task):
         if not task.cancelled() and task.exception():
@@ -259,17 +349,31 @@ class Fingerprints:
             return job.get('revision') == revision and not job.get('isolated')
 
         probe = settings['method']
+        started = time.monotonic()
+        round_no = 0
+        dispatched = False
         try:
+            if not current():
+                return
+            await self._dispatch_target(account_id)
             if settings['model'] not in fingerprint_cli.reference_ids():
                 raise UpstreamError('当前指纹库尚未收录该模型，请重新选择。')
             if settings['model'] not in await self.models(account_id):
                 raise UpstreamError('该模型已不在账号的模型列表中，请重新选择。')
-            for _ in range(2 if probe == 'double' else 1):
+            for round_no in range(1, 3 if probe == 'double' else 2):
                 if not current():
                     return
+                dispatched = False
+                if round_no > 1:
+                    await self._dispatch_target(account_id)
                 key, evidence = await self.resources.begin(account_id, settings['model'])
                 if not current():
                     return
+                # Routing, Key and usage reads take time. Recheck at the last await before billing.
+                account_name = await self._dispatch_target(account_id)
+                if not current():
+                    return
+                dispatched = True
                 prediction, probability = await fingerprint_cli.run_probe(
                     binding[0], key, settings['model'], settings['api'], image=probe == 'image')
                 if not current():
@@ -286,10 +390,23 @@ class Fingerprints:
                           '置信度低于 95%' if failed else '指纹匹配'}
                 if failed:
                     break
-        except Exception as exc:
-            # Neither process output nor a response from the supplier belongs in the ledger.
-            message = exc.detail if isinstance(exc, UpstreamError) else '未取得完整可信的指纹结果，未改变调度'
-            result = {'status': 'error', 'message': message}
+        except ProbePaused as exc:
+            if not manual and not dispatched:
+                async with self.engine._tick_lock:
+                    if current():
+                        reason = exc.reason if round_no < 2 else f'第 2 轮开始前{exc.reason}，第 1 轮已发出请求'
+                        self._save(account_id, last_skip=self._skip(_now(), reason))
+                return
+            # If a paid round has already started, a failed verification is not a free skip.
+            result = {'status': 'error', 'message': '请求发出后账号已不可调度，无法核实本轮结果' if dispatched else exc.detail}
+        except fingerprint_cli.ProbeError as exc:
+            result = {'status': 'error', 'message': exc.message, 'diagnostic': exc.diagnostic}
+        except UpstreamError as exc:
+            result = {'status': 'error', 'message': exc.detail}
+        except Exception:
+            # Never forward an unexpected exception, process output or supplier response.
+            result = {'status': 'error', 'message': '未取得完整可信的指纹结果，具体原因未知，未改变调度'}
+        elapsed_ms = round((time.monotonic() - started) * 1000)
         async with self.engine._tick_lock:
             if not current():
                 return
@@ -303,20 +420,41 @@ class Fingerprints:
                     if not current():
                         return
                     changes.update(isolated=True, next_at=None, stop_unconfirmed=True)
-            result.update(at=_now().isoformat(), manual=manual, model=settings['model'])
-            self._save(account_id, last=result, **changes)
-            self.store.audit('fingerprint.result', account_id, 'error' if result['status'] == 'error' else 'ok',
-                             f"manual={manual} method={probe} result={result['status']}")
+            result.update(at=_now().isoformat(), manual=manual, model=settings['model'], api=settings['api'],
+                          method=probe, elapsed_ms=elapsed_ms)
+            if round_no:
+                result['round'] = round_no
             if changes.get('isolated'):
+                jobs = self.jobs()
+                jobs[str(account_id)].update(last=result, **changes)
+                try:
+                    self.alerts.enqueue(account_id, account_name, result, self._key(), jobs)
+                except Exception as exc:
+                    # Even a broken alert queue must not prevent a verified stop. Never send
+                    # without a durable event, or associate the previous incident's delivery.
+                    self._save(account_id, last=result, alert_id=None, **changes)
+                    self.store.audit('fingerprint.alert', account_id, 'error', type(exc).__name__)
                 await self.stop_account(account_id)
+                self.alerts.kick()
+            else:
+                self._save(account_id, last=result)
+            detail = f"manual={manual} method={probe} result={result['status']} elapsed_ms={elapsed_ms}"
+            if 'diagnostic' in result:
+                detail += f" reason={result['diagnostic']['code']} round={round_no}"
+            self.store.audit('fingerprint.result', account_id, 'error' if result['status'] == 'error' else 'ok', detail)
 
-    def invalidate(self):
+    def _cancel_probe(self):
         self.previews.clear()
         if self.worker:
             self.worker.cancel()
 
+    def invalidate(self):
+        self._cancel_probe()
+        self.alerts.invalidate()
+
     async def close(self):
-        self.invalidate()
+        self._cancel_probe()
+        await self.alerts.close()
         if self.worker:
             await asyncio.gather(self.worker, return_exceptions=True)
 

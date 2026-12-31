@@ -68,6 +68,7 @@ function shell({ native = true, open = true, child = origin, frame = setup, dark
           gallery: { groups: [{ config_id: 1, group_id: 1, key_id: 1, model: 'model-test', name: '主力', api_format: 'chat' }] },
           'gallery/options': { groups: [{ id: 1, name: '主力', platform: 'openai' }], keys: [{ id: 1, group_id: 1, name: '测评' }] },
           'gallery/comparison': { config: null, round: null }, settlements: [],
+          fingerprints: { native_ui: false, site_origin: '', items: [{ account_id: 42, account_name: '备用账号', enabled: true, status: 'active', schedulable: true, actions: [] }] },
           'subscription-exchange': { enabled: false, groups: [], offers: [] },
           'subscription-exchange/orders': { orders: [] },
           'analytics/ranking': { ranking: [{ username: '测试用户', requests: 12, tokens: 200, actual_cost: 1 }] } };
@@ -127,13 +128,19 @@ function shell({ native = true, open = true, child = origin, frame = setup, dark
     // All related blocks exist simultaneously. Width stays the same as the
     // menu even when a table has more columns than fit inside its card.
     for (const [hash, ready, selectors] of [
-      ['analytics', '[data-gallery-config-id]', ['#gallery-configs .card', '#gallery-comparison', '#gallery-preview', '#gallery-logs']],
+      ['analytics', '[data-gallery-config-id]', ['#gallery-configs .card', '#gallery-comparison', '#gallery-preview', '#gallery-logs', '#fingerprint-admin']],
       ['rewards', '.metric-ranking', ['[data-block=rewards] > .card', '#rewards-settlements .card']],
       ['schedules', '[name=source_id]', ['#rules-schedules .card', '[data-group-mode=campaign] > .card', '[data-group-mode=sync] > .card', '#schedules-subscription-exchange']],
       ['rules', '.mail-templates', ['#rules-users .card', '#mail-history-card', '#rules-automations .card', '#system-mail .card']],
     ]) {
       await frame.locator(`#navigation a[href="#${hash}"]`).click();
       await frame.locator(ready).first().waitFor();
+      if (hash === 'analytics') {
+        const panel = frame.locator('#fingerprint-admin');
+        await panel.getByText('增强已关闭', { exact: true }).waitFor();
+        assert.match(await panel.locator('.card-header').innerText(), /验证已启用 0/);
+        assert.equal(await panel.locator('a').count(), 0, 'no account handoff when native UI is disabled');
+      }
       let previous = menu.y + menu.height;
       for (const selector of selectors) {
         const panel = frame.locator(selector).first();

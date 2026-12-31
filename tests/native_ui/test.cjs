@@ -166,7 +166,12 @@ const { chromium } = requireDependency(process.env.HELPER_PLAYWRIGHT_PATH || 'pl
           const answer = () => {
             const status = summaryApi.fail, shape = summaryApi.shape, extra = summaryApi.extra; summaryApi.fail = 0; summaryApi.shape = null; summaryApi.extra = null;
             if (status) return send(status, { detail: '模拟摘要读取失败' });
-            return send(200, { items: [...ids.map(id => planSummary(Number(id))).filter(Boolean).map(item => item.account_id === 1 && shape ? shape : item), ...(extra ? [extra] : [])] });
+            const items = ids.map(Number).map(id => {
+              const plan = planSummary(id), fp = fingerprint.mark?.(id);
+              if (id === 1 && shape) return shape;
+              return fp ? { account_id: id, ...plan, fingerprint: fp } : plan;
+            }).filter(Boolean);
+            return send(200, { items: [...items, ...(extra ? [extra] : [])] });
           };
           if (summaryApi.hold) { summaryApi.parked.push(answer); return; }
           return answer();

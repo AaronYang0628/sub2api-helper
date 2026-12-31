@@ -6,7 +6,7 @@ from datetime import datetime, timezone
 from functools import partial
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from zoneinfo import ZoneInfo
 
 import httpx
@@ -449,6 +449,62 @@ class NativeApiTests(unittest.TestCase):
         # An account the listing hides answers nothing, but the read is still the live one.
         self.assertEqual(self.summaries(1).json(), {"items": []})
         self.assertEqual(self.upstream.account_reads, 3)
+
+    def fingerprint_jobs(self, jobs):
+        def state(account_id, job):
+            return {key: job.get(key) is True for key in
+                    ('enabled', 'needs_reselection', 'isolated', 'stop_unconfirmed', 'running')}
+
+        self.engine.fingerprints = SimpleNamespace(state=state, jobs=Mock(side_effect=lambda: deepcopy(jobs)))
+        return self.engine.fingerprints.jobs
+
+    def test_fingerprint_marks_share_visibility_and_never_serialize_job_details(self):
+        self.plan()
+        jobs = {
+            '1': {'enabled': True, 'last': {'at': '2026-12-01T02:00:00Z', 'report': 'private'},
+                  'last_skip': {'at': '2026-12-01T03:00:00Z', 'message': 'private'}, 'key': 'private'},
+            '2': {'enabled': False, 'isolated': True, 'stop_unconfirmed': True, 'alert': {'email': 'private'}},
+            '3': {'enabled': True},
+        }
+        reads = self.fingerprint_jobs(jobs)
+        items = self.summaries(2, 1, 1, 3).json()['items']
+        self.assertEqual([item['account_id'] for item in items], [2, 1])
+        self.assertEqual(items[0], {'account_id': 2, 'fingerprint': {
+            'enabled': False, 'isolated': True, 'stop_unconfirmed': True, 'running': False, 'skipped': False}})
+        self.assertEqual(items[1]['mode'], 'window')
+        self.assertEqual(items[1]['fingerprint'], {
+            'enabled': True, 'isolated': False, 'stop_unconfirmed': False, 'running': False, 'skipped': True})
+        self.assertNotIn('private', str(items))
+        self.assertEqual(reads.call_count, 2, 'one batch snapshot before and after the directory read')
+        self.assertEqual(self.upstream.account_reads, 1)
+        self.assertEqual(self.upstream.writes, [])
+        self.assertEqual(self.store.audits(), [])
+        jobs['1']['last']['at'] = '2026-12-01T04:00:00Z'
+        self.assertFalse(self.summaries(1).json()['items'][0]['fingerprint']['skipped'])
+
+    def test_fingerprint_only_rechecks_snapshot_and_omits_trials_and_paused_jobs(self):
+        jobs = {'1': {'enabled': True, 'needs_reselection': True},
+                '2': {'last': {'manual': True, 'status': 'failed'}, 'running': True},
+                '3': {'enabled': False, 'resource': {'ready': True}}}
+        reads = self.fingerprint_jobs(jobs)
+        self.assertEqual(self.summaries(1, 2, 3).json(), {'items': []})
+        self.assertEqual(self.upstream.account_reads, 0)
+        self.assertEqual(reads.call_count, 1)
+        jobs['1'] = {'enabled': True}
+        listing = self.upstream.list_accounts
+
+        async def changed():
+            jobs['1']['enabled'] = False
+            jobs['2'] = {'enabled': True, 'running': True}
+            return await listing()
+
+        self.upstream.list_accounts = changed
+        self.assertEqual(self.summaries(1, 2).json(), {'items': [{'account_id': 2, 'fingerprint': {
+            'enabled': True, 'isolated': False, 'stop_unconfirmed': False, 'running': True, 'skipped': False}}]})
+        self.assertEqual(self.upstream.account_reads, 1)
+        self.client.headers.clear()
+        self.assertEqual(self.summaries(2).status_code, 401)
+        self.assertEqual(reads.call_count, 3)
 
     def test_schedule_summaries_name_plans_with_the_same_fallbacks_as_the_panel(self):
         self.plan(name="")

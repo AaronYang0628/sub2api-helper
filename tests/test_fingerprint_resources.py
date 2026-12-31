@@ -340,6 +340,28 @@ class FingerprintResourceTests(unittest.IsolatedAsyncioTestCase):
             await self.resources.verify(evidence)
         self.assertEqual(len(self.writes), 4)
 
+    async def test_resume_validates_existing_resources_without_opening_or_reprovisioning(self):
+        with self.assertRaises(UpstreamError):
+            await self.resources.validate_resume(42, 1)
+        await self.prepare()
+        self.accounts[42]['schedulable'] = False
+        self.reads.clear()
+        self.writes.clear()
+        await self.resources.validate_resume(42, 1)
+        self.assertFalse(self.accounts[42]['schedulable'])
+        self.assertNotIn(ADMIN + '/usage', self.reads)
+        with self.assertRaises(UpstreamError):
+            await self.resources.validate_resume(42, 2)
+        with patch.dict(self.accounts[42], account(42, [3, 10])), self.assertRaises(UpstreamError):
+            await self.resources.validate_resume(42, 1)
+        with patch.dict(self.groups[10], fallback_group_id=9), self.assertRaises(UpstreamError):
+            await self.resources.validate_resume(42, 1)
+        with patch.dict(self.keys[6], status='inactive'), self.assertRaises(UpstreamError):
+            await self.resources.validate_resume(42, 1)
+        with patch.object(self, 'owner', 2), self.assertRaises(UpstreamError):
+            await self.resources.validate_resume(42, 1)
+        self.assertFalse(self.writes)
+
     async def test_round_exact_usage_handles_history_delayed_logging_and_repeat(self):
         await self.prepare()
         self.add_usage(15)

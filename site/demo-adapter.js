@@ -70,6 +70,15 @@
     { id: 5, name: '测试账号 · 可手动切换', platform: 'openai', type: 'apikey', status: 'active', schedulable: false, group_ids: [3] },
     { id: 6, name: 'Codex 团队账号', platform: 'openai', type: 'apikey', status: 'active', schedulable: true, group_ids: [3] },
   ];
+  // Static examples only. Even an explicit test click cannot create resources or call a model.
+  const sampleJob = { enabled: true, isolated: false, running: false, stop_unconfirmed: false,
+    model: 'gpt-6.3-astra', method: 'text', api: 'responses', interval_minutes: 60,
+    resource: { ready: true, group_name: '示例验证组', key_name: '指纹验证示例' } };
+  const fingerprintJobs = new Map([
+    [1, { ...sampleJob, last: { at: '2026-12-05T02:00:00Z', status: 'error', manual: true, model: sampleJob.model,
+      method: 'text', api: 'responses', round: 1, elapsed_ms: 14500, message: '有效样本 2/3 · 第 3 条响应未完整结束' } }],
+    [5, { ...sampleJob, last_skip: { at: '2026-12-05T03:00:00Z', message: '账号未开启调度，已跳过本次验证' } }],
+  ]);
   // The visitor of the demo: the administrator, whose own keys the keys page lists.
   const ME = 105;
   // usage_today is the server-day total in the native users list, including subscriptions.
@@ -520,7 +529,8 @@
         const models = { openai: ['gpt-6.3-astra', 'gpt-5.6-luna'], anthropic: ['claude-sonnet-5.6'], gemini: ['gemini-4-neon'] };
         return { items: (models[account?.platform] || []).map(id => ({ id, supported: true })) };
       }
-      if (method === 'GET') return { enabled: false, isolated: false, running: false, threshold: 95, resource: null };
+      if (method === 'GET') return { enabled: false, isolated: false, running: false, threshold: 95, resource: null,
+        ...fingerprintJobs.get(Number(endpoint.split('/')[1])) };
       return bad('静态演示不创建测试资源，也不会调用模型。', 409);
     }
     if (endpoint === 'status') return { timezone: 'Asia/Shanghai', mail_configured: true, mail_problem_text: null };
@@ -621,8 +631,12 @@
       const items = [];
       for (const id of new Set(ids)) {
         if (!accounts.some(account => account.id === id)) continue; // only what the administrator's Key can see
-        const plan = planOf(id);
-        if (plan) items.push({ account_id: id, mode: plan.owner === 'native-account' ? 'window' : 'rule', name: plan.name, start: plan.start, end: plan.end, timezone: plan.timezone, weekdays: plan.weekdays });
+        const plan = planOf(id), job = fingerprintJobs.get(id);
+        if (!plan && !job) continue;
+        const item = { account_id: id };
+        if (plan) Object.assign(item, { mode: plan.owner === 'native-account' ? 'window' : 'rule', name: plan.name, start: plan.start, end: plan.end, timezone: plan.timezone, weekdays: plan.weekdays });
+        if (job) item.fingerprint = { enabled: job.enabled, isolated: job.isolated, stop_unconfirmed: false, running: false, skipped: !!job.last_skip };
+        items.push(item);
       }
       return { items };
     }
@@ -674,7 +688,11 @@
         id: item.id, name: item.name, start: item.start, end: item.end, timezone: item.timezone, weekdays: item.weekdays, account_count: item.account_ids.length, enabled: !!item.enabled,
       }));
       const shared_schedule = conflict ? { id: conflict.id, name: conflict.name, start: conflict.start, end: conflict.end, timezone: conflict.timezone, weekdays: conflict.weekdays, account_count: conflict.account_ids.length, enabled: !!conflict.enabled } : null;
-      return { account_id: id, account_name: account.name, schedulable: account.schedulable, mode: shared_schedule ? 'rule' : plan ? 'window' : 'all_day', managed: !!(plan || shared_schedule), read_only: !!conflict, conflict: conflict ? `此账号当前由规则「${conflict.name}」管理（共 ${conflict.account_ids.length} 个账号）。` : null, schedule_id: shared_schedule?.id ?? null, shared_schedule, available_schedules, name: plan?.name || (account.name + ' · 运行时段'), start: plan?.start || '23:00', end: plan?.end || '09:00', timezone: plan?.timezone || 'Asia/Shanghai', weekdays: plan?.weekdays || [0, 1, 2, 3, 4, 5, 6], last_error: null };
+      const job = fingerprintJobs.get(id);
+      const fingerprint = job && { enabled: job.enabled, isolated: job.isolated, running: false,
+        last_skip: job.last_skip && { at: job.last_skip.at },
+        last: job.last && { status: job.last.status, manual: job.last.manual } };
+      return { account_id: id, account_name: account.name, schedulable: account.schedulable, fingerprint, mode: shared_schedule ? 'rule' : plan ? 'window' : 'all_day', managed: !!(plan || shared_schedule), read_only: !!conflict, conflict: conflict ? `此账号当前由规则「${conflict.name}」管理（共 ${conflict.account_ids.length} 个账号）。` : null, schedule_id: shared_schedule?.id ?? null, shared_schedule, available_schedules, name: plan?.name || (account.name + ' · 运行时段'), start: plan?.start || '23:00', end: plan?.end || '09:00', timezone: plan?.timezone || 'Asia/Shanghai', weekdays: plan?.weekdays || [0, 1, 2, 3, 4, 5, 6], last_error: null };
     }
     if (endpoint.startsWith('portal/')) {
       const rest = endpoint.slice('portal/'.length);

@@ -59,9 +59,11 @@
 | 管理员归属 | `GET /api/v1/admin/compliance` | `acknowledgement.admin_user_id` 是当前管理凭证对应身份 |
 | 管理员模型密钥 | `GET /api/v1/admin/users/:id/api-keys` | 分页，包含原始 `key`、`user_id`、`group_id`、状态与额度，只在服务端使用 |
 | 分组列表/详情 | `GET /api/v1/admin/groups`、`GET /api/v1/admin/groups/:id` | 完整分页；`rate_multiplier` 和日/周/月额度上限；可用模型页取 active 分组的 `id,name,platform` |
-| 营销活动与分组同步 | `PUT /api/v1/admin/groups/:id` | 仅标准模式完整管理权限。营销只写 `rate_multiplier`；同步仅写 `model_pricing`，显式勾选时可附 `description`。不使用用户专属倍率接口。原站按 ID 读改写整行且会规范化部分字段，没有 If-Match；写前复查、写后回读，不能防止原站并发改写。仅有 `groups.models.write` 的受限 Key 只能改白名单。 |
+| 营销活动与分组描述同步 | `PUT /api/v1/admin/groups/:id` | 仅标准模式完整管理权限。营销只写 `rate_multiplier`；同步仅写 `model_pricing`，显式勾选时可附 `description`。不使用用户专属倍率接口。原站按 ID 读改写整行且会规范化部分字段，没有 If-Match；写前复查、写后回读，不能防止原站并发改写。仅有 `groups.models.write` 的受限 Key 只能改白名单。 |
 | 今日模型性能 | `GET /api/v1/admin/usage` | 今日起止日期、时区，`sort_by=created_at&sort_order=asc&exact_total=true`，每页 1000 条；取 `items[].id,created_at,model,request_type,first_token_ms,duration_ms,output_tokens` 与 `total,page_size,total_is_lower_bound`。以首次返回的精确 `total` 为本轮范围；总数仅为下界、分页短缺、整页重复、日期越界或字段不兼容时整体报错，不展示部分结果。零记录时 `items` 为 `[]`。已核实至 v0.2.33 |
 | 月奖统计与核对 | `GET /api/v1/admin/dashboard/users-trend`、`GET /api/v1/admin/usage/stats`、`GET /api/v1/admin/dashboard/groups` | 规则时区、自然月起止日期。按用户汇总趋势，再以 `nocache=true` 的全站总额、请求和 Token 核对；仅对测试资源所属管理员核对分组。 |
+| 指纹汇总与调度预检 | `GET /api/v1/admin/accounts?lite=true`、`GET /api/v1/admin/accounts/:id` | 列表只作为可见范围及暂缓依据，不能授权试测。执行前复核 ID、`status`、布尔 `schedulable`、临时不可调度/限流/过载截止时间及有明确自动暂停标志的到期时间。管理台写入复核 `compliance` 当前管理员与确认时的计划及隔离状态。 |
+| 指纹隔离通知 | `GET /api/v1/admin/users?role=admin&status=active&include_subscriptions=false`、`GET /api/v1/admin/users/:id` | 完整分页；逐封复核启用管理员身份与邮箱，使用现有 SMTP，不以发件地址代替收件人。仅新增隔离事件发信，回读与重启不重复投递。 |
 | 指纹验证模型 | `GET /api/v1/admin/accounts/:id/models` | 复用原站账号测试列表（`accounts.read`），只取 `data[].id`，不调用同步接口。打开下拉、提交预览和执行任务时核对；状态轮询不加载模型。只有账号可选且指纹库有同名参考的模型才可验证。 |
 | 指纹检测资源 | `POST /api/v1/admin/groups`、`GET/PUT /api/v1/admin/accounts/:id`、`POST /api/v1/keys`、`PUT /api/v1/admin/api-keys/:id` | 账号分组 `group_ids` 为全量替换，按顺序从 1 写入优先级，不允许猜测或重排。只有创建/核验本人的普通 Key 和停用确认未绑定的新 Key 用本人 JWT，管理调用不附带 JWT。绑定新 Key 时上游给持有人追加专属组权限。 |
 | 指纹验证和停调度 | `GET /api/v1/admin/accounts?group=…`、`GET /api/v1/admin/groups/:id/api-keys`、`GET /api/v1/admin/usage?api_key_id=…`、`POST /api/v1/admin/accounts/:id/schedulable` | 专属组只允许一个账号、一把专用普通 Key。验证前后读取精确总数及最新记录，复核每轮 3 条新增记录的请求、组、账号、用户和模型。只改 `schedulable`，普通连通性成功不能解除隔离。 |

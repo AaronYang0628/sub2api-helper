@@ -55,6 +55,7 @@ class JobTests(unittest.IsolatedAsyncioTestCase):
         self.generation = 1
         self.api = FakeUpstream()
         self.target = self.api.accounts[1]
+        self.api.list_active_admins = AsyncMock(return_value=[self.api.users[2]])
         self.api.request = AsyncMock(side_effect=lambda *_: dict(self.target))
         self.api.set_schedulable = AsyncMock(side_effect=lambda uid, state: self.target.update(schedulable=state))
         self.engine = Engine(self.store, self.api, FakeMailer())
@@ -93,7 +94,9 @@ class JobTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(state['next_at'])
         self.api.set_schedulable.assert_awaited_once_with(2, False)
         self.service.disable(2, 99)
+        await self.service.close()
         restart = self.engine.fingerprints = Fingerprints(self.engine, lambda: self.site, lambda: self.generation)
+        self.addAsyncCleanup(restart.close)
         await self.engine.tick(NOW)
         self.assertEqual(self.api.set_schedulable.await_count, 1)
         self.assertIn(2, restart.holds())
@@ -202,6 +205,185 @@ class JobTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self.run_due())['last']['status'], 'error')
         self.api.set_schedulable.assert_not_awaited()
         self.assertEqual(self.run_cli.await_count, 6)
+
+    async def test_new_hold_notifies_after_readback_but_reconciliation_and_manual_do_not(self):
+        await self.setup_job()
+        self.run_cli.return_value = ('other', 1)
+        await self.setup_job(action='test')
+        await self.service.worker
+        self.api.list_active_admins.assert_not_awaited()
+        self.assertFalse(self.engine.mailer.sent)
+        state = await self.run_due()
+        self.assertTrue(state['isolated'])
+        await self.service.alerts.worker
+        self.assertEqual(self.service.describe(2)['alert']['status'], 'sent')
+        (to, subject, body), = self.engine.mailer.sent
+        self.assertEqual(to, 'admin@example.test')
+        self.assertIn('#2', subject)
+        self.assertIn('已停止新调度', body)
+        self.assertIn('Other account', body)
+        self.assertNotIn('only-test-key', body)
+        self.target['schedulable'] = True
+        await self.engine.tick(NOW)
+        self.assertFalse(self.target['schedulable'])
+        self.api.list_active_admins.assert_awaited_once()
+        self.assertEqual(len(self.engine.mailer.sent), 1)
+        await self.service.release(2, 99)
+        await self.run_due()
+        await self.service.alerts.worker
+        self.assertEqual(len(self.engine.mailer.sent), 2)
+
+    async def test_enqueue_failure_keeps_the_hold_and_exposes_a_safe_warning(self):
+        await self.setup_job()
+        self.run_cli.return_value = ('other', 1)
+        with patch.object(self.service.alerts, 'enqueue', side_effect=RuntimeError('sensitive')):
+            state = await self.run_due()
+        self.assertTrue(state['isolated'])
+        self.assertFalse(self.target['schedulable'])
+        self.assertEqual(state['alert']['status'], 'failed')
+        self.assertIn('未能入队', state['alert']['message'])
+        self.assertNotIn('sensitive', repr(state) + repr(self.store.audits()))
+        self.api.list_active_admins.assert_not_awaited()
+
+    async def test_uncertain_stop_notifies_once_without_claiming_success(self):
+        await self.setup_job()
+        self.run_cli.return_value = ('reference', 0.91)
+        self.api.set_schedulable.side_effect = TimeoutError()
+        await self.run_due()
+        await self.service.alerts.worker
+        (_, _, body), = self.engine.mailer.sent
+        self.assertIn('待核对', body)
+        self.assertNotIn('已停止新调度', body)
+        self.target['schedulable'] = False
+        await self.engine.tick(NOW)
+        self.assertFalse(self.service.describe(2)['stop_unconfirmed'])
+        self.assertEqual(len(self.engine.mailer.sent), 1)
+
+    async def test_probe_diagnostic_is_for_the_failed_round_and_never_isolates(self):
+        await self.setup_job(method='double', api='cc')
+        self.run_cli.side_effect = [('reference', 1), ProbeError('incomplete', valid_samples=2, failed_sample=3)]
+        state = await self.run_due()
+        last = state['last']
+        self.assertEqual((last['status'], last['round'], last['method'], last['api']), ('error', 2, 'double', 'cc'))
+        self.assertEqual(last['diagnostic'], {'code': 'incomplete', 'valid_samples': 2, 'failed_sample': 3})
+        self.assertIn('2/3', last['message'])
+        self.assertGreaterEqual(last['elapsed_ms'], 0)
+        self.assertNotIn('prediction', last)
+        self.assertFalse(state['isolated'])
+        self.api.list_active_admins.assert_not_awaited()
+        self.api.set_schedulable.assert_not_awaited()
+
+    async def test_offline_and_cooling_targets_skip_before_models_preserving_previous_result(self):
+        await self.setup_job()
+        previous = (await self.run_due())['last']
+        self.api.account_model_ids.reset_mock()
+        self.service.resources.begin.reset_mock()
+        self.run_cli.reset_mock()
+        for change in ({'schedulable': False}, {'status': 'inactive'},
+                       {'rate_limit_reset_at': '2027-01-02T10:00:00Z'},
+                       {'temp_unschedulable_until': '2027-01-02T10:00:00Z'},
+                       {'overload_until': '2027-01-02T10:00:00Z'},
+                       {'auto_pause_on_expired': True, 'expires_at': int(NOW.timestamp())}):
+            with self.subTest(change=change), patch.dict(self.target, change):
+                before = parse_time(self.service.describe(2)['next_at'])
+                state = await self.run_due()
+                self.assertTrue(state['enabled'] and not state['isolated'])
+                self.assertEqual(state['last'], previous)
+                self.assertIn('跳过', state['last_skip']['message'])
+                self.assertEqual(parse_time(state['next_at']), before + timedelta(minutes=30))
+        self.run_cli.assert_not_awaited()
+        self.api.set_schedulable.assert_not_awaited()
+        self.api.list_active_admins.assert_not_awaited()
+        self.api.account_model_ids.assert_not_awaited()
+        self.service.resources.begin.assert_not_awaited()
+        self.target['overload_until'] = NOW.isoformat()
+        self.assertEqual((await self.run_due())['last']['status'], 'passed')
+        self.run_cli.assert_awaited_once()
+
+    async def test_unexpected_status_or_incomplete_data_is_not_a_normal_skip(self):
+        await self.setup_job()
+        for change in ({'id': 9}, {'schedulable': 0}, {'status': 'error'}, {'status': None},
+                       {'temp_unschedulable_until': 'invalid'}):
+            with patch.dict(self.target, change):
+                state = await self.run_due()
+                self.assertEqual(state['last']['status'], 'error')
+                self.assertIsNone(state['last_skip'])
+        self.run_cli.assert_not_awaited()
+        self.api.list_active_admins.assert_not_awaited()
+
+    async def test_manual_test_rechecks_before_provision_but_future_plan_can_be_saved(self):
+        self.target['schedulable'] = False
+        with self.assertRaisesRegex(UpstreamError, '未开启调度'):
+            await self.setup_job(action='test')
+        self.api.account_model_ids.assert_not_awaited()
+        self.service.resources.preview.assert_not_awaited()
+        self.target['schedulable'] = True
+        selection = Selection(**(FORM | {'action': 'test'}))
+        preview = await self.service.preview(2, 99, 'jwt', selection)
+        self.target['schedulable'] = False
+        with self.assertRaisesRegex(UpstreamError, '未开启调度'):
+            await self.service.confirm(2, 99, 'jwt', preview['token'])
+        self.service.resources.prepare.assert_not_awaited()
+        await self.setup_job()
+        self.assertTrue(self.service.describe(2)['enabled'])
+        self.api.set_schedulable.assert_not_awaited()
+        self.run_cli.assert_not_awaited()
+
+    async def test_closed_between_rounds_does_not_turn_partial_run_into_pass(self):
+        await self.setup_job(method='double')
+        self.service.resources.verify.side_effect = lambda _: self.target.update(schedulable=False)
+        state = await self.run_due()
+        self.run_cli.assert_awaited_once()
+        self.service.resources.begin.assert_awaited_once()
+        self.assertIn('第 2 轮', state['last_skip']['message'])
+        self.assertIsNone(state['last'])
+        self.api.set_schedulable.assert_not_awaited()
+        self.api.list_active_admins.assert_not_awaited()
+
+    async def test_closing_during_usage_baseline_stops_before_cli(self):
+        await self.setup_job()
+        async def begin(*_):
+            self.target.update(schedulable=False)
+            return 'dedicated', 'baseline'
+        self.service.resources.begin.side_effect = begin
+        state = await self.run_due()
+        self.assertIsNone(state['last'])
+        self.assertIn('未开启调度', state['last_skip']['message'])
+        self.run_cli.assert_not_awaited()
+
+    async def test_many_closed_targets_do_not_starve_open_one_or_scan_per_account(self):
+        await self.setup_job()
+        jobs = self.service.jobs()
+        for uid in range(10, 110):
+            self.api.accounts.append(dict(self.target, id=uid, schedulable=False))
+            jobs[str(uid)] = jobs['2'] | {'next_at': NOW.isoformat()}
+        self.store.set_setting(self.service._key(), jobs)
+        async def directory():
+            self.assertFalse(self.engine._tick_lock.locked())
+            return self.api.accounts
+        self.api.list_accounts = AsyncMock(side_effect=directory)
+        state = await self.run_due()
+        self.assertEqual(state['last']['status'], 'passed')
+        self.run_cli.assert_awaited_once()
+        self.api.list_accounts.assert_awaited_once()
+        self.assertTrue(all(args.args[1].endswith('/2') for args in self.api.request.await_args_list))
+        jobs = self.service.jobs()
+        self.assertTrue(all(jobs[str(i)]['next_at'] == state['next_at'] and jobs[str(i)]['last_skip']
+                            for i in range(10, 110)))
+
+    async def test_schedule_phase_closes_before_probe_and_shares_its_directory(self):
+        await self.setup_job()
+        self.store.create('schedules', SCHEDULE | {'start': '12:00'})
+        self.api.list_accounts = AsyncMock(wraps=self.api.list_accounts)
+        self.api.account_model_ids.reset_mock()
+        await self.engine.tick(NOW + timedelta(minutes=30))
+        self.api.list_accounts.assert_awaited_once()
+        self.api.set_schedulable.assert_awaited_once_with(2, False)
+        self.api.request.assert_not_awaited()
+        self.assertIsNone(self.service.worker)
+        self.assertIn('未开启调度', self.service.describe(2)['last_skip']['message'])
+        self.api.account_model_ids.assert_not_awaited()
+        self.run_cli.assert_not_awaited()
 
     async def test_no_backfill_no_duplicate_job_lock_free_during_probe_and_discard_stale_result(self):
         await self.setup_job()

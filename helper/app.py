@@ -4,8 +4,6 @@ from contextlib import asynccontextmanager, suppress
 from datetime import date, datetime, timedelta, timezone
 from dataclasses import replace
 from decimal import Decimal
-from email.errors import HeaderParseError
-from email.headerregistry import Address
 from functools import cache
 import hmac
 import hashlib
@@ -40,6 +38,7 @@ from .credentials import CredentialVault, SMTP_SETTING
 from .cost_items import CostEdit, CostSettings, SchedulePreview, SkipPeriod
 from .operations import CashbookError
 from .engine import Engine, eligible_user, reminder_mail
+from .fingerprint_admin import install_fingerprint_admin
 from .fingerprints import Fingerprints, install_fingerprints
 from .gallery import Gallery, GalleryError
 from .gallery_api import install_gallery_api
@@ -49,7 +48,7 @@ from .group_ops import install_group_ops
 from .guide_images import GuideImages
 from .key_guides import install_key_guide_api
 from .onboarding import guide_options, handbook_scope, install_onboarding_api, read_handbook, revision as handbook_revision
-from .mailer import MailConfigurationError, Mailer, PROBLEM_TEXT, SEND_FAILED
+from .mailer import MailConfigurationError, Mailer, PROBLEM_TEXT, SEND_FAILED, valid_test_recipient
 from .model_catalog import (MAX_GROUPS, ModelCatalog, catalog_entry, effort_options, model_profile,
                             official_missing_fields, prune_custom_with_official)
 from .model_latency import ModelLatency, install_model_latency
@@ -74,7 +73,7 @@ ACCOUNT_FIELDS = {"id", "name", "platform", "type", "status", "schedulable", "gr
 USER_FIELDS = {"id", "username", "email", "role", "status", "last_used_at", "last_active_at", "created_at"}
 HELPER_API_ROOTS = {"status", "appearance", "connection", "accounts", "schedules", "users", "rules", "reminder-marks", "mail-history", "mail-summaries", "email-templates", "modules", "audit", "groups",
                     "automations", "settlements", "analytics", "benchmark", "gallery", "portal", "compatibility", "menu-settings", "smtp-settings", "pricing-settings", "pricing-models", "price-comparison", "operations", "guide",
-                    "polls", "group-costs", "group-ops", "subscription-exchange"}
+                    "polls", "group-costs", "group-ops", "subscription-exchange", "fingerprints"}
 ADMIN_SESSION_COOKIE = "helper_admin_session"
 ADMIN_SESSION_TTL = 7 * 24 * 3600
 _REAL_WALL_TIME = time.time
@@ -1135,26 +1134,6 @@ def create_app(config=None, upstream=None, store=None, mailer=None, background=T
         email = user.get("email")
         return email if isinstance(email, str) else ""
 
-    def valid_test_recipient(recipient):
-        if not 1 <= len(recipient) <= 254 or not recipient.isprintable():
-            return False
-        try:
-            address = Address(addr_spec=recipient)
-            if not address.username or not address.domain or address.addr_spec != recipient:
-                return False
-            # A single RFC 5322 header address can still have an invalid SMTP destination.
-            domain = address.domain
-            if domain.startswith("[") and domain.endswith("]"):
-                literal = domain[1:-1]
-                if literal.lower().startswith("ipv6:"):
-                    return "%" not in literal and bool(ipaddress.IPv6Address(literal[5:]))
-                return bool(ipaddress.IPv4Address(literal))
-            host = domain.encode("idna").decode("ascii")
-            return len(host) <= 253 and all(re.fullmatch(r"[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?", label)
-                                            for label in host.split("."))
-        except (ValueError, IndexError, HeaderParseError):
-            return False
-
     @admin_api.get("/users/{user_id}/reminder-preview", dependencies=[Depends(admin)])
     async def reminder_preview(user_id: int = ApiPath(gt=0), rule_id: int = Query(gt=0)):
         rule = existing("rules", str(rule_id))
@@ -1212,7 +1191,7 @@ def create_app(config=None, upstream=None, store=None, mailer=None, background=T
         page: int = Query(default=1, ge=1, le=100000),
         page_size: int = Query(default=20, ge=1, le=100),
         max_id: int | None = Query(default=None, ge=1, le=2**63 - 1),
-        kind: Literal["all", "idle_reminder", "reminder_test", "manual"] = Query(default="all"),
+        kind: Literal["all", "idle_reminder", "reminder_test", "manual", "fingerprint_alert"] = Query(default="all"),
         user_id: int | None = Query(default=None, ge=1, le=2**53 - 1),
     ):
         return store.mail_history_page(
@@ -2284,6 +2263,7 @@ def create_app(config=None, upstream=None, store=None, mailer=None, background=T
         return await check_compatibility()
 
     install_fingerprints(app, probes, native_admin, limit)
+    install_fingerprint_admin(admin_api, probes, admin, limit, menu_parent_origin)
     install_native_api(app, store, upstream, mailer, engine, lambda: config, native_admin, limit, wallet_directory)
     install_polls(app, admin_api, portal_api, store, upstream, lambda: config.sub2api_url,
                   native_admin, native_user, admin, portal, module_access, limit, lambda: binding_generation[0])

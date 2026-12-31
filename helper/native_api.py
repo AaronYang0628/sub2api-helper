@@ -13,7 +13,7 @@ from pydantic import Field, ValidationError, field_validator, model_validator
 
 from .balance_marks import BalanceFlagDismiss, WalletDirectory, project_user
 from .email_templates import builtin_templates, resolve_template, template_color
-from .engine import in_window
+from .engine import in_window, parse_time
 from .mailer import SEND_FAILED
 from .schemas import Email, Input, Schedule
 from .upstream import UpstreamError
@@ -219,6 +219,20 @@ def install_native_api(app, store, upstream, mailer, engine, config_provider, na
             "weekdays": list(checked.weekdays),
         }
 
+    def fingerprint_marker(account_id, job):
+        # Never project a job (or even a failure message) to the list. Isolation remains
+        # visible with the plan switched off; a trial or a paused legacy plan alone does not.
+        state = engine.fingerprints.state(account_id, job)
+        enabled = state['enabled'] and not state['needs_reselection']
+        if not (enabled or state['isolated']):
+            return None
+        skip = parse_time((job.get('last_skip') or {}).get('at'))
+        last = parse_time((job.get('last') or {}).get('at'))
+        skipped = bool(skip and (not job.get('last') or last and skip > last)
+                       and enabled and not state['running'] and not state['isolated'])
+        return {'enabled': enabled, 'isolated': state['isolated'], 'stop_unconfirmed': state['stop_unconfirmed'],
+                'running': state['running'], 'skipped': skipped}
+
     async def user(user_id):
         row = await upstream.get_user(user_id)
         if not isinstance(row, dict) or type(row.get("id")) is not int or row["id"] != user_id:
@@ -239,7 +253,11 @@ def install_native_api(app, store, upstream, mailer, engine, config_provider, na
     async def get_schedule_summaries(account_id: ScheduleSummaryBatch, actor=Depends(native_admin)):
         # No tick lock: this only reads and must not queue behind an engine tick that is itself
         # talking to upstream.
+        probes = engine.fingerprints
+
         def valid_summaries(plans):
+            # One local snapshot per pass, never describe() (which also reads test resources).
+            jobs = probes.jobs() if probes else {}
             items = []
             for each in dict.fromkeys(account_id):
                 plan, conflict, shared_plan = ownership(each, plans)
@@ -251,6 +269,10 @@ def install_native_api(app, store, upstream, mailer, engine, config_provider, na
                     item = summary(each, plan, "window")
                 else:
                     item = None
+                job = jobs.get(str(each))
+                if job and (marker := fingerprint_marker(each, job)):
+                    item = item or {'account_id': each}
+                    item['fingerprint'] = marker
                 if item is not None:
                     items.append(item)
             return items

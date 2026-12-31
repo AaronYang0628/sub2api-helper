@@ -18,6 +18,17 @@ module.exports = async function run({ page, origin, calls, resourceReads, finger
   let state = { enabled: false, model: '', api: 'responses', method: 'text', interval_minutes: 30, threshold: 95,
     isolated: false, running: false, last: null, next_at: null, resource: null };
   let preview, count = 0, items = models;
+  const mark = id => row(id).locator('.helper-native-plan-fingerprint');
+  const action = id => row(id).locator('[data-helper-native-action="accounts"]');
+  const alarm = row(1).locator('.helper-native-plan-alarm');
+  const tip = page.locator('.helper-native-plan-tip');
+  let second = null;
+  fingerprint.mark = id => {
+    if (id === 2) return second;
+    if (id !== 1 || (!state.enabled && !state.isolated)) return null;
+    const { enabled, isolated, stop_unconfirmed, running } = state;
+    return { enabled, isolated, stop_unconfirmed: !!stop_unconfirmed, running, skipped: !!state.last_skip };
+  };
   fingerprint.reply = ({ path: url, body }, send) => {
     switch (url.slice(path.length)) {
       case '/models': return items ? send(200, { items }) : send(502, { detail: '模拟模型读取失败' });
@@ -100,10 +111,47 @@ module.exports = async function run({ page, origin, calls, resourceReads, finger
   await click('确认启用定时验证');
   await panel.getByText(/定时验证：已启用/).waitFor();
   await close();
+  await mark(1).waitFor();
+  assert(await mark(1).evaluate(n => n.previousElementSibling.matches('.helper-native-plan-alarm') &&
+    n.previousElementSibling.previousElementSibling.title === '同步并保存上游分组名称与备注'));
+  assert.equal(await mark(1).evaluate(n => getComputedStyle(n).color), 'rgb(109, 40, 217)');
+  assert.equal(await alarm.evaluate(n => getComputedStyle(n).color), 'rgb(15, 118, 110)');
+  await alarm.focus(); await page.keyboard.press('Tab');
+  await tip.getByText('定时指纹验证已启用').waitFor();
+  assert(await mark(1).evaluate(n => n === document.activeElement));
+  await page.keyboard.press('Escape'); await tip.waitFor({ state: 'hidden' });
+  await mark(1).hover(); await tip.getByText(/未参与调度时跳过当轮/).waitFor();
+  await page.screenshot({ path: `${directory}/fingerprint-marks.png` });
+  const markStart = calls.length;
+  await mark(1).click(); await picker.locator('option[value="alias"]').waitFor({ state: 'attached' });
+  assert(await panel.evaluate(n => n.open));
+  assert(calls.slice(markStart).every(call => call.method === 'GET'));
+  await close();
   state.isolated = state.stop_unconfirmed = true;
   state.last = { ...mismatch, manual: false, prediction: '<img src=x>' };
   fingerprint.summary = { enabled: true, isolated: true, stop_unconfirmed: true, last: { status: 'failed', manual: false } };
   items = null;
+  const foreground = async () => {
+    const response = page.waitForResponse(r => r.url().includes('/schedule-summaries?'));
+    await page.evaluate(() => { window.dispatchEvent(new Event('blur')); window.dispatchEvent(new Event('focus')); window.dispatchEvent(new Event('focus')); });
+    await (await response).finished(); await frames(); await frames();
+  };
+  second = { enabled: true, isolated: false, skipped: true };
+  const returned = calls.length;
+  await foreground();
+  assert.equal(calls.slice(returned).filter(c => c.path.includes('/schedule-summaries?')).length, 1);
+  assert.match(await mark(1).getAttribute('aria-label'), /已隔离.*停调度待确认/);
+  assert.equal(await mark(1).evaluate(n => getComputedStyle(n).color), 'rgb(185, 28, 28)');
+  assert.equal(await mark(2).count(), 0, 'without a reliable sync anchor only the action lights up');
+  assert.match(await action(2).getAttribute('aria-label'), /指纹验证已启用.*已跳过/);
+  await page.evaluate(() => fixture.sync(2, 1));
+  await mark(2).waitFor();
+  assert(await mark(2).evaluate(n => n.previousElementSibling.title === '同步并保存上游分组名称与备注'));
+  assert.equal(await row(2).locator('.helper-native-plan-alarm').count(), 0);
+  await page.evaluate(() => fixture.sync(2, 2)); await frames();
+  assert.equal(await mark(2).count(), 0);
+  await page.evaluate(() => fixture.sync(2, 0));
+  second = null;
   await open();
   await panel.locator('summary').getByText('隔离中 · 停调度待确认').waitFor();
   await panel.locator('summary').click();
@@ -115,8 +163,12 @@ module.exports = async function run({ page, origin, calls, resourceReads, finger
   await click('停用验证'); await click('确认停用验证');
   await panel.getByText(/定时验证：未启用/).waitFor();
   assert.equal(state.isolated, true);
+  await mark(1).waitFor();
+  assert.equal(await mark(1).getAttribute('data-helper-fingerprint'), 'isolated');
   await click('解除隔离'); await click('确认解除隔离');
   await panel.getByRole('button', { name: '启用定时验证' }).waitFor();
+  await mark(1).waitFor({ state: 'detached' });
+  await alarm.waitFor();
   assert.deepEqual(operations().slice(-2), [['POST', '/disable', undefined], ['POST', '/release', undefined]]);
   assert(!calls.slice(start).some(c => c.method === 'PUT'), 'fingerprint actions never save the schedule');
   assert.equal(await trial.isDisabled(), true);
@@ -157,6 +209,48 @@ module.exports = async function run({ page, origin, calls, resourceReads, finger
   await result.getByText('试测通过').waitFor();
   assert.equal(await result.getAttribute('data-tone'), 'passed');
   await close();
+  const reason = '有效样本 2/3 · 第 3 条响应未完整结束';
+  state.last = { at: '2026-12-31T05:40:00Z', status: 'error', manual: true, message: reason, model: 'gpt-5.6-luna',
+    method: 'double', api: 'cc', round: 2, elapsed_ms: 14250, diagnostic: { code: 'incomplete', valid_samples: 2, failed_sample: 3 } };
+  state.enabled = true;
+  state.last_skip = { at: '2026-12-31T06:00:00Z', message: '账号未开启调度，已跳过本次验证' };
+  state.next_at = '2026-12-31T18:00:00Z';
+  state.alert = { status: 'needs_review', sent: 1, total: 2, message: '请核对发送记录' };
+  await open(); await panel.locator('summary').click();
+  await panel.locator('summary').getByText('最近一轮已跳过').waitFor();
+  await panel.getByText(/最近跳过：.*账号未开启调度/).waitFor();
+  assert.match(await panel.innerText(), /隔离告警：待核对（1\/2） · 请核对发送记录/);
+  assert.equal((await result.innerText()).split(reason).length, 2, 'do not render a diagnostic twice');
+  assert.deepEqual(await result.locator('dd').allTextContents(), ['gpt-5.6-luna', 'Chat Completions', '连续两轮文字复测', '第 2 轮', '14.25 秒']);
+  assert.match(await result.innerText(), /试测无有效结果/);
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.evaluate(() => document.documentElement.classList.add('dark'));
+  await result.scrollIntoViewIfNeeded();
+  assert(await dialog.locator('.modal-body').evaluate(n => n.scrollWidth <= n.clientWidth + 1));
+  await dialog.screenshot({ path: `${directory}/fingerprint-diagnostic-mobile-dark.png` });
+  await page.evaluate(() => document.documentElement.classList.remove('dark'));
+  await page.setViewportSize(viewport); await close();
+  state.last.at = '2026-12-31T07:00:00Z';
+  await open(); await panel.locator('summary').click();
+  await panel.locator('summary').getByText('上次无有效结果').waitFor();
+  await panel.locator('.helper-native-summary').getByText(/最近跳过/).waitFor();
+  await close();
+  await foreground(); await mark(1).waitFor();
+  await page.evaluate(() => fixture.recycle(33)); await frames();
+  assert.equal(await row(33).locator('[data-helper-fingerprint]').count(), 0, 'a reused row never carries the previous fingerprint');
+  await page.evaluate(() => fixture.rows([1, 2])); await mark(1).waitFor();
+  await page.clock.install();
+  state.running = true;
+  await foreground();
+  assert.match(await mark(1).getAttribute('aria-label'), /正在验证/);
+  state.running = false; state.isolated = true; state.stop_unconfirmed = false;
+  const beforeFinish = calls.length;
+  const finished = page.waitForResponse(r => r.url().includes('/schedule-summaries?'));
+  await page.clock.fastForward(16000); await (await finished).finished(); await frames();
+  assert.match(await mark(1).getAttribute('aria-label'), /已隔离.*已确认停止新调度/);
+  await page.clock.fastForward(30000); await frames();
+  assert.deepEqual(calls.slice(beforeFinish).map(c => c.path), ['/_helper/api/accounts/schedule-summaries?account_id=1'],
+    'once the running job finishes, no detail read or additional polling');
   // An AccountGroupsCell badge without an actual group ID is ambiguous, even on
   // the right account. Neither another account nor an editor may be affected.
   await page.evaluate(() => {
@@ -271,7 +365,65 @@ module.exports = async function run({ page, origin, calls, resourceReads, finger
   assert.equal(await mobileSelect.evaluate(n => n.indeterminate), true, 'original selection semantics restored');
   assert.equal(resourceReads.length, before + 4);
   assert.deepEqual(await page.evaluate(() => fixture.keyReads()), []);
+
+  // A fragment is a one-shot read intent. No write, not even a preview, and no need to locate the
+  // account in a paged or virtualized table. Duplicate router events must neither close nor reopen it.
+  const target = '/admin/accounts#helper-fingerprint-1';
+  const schedule = '/_helper/api/accounts/1/schedule';
+  const fromLink = calls.length;
+  await page.setViewportSize(viewport);
+  await page.goto(origin + target);
+  await result.getByText('试测无有效结果').waitFor();
+  await page.evaluate(() => {
+    history.replaceState({ router: true }, '', location.href);
+    window.dispatchEvent(new PopStateEvent('popstate'));
+    window.dispatchEvent(new HashChangeEvent('hashchange'));
+    fixture.rows([2]);
+  });
+  await frames(); assert(await panel.evaluate(n => n.open));
+  await close(); await page.evaluate(() => fixture.render()); await frames();
+  assert.equal(await dialog.count(), 0);
+  assert.equal(calls.slice(fromLink).filter(c => c.path === schedule).length, 1);
+  const beforeBad = calls.length;
+  for (const suffix of ['0', '01', '-1', '1?run', '9007199254740992']) {
+    await page.evaluate(s => history.replaceState({}, '', '#helper-fingerprint-' + s), suffix);
+    await frames();
+  }
+  assert(!calls.slice(beforeBad).some(c => /\/accounts\/\d+\//.test(c.path)));
+  const mismatchRead = page.waitForResponse(r => r.url().endsWith('/accounts/99/schedule'));
+  await page.evaluate(() => history.pushState({}, '', '#helper-fingerprint-99'));
+  await (await mismatchRead).finished(); await frames();
+  assert.equal(await dialog.count(), 0, 'a mismatched account must not open a dialog');
+  await page.evaluate(() => { location.hash = 'helper-fingerprint-1'; });
+  await result.waitFor();
+  assert.equal(await row(1).count(), 0, 'a paged-out account is authenticated on the server');
+  await close();
+  assert(calls.slice(fromLink).every(c => c.method === 'GET'), 'a navigation can never save, provision or test');
+  await page.evaluate(() => history.pushState({}, '', '/admin/accounts'));
+  let unblock;
+  const held = new Promise(resolve => { unblock = resolve; });
+  let received;
+  const seen = new Promise(resolve => { received = resolve; });
+  await page.route('**' + schedule, async route => {
+    const answer = await route.fetch(); received(); await held;
+    await route.fulfill({ response: answer });
+  }, { times: 1 });
+  const prior = calls.length;
+  await page.evaluate(url => history.pushState({}, '', url), target);
+  await seen;
+  assert.equal(await dialog.count(), 0, 'the account must be read back before opening');
+  await page.evaluate(() => fixture.identity('fixture-admin-two'));
+  unblock(); await action(2).waitFor(); await frames();
+  assert.equal(await dialog.count(), 0, 'a late result does not transfer the link to another administrator');
+  assert.equal(calls.slice(prior).filter(c => c.path === schedule).length, 1);
+  await page.evaluate(() => { fixture.identity('fixture-user-jwt'); history.pushState({}, '', '/admin/accounts'); });
+  await page.locator('[data-helper-native-unavailable]').waitFor();
+  await page.evaluate(url => history.pushState({}, '', url), target); await frames();
+  assert.equal(await dialog.count(), 0);
+  assert.equal(calls.slice(prior).filter(c => c.path === schedule).length, 1, 'denied administrator status never reads the target');
   return ['account model picker, one-click fingerprint test, failure/unknown/pass states, independent enable/disable/release',
+    'independent fingerprint marks, isolation warning, focus refresh, hover and keyboard, recycle and ambiguous anchors',
+    'recorded request, diagnostic and latest vs historical skip, read-only account deep link and identity race',
     'ID-only folding, ambiguous account badges, pagination, session and route cleanup',
     'controlled select-all on desktop/mobile, selected test key and virtualized/ambiguous list fallbacks'];
 };

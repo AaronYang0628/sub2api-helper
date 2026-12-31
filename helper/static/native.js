@@ -255,6 +255,7 @@
   const paths = {
     clock: 'M12 6v6h4.5m4.5 0a9 9 0 11-18 0 9 9 0 0118 0z',
     alarm: 'M12 9v4l2.5 1.5M7 19l-2 2m12-2 2 2M3 7l4-4m14 4-4-4M20 13a8 8 0 1 1-16 0 8 8 0 0 1 16 0z',
+    fingerprint: 'M3 9a9.5 9.5 0 0 1 18 0M3 13c0 1-.2 2-.6 3M21 13a28 28 0 0 1-.9 6M5 19c1-2 1-4.5 1-7a6 6 0 0 1 12 0c0 3-.4 6-1.4 9M8 21c.9-2.2 1.2-4.2 1.2-6.5V12a2.8 2.8 0 0 1 5.6 0v2m-.3 3a20 20 0 0 1-1.3 5M12 12c0 3 0 6-1 8',
     mail: 'M21.75 6.75v10.5a2.25 2.25 0 01-2.25 2.25h-15a2.25 2.25 0 01-2.25-2.25V6.75m19.5 0A2.25 2.25 0 0019.5 4.5h-15a2.25 2.25 0 00-2.25 2.25m19.5 0v.243a2.25 2.25 0 01-1.07 1.916l-7.5 4.615a2.25 2.25 0 01-2.36 0L3.32 8.91a2.25 2.25 0 01-1.07-1.916V6.75',
     book: 'M12 5.5c-3-2-6-2-9-1v14c3-1 6-1 9 1 3-2 6-2 9-1v-14c-3-1-6-1-9 1Zm0 0v14',
     card: 'M2.25 8.25h19.5M2.25 10.5h19.5M6.75 15h3.75M5.25 4.5h13.5a3 3 0 0 1 3 3v9a3 3 0 0 1-3 3H5.25a3 3 0 0 1-3-3v-9a3 3 0 0 1 3-3Z',
@@ -354,7 +355,10 @@
     const credential = token();
     if (state.observedToken !== credential) {
       stopCampaigns(); clearRedeem(); clearClaims(); clearResources();
-      if (state.observedToken) revokeNativeSession(state.observedToken);
+      if (state.observedToken) {
+        if (fingerprintLink) { fingerprintLink.handled = true; fingerprintLink.controller?.abort(); }
+        revokeNativeSession(state.observedToken);
+      }
       if (state.useKey && state.useKey.credential !== credential) clearUseKey();
       closeDialog(); state.observedToken = credential; state.key = ''; state.phase = 'idle';
     }
@@ -630,7 +634,7 @@
   }
   // This panel is a sibling of the schedule form. Its preview never saves a schedule,
   // and a shared (read-only) time window doesn't prevent managing this account's test.
-  function fingerprintPanel(view, id, submit, initial) {
+  function fingerprintPanel(view, id, submit, initial, saved) {
     const path = `/accounts/${id}/fingerprint`, identity = state.observedToken;
     const summary = element('summary', {}, '定时指纹验证');
     const status = element('div', { class: 'helper-fp-status', 'aria-live': 'polite' });
@@ -692,12 +696,14 @@
       updateSelection();
     }
     const modeLabel = job => !job.enabled ? '未启用' : job.needs_reselection ? '已暂停' : '已启用';
+    const skipped = job => job.enabled && !job.needs_reselection && !job.running && !job.isolated &&
+      Date.parse(job.last_skip?.at) > (job.last ? Date.parse(job.last.at) : 0);
     function renderSummary(job) {
       const { last, isolated, running } = job;
       summary.textContent = `定时指纹验证 · ${modeLabel(job)}`;
-      const failed = last?.status === 'failed';
+      const skippedLatest = skipped(job), failed = last?.status === 'failed' && !skippedLatest;
       const flag = isolated ? (job.stop_unconfirmed ? '隔离中 · 停调度待确认' : '已隔离')
-        : running ? '正在验证' : failed ? `上次${last.manual ? '试测' : '验证'}未通过`
+        : running ? '正在验证' : skippedLatest ? '最近一轮已跳过' : failed ? `上次${last.manual ? '试测' : '验证'}未通过`
         : last?.status === 'error' ? '上次无有效结果' : job.needs_reselection ? '请重选模型' : '';
       if (flag) summary.append(element('span', { class: 'helper-fp-flag', 'data-tone': isolated || failed && !running ? 'failed' : running ? 'running' : 'error' }, flag));
     }
@@ -714,9 +720,17 @@
       const details = element('dl');
       const add = (key, value) => details.append(element('dt', {}, key), element('dd', {}, value));
       add('请求模型', last.model || '未记录');
+      // Only the recorded request, never the current draft (older results lack these fields).
+      for (const [name, picker] of [['接口协议', api], ['验证方法', method]]) {
+        const label = [...picker.options].find(option => option.value === last[picker.name])?.textContent;
+        if (label) add(name, label);
+      }
+      if (Number.isSafeInteger(last.round) && last.round > 0) add('验证轮次', `第 ${last.round} 轮`);
+      if (Number.isSafeInteger(last.elapsed_ms) && last.elapsed_ms >= 0) add('耗时', `${last.elapsed_ms / 1000} 秒`);
       if (last.prediction) add('识别模型', last.prediction);
       if (Number.isFinite(last.probability)) add('识别置信度', `${+(last.probability * 100).toFixed(6)}%`);
       box.append(details);
+      if (!passed && !failed) box.append(element('p', {}, '无法据此判断模型是否匹配。已发出的请求仍可能计费，不会自动重试。'));
       if (last.manual) box.append(element('p', {}, '本次试测未改变账号调度。'));
       else if (failed && !data.isolated) box.append(element('p', {}, '当前未隔离此账号。'));
       return box;
@@ -724,6 +738,7 @@
     function render(result) {
       if (typeof result?.enabled !== 'boolean' || typeof result.isolated !== 'boolean') throw new Error('指纹验证状态不完整。');
       const first = !data, runningChanged = data && !!data.running !== !!result.running;
+      if (runningChanged || (first && initial?.running && !result.running)) saved();
       data = result;
       if (first) {
         api.value = result.api || 'responses'; method.value = result.method || 'text'; interval.value = result.interval_minutes || 30;
@@ -738,8 +753,18 @@
       status.replaceChildren();
       if (running) status.append(loadingMessage('正在验证，完成后将自动更新结果…'));
       if (isolated) status.append(message(`Helper 已隔离此账号。${data.stop_unconfirmed ? '原站停止调度尚未确认，请立即核对调度开关！' : '已确认停止新调度。'}停用验证不会解除隔离。`, 'error'));
+      if (data.last_skip) {
+        const text = `最近跳过：${time(data.last_skip.at)} · ${data.last_skip.message}`;
+        if (skipped(data)) status.append(message(text, 'warning'));
+        else lines.push(element('div', {}, text));
+      }
       if (!running && last) status.append(resultBox(last));
       else if (!running) lines.push(element('div', {}, '上次：暂无验证记录'));
+      if (data.alert) {
+        const { status: stage, sent, total, message: note } = data.alert;
+        const label = { queued: '待发送', sending: '发送中', sent: '已发送', partial: '部分发送', failed: '发送失败', needs_review: '待核对' }[stage];
+        if (label) lines.push(element('div', {}, `隔离告警：${label}（${sent}/${total}）${note ? ' · ' + note : ''}`));
+      }
       if (data.needs_reselection) status.append(message('旧配置的请求模型与判定模型不同，已暂停自动验证。请重新选择模型并保存定时验证。', 'warning'));
       status.append(element('div', { class: 'helper-native-summary' }, lines));
       if (resource && !resource.ready) {
@@ -794,7 +819,10 @@
         notice.replaceChildren(message(unknown ? '无法确认操作结果，请先重新读取状态并核对资源，勿重复提交。' : errorMessage(error), 'error'),
           secondary('重新读取状态', () => load()));
         if (operation === '/preview') fields.disabled = false;
-      } finally { busy = false; poll(); }
+      } finally {
+        if (operation && operation !== '/preview') saved();
+        busy = false; poll();
+      }
     }
     function preview(action) {
       if (fields.disabled || model.disabled || !model.value || model.selectedOptions[0].disabled) return;
@@ -831,14 +859,43 @@
     view.dialog.addEventListener('close', () => clearTimeout(timer), { once: true });
     return panel;
   }
-  async function accountDialog(id) {
+  async function readSchedule(id, signal) {
+    const data = await request(`/accounts/${id}/schedule`, 'GET', undefined, signal);
+    if (data?.account_id !== Number(id) || typeof data.schedulable !== 'boolean') throw new Error('账号身份或状态响应不完整，已停止操作。');
+    return data;
+  }
+  // The fragment is only an address, never authority. A target can be on a different list page.
+  // Keep the intent across SPA bootstrap and duplicate history events, but not an identity change.
+  let fingerprintLink = null;
+  function fingerprintTarget() {
+    return currentKind() === 'accounts' ? validID(location.hash.match(/^#helper-fingerprint-([1-9]\d*)$/)?.[1]) : null;
+  }
+  function syncFingerprintLink() {
+    const id = fingerprintTarget();
+    if ((fingerprintLink?.id ?? null) === id) return true;
+    fingerprintLink?.controller?.abort();
+    fingerprintLink = id ? { id, handled: false } : null;
+    return false;
+  }
+  async function openFingerprintLink() {
+    const link = fingerprintLink;
+    if (!link || link.handled || state.dialog) return;
+    link.handled = true;
+    const generation = state.generation, identity = state.observedToken;
+    link.controller = new AbortController();
+    try {
+      const data = await readSchedule(link.id, link.controller.signal);
+      if (link === fingerprintLink && link.id === fingerprintTarget() && state.phase === 'ready'
+          && generation === state.generation && token() === identity) accountDialog(link.id, true, data);
+    } catch (_) { /* No verified account: leave the native list and its normal retry path intact. */ }
+  }
+  async function accountDialog(id, expand = false, verified = null) {
     const view = openDialog('账号定时调度');
     // The row is read again after a save under the identity that opened this dialog, and no other.
     const key = state.key, saved = () => { if (state.key === key) recheckPlan(id); };
     try {
-      const data = await request(`/accounts/${id}/schedule`);
-      if (!view.current()) return;
-      if (String(data.account_id) !== id || typeof data.schedulable !== 'boolean') throw new Error('账号身份或状态响应不完整，已停止操作。');
+      const data = verified || await readSchedule(id);
+      if (!view.current() || currentKind() !== 'accounts' || token() !== state.observedToken) return;
       const accountLabel = data.account_name || `账号 #${id}`;
       view.heading.textContent = `账号定时 · ${data.account_name || `#${id}`}`;
       const readOnly = data.read_only === true || !!data.conflict;
@@ -972,8 +1029,14 @@
         } catch (error) { if (view.current()) { feedback.textContent = errorMessage(error); feedback.hidden = false; } }
         finally { submit.disabled = readOnly || (useRule.checked && !enabledSchedules.length); saved(); }
       });
-      view.body.replaceChildren(form, fingerprintPanel(view, id, submit, data.fingerprint));
+      const panel = fingerprintPanel(view, id, submit, data.fingerprint, saved);
+      view.body.replaceChildren(form, panel);
       view.footer.replaceChildren(button('取消', closeDialog), submit);
+      if (expand) {
+        panel.open = true;
+        panel.querySelector('summary').focus();
+        panel.scrollIntoView({ block: 'start' });
+      }
     } catch (error) { if (view.current()) { view.body.replaceChildren(message(errorMessage(error), 'error')); view.footer.replaceChildren(button('关闭', closeDialog)); } }
   }
   async function userDialog(id) {
@@ -1346,14 +1409,13 @@
     } finally { view.selecting = false; scheduleScan(); }
   }
   // ---- Account schedule marks -------------------------------------------------------------------
-  // An account run by one valid, enabled plan, its own window or a shared rule, is marked in its row:
-  // the 定时 action takes the enabled colors, and a clock follows the site's own sync button by the
-  // name. native_api.py decides what counts, from the plans it keeps: a plan exists, whether or not
-  // its window is open now. One read covers the rows shown; nothing is written from here.
+  // The two marks are independent. A window does not say if the account is currently schedulable,
+  // and a fingerprint hold survives disabling its plan. Both use the same read and visibility check.
   const SYNC_LABELS = ['同步并保存上游分组名称与备注', 'Sync and save upstream group name and notes'];
-  const ALARM = 'helper-native-plan-alarm', PLAN = 'helper-native-plan', TIP = 'helper-native-plan-tip';
-  // items holds the account IDs of one identity on the account list, each with the summary text of its
-  // one enabled plan or with null for "answered: none". failed holds the IDs of a read that did not
+  const ALARM = 'helper-native-plan-alarm', PRINT = 'helper-native-plan-fingerprint';
+  const PLAN = 'helper-native-plan', TIP = 'helper-native-plan-tip';
+  // items holds the account IDs of one identity on the account list, each with its two markers
+  // or with null for "answered: none". failed holds the IDs of a read that did not
   // come back. recheck names accounts saved from their row, to be read again whatever the save
   // answered. ticket numbers the reads: only the newest one may change anything, and a read left
   // behind is abandoned as well.
@@ -1371,6 +1433,13 @@
     const name = typeof item.name === 'string' ? item.name.trim() : '';
     return `${item.mode === 'rule' ? '共享规则' : '独立计划'}${name ? `：${name}` : ''} · ${formatScheduleWindow(item.start, item.end, item.timezone, days)}`;
   }
+  function fingerprintMark(job) {
+    if (job?.isolated === true) return { kind: 'isolated', title: '指纹验证已隔离',
+      text: job.stop_unconfirmed === false ? '已确认停止新调度。' : '原站停调度待确认，请立即核对调度开关。' };
+    if (job?.enabled !== true || job.needs_reselection) return null;
+    return { kind: 'fingerprint', title: '定时指纹验证已启用', running: job.running === true,
+      text: job.running === true ? '正在验证。' : job.skipped === true ? '最近一轮已跳过，等待下一周期。' : '账号未参与调度时跳过当轮验证。' };
+  }
   function syncAnchor(row) {
     // The site gives its own button the same words as title and aria-label, in either language.
     // Only that is looked for: no column number, no build attribute, no icon shape.
@@ -1383,13 +1452,15 @@
     const row = node.closest('tr[data-row-id], [data-helper-native-card]');
     return row ? guideRowID(row, currentRowID(node)) : null;
   }
-  function markPlan(node, text, label) {
+  function markPlan(node, text, label, fp) {
     // The name says it to assistive technology and the title to a pointer; the note repeats the same
     // text where a keyboard reaches it, and holds the title's place while it is shown.
     const name = `${label} · ${text}`;
-    if (node.dataset.helperPlan !== text) {
+    if (planNames.get(node) !== name) {
       if (tip.node === node) tipHide();
       node.dataset.helperPlan = text; planNames.set(node, name);
+      if (fp) node.dataset.helperFingerprint = fp.kind;
+      else delete node.dataset.helperFingerprint;
       node.setAttribute('title', name); node.setAttribute('aria-label', name);
     }
     node.classList.add(PLAN);
@@ -1397,7 +1468,7 @@
   function unmarkPlan(node) {
     if (!node.classList.contains(PLAN)) return;
     if (tip.node === node) tipHide();
-    node.classList.remove(PLAN); delete node.dataset.helperPlan; planNames.delete(node);
+    node.classList.remove(PLAN); delete node.dataset.helperPlan; delete node.dataset.helperFingerprint; planNames.delete(node);
     node.setAttribute('title', actions.accounts[1]); node.setAttribute('aria-label', actions.accounts[1]);
   }
   function openPlan(event) {
@@ -1405,37 +1476,49 @@
     if (currentKind() !== 'accounts' || state.phase !== 'ready' || !token() || token() !== state.observedToken) return;
     // As for the 定时 action: a reused row is opened by the ID it shows now.
     const id = rowPlanID(event.currentTarget);
-    if (id) accountDialog(id);
+    if (id) accountDialog(id, event.currentTarget.classList.contains(PRINT));
   }
   function reconcilePlans(usable) {
     if (tip.node) tipFollow();
-    const live = new Map(usable), anchors = new Map();
-    const anchorOf = info => { if (!anchors.has(info)) anchors.set(info, syncAnchor(info.row)); return anchors.get(info); };
-    // Every mark drawn is checked against the row it sits in now: a row reused for another account
-    // keeps nothing of the one before it.
-    for (const node of document.querySelectorAll('[data-helper-plan], [data-helper-native-action="accounts"]')) {
-      const id = rowPlanID(node), info = id ? live.get(id) : null, text = info ? plans.items.get(id) || null : null;
-      if (!node.classList.contains(ALARM)) { if (text) markPlan(node, text, '账号定时设置（已启用）'); else unmarkPlan(node); continue; }
-      const anchor = info ? anchorOf(info) : null;
-      if (!anchor || !text) { if (tip.node === node) tipHide(); node.remove(); continue; }
-      if (node.previousElementSibling !== anchor) anchor.after(node);
-      markPlan(node, text, '定时已启用');
+    const stale = new Set(document.querySelectorAll('[data-helper-plan]'));
+    for (const [id, info] of usable) {
+      const marks = plans.items.get(id);
+      if (!marks) continue;
+      const { window: text, fp } = marks;
+      const action = info.group.querySelector('[data-helper-native-action="accounts"]');
+      if (action) {
+        const detail = [text, fp && `${fp.title} · ${fp.text}`].filter(Boolean).join(' · ');
+        markPlan(action, detail, text ? '账号定时设置（已启用）' : '账号定时设置', fp);
+        stale.delete(action);
+      }
+      // Only the action is highlighted when the native anchor is missing or ambiguous. Reuse
+      // buttons in place: swapping the two on each observer scan would start a mutation loop.
+      let anchor = syncAnchor(info.row);
+      if (!anchor) continue;
+      function place(css, glyph, detail, label, fingerprint) {
+        let node = info.row.querySelector(`.${css}`);
+        if (!node) {
+          node = element('button', { type: 'button', class: css }, icon(glyph));
+          node.addEventListener('click', openPlan);
+        } else if (node.dataset.helperFingerprint !== fingerprint?.kind) node.replaceChildren(icon(glyph));
+        if (node.previousElementSibling !== anchor) anchor.after(node);
+        markPlan(node, detail, label, fingerprint);
+        stale.delete(node); anchor = node;
+      }
+      if (text) place(ALARM, 'alarm', text, '定时已启用');
+      if (fp) place(PRINT, fp.kind === 'isolated' ? 'alert' : 'fingerprint', fp.text, fp.title, fp);
     }
-    for (const [id, info] of live) {
-      const text = plans.items.get(id); if (!text) continue;
-      // Where the site has no sync button of its own in the row, nothing is placed: the action alone is colored.
-      const anchor = anchorOf(info);
-      if (!anchor || anchor.nextElementSibling?.classList.contains(ALARM)) continue;
-      const alarm = element('button', { type: 'button', class: ALARM }, icon('alarm'));
-      alarm.addEventListener('click', openPlan);
-      anchor.after(alarm);
-      markPlan(alarm, text, '定时已启用');
+    // Includes rows that have lost (or changed) their ID since the previous frame.
+    for (const node of stale) {
+      if (node.hasAttribute('data-helper-native-action')) unmarkPlan(node);
+      else { if (tip.node === node) tipHide(); node.remove(); }
     }
   }
   function plansFor(key) {
     // Another identity, another page, or actions not ready: nothing is kept of what was before.
     if (plans.key === key) return;
     plans.key = key; plans.items.clear(); plans.failed.clear(); plans.recheck.clear();
+    clearTimeout(runningTimer); runningTimer = null;
     plans.ticket++; plans.pending = false; plans.asked = null; plans.controller?.abort(); plans.controller = null; tipHide();
   }
   function recheckPlan(id) {
@@ -1443,16 +1526,44 @@
     // that read answers the row shows no mark: whether the plan was kept is exactly what it finds out.
     plans.items.delete(id); plans.failed.delete(id); plans.recheck.add(id); scheduleScan();
   }
+  // One foreground batch on return from the console, even if the previous read is still out.
+  // A scheduled probe can isolate an account while the tab stays open. Keep only
+  // visible fingerprint rows fresh; window-only rows need no background reads.
+  let runningTimer, refreshDelay;
+  function refreshPlans(fingerprintsOnly = false) {
+    if (!plans.key || currentKind() !== 'accounts' || document.hidden) return;
+    if (fingerprintsOnly) {
+      for (const [id, marks] of plans.items) if (marks?.fp) plans.recheck.add(id);
+    } else {
+      for (const group of [plans.items, plans.failed, plans.asked]) {
+        for (const id of group?.keys() || []) plans.recheck.add(id);
+      }
+    }
+    scheduleScan();
+  }
+  function followRunningPlans() {
+    const marks = [...plans.items.values()];
+    if (document.hidden || !marks.some(item => item?.fp)) {
+      clearTimeout(runningTimer); runningTimer = null;
+      return;
+    }
+    const delay = marks.some(item => item?.fp?.running) ? 15000 : REFRESH_MS;
+    if (runningTimer && refreshDelay === delay) return;
+    clearTimeout(runningTimer);
+    refreshDelay = delay;
+    runningTimer = setTimeout(() => { runningTimer = null; refreshPlans(true); }, delay);
+  }
   function loadPlans(usable, key) {
     const wanted = new Set(usable.map(([id]) => id));
     // When an account leaves the list, discard both cached and pending data for it.
     for (const group of [plans.items, plans.failed, plans.recheck, plans.asked]) {
       for (const id of group?.keys() || []) if (!wanted.has(id)) group.delete(id);
     }
+    followRunningPlans();
     const missing = [...wanted].filter(id => plans.recheck.has(id) || (!plans.items.has(id) && !plans.failed.has(id)));
     if (!missing.length || plans.pending) return; // Coalesce page changes behind the outstanding read.
     const ids = missing.slice(0, 100), credential = token(), ticket = ++plans.ticket, asked = new Set(ids);
-    for (const id of ids) plans.recheck.delete(id);
+    for (const id of ids) { plans.recheck.delete(id); plans.failed.delete(id); }
     plans.pending = true;
     plans.asked = asked;
     plans.controller = new AbortController();
@@ -1466,11 +1577,11 @@
         for (const item of Array.isArray(data?.items) ? data.items : []) {
           const id = item && String(item.account_id);
           if (!asked.has(id) || plans.recheck.has(id)) continue; // an account saved while this read was out is read again
-          const text = planText(item);
-          if (text) plans.items.set(id, text);
+          const text = planText(item), fp = fingerprintMark(item.fingerprint);
+          if (text || fp) plans.items.set(id, { window: text, fp });
         }
       })
-      .catch(() => { if (live()) for (const id of asked) if (!plans.recheck.has(id)) plans.failed.add(id); })
+      .catch(() => { if (live()) for (const id of asked) if (!plans.recheck.has(id)) { plans.items.delete(id); plans.failed.add(id); } })
       .finally(() => {
         if (plans.ticket === ticket) {
           plans.pending = false; plans.asked = null; plans.controller = null; scheduleScan();
@@ -1486,8 +1597,12 @@
     if (tip.text !== text) {
       tip.text = text;
       if (!tipBox) { tipBox = element('div', { class: TIP, role: 'tooltip' }); document.body.append(tipBox); }
-      tipBox.replaceChildren(element('span', { class: 'helper-native-plan-tip-title' }, '定时已启用'), element('span', {}, text),
-        element('span', { class: 'helper-native-plan-tip-note' }, '有有效的定时计划，不代表此刻正在调度。'));
+      const fingerprint = node.dataset.helperFingerprint;
+      const title = !fingerprint ? '定时已启用' : node.classList.contains(PRINT) ? planNames.get(node).split(' · ')[0] : '账号定时设置';
+      const note = !fingerprint ? '有有效的定时计划，不代表此刻正在调度。'
+        : fingerprint === 'isolated' ? '停用验证不会解除隔离。' : '启用验证不代表此刻正在调度。';
+      tipBox.replaceChildren(element('span', { class: 'helper-native-plan-tip-title' }, title), element('span', {}, text),
+        element('span', { class: 'helper-native-plan-tip-note' }, note));
     }
     tipBox.classList.add('is-shown');
     placeTip();
@@ -2112,6 +2227,8 @@
     updateMobileHint(kind, availableRows);
     // The marks are as ready as the actions, and only on the account list.
     const ready = kind === 'accounts' && state.phase === 'ready';
+    syncFingerprintLink();
+    if (ready) openFingerprintLink();
     plansFor(ready ? key : '');
     const usable = ready ? availableRows.map(info => [guideRowID(info.row, info.id), info]).filter(([id]) => id) : [];
     reconcilePlans(usable);
@@ -2140,6 +2257,9 @@
   for (const [name, handler] of [['pointerover', tipOver], ['pointerout', tipOut], ['focusin', tipFocus], ['focusout', tipBlur], ['keydown', tipEscape]]) document.addEventListener(name, handler);
   document.addEventListener('scroll', tipFollow, true);
   function onNavigation() {
+    // Vue can replace history state on initial mount, and a fragment change may fire both
+    // popstate and hashchange. Do not close or open twice for the same address.
+    if (syncFingerprintLink() && fingerprintLink) { checkIdentity(); scheduleScan(); return; }
     // Invalidate immediately, even if the router returns to accounts before the next frame.
     clearResources();
     if (redeemMount && currentKind() !== 'redeem') clearRedeem();
@@ -2153,19 +2273,22 @@
     history[name] = function (...args) { const result = original.apply(this, args); onNavigation(); return result; };
   }
   window.addEventListener('popstate', onNavigation);
+  window.addEventListener('hashchange', () => { if (fingerprintLink || fingerprintTarget()) onNavigation(); });
   window.addEventListener('resize', scheduleScan);
   window.addEventListener('storage', event => { if (event.key === 'auth_token' || event.key === null) { closeDialog(); checkIdentity(); scheduleScan(); } });
   window.addEventListener('pagehide', () => { pageHidden = true; stopCampaigns(); life.away = true; lifecycle(false); clearUseKey(); clearResources(); checkIdentity(); });
-  window.addEventListener('pageshow', () => { pageHidden = false; resumeClaims(); scheduleScan(); });
+  window.addEventListener('pageshow', () => { pageHidden = false; resumeClaims(); resumeLists(); });
   document.addEventListener('submit', observeBalanceForm, true);
-  // Coming back to the page reads the list again; being hidden or gone stops the minute timer.
+  // Foreground and back-cache events may arrive together. Recheck the visible list once.
+  function resumeLists() {
+    if (life.away && !document.hidden) { life.away = false; refreshUsers(); refreshPlans(); }
+    scheduleScan();
+  }
   window.addEventListener('blur', () => { life.away = true; });
-  window.addEventListener('focus', () => { if (life.away && !document.hidden) { life.away = false; refreshUsers(); } scheduleScan(); });
+  window.addEventListener('focus', resumeLists);
   document.addEventListener('visibilitychange', () => {
     if (document.hidden) { stopCampaigns(); life.away = true; lifecycle(false); return; }
-    resumeClaims();
-    if (life.away) { life.away = false; refreshUsers(); }
-    scheduleScan();
+    resumeClaims(); resumeLists();
   });
   scheduleScan();
 })();

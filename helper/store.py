@@ -13,7 +13,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from .credentials import CredentialVault
 
 
-MAIL_KINDS = frozenset(("idle_reminder", "reminder_test", "manual_console", "manual_native"))
+MAIL_KINDS = frozenset(("idle_reminder", "reminder_test", "manual_console", "manual_native", "fingerprint_alert"))
 MAIL_HISTORY_LIMIT = 20000
 # Local audit history stays bounded either way: archiving never frees disk and is no backup.
 AUDIT_RETENTION = 10000
@@ -474,16 +474,18 @@ class Store:
                    VALUES (?,?,?,?,?,?,?,?,?,?)""",
                 (scope_key, stamp, kind, uid, rec, uname, rid, rname, subj, aid),
             )
-            self._db.execute(
-                """INSERT INTO mail_user_marks(scope, user_id, kind, at, rule_id, rule_name, count)
-                   VALUES (?,?,?,?,?,?,1)
-                   ON CONFLICT(scope, user_id, kind) DO UPDATE SET
-                     at = CASE WHEN excluded.at >= mail_user_marks.at THEN excluded.at ELSE mail_user_marks.at END,
-                     rule_id = CASE WHEN excluded.at >= mail_user_marks.at THEN excluded.rule_id ELSE mail_user_marks.rule_id END,
-                     rule_name = CASE WHEN excluded.at >= mail_user_marks.at THEN excluded.rule_name ELSE mail_user_marks.rule_name END,
-                     count = mail_user_marks.count + 1""",
-                (scope_key, uid, kind, stamp, rid, rname),
-            )
+            # Administrative notifications belong in history, not in the user's contact record.
+            if kind != "fingerprint_alert":
+                self._db.execute(
+                    """INSERT INTO mail_user_marks(scope, user_id, kind, at, rule_id, rule_name, count)
+                       VALUES (?,?,?,?,?,?,1)
+                       ON CONFLICT(scope, user_id, kind) DO UPDATE SET
+                         at = CASE WHEN excluded.at >= mail_user_marks.at THEN excluded.at ELSE mail_user_marks.at END,
+                         rule_id = CASE WHEN excluded.at >= mail_user_marks.at THEN excluded.rule_id ELSE mail_user_marks.rule_id END,
+                         rule_name = CASE WHEN excluded.at >= mail_user_marks.at THEN excluded.rule_name ELSE mail_user_marks.rule_name END,
+                         count = mail_user_marks.count + 1""",
+                    (scope_key, uid, kind, stamp, rid, rname),
+                )
             if tone is not None:
                 self._db.execute(
                     """INSERT INTO mail_user_tones(scope, user_id, tone, at, label) VALUES (?,?,?,?,?)
@@ -529,7 +531,7 @@ class Store:
 
     def mail_history_page(self, *, scope="", page=1, page_size=20, max_id=None, kind="all", user_id=None):
         page, page_size = max(int(page), 1), min(max(int(page_size), 1), 100)
-        if kind not in ("all", "idle_reminder", "reminder_test", "manual"):
+        if kind not in ("all", "idle_reminder", "reminder_test", "manual", "fingerprint_alert"):
             raise ValueError("Unknown mail kind filter")
         with self._lock:
             scope_key, _ = self._mail_scope(scope, bind=True)
@@ -537,7 +539,7 @@ class Store:
             params = [scope_key]
             if kind == "manual":
                 clauses.append("kind IN ('manual_console', 'manual_native')")
-            elif kind in ("idle_reminder", "reminder_test"):
+            elif kind != "all":
                 clauses.append("kind = ?")
                 params.append(kind)
             if user_id is not None:

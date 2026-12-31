@@ -286,6 +286,10 @@ class Upstream:
     async def list_users(self) -> list[dict[str, Any]]:
         return await self._list("/api/v1/admin/users", include_subscriptions="false")
 
+    async def list_active_admins(self) -> list[dict[str, Any]]:
+        return await self._list("/api/v1/admin/users", role="admin", status="active",
+                                include_subscriptions="false", fields=("id", "role", "status", "email"))
+
     async def list_groups(self) -> list[dict[str, Any]]:
         return await self._list("/api/v1/admin/groups")
 
