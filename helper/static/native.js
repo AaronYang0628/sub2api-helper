@@ -255,6 +255,7 @@
   const paths = {
     clock: 'M12 6v6h4.5m4.5 0a9 9 0 11-18 0 9 9 0 0118 0z',
     alarm: 'M12 9v4l2.5 1.5M7 19l-2 2m12-2 2 2M3 7l4-4m14 4-4-4M20 13a8 8 0 1 1-16 0 8 8 0 0 1 16 0z',
+    heartbeat: 'M4 10.5C.5 4 8 1 12 6c4-5 11.5-2 8 4.5M5.5 15l6.5 6 6.5-6M2 12.5h6l2.5-4.5 3 9 2.2-4.5H22',
     fingerprint: 'M3 9a9.5 9.5 0 0 1 18 0M3 13c0 1-.2 2-.6 3M21 13a28 28 0 0 1-.9 6M5 19c1-2 1-4.5 1-7a6 6 0 0 1 12 0c0 3-.4 6-1.4 9M8 21c.9-2.2 1.2-4.2 1.2-6.5V12a2.8 2.8 0 0 1 5.6 0v2m-.3 3a20 20 0 0 1-1.3 5M12 12c0 3 0 6-1 8',
     mail: 'M21.75 6.75v10.5a2.25 2.25 0 01-2.25 2.25h-15a2.25 2.25 0 01-2.25-2.25V6.75m19.5 0A2.25 2.25 0 0019.5 4.5h-15a2.25 2.25 0 00-2.25 2.25m19.5 0v.243a2.25 2.25 0 01-1.07 1.916l-7.5 4.615a2.25 2.25 0 01-2.36 0L3.32 8.91a2.25 2.25 0 01-1.07-1.916V6.75',
     book: 'M12 5.5c-3-2-6-2-9-1v14c3-1 6-1 9 1 3-2 6-2 9-1v-14c-3-1-6-1-9 1Zm0 0v14',
@@ -1527,10 +1528,11 @@
     } finally { view.selecting = false; scheduleScan(); }
   }
   // ---- Account schedule marks -------------------------------------------------------------------
-  // The two marks are independent. A window does not say if the account is currently schedulable,
-  // and a fingerprint hold survives disabling its plan. Both use the same read and visibility check.
+  // A window and a fingerprint hold share the Helper summary. The heartbeat
+  // reflects enabled upstream plans only, never a test result or schedulability.
   const SYNC_LABELS = ['同步并保存上游分组名称与备注', 'Sync and save upstream group name and notes'];
   const ALARM = 'helper-native-plan-alarm', PRINT = 'helper-native-plan-fingerprint';
+  const HEART = 'helper-native-plan-heartbeat';
   const PLAN = 'helper-native-plan', TIP = 'helper-native-plan-tip';
   // items holds the account IDs of one identity on the account list, each with its two markers
   // or with null for "answered: none". failed holds the IDs of a read that did not
@@ -1557,6 +1559,119 @@
     if (job?.enabled !== true || job.needs_reselection) return null;
     return { kind: 'fingerprint', title: '定时指纹验证已启用', running: job.running === true,
       text: job.running === true ? '正在验证。' : job.skipped === true ? '最近一轮已跳过，等待下一周期。' : '账号未参与调度时跳过当轮验证。' };
+  }
+  // The upstream has no batch plan endpoint. Read only on viewport entry,
+  // never from the Helper summary or its periodic fingerprint refresh.
+  const heart = { rows: new Map(), visible: new Set(), cache: new Map(), starts: [],
+    timer: null, pending: null, pauseUntil: 0, menu: null, editor: null };
+  const heartObserver = typeof IntersectionObserver === 'function' && new IntersectionObserver(entries => {
+    for (const entry of entries) {
+      if (entry.isIntersecting && heart.rows.has(entry.target)) heart.visible.add(entry.target);
+      else heart.visible.delete(entry.target);
+    }
+    queueHearts();
+  });
+  function clearHearts() {
+    if (heartObserver) heartObserver.disconnect();
+    clearTimeout(heart.timer); heart.timer = null;
+    heart.pending?.controller.abort(); heart.pending = null;
+    heart.rows.clear(); heart.visible.clear(); heart.cache.clear();
+    heart.menu = heart.editor = null;
+  }
+  function watchHearts(usable) {
+    if (!heartObserver) return;
+    const rows = new Map(usable.map(([id, info]) => [info.row, id]));
+    for (const row of heart.rows.keys()) if (!rows.has(row)) {
+      heartObserver.unobserve(row); heart.visible.delete(row);
+    }
+    let recycled = false;
+    for (const [row, id] of rows) if (heart.rows.get(row) !== id) {
+      heartObserver.observe(row);
+      if (heart.visible.has(row)) recycled = true;
+    }
+    heart.rows = rows;
+    if (recycled) queueHearts();
+    // Closing the site's own editor invalidates only the account that opened it.
+    if (heart.menu) {
+      if (!heart.editor && Date.now() - heart.menu.at >= 60000) { heart.menu = null; return; }
+      if (!heart.editor) heart.editor = [...document.querySelectorAll('body > .modal-overlay[role="dialog"] .modal-header > .modal-title')]
+        .find(node => /^(定时测试|Scheduled Tests)$/.test(node.textContent.trim()));
+      if (heart.editor && !heart.editor.isConnected) {
+        const { id } = heart.menu;
+        heart.menu = heart.editor = null;
+        heart.cache.delete(id);
+        if (heart.pending?.id === id) { heart.pending.controller.abort(); heart.pending = null; }
+        queueHearts();
+      }
+    }
+  }
+  function queueHearts() {
+    if (heart.timer || heart.pending || !heart.visible.size || !plans.key || document.hidden || pageHidden) return;
+    const now = Date.now();
+    if (![...heart.visible].some(row => !(heart.cache.get(heart.rows.get(row))?.until > now))) return;
+    heart.starts = heart.starts.filter(at => now - at < 60000);
+    const due = Math.max(heart.pauseUntil, (heart.starts.at(-1) || 0) + 500,
+      heart.starts.length >= 30 ? heart.starts[0] + 60000 : 0);
+    heart.timer = setTimeout(() => {
+      heart.timer = null;
+      if (Date.now() < due) queueHearts(); else readHeartbeat();
+    }, Math.min(2147483647, Math.max(100, due - now)));
+  }
+  function heartbeatText(data, id) {
+    if (!Array.isArray(data) || data.some(p => p?.account_id !== Number(id) || typeof p.enabled !== 'boolean')) return '';
+    const active = data.filter(p => p.enabled);
+    if (!active.length) return '';
+    const models = [...new Set(active.map(p => p.model_id).filter(s => typeof s === 'string' && s.length && s.length <= 150))];
+    const names = models.slice(0, 3).join('、') + (models.length > 3 ? '…' : '');
+    return `已启用 ${active.length} 个计划` + (names ? ` · ${names}` : '');
+  }
+  async function readHeartbeat() {
+    const identity = state.observedToken;
+    const live = () => plans.key && state.phase === 'ready' && !pageHidden && !document.hidden &&
+      currentKind() === 'accounts' && identity && identity === token() && identity === state.observedToken;
+    if (!live() || heart.pending) return;
+    const now = Date.now();
+    let id;
+    for (const row of heart.visible) {
+      const uid = heart.rows.get(row);
+      if (uid && !(heart.cache.get(uid)?.until > now) && visible(row) && rowPlanID(row) === uid) { id = uid; break; }
+    }
+    if (!id) return;
+    const controller = new AbortController(), task = { id, controller };
+    heart.pending = task; heart.starts.push(now);
+    const timer = setTimeout(() => controller.abort(), 8000);
+    let text = '';
+    try {
+      const response = await fetch(`/api/v1/admin/accounts/${id}/scheduled-test-plans`, {
+        method: 'GET', credentials: 'omit', mode: 'same-origin', redirect: 'error', cache: 'no-store', signal: controller.signal,
+        headers: { Authorization: `Bearer ${identity}`, 'X-Admin-UI-Request': '1' },
+      });
+      if (heart.pending !== task || !live()) return;
+      if (response.ok) {
+        // ScheduledTestHandler.ListByAccount returns the array directly, unlike
+        // most admin handlers. Also accept the usual successful API envelope.
+        const payload = await response.json();
+        text = heartbeatText(payload?.code === 0 ? payload.data : payload, id);
+      } else if (response.status === 429) {
+        const retry = response.headers.get('Retry-After');
+        const delay = /^\d+$/.test(retry || '') ? Number(retry) * 1000 : Date.parse(retry) - Date.now();
+        heart.pauseUntil = Date.now() + (Number.isFinite(delay) && delay > 0 ? delay : 60000);
+      } else if ([401, 403, 404].includes(response.status)) {
+        heart.pauseUntil = Date.now() + 60000;
+      }
+    } catch (_) { /* Missing plans or a failed read must never claim a healthy account. */ }
+    finally {
+      clearTimeout(timer);
+      if (heart.pending === task) {
+        heart.pending = null;
+        if (live()) {
+          heart.cache.delete(id);
+          heart.cache.set(id, { text, until: Date.now() + 120000 });
+          if (heart.cache.size > 256) heart.cache.delete(heart.cache.keys().next().value);
+          scheduleScan(); queueHearts();
+        }
+      }
+    }
   }
   function syncAnchor(row) {
     // The site gives its own button the same words as title and aria-label, in either language.
@@ -1606,21 +1721,27 @@
     node.setAttribute('title', actions.accounts[1]); node.setAttribute('aria-label', actions.accounts[1]);
   }
   function openPlan(event) {
-    event.preventDefault(); event.stopPropagation(); tipHide();
+    event.preventDefault(); event.stopPropagation();
     if (currentKind() !== 'accounts' || state.phase !== 'ready' || !token() || token() !== state.observedToken) return;
     // As for the 定时 action: a reused row is opened by the ID it shows now.
-    const id = rowPlanID(event.currentTarget);
-    if (id) accountDialog(id, event.currentTarget.classList.contains(PRINT));
+    const node = event.currentTarget, id = rowPlanID(node);
+    if (!id) return;
+    if (node.classList.contains(HEART)) {
+      if (heart.cache.get(id)?.text === node.dataset.helperPlan) tipShow(node);
+      return;
+    }
+    tipHide();
+    accountDialog(id, node.classList.contains(PRINT));
   }
   function reconcilePlans(usable) {
     if (tip.node) tipFollow();
     const stale = new Set(document.querySelectorAll('[data-helper-plan]'));
     for (const [id, info] of usable) {
-      const marks = plans.items.get(id);
-      if (!marks) continue;
-      const { window: text, fp } = marks;
+      const marks = plans.items.get(id), heartbeat = heart.cache.get(id)?.text;
+      if (!marks && !heartbeat) continue;
+      const { window: text, fp } = marks || {};
       const action = info.group.querySelector('[data-helper-native-action="accounts"]');
-      if (action) {
+      if (action && marks) {
         const detail = [text, fp && `${fp.title} · ${fp.text}`].filter(Boolean).join(' · ');
         markPlan(action, detail, text ? '账号定时设置（已启用）' : '账号定时设置', fp);
         stale.delete(action);
@@ -1628,7 +1749,7 @@
       // Preserve the existing clock placement. Fingerprints also work on
       // OAuth rows, or beside our action if the name column is unavailable.
       const sync = syncAnchor(info.row);
-      let anchor = sync || (fp && (accountNameAnchor(info) || action));
+      let anchor = sync || ((fp || heartbeat) && (accountNameAnchor(info) || action));
       if (!anchor) continue;
       function place(css, glyph, detail, label, fingerprint) {
         let node = info.row.querySelector(`.${css}`);
@@ -1642,6 +1763,7 @@
       }
       if (text && sync) place(ALARM, 'alarm', text, '定时已启用');
       if (fp) place(PRINT, fp.kind === 'isolated' ? 'alert' : 'fingerprint', fp.text, fp.title, fp);
+      if (heartbeat) place(HEART, 'heartbeat', heartbeat, '原站定时测试已启用');
     }
     // Includes rows that have lost (or changed) their ID since the previous frame.
     for (const node of stale) {
@@ -1652,6 +1774,7 @@
   function plansFor(key) {
     // Another identity, another page, or actions not ready: nothing is kept of what was before.
     if (plans.key === key) return;
+    clearHearts();
     plans.key = key; plans.items.clear(); plans.failed.clear(); plans.recheck.clear();
     clearTimeout(runningTimer); runningTimer = null;
     plans.ticket++; plans.pending = false; plans.asked = null; plans.controller?.abort(); plans.controller = null; tipHide();
@@ -1732,9 +1855,11 @@
     if (tip.text !== text) {
       tip.text = text;
       if (!tipBox) { tipBox = element('div', { class: TIP, role: 'tooltip' }); document.body.append(tipBox); }
-      const fingerprint = node.dataset.helperFingerprint;
-      const title = !fingerprint ? '定时已启用' : node.classList.contains(PRINT) ? planNames.get(node).split(' · ')[0] : '账号定时设置';
-      const note = !fingerprint ? '有有效的定时计划，不代表此刻正在调度。'
+      const fingerprint = node.dataset.helperFingerprint, heartbeat = node.classList.contains(HEART);
+      const title = heartbeat ? '原站定时测试已启用' : !fingerprint ? '定时已启用'
+        : node.classList.contains(PRINT) ? planNames.get(node).split(' · ')[0] : '账号定时设置';
+      const note = heartbeat ? '仅表示计划已启用，不代表测试通过。请在「更多 → 定时测试」查看结果。'
+        : !fingerprint ? '有有效的定时计划，不代表此刻正在调度。'
         : fingerprint === 'isolated' ? '停用验证不会解除隔离。' : '启用验证不代表此刻正在调度。';
       tipBox.replaceChildren(element('span', { class: 'helper-native-plan-tip-title' }, title), element('span', {}, text),
         element('span', { class: 'helper-native-plan-tip-note' }, note));
@@ -1975,7 +2100,16 @@
   const moreMenu = { id: null, at: 0 };
   function observeMoreMenu(event) {
     const control = event.target instanceof Element ? event.target.closest('button') : null;
-    if (!control || control.hasAttribute('data-helper-native-action') || currentKind() !== 'users') return;
+    if (tip.node?.classList.contains(HEART) && control !== tip.node) tipHide();
+    if (!control || control.hasAttribute('data-helper-native-action')) return;
+    if (currentKind() === 'accounts' && plans.key) {
+      if (!heart.editor && /^(更多|More)$/.test(control.textContent.trim())) {
+        const id = rowPlanID(control);
+        heart.menu = id ? { id, at: Date.now() } : null;
+      }
+      return;
+    }
+    if (currentKind() !== 'users') return;
     const label = control.textContent.trim();
     if (/^(更多|More)$/.test(label)) {
       const id = rowUserID(control);
@@ -2366,6 +2500,7 @@
     if (ready) openFingerprintLink();
     plansFor(ready ? key : '');
     const usable = ready ? availableRows.map(info => [guideRowID(info.row, info.id), info]).filter(([id]) => id) : [];
+    if (ready) watchHearts(usable);
     reconcilePlans(usable);
     if (ready) loadPlans(usable, key);
     // Reminded-user row highlights follow the same lifecycle on /admin/users.
@@ -2416,7 +2551,7 @@
   document.addEventListener('submit', observeBalanceForm, true);
   // Foreground and back-cache events may arrive together. Recheck the visible list once.
   function resumeLists() {
-    if (life.away && !document.hidden) { life.away = false; refreshUsers(); refreshPlans(); }
+    if (life.away && !document.hidden) { life.away = false; refreshUsers(); refreshPlans(); queueHearts(); }
     scheduleScan();
   }
   window.addEventListener('blur', () => { life.away = true; });

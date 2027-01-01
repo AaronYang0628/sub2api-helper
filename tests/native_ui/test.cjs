@@ -277,8 +277,11 @@ const { chromium } = requireDependency(process.env.HELPER_PLAYWRIGHT_PATH || 'pl
         }
         return send(404, { detail: 'Unknown fixture API' });
       }
-      // The site's own key detail: this is no Helper route, so it never carries the helper header,
-      // and it is the only upstream-shaped endpoint the fixture answers.
+      // The site's plan list is independent of Helper's own batch summaries.
+      if (/^\/api\/v1\/admin\/accounts\/\d+\/scheduled-test-plans$/.test(url.pathname)) {
+        return send(200, { code: 0, data: [] });
+      }
+      // The site's own key detail is not a Helper route, so it never carries the helper header.
       const keyDetail = url.pathname.match(/^\/api\/v1\/keys\/(\d+)$/);
       if (keyDetail) {
         for await (const chunk of request) void chunk;
@@ -908,6 +911,7 @@ const { chromium } = requireDependency(process.env.HELPER_PLAYWRIGHT_PATH || 'pl
       userMailsMap.delete(21);
     }
     const fingerprintChecks = await require('./fingerprint.cjs')({ page, origin, calls, resourceReads, fingerprint, dialog, close, schedules, directory });
+    await require('./heartbeat.cjs')({ browser, origin, directory });
     assert(resourceReads.length > 0);
     for (const read of resourceReads) {
       assert.deepEqual([read.method, read.ui, read.bytes], ['GET', '1', 0]);

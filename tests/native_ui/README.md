@@ -2,7 +2,7 @@
 
 The standalone fixture copies the native v0.2.22 table/card identity and action
 structure. It loads the same `guide-steps.js` + `key-guide-ui.js` + `native.js` bundle as the native
-entry point and the combined step/native styles, then exercises mocked same-origin row, guide and key-detail APIs. No real service or credentials are
+entry point and the combined step/native styles, then exercises mocked same-origin row, guide, key-detail and scheduled-test plan APIs. The included `heartbeat.cjs` checks visible-row reads, ordering, editor refresh, throttling and mobile layout. No real service or credentials are
 used. Native upstream CSS is compiled to a temporary directory for this run;
 tracked CSS is untouched.
 

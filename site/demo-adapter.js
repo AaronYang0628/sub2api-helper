@@ -795,8 +795,14 @@
     const method = (init.method || 'GET').toUpperCase();
     window.__DEMO_REQUESTS__.push({ path: url.pathname + url.search, method });
     await new Promise(done => setTimeout(done, 150)); // a request takes a moment, as one over a network does
-    // The same-origin upstream key detail is the only simulated endpoint outside the Helper's API.
+    // Simulate the two same-origin reads outside the Helper API without a network request.
     if (url.origin === location.origin && method === 'GET') {
+      const scheduled = url.pathname.match(/^\/api\/v1\/admin\/accounts\/(\d+)\/scheduled-test-plans$/);
+      if (scheduled) {
+        const id = Number(scheduled[1]);
+        const models = { 1: 'gpt-6.3-astra', 2: 'gpt-5.6-luna', 3: 'claude-sonnet-5.6' };
+        return response(models[id] ? [{ id, account_id: id, model_id: models[id], enabled: true }] : []);
+      }
       const detail = url.pathname.match(/^\/api\/v1\/keys\/(\d+)$/);
       if (detail) {
         const result = keyDetail(Number(detail[1]));
