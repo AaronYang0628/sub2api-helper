@@ -206,6 +206,14 @@ class FingerprintAdminTests(unittest.TestCase):
         self.confirm(saved, 404)
         self.assertTrue(self.service.jobs()['2']['enabled'])
 
+    def test_admin_actions_have_no_per_ip_business_limit(self):
+        for _ in range(16):
+            for action in ('disable', 'resume'):
+                self.confirm(self.preview(action))
+        self.assertEqual(self.api.model_key_owner.await_count, 64)
+        self.assertTrue(self.row()['enabled'])
+        self.api.set_schedulable.assert_not_awaited()
+
     def test_single_use_expiry_wrong_account_and_rebind(self):
         with patch('helper.fingerprint_admin.time') as clock:
             clock.monotonic.return_value = 100

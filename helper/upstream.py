@@ -7,10 +7,13 @@ The management credential is never attached to user or model gateway requests.
 from __future__ import annotations
 
 import asyncio
+from collections import Counter, deque
+from contextlib import suppress
 from datetime import date, datetime, timezone
 from decimal import Decimal
 from email.utils import parsedate_to_datetime
 import json
+import logging
 import math
 import re
 from time import monotonic
@@ -72,6 +75,23 @@ def _retry_seconds(header: str) -> int:
         return max(1, math.ceil((parsedate_to_datetime(header) - datetime.now(timezone.utc)).total_seconds()))
     except (TypeError, ValueError, OverflowError):
         return 60  # upstream's panel rate-limit window; never echo untrusted headers
+
+
+# Share only the log cooldown across the worker, including temporary connection checks.
+_next_admin_429_log = 0.0
+
+
+def _admin_category(path: str) -> str:
+    resource = path.removeprefix('/api/v1/admin/').partition('/')[0]
+    if resource == 'settings':
+        return 'settings'
+    if resource == 'accounts':
+        return 'accounts'
+    if resource in ('groups', 'api-keys') or (resource == 'users' and path.endswith('/api-keys')):
+        return 'groups_keys'
+    if resource in ('usage', 'dashboard'):
+        return 'usage'
+    return 'other'
 
 
 def _setting(config: Any, *names: str, default: Any = None) -> Any:
@@ -157,8 +177,35 @@ class Upstream:
         self.probe_resources = None
         self.probe_owns = None
         self._read_limit = None
+        self._admin_binding = None
+        self._admin_sends: deque[tuple[int, Counter[str]]] = deque(maxlen=60)
         from .monthly_usage import MonthlyUsage
         self._monthly = MonthlyUsage(self)
+
+    def _count_admin_send(self, binding: tuple[str, int], category: str) -> None:
+        # One bucket per active second, not one entry per request or distinct path.
+        if self._admin_binding != binding:
+            self._admin_binding = binding
+            self._admin_sends.clear()
+        second = int(monotonic())
+        if not self._admin_sends or self._admin_sends[-1][0] != second:
+            self._admin_sends.append((second, Counter()))
+        self._admin_sends[-1][1][category] += 1
+
+    def _log_admin_429(self, category: str, seconds: int) -> None:
+        global _next_admin_429_log
+        now = monotonic()
+        if now < _next_admin_429_log:
+            return
+        _next_admin_429_log = now + 60
+        counts = Counter()
+        for second, bucket in self._admin_sends:
+            if second > int(now) - 60:
+                counts.update(bucket)
+        with suppress(Exception):  # A failing log handler must not replace the upstream error.
+            logging.getLogger(__name__).warning(
+                'sub2api admin 429 category=%s retry_after=%ds last_60s settings=%d accounts=%d groups_keys=%d usage=%d other=%d',
+                category, seconds, counts['settings'], counts['accounts'], counts['groups_keys'], counts['usage'], counts['other'])
 
     def _check_usage_limit(self):
         # Back off aggregation only, not unrelated scheduling, claims or writes.
@@ -216,6 +263,9 @@ class Upstream:
             if headers:
                 request.headers.update(headers)
             request.headers["accept"] = "application/json"
+            if admin_request:
+                category = _admin_category(path)
+                self._count_admin_send(binding, category)
             response = await self.client.send(request, auth=None, follow_redirects=False)
         except httpx.HTTPError:
             # Exception strings can contain URLs or credentials. Do not echo.
@@ -252,6 +302,8 @@ class Upstream:
                 if self._read_limit and self._read_limit[:2] == binding:
                     until = max(until, self._read_limit[2])
                 self._read_limit = (*binding, until)
+            if admin_request and binding == (self.base_url, self.binding_generation):
+                self._log_admin_429(category, seconds)
             raise _rate_limit(seconds)
         if not 200 <= response.status_code < 300:
             messages = {

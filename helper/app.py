@@ -39,7 +39,7 @@ from .cost_items import CostEdit, CostSettings, SchedulePreview, SkipPeriod
 from .operations import CashbookError
 from .engine import Engine, eligible_user, reminder_mail
 from .fingerprint_admin import install_fingerprint_admin
-from .fingerprints import Fingerprints, install_fingerprints
+from .fingerprints import ROOT as PROBE_ROOT, Fingerprints, install_fingerprints, probe_rate_limit
 from .gallery import Gallery, GalleryError
 from .gallery_api import install_gallery_api
 from .gallery_generation import LEGACY_OUTPUT_TOKENS, GenerationFailure, generate_artwork
@@ -488,7 +488,7 @@ def create_app(config=None, upstream=None, store=None, mailer=None, background=T
             raise HTTPException(403, "用户已停用")
         return profile
 
-    async def verify_native(token, user_agent, *, admin_only=True):
+    async def verify_native(token, user_agent, *, admin_only=True, probe_submission=False):
         """The identity behind a browser JWT, read again on every call. The same gate
         applies to every native action: the native UI is on, the helper is bound, and
         upstream session binding is explicitly off. Only ``admin_only`` separates the
@@ -502,13 +502,24 @@ def create_app(config=None, upstream=None, store=None, mailer=None, background=T
         # A profile request from another IP can revoke a bound upstream session.
         # Require an explicit false before attempting to use the browser JWT.
         generation = binding_generation[0]
-        settings = await upstream.settings()
+        try:
+            settings = await upstream.settings()
+        except UpstreamError as exc:
+            if probe_submission and exc.status == 429 and exc.retry_after:
+                check_portal_binding(generation)
+                raise probe_rate_limit('settings', exc.retry_after) from None
+            raise
         check_portal_binding(generation)
         if settings.get("session_binding_enabled") is not False:
             raise HTTPException(409, "上游会话绑定已启用或状态未知，原生助手操作暂不可用")
         try:
             profile = validate_profile(await native_proxy.profile(token, user_agent))
         except UpstreamError as exc:
+            if exc.status == 429:
+                if probe_submission and exc.retry_after:
+                    check_portal_binding(generation)
+                    raise probe_rate_limit('identity', exc.retry_after) from None
+                raise UpstreamError('sub2api 登录身份验证失败') from None
             if exc.status in (401, 403):
                 raise HTTPException(exc.status, "sub2api 登录已失效或没有管理权限" if admin_only else "sub2api 登录已失效") from None
             raise
@@ -521,7 +532,11 @@ def create_app(config=None, upstream=None, store=None, mailer=None, background=T
         limit(request, "native.auth", 300)
         if not authorization.startswith("Bearer "):
             raise HTTPException(401, "请先登录 sub2api 管理员账号")
-        return await verify_native(authorization[7:], request.headers.get("user-agent", ""))
+        # Authentication runs before the endpoint's own exception handling. A failed
+        # status poll, unlike a rejected submission, says nothing about dispatch.
+        route = request.scope['route'].path
+        return await verify_native(authorization[7:], request.headers.get("user-agent", ""),
+                                   probe_submission=route in (PROBE_ROOT + '/preview', PROBE_ROOT + '/confirm'))
 
     async def native_user(request: Request, authorization: str = Header(default="")):
         """Any signed-in active member, for actions scoped to their own identity.
@@ -2262,8 +2277,8 @@ def create_app(config=None, upstream=None, store=None, mailer=None, background=T
         limit(request, "compatibility", 2)
         return await check_compatibility()
 
-    install_fingerprints(app, probes, native_admin, limit)
-    install_fingerprint_admin(admin_api, probes, admin, limit, menu_parent_origin)
+    install_fingerprints(app, probes, native_admin)
+    install_fingerprint_admin(admin_api, probes, admin, menu_parent_origin)
     install_native_api(app, store, upstream, mailer, engine, lambda: config, native_admin, limit, wallet_directory)
     install_polls(app, admin_api, portal_api, store, upstream, lambda: config.sub2api_url,
                   native_admin, native_user, admin, portal, module_access, limit, lambda: binding_generation[0])

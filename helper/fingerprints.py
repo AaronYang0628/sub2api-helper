@@ -59,8 +59,17 @@ class Repair(Input):
     action: Literal['activate', 'bind', 'bind_activate', 'replace', 'reconcile']
 
 
+def probe_rate_limit(stage, seconds):
+    """Only for a known refusal before provisioning or dispatch, never for a status read."""
+    label = {'settings': '核对站点设置', 'identity': '核对管理员身份',
+             'preview': '验证预检', 'confirm': '确认前检查'}[stage]
+    detail = {'code': 'probe_rate_limited', 'stage': stage,
+              'message': f'原站面板限流（{label}），本次未发起模型请求。'}
+    return HTTPException(429, detail, headers={'Retry-After': str(seconds)})
+
+
 @contextmanager
-def _probe_errors():
+def _probe_errors(stage=None):
     """Only report confirmed pre-dispatch rejections as such; unknown writes stay 502."""
     try:
         yield
@@ -71,6 +80,8 @@ def _probe_errors():
         raise HTTPException(409, {'code': 'resource_issue', 'message': exc.detail}) from None
     except UpstreamError as exc:
         if exc.status == 429 and exc.retry_after:
+            if stage:
+                raise probe_rate_limit(stage, exc.retry_after) from None
             raise HTTPException(429, exc.detail, headers={'Retry-After': str(exc.retry_after)}) from None
         if exc.status in (401, 403, 423):
             raise HTTPException(403, exc.detail) from None
@@ -189,8 +200,10 @@ class Fingerprints:
         if binding != (self.site(), self.generation()):
             raise UpstreamError('连接已变更，请重新打开账号', 409)
         check_dispatch(account, account_id, _now())
-        # Never carry the upstream account DTO (it may contain credentials) into a job.
-        return account.get('name') if isinstance(account.get('name'), str) else ''
+        # Reuse membership data only within this preflight. Never pass an account DTO
+        # (which may contain credentials) to a preview token or a worker.
+        return {k: account[k] for k in ('id', 'status', 'schedulable', 'name', 'platform',
+                                        'group_ids', 'account_groups') if k in account}
 
     async def reconcile_stop(self, account_id, hold, schedulable):
         if schedulable is True:
@@ -261,11 +274,10 @@ class Fingerprints:
                 name not in selection.model_fields_set and getattr(selection, name) != value
                 for name, value in policy(job.get('settings', {})).items()):
             raise HTTPException(409, '请刷新账号页，确认当前指纹策略和阈值后再保存。')
-        if selection.action == 'test':
-            await self._dispatch_target(account_id)
+        target = await self._dispatch_target(account_id) if selection.action == 'test' else None
         if selection.model not in await self.models(account_id):
             raise HTTPException(422, '该账号不支持所选模型，请重新打开账号选择。')
-        info = await self.resources.preview(account_id, actor_id, jwt)
+        info = await self.resources.preview(account_id, actor_id, jwt, target=target)
         token = self._remember(binding, account_id, actor_id, revision, selection, info['revision'])
         return {k: info[k] for k in ('original_groups', 'group_name', 'key_name', 'ready')} | {
             'token': token, 'requests': 6 if selection.method == 'double' else 3}
@@ -329,9 +341,8 @@ class Fingerprints:
         manual = selection.action == 'test'
         if self.running_id == account_id or (manual and self.worker is not None):
             raise HTTPException(409, '已有正在进行的指纹验证，请稍后再试')
-        if manual:
-            await self._dispatch_target(account_id)
-        resource = await self.resources.prepare(account_id, actor_id, jwt, revision)
+        target = await self._dispatch_target(account_id) if manual else None
+        resource = await self.resources.prepare(account_id, actor_id, jwt, revision, target=target)
         if not resource.get('ready'):
             raise HTTPException(409, '测试资源未就绪，请在原站核对')
         settings = selection.model_dump(exclude={'action'})
@@ -471,7 +482,7 @@ class Fingerprints:
                 if not current():
                     return
                 # Routing, Key and usage reads take time. Recheck at the last await before billing.
-                account_name = await self._dispatch_target(account_id)
+                account_name = (await self._dispatch_target(account_id)).get('name')
                 if not current():
                     return
                 dispatched = True
@@ -576,7 +587,7 @@ class Fingerprints:
             await asyncio.gather(self.worker, return_exceptions=True)
 
 
-def install_fingerprints(app, service, native_admin, limit):
+def install_fingerprints(app, service, native_admin):
     async def identify(request: Request, actor=Depends(native_admin)):
         if request.method == 'POST' and request.headers.get('x-admin-ui-request') != '1':
             raise HTTPException(403, '缺少页内操作校验头，请刷新页面')
@@ -602,19 +613,16 @@ def install_fingerprints(app, service, native_admin, limit):
 
     @app.post(ROOT + '/resources/check')
     async def check_resources(request: Request, account_id: int = Path(gt=0, lt=2**53), actor=Depends(identify)):
-        limit(request, 'fingerprint.check', 15)
         with _probe_errors():
             return await service.resource_check(account_id, actor[0], request.headers['authorization'][7:])
 
     @app.post(ROOT + '/resources/preview')
     async def preview_repair(value: Repair, request: Request, account_id: int = Path(gt=0, lt=2**53), actor=Depends(identify)):
-        limit(request, 'fingerprint.repair.preview', 10)
         with _probe_errors():
             return await service.resource_check(account_id, actor[0], request.headers['authorization'][7:], value)
 
     @app.post(ROOT + '/resources/confirm')
     async def confirm_repair(value: Confirmation, request: Request, account_id: int = Path(gt=0, lt=2**53), actor=Depends(identify)):
-        limit(request, 'fingerprint.repair.confirm', 10)
         async with service.engine._tick_lock:
             if service.generation() != actor[1]:
                 raise HTTPException(409, '连接已变更，请重新预览')
@@ -624,22 +632,19 @@ def install_fingerprints(app, service, native_admin, limit):
 
     @app.post(ROOT + '/preview')
     async def preview(value: Selection, request: Request, account_id: int = Path(gt=0, lt=2**53), actor=Depends(identify)):
-        limit(request, 'fingerprint.preview', 20)
-        with _probe_errors():
+        with _probe_errors('preview'):
             return await service.preview(account_id, actor[0], request.headers['authorization'][7:], value)
 
     @app.post(ROOT + '/confirm')
     async def confirm(value: Confirmation, request: Request, account_id: int = Path(gt=0, lt=2**53), actor=Depends(identify)):
-        limit(request, 'fingerprint.confirm', 10)
         async with service.engine._tick_lock:
             if service.generation() != actor[1]:
                 raise HTTPException(409, '连接已变更，请重新打开账号')
-            with _probe_errors():
+            with _probe_errors('confirm'):
                 await service.confirm(account_id, actor[0], request.headers['authorization'][7:], value.token)
             return service.describe(account_id)
 
-    async def change(action, request, account_id, actor):
-        limit(request, 'fingerprint.change', 20)
+    async def change(action, account_id, actor):
         async with service.engine._tick_lock:
             if service.generation() != actor[1]:
                 raise HTTPException(409, '连接已变更，请重新打开账号')
@@ -652,9 +657,9 @@ def install_fingerprints(app, service, native_admin, limit):
             return service.describe(account_id)
 
     @app.post(ROOT + '/disable')
-    async def disable(request: Request, account_id: int = Path(gt=0, lt=2**53), actor=Depends(identify)):
-        return await change('disable', request, account_id, actor)
+    async def disable(account_id: int = Path(gt=0, lt=2**53), actor=Depends(identify)):
+        return await change('disable', account_id, actor)
 
     @app.post(ROOT + '/release')
-    async def release(request: Request, account_id: int = Path(gt=0, lt=2**53), actor=Depends(identify)):
-        return await change('release', request, account_id, actor)
+    async def release(account_id: int = Path(gt=0, lt=2**53), actor=Depends(identify)):
+        return await change('release', account_id, actor)

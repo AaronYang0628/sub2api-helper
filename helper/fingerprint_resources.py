@@ -121,8 +121,8 @@ class ProbeResources:
             raise UpstreamError('仅标准模式下的当前管理员可准备指纹验证', 403)
         await self._call(binding, self.upstream.model_key_owner, owner_id)
 
-    async def _account(self, binding, account_id, running=False):
-        account = await self._request(binding, 'GET', f'{_ACCOUNTS}/{account_id}')
+    async def _account(self, binding, account_id, running=False, *, target=None):
+        account = target if target is not None else await self._request(binding, 'GET', f'{_ACCOUNTS}/{account_id}')
         if running:
             check_dispatch(account, account_id, datetime.now(timezone.utc))
         elif (not isinstance(account, dict) or not _matches(account.get('id'), account_id)
@@ -227,6 +227,16 @@ class ProbeResources:
             raise ResourceIssue('专用 Key 未绑定测试组，请检查测试资源。')
         if status == 'inactive':
             raise ResourceIssue(f"专用 Key #{row['key_id']} 已停用，请检查测试资源。")
+        return key
+
+    def _checked_key(self, binding, row, member):
+        """Use only the unique group member read under the verified owner in this phase."""
+        uid, gid, kid = row['owner_id'], row['group_id'], row['key_id']
+        if (self._load(binding, row['account_id']) != row or not self.upstream.probe_owns
+                or not self.upstream.probe_owns(uid, gid, kid) or not member
+                or not self.upstream.usable_probe_key(member, kid, gid, uid)):
+            raise UpstreamError('无法核实指纹验证专用 Key，请检查测试分组和密钥', 409)
+        return member['key']
 
     @staticmethod
     def _key_state(row, key):
@@ -238,10 +248,14 @@ class ProbeResources:
             raise UpstreamError(_KEY_ERROR, 409)
         return key['group_id'], key.get('status')
 
-    async def _inspect(self, binding, account_id, owner_id, token):
+    async def _inspect(self, binding, account_id, owner_id, token, *, target=None, confirming=False):
         row = self._load(binding, account_id)
         await self._owner(binding, owner_id, token)
-        platform, groups = await self._account(binding, account_id)
+        # Only a ready trial can reuse its in-request dispatch check. A potentially
+        # mutating preparation always takes its own fresh membership snapshot.
+        if not row or row['stage'] != 'ready':
+            target = None
+        platform, groups = await self._account(binding, account_id, target=target)
         if row is None:
             row = dict(account_id=account_id, owner_id=owner_id, platform=platform, original_groups=groups,
                        group_id=None, key_id=None, stage='new')
@@ -258,7 +272,9 @@ class ProbeResources:
         if not linked and (row['stage'] not in ('new', 'group_created') or groups != row['original_groups']):
             raise UpstreamError(_GROUP_ERROR, 409)
         if row['stage'] == 'ready':
-            await self._routing(binding, row)
+            member = await self._routing(binding, row)
+            if confirming and target is not None:
+                self._checked_key(binding, row, member)
         elif not linked and groups and platform in ('anthropic', 'antigravity'):
             # The account PUT re-checks even existing groups. Never bypass a native
             # mixed-channel warning or create a resource that cannot be attached.
@@ -268,29 +284,39 @@ class ProbeResources:
                 raise UpstreamError('原分组存在混合渠道或无法确认，请先在原站核对。未创建新的测试资源', 409)
         return row, linked, _digest([binding, row, groups])
 
-    async def preview(self, account_id, owner_id, token):
-        row, _, revision = await self._inspect(self._binding(), account_id, owner_id, token)
+    async def preview(self, account_id, owner_id, token, *, target=None):
+        row, _, revision = await self._inspect(self._binding(), account_id, owner_id, token, target=target)
         return _public(row) | {'original_groups': row['original_groups'], 'revision': revision}
 
-    async def prepare(self, account_id, owner_id, token, revision):
+    async def prepare(self, account_id, owner_id, token, revision, *, target=None):
         # The caller also serializes against scheduler ticks and credential changes.
         binding = self._binding()
         if not _id(account_id) or (binding[0], account_id) in self._preparing:
             raise UpstreamError('账号无效或正在准备测试资源，请稍后重新预览', 409)
-        target = (binding[0], account_id)
-        self._preparing.add(target)
+        slot = (binding[0], account_id)
+        self._preparing.add(slot)
         try:
-            row, linked, current = await self._inspect(binding, account_id, owner_id, token)
+            row, linked, current = await self._inspect(binding, account_id, owner_id, token,
+                                                       target=target, confirming=True)
             if current != revision:
                 raise UpstreamError('账号分组、绑定或测试资源已变更，请重新预览', 409)
-            if row['stage'] != 'ready':
-                await self._provision(binding, row, linked, token)
-            # Even a freshly bound key may not be readable with the configured
-            # management credential. Do not arm a job before resolving it.
-            await self._resolve_key(binding, row)
+            if row['stage'] == 'ready' and target is not None:
+                return _public(row)  # This read-only confirmation already checked the sole Key.
+            provisioning = row['stage'] != 'ready'
+            try:
+                if provisioning:
+                    await self._provision(binding, row, linked, token)
+                # Provisioning and schedule activation always require independent readback.
+                await self._resolve_key(binding, row)
+            except UpstreamError as exc:
+                if provisioning and row['stage'] != 'new' and exc.status == 429:
+                    # 'new' precedes the first write intent (e.g. listing groups).
+                    # Otherwise a write may have landed; never offer a timed resubmission.
+                    raise UpstreamError('测试资源准备结果未确认，请核对原站，勿重复提交。') from None
+                raise
             return _public(row)
         finally:
-            self._preparing.remove(target)
+            self._preparing.remove(slot)
 
     async def _provision(self, binding, row, linked, token):
         aid, name = row['account_id'], _public(row)['group_name']
@@ -509,9 +535,12 @@ class ProbeResources:
         self._save(binding, row, 'ready', repaired=secrets.token_hex(12))
 
     async def _live(self, binding, row):
-        await self._routing(binding, row)
+        # Run independently on both sides of the paid round. Read the unique Key
+        # last so its ownership, availability and value come from the same response.
         await self._check_target(binding, row)
-        return await self._resolve_key(binding, row)
+        await self._call(binding, self.upstream.model_key_owner, row['owner_id'])
+        member = await self._routing(binding, row)
+        return self._checked_key(binding, row, member)
 
     async def validate_resume(self, account_id, owner_id):
         """Check existing resources without provisioning or requiring an open time window."""

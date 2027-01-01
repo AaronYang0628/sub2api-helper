@@ -4,10 +4,12 @@ import asyncio
 from copy import deepcopy
 import json
 import unittest
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 import httpx
 
+from helper.app import create_app
+from helper.config import Config
 from helper.fingerprint_resources import ProbeResources
 from helper.store import Store
 from helper.upstream import Upstream, UpstreamError
@@ -81,6 +83,10 @@ class FingerprintResourceTests(unittest.IsolatedAsyncioTestCase):
             self.reads.append(path)
         if path == '/api/v1/auth/me':
             data = dict(id=1, role=self.role, run_mode=self.mode)
+        elif path == ADMIN + '/settings':
+            data = {'session_binding_enabled': False}
+        elif path == ACCOUNTS + '/42/models':
+            data = [{'id': MODEL}]
         elif path == ADMIN + '/compliance':
             data = dict(required=False, acknowledgement=dict(admin_user_id=self.owner))
         elif path == ADMIN + '/users/1':
@@ -540,6 +546,86 @@ class FingerprintResourceTests(unittest.IsolatedAsyncioTestCase):
             await self.prepare()
         self.assertFalse(self.resources.owns(1, 10, 7))
         self.assertEqual(len(self.writes), 1)
+
+    async def test_ready_trial_and_scheduled_request_budgets_with_real_adapter(self):
+        await self.prepare()
+        self.reads.clear()
+        self.writes.clear()
+        config = Config(self.site, 'fixture', 'a' * 32, db_path=':memory:', native_ui=True, price_catalog_url='')
+        proxy = AsyncMock()
+        proxy.profile.return_value = {'id': 1, 'role': 'admin', 'status': 'active'}
+        app = create_app(config, upstream=self.upstream, store=self.store, native_proxy=proxy, background=False)
+        probes = app.state.engine.fingerprints
+        base = '/_helper/api/accounts/42/fingerprint'
+        form = dict(action='test', model=MODEL, api='responses', method='text', interval_minutes=30)
+        def probe(*args, **kwargs):
+            self.add_usage()
+            return MODEL, 1.0
+        async with (app.router.lifespan_context(app),
+                    httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://helper.test',
+                                      headers={'Authorization': 'Bearer ' + JWT, 'X-Admin-UI-Request': '1'}) as client):
+            with (patch('helper.fingerprint_cli.available', return_value=True),
+                  patch('helper.fingerprint_cli.reference_ids', return_value={MODEL}),
+                  patch('helper.fingerprint_cli.run_probe', side_effect=probe) as cli):
+                pre = await client.post(base + '/preview', json=form)
+                self.assertEqual(pre.status_code, 200)
+                self.assertEqual(self.reads.count(ACCOUNTS + '/42'), 1)
+                confirm = await client.post(base + '/confirm', json={'token': pre.json()['token']})
+                self.assertEqual(confirm.status_code, 200)
+                if probes.worker:
+                    await probes.worker
+                self.assertEqual(probes.describe(42)['last']['status'], 'passed')
+                self.assertEqual(proxy.profile.await_count, 2)
+                self.assertEqual(self.reads.count('/api/v1/auth/me'), 2)
+                self.assertEqual(sum(p.startswith(ADMIN) for p in self.reads), 33)
+                self.assertEqual(self.reads.count(GROUPS + '/10/api-keys'), 4)
+                self.assertEqual(self.reads.count(ADMIN + '/compliance'), 4)
+                self.assertEqual(self.reads.count(ADMIN + '/usage'), 3)
+                self.assertEqual(cli.await_count, 1)
+                self.reads.clear()
+                settings = {k: v for k, v in form.items() if k != 'action'}
+                probes._save(42, enabled=True, settings=settings, revision='plan')
+                await probes._run(42, settings, 'plan', False, (probes.site(), probes.generation()))
+                last = probes.describe(42)['last']
+                self.assertEqual((last['manual'], last['status']), (False, 'passed'))
+                self.assertEqual(len(self.reads), 18)
+                self.assertEqual(self.reads.count(GROUPS + '/10/api-keys'), 2)
+                self.assertEqual(self.reads.count(ADMIN + '/compliance'), 2)
+                self.assertEqual(self.reads.count(ADMIN + '/usage'), 3)
+                self.assertEqual(cli.await_count, 2)
+                self.assertFalse(self.writes)
+
+    async def test_trial_checks_member_and_owner_again_on_confirm_and_after_probe(self):
+        await self.prepare()
+        self.writes.clear()
+        target = self.accounts[42]
+        revision = (await self.resources.preview(42, 1, JWT, target=target))['revision']
+        _, evidence = await self.resources.begin(42, MODEL)
+        self.add_usage()
+        for change in (patch.object(self, 'owner', 2), patch.object(self, 'role', 'user'),
+                       patch.dict(self.keys[6], key='masked***'), patch.dict(self.keys[6], status='inactive'),
+                       patch.dict(self.keys, {7: dict(self.keys[6], id=7)}),
+                       patch.object(self.upstream, 'probe_owns', return_value=False)):
+            with change:
+                with self.assertRaises(UpstreamError):
+                    await self.resources.prepare(42, 1, JWT, revision, target=target)
+                with self.assertRaises(UpstreamError):
+                    await self.resources.verify(evidence)
+        self.assertFalse(self.writes)
+
+    async def test_limit_on_provisioning_readback_is_not_a_preflight_rejection(self):
+        preview = await self.preview()
+        self.intercept = lambda m, p, d: 429 if p == GROUPS and m == 'GET' else None
+        with self.assertRaises(UpstreamError) as preflight:
+            await self.prepare(preview)
+        self.assertEqual((preflight.exception.status, preflight.exception.retry_after), (429, 60))
+        self.assertFalse(self.writes or self.resources.inventory())
+        self.intercept = lambda m, p, d: 429 if p == GROUPS + '/10' else None
+        with self.assertRaises(UpstreamError) as failure:
+            await self.prepare(preview)
+        self.assertEqual((failure.exception.status, failure.exception.retry_after), (502, None))
+        self.assertEqual(len(self.writes), 1)
+        self.assertEqual(self.resources.inventory()[0]['stage'], 'group_created')
 
     async def test_round_exact_usage_handles_history_delayed_logging_and_repeat(self):
         await self.prepare()

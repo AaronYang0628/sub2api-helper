@@ -88,7 +88,7 @@ def _checked(message):
         raise HTTPException(502, message) from None
 
 
-def install_fingerprint_admin(router, service, admin, limit, menu_parent_origin):
+def install_fingerprint_admin(router, service, admin, menu_parent_origin):
     previews = {}
     version_key = secrets.token_bytes(32)
 
@@ -179,9 +179,8 @@ def install_fingerprint_admin(router, service, admin, limit, menu_parent_origin)
         return owner, job
 
     @router.post(ROOT + '/{account_id}/preview')
-    async def preview(value: Preview, request: Request, account_id: int = Path(gt=0, lt=2**53),
+    async def preview(value: Preview, account_id: int = Path(gt=0, lt=2**53),
                       binding=Depends(stamp), actor=Depends(admin)):
-        limit(request, 'fingerprint.admin.preview', 30)
         owner, job = await authorize(binding, account_id, value.action, value.version)
         message = MESSAGES[value.action]
         if value.action == 'resume' or (value.action == 'release' and job.get('enabled') and not service._needs_reselection(job)):
@@ -213,9 +212,8 @@ def install_fingerprint_admin(router, service, admin, limit, menu_parent_origin)
         service.store.audit('fingerprint.resume', account_id, detail=f'actor={owner}')
 
     @router.post(ROOT + '/{account_id}/confirm')
-    async def confirm(value: fingerprints.Confirmation, request: Request, account_id: int = Path(gt=0, lt=2**53),
+    async def confirm(value: fingerprints.Confirmation, account_id: int = Path(gt=0, lt=2**53),
                       binding=Depends(stamp), actor=Depends(admin)):
-        limit(request, 'fingerprint.admin.confirm', 15)
         async with service.engine._tick_lock:
             check_binding(binding)
             saved = previews.get(value.token)

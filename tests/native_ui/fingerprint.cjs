@@ -18,7 +18,7 @@ module.exports = async function run({ page, origin, calls, resourceReads, finger
   // Start with a legacy configuration and result, without recorded policy fields.
   let state = { enabled: false, model: '', api: 'responses', method: 'text', interval_minutes: 30,
     isolated: false, running: false, last: null, next_at: null, resource: null };
-  let preview, count = 0, items = models, paused, resourceIssue = false, failRepair = false;
+  let preview, count = 0, items = models, paused, refusal, resourceIssue = false, failRepair = false;
   const mark = id => row(id).locator('.helper-native-plan-fingerprint');
   const action = id => row(id).locator('[data-helper-native-action="accounts"]');
   const alarm = row(1).locator('.helper-native-plan-alarm');
@@ -31,6 +31,10 @@ module.exports = async function run({ page, origin, calls, resourceReads, finger
     return { enabled, isolated, stop_unconfirmed: !!stop_unconfirmed, running, skipped: !!state.last_skip };
   };
   fingerprint.reply = ({ path: url, body }, send) => {
+    if (refusal && url === path + refusal.operation) {
+      const { status = 429, detail, retry = '3' } = refusal;
+      return send(status, { detail }, { 'Retry-After': retry });
+    }
     if (paused && url === path + paused.operation) {
       const { reason, until } = paused;
       return send(409, { detail: { code: 'dispatch_paused', reason, until, message: `${reason}，本次未发起指纹检测。` } });
@@ -446,6 +450,79 @@ module.exports = async function run({ page, origin, calls, resourceReads, finger
   assert.equal(await row(33).locator('[data-helper-fingerprint]').count(), 0, 'a reused row never carries the previous fingerprint');
   await page.evaluate(() => fixture.rows([1, 2])); await mark(1).waitFor();
   await page.clock.install();
+
+  // Only a structured refusal before a probe can rule out a paid request.
+  const settingsLimit = { code: 'probe_rate_limited', stage: 'settings', message: '原站面板限流（核对站点设置），本次未发起模型请求。' };
+  const previewLimit = { ...settingsLimit, stage: 'preview', message: '原站面板限流（验证预检），本次未发起模型请求。' };
+  const confirmLimit = { ...settingsLimit, stage: 'confirm', message: '原站面板限流（确认前检查），本次未发起模型请求。' };
+  const savedResource = state.resource;
+  state.resource = resource;
+  refusal = { operation: '', detail: settingsLimit };
+  await open(); await panel.locator('summary').click();
+  await panel.getByText(/操作过于频繁/).waitFor();
+  assert.doesNotMatch(await panel.innerText(), /面板限流|未发起模型请求/);
+  refusal = undefined;
+  await click('重新读取状态');
+  await picker.selectOption('gpt-5.6-luna'); await threshold.fill('83');
+  const update = panel.getByRole('button', { name: '更新定时验证' });
+  const beforeLimit = calls.length;
+  refusal = { operation: '/preview', detail: previewLimit };
+  await trial.evaluate(b => { b.click(); b.click(); });
+  await panel.getByText(previewLimit.message + '请 3 秒后再试。', { exact: true }).waitFor();
+  assert(await trial.isDisabled() && await update.isEnabled());
+  assert.equal(await threshold.inputValue(), '83');
+  assert.equal(await picker.inputValue(), 'gpt-5.6-luna');
+  await picker.selectOption('gpt-6.3-astra'); await strategy.selectOption('pessimistic'); await threshold.fill('82');
+  assert(await trial.isDisabled() && await update.isEnabled());
+  await trial.dispatchEvent('click');
+  await page.clock.fastForward(6000); await frames();
+  assert(await trial.isEnabled());
+  assert(await panel.getByText(previewLimit.message, { exact: true }).isVisible());
+  assert.deepEqual(calls.slice(beforeLimit).map(c => c.path), [path + '/preview'], 'no retry, poll or row refresh at expiry');
+  refusal = { operation: '/confirm', detail: confirmLimit };
+  await click('立即验证');
+  await panel.getByText(confirmLimit.message + '请 3 秒后再试。', { exact: true }).waitFor();
+  assert(await trial.isDisabled() && await update.isEnabled());
+  assert(await panel.getByRole('button', { name: '检查测试资源' }).isEnabled());
+  assert(await dialog.locator('.modal-footer button[type=submit]').isDisabled());
+  assert.equal(await threshold.inputValue(), '82');
+  await threshold.fill('0'); await page.clock.fastForward(6000); await frames();
+  assert(await trial.isDisabled() && await update.isDisabled(), 'expiry cannot bypass invalid input');
+  assert(await panel.getByText(confirmLimit.message, { exact: true }).isVisible());
+  assert.deepEqual(calls.slice(beforeLimit).map(c => c.path), [path + '/preview', path + '/preview', path + '/confirm'], 'a refused confirm must not refresh the row');
+  await threshold.fill('82');
+  const identityLimit = { ...settingsLimit, stage: 'identity', message: '原站面板限流（核对管理员身份），本次未发起模型请求。' };
+  refusal = { operation: '/preview', detail: { ...identityLimit, message: 'unexpected server text' }, retry: '13' };
+  await click('立即验证');
+  await panel.getByText(identityLimit.message + '请 13 秒后再试。', { exact: true }).waitFor();
+  assert.doesNotMatch(await panel.innerText(), /unexpected server text/);
+  await page.clock.fastForward(14000); await frames();
+  assert(await trial.isEnabled());
+  refusal = { operation: '/confirm', detail: settingsLimit };
+  await update.click(); await click('确认启用定时验证');
+  await panel.getByText(settingsLimit.message + '请 3 秒后再试。', { exact: true }).waitFor();
+  assert(await trial.isDisabled() && await update.isEnabled());
+  await update.click(); await confirm.waitFor();
+  await page.clock.fastForward(6000); await frames();
+  assert(await confirm.isVisible() && await trial.isDisabled(), 'expiry cannot dismiss a newer confirmation or unlock its fields');
+  await click('返回修改');
+  for (const invalid of [{ detail: 'rate limit' }, { detail: confirmLimit }, { detail: previewLimit, retry: '0' },
+    { detail: { ...previewLimit, stage: 'unknown', message: 'unexpected server text' } }]) {
+    refusal = { operation: '/preview', ...invalid };
+    await click('立即验证'); await panel.getByText(/操作过于频繁/).waitFor();
+    assert.doesNotMatch(await panel.innerText(), /面板限流|未发起模型请求|unexpected server text/);
+    assert(await trial.isEnabled());
+  }
+  refusal = { operation: '/confirm', status: 504, detail: confirmLimit };
+  const beforeUnknown = operations().length;
+  await click('立即验证'); await panel.getByText(/无法确认操作结果.*勿重复提交/).waitFor();
+  await page.clock.fastForward(6000); await frames();
+  assert(await trial.isDisabled());
+  assert.doesNotMatch(await panel.innerText(), /面板限流|未发起模型请求/);
+  assert.deepEqual(operations().slice(beforeUnknown).map(([, op]) => op), ['/preview', '/confirm']);
+  refusal = undefined;
+  await close();
+  state.resource = savedResource;
   state.running = true;
   await foreground();
   assert.match(await mark(1).getAttribute('aria-label'), /正在验证/);
@@ -628,6 +705,7 @@ module.exports = async function run({ page, origin, calls, resourceReads, finger
   assert.equal(await dialog.count(), 0);
   assert.equal(calls.slice(prior).filter(c => c.path === schedule).length, 1, 'denied administrator status never reads the target');
   return ['account model picker, one-click fingerprint test, failure/unknown/pass states, independent enable/disable/release',
+    'verified pre-call panel limits preserve the draft, expire without replay and differ from status, generic 429 and unknown writes',
     'per-account policy, integer thresholds, recheck costs and pending streak independent of trials and history',
     'independent fingerprint marks, isolation warning, focus refresh, hover and keyboard, recycle and ambiguous anchors',
     'recorded request, diagnostic and latest vs historical skip, read-only account deep link and identity race',

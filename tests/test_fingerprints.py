@@ -738,7 +738,7 @@ class FingerprintApiTests(unittest.TestCase):
         self.assertEqual(result.status_code, 200, result.text)
         self.assertTrue(result.json()['enabled'])
         self.assertEqual(confirm().status_code, 409)
-        self.service.resources.prepare.assert_awaited_once_with(2, 99, JWT, 'fresh')
+        self.service.resources.prepare.assert_awaited_once_with(2, 99, JWT, 'fresh', target=None)
         self.run_cli.assert_not_called()
         self.assertNotIn(JWT, result.text)
         self.assertEqual(self.client.get(self.inventory, headers=self.auth).json()['items'][0]['key_id'], 35)
@@ -821,6 +821,88 @@ class FingerprintApiTests(unittest.TestCase):
         self.assertEqual(self.service.groups_by_owner(), {99: {77}})
         self.assertNotIn('repair_key_id', self.service.describe(2)['resource'])
         self.assertEqual(self.client.get(self.inventory, headers=self.auth).json()['items'], [])
+
+    def test_settings_throttle_precedes_fingerprint_submission_only(self):
+        self.api.request = AsyncMock(return_value=self.api.accounts[1])
+        self.service._save(2, streak=1, last={'status': 'passed'})
+        before = self.service.jobs()
+        form = FORM | {'action': 'test'}
+        preview = self.client.post(self.route + '/preview', headers=self.auth, json=form).json()
+        self.proxy.profile_calls.clear()
+        self.service.resources.preview.reset_mock()
+        limited = UpstreamError('private', 429, retry_after=13)
+        with patch.object(self.api, 'settings', side_effect=limited):
+            for suffix, payload in [('/preview', form), ('/confirm', {'token': preview['token']})]:
+                response = self.client.post(self.route + suffix, headers=self.auth, json=payload)
+                self.assertEqual((response.status_code, response.headers.get('retry-after')), (429, '13'))
+                detail = response.json()['detail']
+                self.assertEqual((detail['code'], detail['stage']), ('probe_rate_limited', 'settings'))
+                self.assertIn('本次未发起模型请求', detail['message'])
+                self.assertNotIn('private', response.text)
+            # A status read cannot infer whether the running test has already been billed.
+            self.service.running_id = 2
+            status = self.client.get(self.route, headers=self.auth)
+            self.assertNotIn('未发起', status.text)
+            self.assertNotIn('probe_rate_limited', status.text)
+        self.assertFalse(self.proxy.profile_calls)
+        self.service.resources.preview.assert_not_awaited()
+        self.service.resources.prepare.assert_not_awaited()
+        self.run_cli.assert_not_awaited()
+        self.assertFalse(self.api.writes)
+        self.assertEqual(self.service.jobs(), before)
+
+    def test_profile_throttle_is_specific_to_submission_and_does_not_bypass_auth(self):
+        self.proxy.profiles[JWT] = UpstreamError('private', 429, retry_after=17)
+        r = self.client.post(self.route + '/preview', headers=self.auth, json=FORM)
+        self.assertEqual((r.status_code, r.headers.get('retry-after')), (429, '17'))
+        self.assertEqual(r.json()['detail']['stage'], 'identity')
+        self.assertNotIn('private', r.text)
+        read = self.client.get(self.route, headers=self.auth)
+        self.assertEqual((read.status_code, read.json()['detail']), (502, 'sub2api 登录身份验证失败'))
+        self.api.account_model_ids.assert_not_awaited()
+        self.run_cli.assert_not_awaited()
+
+    def test_pre_authentication_limit_still_protects_fingerprint_routes(self):
+        for _ in range(300):
+            self.assertEqual(self.client.get(self.route).status_code, 401)
+        refused = self.client.post(self.route + '/preview', headers=self.auth, json=FORM)
+        self.assertEqual(refused.status_code, 429)
+        self.assertNotIn('probe_rate_limited', refused.text)
+        self.assertFalse(self.proxy.profile_calls)
+        self.run_cli.assert_not_awaited()
+
+    def test_preflight_throttle_is_not_an_unknown_confirmation(self):
+        self.api.request = AsyncMock(return_value=self.api.accounts[1])
+        limited = UpstreamError('private', 429, retry_after=13)
+        form = FORM | {'action': 'test'}
+        with patch.object(self.api, 'account_model_ids', side_effect=limited):
+            rejected = self.client.post(self.route + '/preview', headers=self.auth, json=form)
+        token = self.client.post(self.route + '/preview', headers=self.auth, json=form).json()['token']
+        with patch.object(self.service.resources, 'prepare', side_effect=limited):
+            confirmed = self.client.post(self.route + '/confirm', headers=self.auth, json={'token': token})
+        for response, stage in [(rejected, 'preview'), (confirmed, 'confirm')]:
+            self.assertEqual((response.status_code, response.headers.get('retry-after')), (429, '13'))
+            self.assertEqual(response.json()['detail']['stage'], stage)
+            self.assertNotIn('private', response.text)
+        self.assertEqual(self.client.post(self.route + '/confirm', headers=self.auth, json={'token': token}).status_code, 409)
+        self.run_cli.assert_not_awaited()
+
+    def test_admin_fingerprint_actions_do_not_share_ip_quotas(self):
+        # Deliberately exceed each former per-minute limit through the same proxy.
+        self.service.resources.check = AsyncMock(return_value=ResourceCheck('停用', 'activate', 'current'))
+        self.service.resources.repair = AsyncMock()
+        def post(path, payload=None):
+            response = self.client.post(self.route + path, headers=self.auth, json=payload)
+            self.assertEqual(response.status_code, 200, path)
+            return response.json()
+        for _ in range(21):
+            post('/resources/check')
+            post('/resources/confirm', {'token': post('/resources/preview', {'action': 'activate'})['token']})
+            post('/confirm', {'token': post('/preview', FORM)['token']})
+            post('/disable')
+        self.assertEqual(len(self.proxy.profile_calls), 126)
+        self.assertEqual(self.service.resources.repair.await_count, 21)
+        self.run_cli.assert_not_awaited()
 
     def test_conflicts_are_distinct_from_unknown_writes_and_throttling(self):
         self.service.resources.preview.side_effect = ResourceIssue('原组有多把 Key')

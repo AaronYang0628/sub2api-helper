@@ -331,6 +331,18 @@
       let data; try { data = await response.json(); } catch (_) { throw new Error('助手响应格式不兼容，请检查代理和版本。'); }
       if (!response.ok) {
         let detail = typeof data?.detail === 'string' ? data.detail : data?.detail?.message || '助手拒绝了此操作。';
+        // Only the pre-call contract can promise that no model request was made.
+        if (path.includes('/fingerprint') && data?.detail?.code === 'probe_rate_limited') {
+          detail = '助手拒绝了此操作。';
+          const operation = method === 'POST' && /^\/accounts\/[1-9]\d*\/fingerprint\/(preview|confirm)$/.exec(path)?.[1];
+          const { stage } = data.detail, retry = response.headers.get('Retry-After');
+          if (response.status === 429 && operation && (stage === 'settings' || stage === 'identity' || stage === operation) &&
+              /^[1-9]\d*$/.test(retry) && Number.isSafeInteger(Number(retry) * 1000)) {
+            const labels = { settings: '核对站点设置', identity: '核对管理员身份', preview: '验证预检', confirm: '确认前检查' };
+            const reason = `原站面板限流（${labels[stage]}），本次未发起模型请求。`;
+            throw Object.assign(new Error(reason), { status: 429, code: 'probe_rate_limited', retryAfter: Number(retry) });
+          }
+        }
         if (response.status === 429) { const retry = response.headers.get('Retry-After'); detail = /^\d+$/.test(retry || '') ? `操作过于频繁，请 ${retry} 秒后重试。` : '操作过于频繁，请稍后再试。'; }
         // A notice can appear above any list. Its access errors belong to the
         // poll, not to the scheduling or mail buttons underneath the popup.
@@ -694,7 +706,7 @@
       else content.prepend(note);
     }
     if (block?.reason) showRestriction(dispatchNote(`${block.reason}。原站不可调度时，Helper 不发起指纹检测。`, block.until));
-    let data, busy = false, timer;
+    let data, busy = false, timer, cooldown;
     const primary = (text, action) => button(text, action, 'btn btn-primary btn-sm');
     const secondary = (text, action) => button(text, action, 'btn btn-secondary btn-sm');
     const time = at => formatMailTime(at) || '暂无';
@@ -705,7 +717,32 @@
       threshold.setAttribute('aria-invalid', String(!valid));
       policyNote.classList.toggle('error', !valid);
       policyNote.textContent = valid ? policyText({ ...policy, method: method.value }) : '请选择隔离策略，置信度阈值须为 1 到 100 的整数。';
-      test.disabled = enable.disabled = !valid || model.disabled || !model.value || model.selectedOptions[0]?.disabled;
+      enable.disabled = !valid || model.disabled || !model.value || model.selectedOptions[0]?.disabled;
+      test.disabled = enable.disabled || !!cooldown;
+    }
+    function pauseTrial(error) {
+      clearTimeout(cooldown);
+      const until = performance.now() + error.retryAfter * 1000;
+      const note = message(error.message, 'warning'), wait = document.createTextNode('');
+      note.append(wait);
+      notice.replaceChildren(note);
+      fields.disabled = false;
+      test.disabled = true;
+      // Change only this notice's text, never a later confirmation or error.
+      function tick() {
+        if (!live()) return;
+        const remaining = until - performance.now(), seconds = Math.ceil(remaining / 1000);
+        if (seconds > 0) {
+          wait.data = `请 ${seconds} 秒后再试。`;
+          cooldown = setTimeout(tick, Math.ceil(remaining - (seconds - 1) * 1000));
+        } else {
+          cooldown = undefined;
+          wait.remove();
+          test.disabled = enable.disabled;
+        }
+      }
+      tick();
+      if (panel.open) note.scrollIntoView({ block: 'nearest' });
     }
     for (const picker of [model, strategy, method]) picker.addEventListener('change', updateSelection);
     threshold.addEventListener('input', updateSelection);
@@ -906,6 +943,11 @@
           }
         } else if (operation && !result.running) notice.append(message('指纹验证设置已更新。', 'success'));
       } catch (error) {
+        if (error.code === 'probe_rate_limited') {
+          rejected = true;
+          if (live()) pauseTrial(error);
+          return;
+        }
         if (!live()) return;
         if (error.code === 'dispatch_paused' && (operation === '/preview' || operation === '/confirm')) {
           rejected = true;
@@ -935,7 +977,7 @@
     }
     function preview(action) {
       const policy = draftPolicy();
-      if (fields.disabled || model.disabled || !model.value || model.selectedOptions[0].disabled || !validPolicy(policy)) return;
+      if (fields.disabled || (action === 'test' && cooldown) || model.disabled || !model.value || model.selectedOptions[0].disabled || !validPolicy(policy)) return;
       load('/preview', { model: model.value, api: api.value,
         method: method.value, interval_minutes: Number(interval.value), ...policy, action });
     }
@@ -969,7 +1011,7 @@
       if (restriction) showRestriction(restriction);
       if (panel.open && !data) load(); else poll();
     });
-    view.dialog.addEventListener('close', () => clearTimeout(timer), { once: true });
+    view.dialog.addEventListener('close', () => { clearTimeout(timer); clearTimeout(cooldown); }, { once: true });
     return panel;
   }
   async function readSchedule(id, signal) {

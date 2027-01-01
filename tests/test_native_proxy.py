@@ -310,6 +310,13 @@ class NativeProxyHTTPTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(seen[0].headers["user-agent"], "Browser UA")
         self.assertEqual(seen[0].extensions["timeout"]["read"], 20)
 
+    async def test_profile_preserves_only_the_safe_retry_delay_for_the_auth_gate(self):
+        proxy = self.proxy(lambda outgoing: httpx.Response(429, headers={'Retry-After': '13'}, text='private-body'))
+        with self.assertRaises(UpstreamError) as error:
+            await proxy.profile('private-token', 'Browser')
+        self.assertEqual((error.exception.status, error.exception.retry_after), (429, 13))
+        self.assertNotIn('private', str(error.exception))
+
     async def test_profile_redirect_failure_and_incompatible_payload_fail_safely(self):
         for status, payload in ((302, {}), (401, {}), (200, {"code": True, "data": {}}), (200, {"code": 0, "data": []})):
             with self.subTest(status=status, payload=payload):

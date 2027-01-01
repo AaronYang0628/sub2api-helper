@@ -22,7 +22,7 @@ from starlette.websockets import WebSocketDisconnect
 from websockets.asyncio.client import connect
 
 from . import assets
-from .upstream import UpstreamError
+from .upstream import UpstreamError, _retry_seconds
 
 
 MAX_HTML_BYTES = 4 * 1024 * 1024
@@ -444,6 +444,9 @@ class NativeProxy:
         except (httpx.HTTPError, ValueError, UnicodeError):
             raise UpstreamError("无法验证 sub2api 管理员登录身份", 502) from None
         try:
+            if response.status_code == 429:
+                seconds = _retry_seconds(response.headers.get('Retry-After', '').strip())
+                raise UpstreamError('sub2api 登录身份验证失败', 429, retry_after=seconds)
             if not response.is_success:
                 raise UpstreamError("sub2api 登录身份验证失败", response.status_code if response.status_code in {401, 403} else 502)
             payload = response.json()

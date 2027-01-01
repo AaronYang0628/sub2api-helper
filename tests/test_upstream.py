@@ -3,6 +3,7 @@ import json
 import unittest
 from decimal import Decimal
 from types import SimpleNamespace
+from unittest.mock import patch
 from zoneinfo import ZoneInfoNotFoundError
 
 import httpx
@@ -494,6 +495,87 @@ class UpstreamTests(unittest.IsolatedAsyncioTestCase):
             await adapter.settings()
         self.assertEqual(caught.exception.status, 403)
         self.assertNotIn("admin-secret", caught.exception.detail)
+
+    @patch('helper.upstream._next_admin_429_log', 0)
+    async def test_admin_429_logs_only_fixed_categories_and_actual_admin_sends(self):
+        calls = []
+
+        def handler(request):
+            calls.append(request.url.path)
+            if request.url.path == '/api/v1/admin/accounts':
+                page = int(request.url.params['page'])
+                return success({'items': [{'id': page}], 'total': 2})
+            if request.url.path.endswith('/private-path') or 'x-api-key' not in request.headers:
+                return httpx.Response(429, headers={'Retry-After': 'private-header'}, text='private-body')
+            if request.url.path.endswith('/usage'):
+                raise httpx.ConnectError('private-error', request=request)
+            return success({})
+
+        adapter = await self.use_adapter(handler)
+        with self.assertLogs('helper.upstream', 'WARNING') as logs:
+            with self.assertRaises(ValueError):
+                await adapter.request('GET', '/api/v1/admin/settings', token='private-jwt')
+            with self.assertRaises(UpstreamError):
+                await adapter.profile('private-jwt')
+            with self.assertRaises(UpstreamError):
+                await adapter.request('GET', '/api/v1/settings/public')
+            await adapter.settings()
+            await adapter.list_accounts()
+            for path in ('groups/123/api-keys', 'users/456/api-keys', 'api-keys/789', 'dashboard/users-usage'):
+                await adapter.request('GET', '/api/v1/admin/' + path)
+            with self.assertRaises(UpstreamError):
+                await adapter.request('GET', '/api/v1/admin/usage')
+            with self.assertRaises(UpstreamError) as caught:
+                await adapter.request('POST', '/api/v1/admin/private-path', params={'user': 'private-query'},
+                                      json={'note': 'private-note'})
+        self.assertEqual(len(calls), 11)
+        self.assertEqual((caught.exception.status, caught.exception.retry_after), (429, 60))
+        self.assertEqual([record.getMessage() for record in logs.records], [
+            'sub2api admin 429 category=other retry_after=60s last_60s settings=1 accounts=2 groups_keys=3 usage=2 other=1'])
+
+    @patch('helper.upstream._next_admin_429_log', 0)
+    async def test_admin_429_log_cooldown_does_not_limit_requests_or_reset_counts(self):
+        def handler(request):
+            return httpx.Response(429, headers={'Retry-After': '13'})
+
+        adapter = await self.use_adapter(handler)
+        candidate = await self.use_adapter(handler)
+        with patch('helper.upstream.monotonic', return_value=10.25) as clock, self.assertLogs('helper.upstream') as logs:
+            for now, api, path in ((10.25, adapter, 'settings'), (11.25, adapter, 'groups'),
+                                   (65, candidate, 'users'), (70.24, adapter, 'accounts'), (70.25, adapter, 'usage')):
+                clock.return_value = now
+                with self.assertRaises(UpstreamError) as caught:
+                    await api.request('GET', '/api/v1/admin/' + path)
+                self.assertEqual((caught.exception.status, caught.exception.retry_after), (429, 13))
+            with self.assertRaises(UpstreamError) as deferred:
+                adapter._check_usage_limit()
+            self.assertEqual(deferred.exception.retry_after, 13)
+        self.assertEqual([record.getMessage() for record in logs.records], [
+            'sub2api admin 429 category=settings retry_after=13s last_60s settings=1 accounts=0 groups_keys=0 usage=0 other=0',
+            'sub2api admin 429 category=usage retry_after=13s last_60s settings=0 accounts=1 groups_keys=1 usage=1 other=0'])
+
+    async def test_admin_429_rebind_discards_counts_and_ignores_late_response(self):
+        for field, value in (('base_url', 'https://changed.test'), ('binding_generation', 1)):
+            with self.subTest(field=field), patch('helper.upstream._next_admin_429_log', 0):
+                async def handler(request):
+                    if request.url.path.endswith('/usage'):
+                        # A send on the new binding completes before the old 429 arrives.
+                        setattr(adapter, field, value)
+                        await adapter.settings()
+                    if request.url.path.endswith('/settings'):
+                        return success({})
+                    return httpx.Response(429, headers={'Retry-After': '17'})
+
+                adapter = await self.use_adapter(handler)
+                with self.assertLogs('helper.upstream') as logs:
+                    with self.assertRaises(UpstreamError) as stale:
+                        await adapter.request('GET', '/api/v1/admin/usage')
+                    self.assertEqual(stale.exception.retry_after, 17)
+                    adapter._check_usage_limit()
+                    with self.assertRaises(UpstreamError):
+                        await adapter.request('GET', '/api/v1/admin/accounts/123/models')
+                self.assertEqual([record.getMessage() for record in logs.records], [
+                    'sub2api admin 429 category=accounts retry_after=17s last_60s settings=1 accounts=1 groups_keys=0 usage=0 other=0'])
 
     async def test_network_error_is_sanitized(self):
         def handler(request):
