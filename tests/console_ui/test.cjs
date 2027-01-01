@@ -1209,7 +1209,8 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
     // A page that finishes after the user moved on must neither replace nor rename the page on screen.
     await page.goto(origin + '/_helper/setup#rules'); await page.locator('#rules-users').waitFor();
     holdCompatibility = true;
-    await page.goto(origin + '/_helper/setup#compatibility'); await page.locator('#main .loading').waitFor();
+    await page.goto(origin + '/_helper/setup#compatibility');
+    await page.locator('#main [data-block="compatibility"] > .loading').waitFor();
     for (let tries = 0; !pendingCompatibility.length && tries < 200; tries++) await new Promise(resolve => setTimeout(resolve, 10));
     assert.equal(pendingCompatibility.length, 1, 'the slow page is waiting on its held request');
     await page.goto(origin + '/_helper/setup#analytics'); await page.locator('.helper-gallery-admin-catalog').waitFor();
