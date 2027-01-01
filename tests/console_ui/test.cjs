@@ -171,11 +171,21 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
   const fpLast = { model: fpPlan.model, status: 'passed', prediction: fpPlan.model, probability: 0.98, manual: false,
     message: '指纹匹配', at: fpTime, method: 'text', round: 1, api: 'responses', elapsed_ms: 15780 };
   Object.assign(fpAccounts[1], fpPlan, { last: fpLast });
-  Object.assign(fpAccounts[2], fpPlan, { schedulable: false, last: fpLast, last_skip: { at: '2026-12-31T06:00:00Z', message: '账号未开启调度，已跳过本次验证' } });
+  Object.assign(fpAccounts[2], fpPlan, { schedulable: false, last: fpLast, dispatch_block: { reason: '账号未开启调度', until: null },
+    last_skip: { at: '2026-12-31T06:00:00Z', message: '账号未开启调度，已跳过本次验证' } });
+  const fpBlock = { reason: '账号用量已达到原站 95% 自动停调阈值（5 小时窗口）', until: '2027-01-01T10:00:00+00:00' };
+  Object.assign(fpAccounts[3], { dispatch_block: fpBlock, resource: { ready: true } });
   Object.assign(fpAccounts[4], fpPlan, { last: { at: fpTime, status: 'error', model: fpPlan.model, method: 'double', api: 'cc',
     elapsed_ms: 18000, round: 2, manual: true, message: '有效样本 2/3 · 第 3 条响应未完整结束' } });
-  Object.assign(fpAccounts[11], fpPlan, { account_name: '主力线路', isolated: true, schedulable: false, actions: ['release', 'disable'], next_at: null,
-    last: { ...fpLast, status: 'failed', prediction: 'gpt-5.6-luna', message: '模型指纹不符', probability: 0.99974487 },
+  const fpOptimistic = { strategy: 'optimistic', threshold: 90 };
+  const fpRecheck = { ...fpLast, ...fpOptimistic, status: 'recheck', streak: 1, probability: 0.89, message: '置信度低于 90%' };
+  Object.assign(fpAccounts[5], fpPlan, fpOptimistic, { streak: 1, next_at: '2026-12-31T05:50:00Z', last: fpRecheck });
+  // A subsequent manual test uses its draft, not the plan, and leaves the second recheck due.
+  Object.assign(fpAccounts[6], fpPlan, fpOptimistic, { threshold: 88, streak: 2, next_at: '2026-12-31T06:00:00Z',
+    last: { ...fpLast, at: '2026-12-31T05:55:00Z', manual: true, strategy: 'pessimistic', threshold: 80, streak: 0 } });
+  Object.assign(fpAccounts[7], fpPlan, fpOptimistic, { enabled: false, actions: ['resume'], streak: 0, next_at: null, last: fpRecheck });
+  Object.assign(fpAccounts[11], fpPlan, fpOptimistic, { account_name: '主力线路', isolated: true, schedulable: false, actions: ['release', 'disable'], next_at: null, streak: 3,
+    last: { ...fpLast, ...fpOptimistic, streak: 3, status: 'failed', prediction: 'gpt-5.6-luna', message: '模型指纹不符', probability: 0.99974487 },
     alert: { status: 'needs_review', total: 2, sent: 1, message: '邮件投递结果不明，请人工核对' } });
   let fpAction = '', fpFailure = false;
   const labels = { benchmark: '智商检测', pricing: '模型价格统计', ranking: '用户用量排名', catalog: '可用模型', operations: '站点收支公开', guide: '使用前必读', polls: '公告投票' };
@@ -327,7 +337,7 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
         if (fpFailure) { code = 502; result = { detail: '账号目录不可用' }; }
         else result = { items: fpAccounts, native_ui: true, site_origin: origin };
       } else if (route === '/fingerprints/2/preview') {
-        assert.equal(body.version, fpAccounts[1].version);
+        assert.deepEqual(body, { action: body.action, version: fpAccounts[1].version });
         fpAction = body.action;
         result = { token: 'mock-confirmation', message: '仅修改此账号的验证计划，不开启调度。' };
       } else if (route === '/fingerprints/2/confirm') {
@@ -1808,6 +1818,8 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
     assert.equal(await galleryConfigs.count(), 2, 'both model configs appear in the same upstream group');
     const fp = page.locator('#fingerprint-admin');
     const fpRow = id => fp.locator(`[data-fp-account="${id}"]`);
+    const fpFilter = fp.getByLabel('指纹验证状态'), fpSearch = fp.getByLabel('搜索账号、模型、策略或阈值');
+    const fpIds = () => fp.locator('tbody tr').evaluateAll(rows => rows.map(row => Number(row.dataset.fpAccount)));
     await fpRow(12).waitFor();
     const gallerySearch = page.locator('[name=gallery_search]');
     await gallerySearch.fill('model-71');
@@ -1816,8 +1828,21 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
     assert.equal(await fp.locator('tbody tr').first().getAttribute('data-fp-account'), '12');
     assert.equal(await fpRow(12).getByRole('link').getAttribute('href'), '/admin/accounts#helper-fingerprint-12');
     assert.equal(await fpRow(12).getByRole('link').getAttribute('rel'), 'noopener noreferrer');
-    assert.match(await fp.locator('.card-header').innerText(), /已隔离 1.*待核对 1.*最近跳过 1.*无有效结果 1/);
-    assert.match(await fpRow(3).innerText(), /未调度[\s\S]*本轮已跳过/);
+    assert.match(await fp.locator('.card-header').innerText(), /待复测 2.*已隔离 1.*待核对 1.*最近跳过 1.*无有效结果 1/);
+    assert.match(await fpRow(12).innerText(), /连续异常 3\/3/);
+    assert.doesNotMatch(await fpRow(12).innerText(), /待复测|下次复测/);
+    assert.doesNotMatch(await fpRow(1).innerText(), /悲观|乐观/);
+    assert.match(await fpRow(3).innerText(), /账号未开启调度[\s\S]*本轮已跳过/);
+    assert.equal(await fpRow(1).getByRole('link').innerText(), '新建与试测');
+    assert.equal(await fpRow(4).getByRole('link').innerText(), '检查资源与试测');
+    assert.equal(await fpRow(4).getByRole('link').getAttribute('href'), '/admin/accounts#helper-fingerprint-4');
+    assert.match(await fpRow(4).innerText(), /未启用[\s\S]*原站 95% 自动停调阈值/);
+    assert.doesNotMatch(await fpRow(4).innerText(), /调度开启/);
+    await fpRow(4).getByRole('button', { name: '详情' }).click();
+    const blockUntil = await page.evaluate(at => new Date(at).toLocaleString('zh-CN', { hour12: false }), fpBlock.until);
+    assert.ok((await dialog.innerText()).includes(`${fpBlock.reason}，本次限制截至 ${blockUntil}`));
+    assert.equal(await dialog.getByRole('link').innerText(), '检查资源与试测');
+    await dialog.getByRole('button', { name: '完成' }).click();
     assert.equal(requests.filter(r => r.path === '/fingerprints').length, 1);
     const fpViewport = page.viewportSize();
     await page.setViewportSize({ width: 1360, height: 1050 });
@@ -1827,17 +1852,52 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
     await dialog.getByText(/已发送 1\/2/).waitFor();
     assert.match(await dialog.innerText(), /99\.974487%/);
     await dialog.getByRole('button', { name: '完成' }).click();
-    await fp.getByLabel('指纹验证状态').selectOption('error');
+    await fpFilter.selectOption('recheck');
+    assert.deepEqual(await fpIds(), [6, 7], 'only scheduled streaks 1 and 2 are pending, even after a manual pass');
+    assert.equal(await fpRow(6).locator('.fp-result .pill.amber').innerText(), '定时异常');
+    assert.match(await fpRow(6).innerText(), /乐观 · 阈值 90%[\s\S]*置信度低于 90%/);
+    assert.equal(await fpRow(7).locator('.fp-result .pill.green').innerText(), '试测通过');
+    for (const id of [6, 7]) {
+      const due = await page.evaluate(at => new Date(at).toLocaleString('zh-CN', { hour12: false }), fpAccounts[id - 1].next_at);
+      assert.equal(await fpRow(id).locator('.pill.amber').first().innerText(), `待复测 · ${id - 5}/3`);
+      assert.ok((await fpRow(id).innerText()).includes(`下次复测：${due}`));
+      assert.doesNotMatch(await fpRow(id).innerText(), /已隔离|无有效结果|未通过/);
+      await fpRow(id).getByRole('button', { name: '详情' }).click();
+      const fpFact = name => dialog.locator('.detail-item').filter({ has: page.getByText(name, { exact: true }) }).locator('dd').innerText();
+      assert.equal(await fpFact('当前策略'), id === 6 ? '乐观 · 阈值 90%' : '乐观 · 阈值 88%');
+      assert.equal(await fpFact('当前连续异常'), `${id - 5}/3`);
+      assert.equal(await fpFact('下次复测时间'), due);
+      assert.equal(await fpFact('当次策略'), id === 6 ? '乐观 · 阈值 90%' : '悲观 · 阈值 80%');
+      assert.equal(await dialog.locator('.notice.warning').filter({ hasText: /10 分钟复测.*连续 3 次异常/ }).count(), 1);
+      assert.equal(await dialog.locator('input, select').count(), 0, 'policy edits stay in the original account dialog');
+      if (id === 7) {
+        assert.match(await dialog.innerText(), /试测不影响调度或连续异常次数/);
+        assert.equal(await dialog.getByText('当次连续异常').count(), 0);
+        await checkPhoneWidth('指纹待复测');
+      }
+      await dialog.getByRole('button', { name: '完成' }).click();
+    }
+    await fpFilter.selectOption('optimistic');
+    assert.deepEqual((await fpIds()).sort((a, b) => a - b), [6, 7, 8, 12]);
+    assert.match(await fpRow(8).innerText(), /已停用[\s\S]*定时异常/);
+    assert.doesNotMatch(await fpRow(8).innerText(), /待复测|下次复测/);
+    await fpSearch.fill('88%'); assert.deepEqual(await fpIds(), [7]);
+    await fpSearch.fill(''); await fpFilter.selectOption('pessimistic');
+    assert.deepEqual((await fpIds()).sort((a, b) => a - b), [2, 3, 5], 'legacy plans default to pessimistic; no plan is not a default plan');
+    assert.match(await fpRow(2).innerText(), /悲观 · 阈值 95%/);
+    await fpFilter.selectOption('error');
     assert.equal(await fp.locator('tbody tr').count(), 1);
     await fpRow(5).getByRole('button', { name: '详情' }).click();
     assert.match(await dialog.innerText(), /有效样本 2\/3 · 第 3 条响应未完整结束/);
     assert.match(await dialog.innerText(), /第 2 轮 · 18 秒/);
+    assert.match(await dialog.innerText(), /悲观 · 阈值 95%/);
+    assert.doesNotMatch(await dialog.innerText(), /当次策略|当次连续异常/, 'never backfill a legacy result from current policy');
     await checkPhoneWidth('指纹检测详情');
     await dialog.getByRole('button', { name: '完成' }).click();
-    await fp.getByLabel('指纹验证状态').selectOption('all');
+    await fpFilter.selectOption('all');
     await fp.getByRole('button', { name: '下一页' }).click();
     assert.equal(await fp.locator('tbody tr').count(), 3);
-    await fp.getByLabel('搜索账号或模型').fill('测试账号 2');
+    await fpSearch.fill('测试账号 2');
     assert.equal(await fp.locator('tbody tr').count(), 1);
     const fpCommand = async (label, accept) => {
       confirmDialogs = accept;
@@ -1861,7 +1921,7 @@ const { chromium } = createRequire(path.join(root, 'ui/package.json'))(process.e
     assert.equal(requests.filter(r => r.path === '/gallery').length, 1);
     assert.equal(requests.filter(r => r.path.startsWith('/fingerprints/') && r.path.endsWith('/confirm')).length, 2);
     await gallerySearch.fill('');
-    await fp.getByLabel('搜索账号或模型').fill('');
+    await fpSearch.fill('');
 
     // The split views must not request each other's data, even when an endpoint is unavailable.
     const mainRegion = page.locator('#main'), records = page.locator('#rewards-settlements');

@@ -15,9 +15,10 @@ module.exports = async function run({ page, origin, calls, resourceReads, finger
   fingerprint.items = [{ account_id: 1, group_id: 4, key_id: null, group_name: resource.group_name }];
   const mismatch = { at: '2026-12-31T05:40:00Z', status: 'failed', manual: true, prediction: 'gpt-5.6-luna', probability: 0.99974487, message: '模型指纹不符' };
   const models = [{ id: 'gpt-6.3-astra', supported: true }, { id: 'gpt-5.6-luna', supported: true }, { id: 'alias', supported: false }];
-  let state = { enabled: false, model: '', api: 'responses', method: 'text', interval_minutes: 30, threshold: 95,
+  // Start with a legacy configuration and result, without recorded policy fields.
+  let state = { enabled: false, model: '', api: 'responses', method: 'text', interval_minutes: 30,
     isolated: false, running: false, last: null, next_at: null, resource: null };
-  let preview, count = 0, items = models;
+  let preview, count = 0, items = models, paused, resourceIssue = false, failRepair = false;
   const mark = id => row(id).locator('.helper-native-plan-fingerprint');
   const action = id => row(id).locator('[data-helper-native-action="accounts"]');
   const alarm = row(1).locator('.helper-native-plan-alarm');
@@ -30,22 +31,39 @@ module.exports = async function run({ page, origin, calls, resourceReads, finger
     return { enabled, isolated, stop_unconfirmed: !!stop_unconfirmed, running, skipped: !!state.last_skip };
   };
   fingerprint.reply = ({ path: url, body }, send) => {
+    if (paused && url === path + paused.operation) {
+      const { reason, until } = paused;
+      return send(409, { detail: { code: 'dispatch_paused', reason, until, message: `${reason}，本次未发起指纹检测。` } });
+    }
     switch (url.slice(path.length)) {
       case '/models': return items ? send(200, { items }) : send(502, { detail: '模拟模型读取失败' });
       case '':
-        if (state.running) state = { ...state, running: false, last: { ...mismatch, model: preview.model } };
+        if (state.running) {
+          const last = { ...mismatch, model: preview.model };
+          if (state.enabled) Object.assign(last, { strategy: preview.strategy, threshold: preview.threshold });
+          state = { ...state, running: false, last };
+        }
+        break;
+      case '/resources/check':
+        return send(200, { ok: false, action: 'activate', message: '原测试组唯一的专用 Key 已停用。' });
+      case '/resources/preview':
+        return send(200, { token: 'repair-preview', action: 'activate', message: '仅启用原专用 Key，不发起试测。' });
+      case '/resources/confirm':
+        if (failRepair) return send(502, { detail: '结果未知' });
+        resourceIssue = false;
         break;
       case '/preview':
+        if (resourceIssue) return send(409, { detail: { code: 'resource_issue', message: '专用 Key #2 已停用，请检查测试资源。' } });
         preview = body;
         return send(200, { token: `one-use-${++count}`, original_groups: [3, 5], group_name: resource.group_name,
           key_name: resource.key_name, ready: !!state.resource, requests: body.method === 'double' ? 6 : 3 });
       case '/confirm':
         if (body.token !== `one-use-${count}`) return send(409, { detail: '预览已失效' });
         if (preview.action === 'test') state = { ...state, resource, running: true };
-        else state = { ...state, ...preview, enabled: true, resource, next_at: '2027-01-01T10:30:00Z' };
+        else state = { ...state, ...preview, enabled: true, resource, streak: 0, next_at: '2027-01-01T10:30:00Z' };
         break;
-      case '/disable': state = { ...state, enabled: false, next_at: null }; break;
-      case '/release': state = { ...state, isolated: false }; break;
+      case '/disable': state = { ...state, enabled: false, streak: 0, next_at: null }; break;
+      case '/release': state = { ...state, isolated: false, streak: 0 }; break;
       default: return send(404, { detail: '未知操作' });
     }
     send(200, state);
@@ -59,7 +77,11 @@ module.exports = async function run({ page, origin, calls, resourceReads, finger
   await panel.locator('summary').click();
   const picker = panel.getByRole('combobox', { name: '请求模型' });
   const trial = panel.getByRole('button', { name: '立即验证' });
+  const strategy = panel.getByRole('combobox', { name: '隔离策略' });
+  const threshold = panel.getByRole('spinbutton', { name: '置信度阈值' });
   const result = panel.locator('.helper-fp-result');
+  const confirm = panel.locator('.helper-native-shared');
+  const flag = panel.locator('summary .helper-fp-flag');
   await picker.locator('option[value="alias"]').waitFor({ state: 'attached' });
   assert.equal(await picker.locator('option[value="alias"]').isDisabled(), true);
   assert.equal(await panel.locator('input[name=model], [name=expected]').count(), 0);
@@ -67,18 +89,41 @@ module.exports = async function run({ page, origin, calls, resourceReads, finger
   await picker.selectOption('gpt-6.3-astra');
   assert.equal(await dialog.locator('.modal-footer button[type=submit]').isDisabled(), true, 'shared schedule stays read-only');
   assert.equal(await panel.getByLabel('验证间隔').inputValue(), '30');
+  assert.equal(await strategy.inputValue(), 'pessimistic');
+  assert.equal(await threshold.inputValue(), '95');
+  assert.match(await panel.innerText(), /悲观策略.*低于 95%.*立即停止整个账号/);
+  const provision = panel.getByRole('button', { name: '创建专属测试组并启用' });
+  for (const invalid of ['', '0', '101', '89.5']) {
+    await threshold.fill(invalid);
+    assert(await trial.isDisabled() && await provision.isDisabled());
+    assert.match(await panel.innerText(), /1 到 100 的整数/);
+  }
+  for (const valid of ['1', '100', '95']) {
+    await threshold.fill(valid);
+    assert(await trial.isEnabled() && await provision.isEnabled());
+  }
   assert.deepEqual(operations(), [['GET', '', undefined], ['GET', '/models', undefined]]);
   await click('立即验证');
   await panel.getByText(/最多发出 3 次模型请求/).waitFor();
-  assert.deepEqual(operations().at(-1), ['POST', '/preview', { action: 'test', model: 'gpt-6.3-astra', api: 'responses', method: 'text', interval_minutes: 30 }]);
+  assert.deepEqual(operations().at(-1), ['POST', '/preview', { action: 'test', model: 'gpt-6.3-astra', api: 'responses',
+    method: 'text', interval_minutes: 30, strategy: 'pessimistic', threshold: 95 }]);
   assert.match(await panel.innerText(), /#3、#5/);
   await click('返回修改');
   assert.equal(operations().length, 3, 'backing out of provisioning costs nothing');
   await panel.getByLabel('验证方法').selectOption('double');
   await panel.getByLabel('接口协议').selectOption('cc');
+  await strategy.selectOption('optimistic'); await threshold.fill('90');
+  assert.match(await panel.innerText(), /乐观策略.*模型不符或置信度低于 90%.*10 分钟复测.*交替.*连续 3 次异常.*计数清零.*只算一次验证/);
+  await click('创建专属测试组并启用');
+  await confirm.getByText(/额外复测 2 次.*完整验证.*6 次模型请求.*18 次请求/).waitFor();
+  assert.match(await confirm.innerText(), /乐观策略.*低于 90%.*10 分钟复测/);
+  await click('返回修改');
   await click('立即验证');
   await panel.getByText(/最多发出 6 次模型请求/).waitFor();
+  assert.match(await confirm.innerText(), /乐观策略 · 置信度阈值 90%.*本次只显示试测结果/);
+  assert.doesNotMatch(await confirm.innerText(), /额外复测|18 次请求/);
   assert.equal(await picker.isDisabled(), true);
+  assert(await strategy.isDisabled() && await threshold.isDisabled());
   await panel.getByRole('button', { name: '创建测试资源并验证' }).evaluate(button => { button.click(); button.click(); });
   await panel.getByText(/正在验证，完成后/).waitFor();
   assert.deepEqual(operations().at(-1), ['POST', '/confirm', { token: `one-use-${count}` }]);
@@ -89,27 +134,94 @@ module.exports = async function run({ page, origin, calls, resourceReads, finger
   assert.deepEqual(await result.locator('dd').allTextContents(), ['gpt-6.3-astra', 'gpt-5.6-luna', '99.974487%']);
   assert.match(await result.innerText(), /试测未改变账号调度/);
   assert.equal(await picker.inputValue(), 'gpt-6.3-astra', 'a test and its poll preserve the draft');
+  assert.equal(await strategy.inputValue(), 'optimistic');
+  assert.equal(await threshold.inputValue(), '90');
+  assert.doesNotMatch(await result.innerText(), /当次策略|当时连续异常/, 'old results never inherit the draft');
   await dialog.screenshot({ path: `${directory}/fingerprint-mismatch.png` });
   await picker.selectOption('gpt-5.6-luna');
   assert.equal(await result.locator('dd').first().textContent(), 'gpt-6.3-astra', 'draft is not the recorded request');
+  await close();
+
+  // An enabled switch does not override an upstream pause. The previous 429 is history,
+  // not a new test result, and the status shown on open is never a client-side lock.
+  state.last = { ...state.last, status: 'error', message: 'HTTP 429（上次请求）' };
+  fingerprint.block = { reason: '账号用量已达到原站 95% 自动停调阈值（5 小时窗口）', until: '2030-01-10T08:30:00Z' };
+  await open();
+  await dialog.getByText(/原站调度开关：开启/).waitFor();
+  await dialog.getByText(/95% 自动停调阈值.*原站不可调度时.*本次限制截至 2030\/01\/\d\d \d\d:\d\d/).waitFor();
+  await panel.locator('summary').click();
+  await panel.getByText(/95% 自动停调阈值/).waitFor();
+  await result.getByText('上次试测无有效结果').waitFor();
   await picker.selectOption('gpt-6.3-astra');
+  await panel.getByLabel('验证方法').selectOption('double');
+  await panel.getByLabel('接口协议').selectOption('cc');
+  await threshold.fill('84');
+  const beforePause = calls.length;
+  paused = { ...fingerprint.block, operation: '/preview' };
+  await trial.evaluate(button => { button.click(); button.click(); });
+  await panel.getByText(/95% 自动停调阈值.*本次未发起指纹检测.*本次限制截至/).waitFor();
+  assert.equal(await dialog.getByText(/95% 自动停调阈值/).count(), 1);
+  assert.equal(await trial.isEnabled(), true);
+  assert.deepEqual(calls.slice(beforePause).map(c => c.path), [path + '/preview']);
+  paused = { reason: '账号已停用', until: null, operation: '/confirm' };
+  await trial.evaluate(button => { button.click(); button.click(); });
+  await panel.getByText('账号已停用，本次未发起指纹检测。', { exact: true }).waitFor();
+  await frames();
+  assert.deepEqual(calls.slice(beforePause).map(c => c.path), [path + '/preview', path + '/preview', path + '/confirm'], 'a confirmed skip does not re-read or retry');
+  assert.doesNotMatch(await dialog.innerText(), /自动停调阈值|本次限制截至|重新读取状态|恢复调度/);
+  assert.match(await result.innerText(), /HTTP 429/);
+  assert.equal(await panel.getByLabel('验证方法').inputValue(), 'double');
+  assert.equal(await trial.isEnabled(), true);
+  paused = fingerprint.block = undefined;
+  resourceIssue = true;
+  await click('立即验证'); await panel.getByText('专用 Key #2 已停用，请检查测试资源。').waitFor();
+  assert.doesNotMatch(await panel.innerText(), /重新读取状态|本次未发起指纹检测/);
+  const beforeRepair = operations().length;
+  const previewRepair = async () => {
+    await click('检查测试资源'); await panel.getByText('原测试组唯一的专用 Key 已停用。').waitFor();
+    await click('修复专用 Key'); await panel.getByText('仅启用原专用 Key，不发起试测。').waitFor();
+  };
+  await previewRepair(); await click('返回修改');
+  assert.deepEqual(operations().slice(beforeRepair), [['POST', '/resources/check', undefined], ['POST', '/resources/preview', { action: 'activate' }]]);
+  failRepair = true; await previewRepair(); await click('确认修复专用 Key');
+  await panel.getByText(/修复结果待核对/).waitFor();
+  assert(await trial.isEnabled());
+  failRepair = false; await previewRepair();
+  await panel.getByRole('button', { name: '确认修复专用 Key' }).evaluate(b => { b.click(); b.click(); });
+  await panel.getByText('专用 Key 已核对并更新，未发起试测。').waitFor();
+  assert.equal(operations().slice(beforeRepair).filter(([, op]) => op === '/resources/confirm').length, 2);
+  assert(operations().slice(beforeRepair).every(([, op]) => op.startsWith('/resources/')));
+  assert.deepEqual(operations().at(-1)[2], { token: 'repair-preview' });
+  assert.equal(await panel.getByLabel('验证方法').inputValue(), 'double');
+  assert.equal(await picker.inputValue(), 'gpt-6.3-astra');
+  assert.equal(await threshold.inputValue(), '84', 'pauses and resource repairs keep the draft threshold');
+  assert.match(await result.innerText(), /HTTP 429/);
   const beforeDirect = operations().length;
   await trial.evaluate(button => { button.click(); button.click(); });
   await panel.getByText(/正在验证，完成后/).waitFor();
   assert.equal(await result.count(), 0, 'a previous failure cannot be mistaken for the pending test');
+  assert.doesNotMatch(await dialog.innerText(), /本次未发起指纹检测|账号已停用|HTTP 429/);
   assert.deepEqual(operations().slice(beforeDirect).map(([, op]) => op), ['/preview', '/confirm'], 'one click reuses the existing resources with no payment prompt');
   await panel.locator('summary').getByText('上次试测未通过').waitFor({ timeout: 10000 });
-  assert.equal(operations().filter(([, op]) => op === '/models').length, 1, 'polling never re-fetches the model picker');
+  assert.equal(operations().filter(([, op]) => op === '/models').length, 2, 'only reopening the panel re-fetches the model picker');
   await panel.getByLabel('验证方法').selectOption('image');
   await panel.getByLabel('验证间隔').selectOption('720');
   await panel.getByLabel('接口协议').selectOption('gemini');
   await click('启用定时验证');
   await panel.getByText(/每 720 分钟/).waitFor();
-  assert.deepEqual(operations().at(-1), ['POST', '/preview', { action: 'enable', model: 'gpt-6.3-astra', api: 'gemini', method: 'image', interval_minutes: 720 }]);
-  assert.match(await panel.innerText(), /复用专属测试组/);
-  assert.match(await panel.innerText(), /95%.*停止整个账号/);
+  assert.deepEqual(operations().at(-1), ['POST', '/preview', { action: 'enable', model: 'gpt-6.3-astra', api: 'gemini',
+    method: 'image', interval_minutes: 720, strategy: 'pessimistic', threshold: 84 }]);
+  assert.match(await confirm.innerText(), /复用专属测试组/);
+  assert.match(await confirm.innerText(), /悲观策略.*84%.*立即停止整个账号/);
+  assert.doesNotMatch(await confirm.innerText(), /额外复测/);
+  await click('返回修改');
+  await strategy.selectOption('optimistic'); await threshold.fill('90');
+  await click('启用定时验证');
+  await confirm.getByText(/额外复测 2 次.*完整验证.*3 次模型请求.*9 次请求/).waitFor();
+  assert.deepEqual(operations().at(-1), ['POST', '/preview', { action: 'enable', model: 'gpt-6.3-astra', api: 'gemini',
+    method: 'image', interval_minutes: 720, strategy: 'optimistic', threshold: 90 }]);
   await click('确认启用定时验证');
-  await panel.getByText(/定时验证：已启用/).waitFor();
+  await panel.getByText(/定时验证：已启用.*乐观策略.*90%/).waitFor();
   await close();
   await mark(1).waitFor();
   assert(await mark(1).evaluate(n => n.previousElementSibling.matches('.helper-native-plan-alarm') &&
@@ -126,9 +238,71 @@ module.exports = async function run({ page, origin, calls, resourceReads, finger
   await mark(1).click(); await picker.locator('option[value="alias"]').waitFor({ state: 'attached' });
   assert(await panel.evaluate(n => n.open));
   assert(calls.slice(markStart).every(call => call.method === 'GET'));
+  assert.equal(await strategy.inputValue(), 'optimistic');
+  assert.equal(await threshold.inputValue(), '90');
   await close();
+
+  // Only the current scheduled streak controls the pending warning. last can be a
+  // manual test of a different draft, or an old anomaly retained after a reset.
+  const scheduled = { at: '2027-01-01T10:30:00Z', status: 'recheck', manual: false, strategy: 'optimistic', threshold: 90,
+    model: state.model, prediction: state.model, probability: 0.87, message: '置信度低于 90%', streak: 1 };
+  state = { ...state, last: scheduled, streak: 1, next_at: '2027-01-01T10:40:00Z' };
+  fingerprint.summary = { enabled: true, isolated: false, streak: 1, last: { status: 'recheck', manual: false } };
+  const beforePending = operations().length;
+  await open();
+  assert.match(await flag.innerText(), /连续异常 1\/3.*待复测/);
+  assert.equal(operations().length, beforePending);
+  await panel.locator('summary').click();
+  await result.getByText('上次定时验证异常 · 置信度低于 90%').waitFor();
+  assert.equal(await result.getAttribute('data-tone'), 'recheck');
+  assert.equal(await result.evaluate(n => getComputedStyle(n).backgroundColor), 'rgb(255, 251, 235)');
+  assert.doesNotMatch(await result.innerText(), /无有效结果|无法据此判断/);
+  assert.match(await result.innerText(), /当时连续异常\s*1\/3/);
+  await panel.getByText(/定时验证连续异常 1\/3，尚未隔离。下次复测：\d{4}\/\d\d\/\d\d \d\d:\d\d/).waitFor();
+  await close();
+  state = { ...state, streak: 2, next_at: '2027-01-01T10:50:00Z',
+    last: { ...scheduled, at: state.next_at, streak: 2, prediction: mismatch.prediction, message: mismatch.message } };
+  fingerprint.summary.streak = 2;
+  await open(); await panel.locator('summary').click();
+  await result.getByText('上次定时验证异常 · 模型指纹不符').waitFor();
+  await strategy.selectOption('pessimistic'); await threshold.fill('81');
+  assert.match(await result.innerText(), /乐观策略 · 置信度阈值 90%/);
+  const warning = panel.locator('.helper-fp-status .warning').filter({ hasText: /连续异常 2\/3/ });
+  const deadline = await warning.innerText();
+  await dialog.screenshot({ path: `${directory}/fingerprint-policy.png` });
+  await click('立即验证');
+  await panel.getByText(/正在验证，完成后/).waitFor();
+  assert.equal(await warning.innerText(), deadline);
+  assert.equal(preview.action, 'test'); assert.equal(preview.strategy, 'pessimistic'); assert.equal(preview.threshold, 81);
+  await result.getByText(/试测未通过 · 模型指纹不符/).waitFor({ timeout: 10000 });
+  assert.match(await result.innerText(), /悲观策略 · 置信度阈值 81%/);
+  assert.doesNotMatch(await result.innerText(), /当时连续异常/);
+  assert.match(await panel.locator('.helper-native-summary').innerText(), /乐观策略 · 置信度阈值 90%/);
+  assert.equal(await warning.innerText(), deadline);
+  await panel.locator('summary').click();
+  assert.match(await flag.innerText(), /连续异常 2\/3.*待复测/);
+  assert.equal(await flag.getAttribute('data-tone'), 'recheck');
+  await close();
+  state = { ...state, streak: 0, last: scheduled, next_at: '2027-01-01T22:30:00Z' };
+  fingerprint.summary = { ...fingerprint.summary, streak: 0 };
+  await open(); await panel.locator('summary').click();
+  await result.getByText('上次定时验证异常 · 置信度低于 90%').waitFor();
+  assert.doesNotMatch(await panel.innerText(), /待复测|下次复测|尚未隔离/);
+  await close();
+  state = { ...state, needs_reselection: true, streak: 1, next_at: null, last: { ...scheduled, threshold: undefined } };
+  fingerprint.summary = { ...fingerprint.summary, needs_reselection: true, streak: 1 };
+  await open();
+  assert.match(await flag.innerText(), /请重选模型/);
+  await panel.locator('summary').click();
+  await picker.locator('option[value="alias"]').waitFor({ state: 'attached' });
+  assert.equal(await picker.inputValue(), '');
+  assert(await trial.isDisabled());
+  assert.doesNotMatch(await panel.innerText(), /待复测|下次复测|当次策略|当时连续异常/);
+  await close();
+  state.needs_reselection = false;
   state.isolated = state.stop_unconfirmed = true;
-  state.last = { ...mismatch, manual: false, prediction: '<img src=x>' };
+  state.streak = 3;
+  state.last = { ...mismatch, manual: false, prediction: '<img src=x>', strategy: 'optimistic', threshold: 90, streak: 3 };
   fingerprint.summary = { enabled: true, isolated: true, stop_unconfirmed: true, last: { status: 'failed', manual: false } };
   items = null;
   const foreground = async () => {
@@ -142,14 +316,44 @@ module.exports = async function run({ page, origin, calls, resourceReads, finger
   assert.equal(calls.slice(returned).filter(c => c.path.includes('/schedule-summaries?')).length, 1);
   assert.match(await mark(1).getAttribute('aria-label'), /已隔离.*停调度待确认/);
   assert.equal(await mark(1).evaluate(n => getComputedStyle(n).color), 'rgb(185, 28, 28)');
-  assert.equal(await mark(2).count(), 0, 'without a reliable sync anchor only the action lights up');
+  assert.equal(await mark(2).count(), 1, 'OAuth rows do not have an upstream sync button');
+  assert(await mark(2).evaluate(n => n.previousElementSibling.matches('span.font-medium') && n.closest('td').cellIndex === 1));
   assert.match(await action(2).getAttribute('aria-label'), /指纹验证已启用.*已跳过/);
+  await row(2).evaluate(tr => {
+    const name = tr.cells[1].querySelector('span.font-medium');
+    const holder = document.createElement('span'), link = document.createElement('a');
+    link.className = name.className; link.textContent = name.textContent; link.href = '#homepage';
+    holder.append(link); name.replaceWith(holder);
+    tr.dataset.index = '2'; tr.cells[0].textContent = '#2';
+    tr.closest('table').tHead.rows[0].cells[0].textContent = '账号ID';
+  });
+  await frames();
+  assert(await mark(2).evaluate(n => n.previousElementSibling.querySelector('a.font-medium') && !n.closest('a')));
+  const oauthStart = calls.length;
+  await mark(2).click(); await panel.getByText('原站未返回该账号的模型。').waitFor();
+  assert(await panel.evaluate(n => n.open));
+  assert(calls.slice(oauthStart).some(c => c.path === '/_helper/api/accounts/2/fingerprint'));
+  assert(calls.slice(oauthStart).every(c => c.method === 'GET'));
+  await close();
+  await row(2).evaluate(tr => { tr.cells[1].hidden = true; }); await frames();
+  assert(await mark(2).evaluate(n => n.previousElementSibling.matches('[data-helper-native-action="accounts"]')));
+  await row(2).evaluate(tr => { tr.cells[1].hidden = false; }); await frames();
+  assert.equal(await mark(2).count(), 1);
+  const desktop = page.viewportSize();
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.evaluate(() => document.documentElement.classList.add('dark')); await frames();
+  const mobileMark = page.locator('[data-helper-native-card]').filter({ hasText: 'demo-account-2@' }).locator('.helper-native-plan-fingerprint');
+  await mobileMark.waitFor();
+  assert(await mobileMark.evaluate(n => n.closest('[data-field="name"]') && n.getBoundingClientRect().right <= innerWidth));
+  await page.evaluate(() => document.documentElement.classList.remove('dark'));
+  await page.setViewportSize(desktop); await frames();
   await page.evaluate(() => fixture.sync(2, 1));
   await mark(2).waitFor();
   assert(await mark(2).evaluate(n => n.previousElementSibling.title === '同步并保存上游分组名称与备注'));
   assert.equal(await row(2).locator('.helper-native-plan-alarm').count(), 0);
   await page.evaluate(() => fixture.sync(2, 2)); await frames();
-  assert.equal(await mark(2).count(), 0);
+  assert.equal(await mark(2).count(), 1);
+  assert(await mark(2).evaluate(n => n.previousElementSibling.matches('[data-helper-native-action="accounts"]')));
   await page.evaluate(() => fixture.sync(2, 0));
   second = null;
   await open();
@@ -158,6 +362,8 @@ module.exports = async function run({ page, origin, calls, resourceReads, finger
   await panel.getByText(/已隔离此账号。原站停止调度尚未确认/).waitFor();
   await panel.getByText('模拟模型读取失败').waitFor();
   assert.equal(await result.locator('dd').first().textContent(), '未记录', 'do not infer the request from saved settings');
+  assert.match(await result.innerText(), /当时连续异常\s*3\/3/);
+  assert.doesNotMatch(await panel.innerText(), /下次复测|待复测/);
   assert.equal(await panel.locator('img').count(), 0);
   assert.doesNotMatch(await result.innerText(), /本次试测/);
   await click('停用验证'); await click('确认停用验证');
@@ -422,6 +628,7 @@ module.exports = async function run({ page, origin, calls, resourceReads, finger
   assert.equal(await dialog.count(), 0);
   assert.equal(calls.slice(prior).filter(c => c.path === schedule).length, 1, 'denied administrator status never reads the target');
   return ['account model picker, one-click fingerprint test, failure/unknown/pass states, independent enable/disable/release',
+    'per-account policy, integer thresholds, recheck costs and pending streak independent of trials and history',
     'independent fingerprint marks, isolation warning, focus refresh, hover and keyboard, recycle and ambiguous anchors',
     'recorded request, diagnostic and latest vs historical skip, read-only account deep link and identity race',
     'ID-only folding, ambiguous account badges, pagination, session and route cleanup',

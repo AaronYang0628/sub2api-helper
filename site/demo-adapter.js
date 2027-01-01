@@ -71,12 +71,24 @@
     { id: 6, name: 'Codex 团队账号', platform: 'openai', type: 'apikey', status: 'active', schedulable: true, group_ids: [3] },
   ];
   // Static examples only. Even an explicit test click cannot create resources or call a model.
-  const sampleJob = { enabled: true, isolated: false, running: false, stop_unconfirmed: false,
+  const usagePause = { reason: '账号用量已达到原站 95% 自动停调阈值（5 小时窗口）', until: new Date(Date.now() + 3600000).toISOString() };
+  function dispatchBlock(account) {
+    if (account?.schedulable === false) return { reason: '账号未开启调度', until: null };
+    if (account?.id === 1 && Date.now() < Date.parse(usagePause.until)) return usagePause;
+  }
+  const defaultPolicy = { strategy: 'pessimistic', threshold: 95, streak: 0, next_at: null };
+  const sampleJob = { ...defaultPolicy, enabled: true, isolated: false, running: false, stop_unconfirmed: false,
     model: 'gpt-6.3-astra', method: 'text', api: 'responses', interval_minutes: 60,
     resource: { ready: true, group_name: '示例验证组', key_name: '指纹验证示例' } };
   const fingerprintJobs = new Map([
     [1, { ...sampleJob, last: { at: '2026-12-05T02:00:00Z', status: 'error', manual: true, model: sampleJob.model,
       method: 'text', api: 'responses', round: 1, elapsed_ms: 14500, message: '有效样本 2/3 · 第 3 条响应未完整结束' } }],
+    [3, { ...sampleJob, model: 'claude-sonnet-5.6', api: 'message',
+      strategy: 'optimistic', threshold: 90, streak: 1, next_at: new Date(Date.now() + 600000).toISOString(),
+      last: { at: new Date().toISOString(), status: 'recheck', manual: false, model: 'claude-sonnet-5.6',
+        method: 'text', api: 'message', strategy: 'optimistic', threshold: 90, streak: 1,
+        prediction: 'claude-sonnet-5.6', probability: 0.883, message: '置信度低于 90%' },
+      resource: { ...sampleJob.resource, key_id: 103, group_id: 103, stage: 'ready' } }],
     [5, { ...sampleJob, last_skip: { at: '2026-12-05T03:00:00Z', message: '账号未开启调度，已跳过本次验证' } }],
   ]);
   // The visitor of the demo: the administrator, whose own keys the keys page lists.
@@ -524,13 +536,20 @@
     if (endpoint === 'session/revoke' && method === 'POST') return { ok: true };
     if (endpoint === 'native/fingerprint-resources' && method === 'GET') return { items: [] };
     if (/^accounts\/\d+\/fingerprint/.test(endpoint)) {
+      const account = accounts.find(item => item.id === Number(endpoint.split('/')[1]));
       if (method === 'GET' && endpoint.endsWith('/models')) {
-        const account = accounts.find(item => item.id === Number(endpoint.split('/')[1]));
         const models = { openai: ['gpt-6.3-astra', 'gpt-5.6-luna'], anthropic: ['claude-sonnet-5.6'], gemini: ['gemini-4-neon'] };
         return { items: (models[account?.platform] || []).map(id => ({ id, supported: true })) };
       }
-      if (method === 'GET') return { enabled: false, isolated: false, running: false, threshold: 95, resource: null,
-        ...fingerprintJobs.get(Number(endpoint.split('/')[1])) };
+      if (method === 'GET') return { ...defaultPolicy, enabled: false, isolated: false, running: false, resource: null,
+        ...fingerprintJobs.get(account?.id) };
+      if (method === 'POST' && endpoint.endsWith('/resources/check')) {
+        return { ok: true, action: null, message: '示例测试组和专用 Key 绑定正常。静态演示不访问原站。' };
+      }
+      const block = dispatchBlock(account);
+      if (method === 'POST' && endpoint.endsWith('/fingerprint/preview') && data?.action === 'test' && block) {
+        return bad({ ...block, code: 'dispatch_paused', message: `${block.reason}，本次未发起指纹检测。` }, 409);
+      }
       return bad('静态演示不创建测试资源，也不会调用模型。', 409);
     }
     if (endpoint === 'status') return { timezone: 'Asia/Shanghai', mail_configured: true, mail_problem_text: null };
@@ -689,10 +708,10 @@
       }));
       const shared_schedule = conflict ? { id: conflict.id, name: conflict.name, start: conflict.start, end: conflict.end, timezone: conflict.timezone, weekdays: conflict.weekdays, account_count: conflict.account_ids.length, enabled: !!conflict.enabled } : null;
       const job = fingerprintJobs.get(id);
-      const fingerprint = job && { enabled: job.enabled, isolated: job.isolated, running: false,
+      const fingerprint = job && { enabled: job.enabled, isolated: job.isolated, running: false, streak: job.streak,
         last_skip: job.last_skip && { at: job.last_skip.at },
         last: job.last && { status: job.last.status, manual: job.last.manual } };
-      return { account_id: id, account_name: account.name, schedulable: account.schedulable, fingerprint, mode: shared_schedule ? 'rule' : plan ? 'window' : 'all_day', managed: !!(plan || shared_schedule), read_only: !!conflict, conflict: conflict ? `此账号当前由规则「${conflict.name}」管理（共 ${conflict.account_ids.length} 个账号）。` : null, schedule_id: shared_schedule?.id ?? null, shared_schedule, available_schedules, name: plan?.name || (account.name + ' · 运行时段'), start: plan?.start || '23:00', end: plan?.end || '09:00', timezone: plan?.timezone || 'Asia/Shanghai', weekdays: plan?.weekdays || [0, 1, 2, 3, 4, 5, 6], last_error: null };
+      return { account_id: id, account_name: account.name, schedulable: account.schedulable, dispatch_block: dispatchBlock(account), fingerprint, mode: shared_schedule ? 'rule' : plan ? 'window' : 'all_day', managed: !!(plan || shared_schedule), read_only: !!conflict, conflict: conflict ? `此账号当前由规则「${conflict.name}」管理（共 ${conflict.account_ids.length} 个账号）。` : null, schedule_id: shared_schedule?.id ?? null, shared_schedule, available_schedules, name: plan?.name || (account.name + ' · 运行时段'), start: plan?.start || '23:00', end: plan?.end || '09:00', timezone: plan?.timezone || 'Asia/Shanghai', weekdays: plan?.weekdays || [0, 1, 2, 3, 4, 5, 6], last_error: null };
     }
     if (endpoint.startsWith('portal/')) {
       const rest = endpoint.slice('portal/'.length);

@@ -3,12 +3,15 @@
 import asyncio
 import hashlib
 import json
+import math
+import secrets
 from contextlib import suppress
 from dataclasses import dataclass
 from datetime import datetime, timezone
 
 from .engine import parse_time
-from .upstream import UpstreamError
+from .fingerprint_dispatch import check_dispatch
+from .upstream import UpstreamError, UserKeyNotFound, UserKeyWriteRejected
 
 
 _GROUPS = '/api/v1/admin/groups'
@@ -29,41 +32,19 @@ def _matches(value, expected):
     return _id(value) and value == expected
 
 
-class ProbePaused(UpstreamError):
-    """A confirmed, non-billable skip only when raised *before* dispatch."""
+class ResourceIssue(UpstreamError):
+    """A known conflict, not an ambiguous response to an upstream mutation."""
 
-    def __init__(self, reason):
-        super().__init__(f'{reason}，当前不可验证', 409)
-        self.reason = reason
+    def __init__(self, message):
+        super().__init__(message, 409)
 
 
-def check_dispatch(account, account_id, now):
-    """Only trust explicit scheduling facts. Unknown/error is not a normal pause."""
-    if (not isinstance(account, dict) or not _matches(account.get('id'), account_id)
-            or type(account.get('schedulable')) is not bool):
-        raise UpstreamError('无法确认目标账号的调度状态，请核对原站账号权限', 409)
-    status = account.get('status')
-    if status in ('inactive', 'disabled'):
-        raise ProbePaused('账号已停用')
-    if status != 'active':
-        raise UpstreamError('账号状态异常，请在原站核对', 409)
-    if not account['schedulable']:
-        raise ProbePaused('账号未开启调度')
-    for field, reason in (('temp_unschedulable_until', '账号暂不可调度'),
-                          ('overload_until', '账号处于过载保护期'),
-                          ('rate_limit_reset_at', '账号处于限流冷却期')):
-        if account.get(field) is not None:
-            until = parse_time(account[field])
-            if until is None:
-                raise UpstreamError('无法确认账号调度恢复时间，请在原站核对', 409)
-            if now < until:
-                raise ProbePaused(reason)
-    # The full account DTO uses Unix seconds here, unlike the cooldown timestamps.
-    if account.get('auto_pause_on_expired') is True and account.get('expires_at') is not None:
-        if type(account['expires_at']) is not int:
-            raise UpstreamError('无法确认账号到期时间，请在原站核对', 409)
-        if account['expires_at'] <= now.timestamp():
-            raise ProbePaused('账号到期自动暂停')
+@dataclass(frozen=True)
+class ResourceCheck:
+    message: str
+    action: str | None = None
+    revision: str = ''
+    existing_ids: frozenset[int] = frozenset()
 
 
 def _digest(value):
@@ -72,7 +53,7 @@ def _digest(value):
 
 def _public(row):
     name = f"指纹测试-A{row['account_id']}"
-    return {k: row[k] for k in ('account_id', 'owner_id', 'group_id', 'key_id', 'stage')} | {
+    return {k: row[k] for k in ('account_id', 'owner_id', 'group_id', 'key_id', 'stage', 'repair_key_id') if k in row} | {
         'group_name': name, 'key_name': name, 'ready': row['stage'] == 'ready'}
 
 
@@ -178,8 +159,9 @@ class ProbeResources:
             raise UpstreamError('指纹验证所需的原站列表不完整，已停止核对')
         return page['total'], page['items']
 
-    async def _routing(self, binding, row, *, linked=True):
-        gid, aid, kid = row['group_id'], row['account_id'], row['key_id']
+    async def _route_keys(self, binding, row, *, linked=True):
+        """Validate the group and target even when the registered key needs repair."""
+        gid, aid = row['group_id'], row['account_id']
         group = await self._call(binding, self.upstream.get_group, gid)
         # Composite routes exist only on platform=composite; querying that endpoint on
         # an ordinary group is itself an error. Both fallback fields are nullable, not optional.
@@ -196,8 +178,55 @@ class ProbeResources:
         if total != int(linked) or (linked and accounts[0]['id'] != aid):
             raise UpstreamError('测试分组必须只绑定当前账号，请在原站核对', 409)
         total, keys = await self._page(binding, f'{_GROUPS}/{gid}/api-keys', 2)
-        if total != int(kid is not None) or (kid and self._key_state(row, keys[0]) != (gid, 'active')):
-            raise UpstreamError('测试分组存在其他 Key 或专用 Key 绑定异常，请在原站核对', 409)
+        if total > 1:
+            raise ResourceIssue(f'测试组 #{gid} 中有 {total} 把 Key（含停用），必须仅保留登记的专用 Key。请在原站展开测试资源核对。')
+        if keys and keys[0]['id'] != row['key_id']:
+            raise ResourceIssue(f'测试组 #{gid} 中的 Key 不是登记的专用 Key，请在原站展开测试资源核对，不能接管其他 Key。')
+        return keys[0] if keys else None
+
+    @staticmethod
+    def _check_limits(key):
+        expires = key.get('expires_at')
+        until = parse_time(expires)
+        if expires is not None and not until:
+            raise ResourceIssue('无法确认专用 Key 的到期时间，请在原站核对。')
+        if key.get('status') == 'expired' or (until and until <= datetime.now(timezone.utc)):
+            raise ResourceIssue('专用 Key 已过期，请在原站核对有效期。')
+        quota, used = key.get('quota', 0), key.get('quota_used', 0)
+        if any(type(n) not in (int, float) or not 0 <= n < math.inf for n in (quota, used)):
+            raise ResourceIssue('无法确认专用 Key 的额度，请在原站核对。')
+        if key.get('status') == 'quota_exhausted' or (quota and used >= quota):
+            raise ResourceIssue('专用 Key 的额度已用尽，请在原站核对额度。')
+
+    def _registered_state(self, row, key):
+        if not isinstance(key, dict) or not _matches(key.get('id'), row['key_id']):
+            raise ResourceIssue('无法核实登记的专用 Key 编号，请在原站核对。')
+        if not _matches(key.get('user_id'), row['owner_id']):
+            raise ResourceIssue('专用 Key 不属于登记的管理员，无法修复。')
+        if key.get('name') != _public(row)['key_name']:
+            raise ResourceIssue('登记的专用 Key 名称已变更，请在原站核对。')
+        if _id(key.get('group_id')) and key['group_id'] != row['group_id']:
+            raise ResourceIssue(f"专用 Key #{row['key_id']} 已改绑至其他组，不能自动改回。请在原站核对。")
+        try:
+            group_id, status = self._key_state(row, key)
+        except UpstreamError:
+            raise ResourceIssue('专用 Key 分组信息不完整或不一致，请在原站核对。') from None
+        self._check_limits(key)
+        if status not in ('active', 'inactive'):
+            raise ResourceIssue('专用 Key 状态无法确认，请在原站核对。')
+        return group_id, status
+
+    async def _routing(self, binding, row, *, linked=True):
+        key = await self._route_keys(binding, row, linked=linked)
+        if row['key_id'] is None:  # During initial provisioning the group must still be empty.
+            return
+        if not key:
+            raise ResourceIssue(f"测试组 #{row['group_id']} 中没有 Key，请检查测试资源，核对专用 Key #{row['key_id']}。")
+        group_id, status = self._registered_state(row, key)
+        if not group_id:
+            raise ResourceIssue('专用 Key 未绑定测试组，请检查测试资源。')
+        if status == 'inactive':
+            raise ResourceIssue(f"专用 Key #{row['key_id']} 已停用，请检查测试资源。")
 
     @staticmethod
     def _key_state(row, key):
@@ -222,6 +251,8 @@ class ProbeResources:
             raise UpstreamError('测试分组创建结果不明，请在原站核对，切勿重复创建', 409)
         if row['stage'] == 'creating_key':
             raise UpstreamError(_KEY_ERROR, 409)
+        if row['stage'] == 'repair_pending':
+            raise ResourceIssue('上次修复结果待核对，请先检查测试资源，不要重复创建。')
         gid = row['group_id']
         linked = gid is not None and groups == row['original_groups'] + [gid]
         if not linked and (row['stage'] not in ('new', 'group_created') or groups != row['original_groups']):
@@ -343,6 +374,139 @@ class ProbeResources:
             raise UpstreamError(_KEY_ERROR, 409) from None
         self._save(binding, row, 'key_disabled')
         raise UpstreamError('测试 Key 未绑定，已停用；请在原站核对并手动绑定、启用后重新预览', 409)
+
+    async def _missing_key(self, binding, row, token):
+        """A reason-coded not-found alone is not sufficient evidence to replace a key."""
+        keys = await self._call(binding, self.upstream._list, _KEYS, token=token,
+                                fields=('id', 'name', 'user_id', 'group_id'))
+        for item in keys:
+            if (not _matches(item.get('user_id'), row['owner_id']) or not isinstance(item.get('name'), str)
+                    or item['id'] == row['key_id'] or item.get('group_id') == row['group_id']
+                    or item['name'] == _public(row)['key_name']):
+                raise ResourceIssue('本人密钥清单存在原 Key、同名 Key 或归属冲突，请在原站核对，不能补建。')
+        return frozenset(item['id'] for item in keys)
+
+    async def check(self, account_id, owner_id, token):
+        """Read-only, including interrupted repairs. Never call the provisioning cleanup here."""
+        binding = self._binding()
+        row = self._load(binding, account_id)
+        if (not row or not _matches(row.get('account_id'), account_id) or not _id(row.get('group_id'))
+                or not _id(row.get('key_id')) or not _matches(row.get('owner_id'), owner_id)):
+            raise ResourceIssue('未找到当前管理员已登记的测试组和专用 Key，请核对账号与管理员身份。')
+        await self._owner(binding, owner_id, token)
+        await self._check_target(binding, row, running=False)
+        pending = row['stage'] == 'repair_pending'
+        if pending and row['repair_action'] == 'replace' and not row.get('repair_key_id'):
+            raise ResourceIssue('上次补建未返回可核实的新 Key 编号，请在原站人工核对。不会按名称接管或重复补建。')
+        target = row | {'key_id': row.get('repair_key_id', row['key_id'])}
+        kid, gid = target['key_id'], row['group_id']
+        member = await self._route_keys(binding, target)
+        if member:
+            self._registered_state(target, member)
+        try:
+            key = await self._request(binding, 'GET', f'{_KEYS}/{kid}', token=token)
+            if not isinstance(key, dict):
+                raise ResourceIssue('本人 Key 详情不完整，无法核实归属，不能补建。')
+        except UserKeyNotFound:
+            if member or pending:
+                raise ResourceIssue('专用 Key 与登记或上次修复结果不一致，请在原站核对，不能重复补建。') from None
+            key = None
+        except UpstreamError as exc:
+            if exc.status == 404:
+                raise ResourceIssue('无法确认专用 Key 是已删除还是无权访问，请在原站核对，不能补建。') from None
+            raise
+        existing = frozenset()
+        if key is None:
+            existing = await self._missing_key(binding, row, token)
+            action = 'replace'
+            message = f'原专用 Key #{kid} 已不存在，测试组 #{gid} 为空。可在原组补建一把专用 Key。'
+        else:
+            group_id, status = self._registered_state(target, key)
+            if bool(group_id) != bool(member) or (member and member['status'] != status):
+                raise ResourceIssue('本人 Key 详情和测试组清单不一致，请在原站核对绑定，暂不修复。')
+            if pending and (not group_id or status != 'active'):
+                raise ResourceIssue('上次修复结果仍未确认，请在原站核对原专用 Key 和绑定状态，不会重复写入。')
+            if not group_id:
+                inactive = status == 'inactive'
+                action = 'bind_activate' if inactive else 'bind'
+                message = (f'专用 Key #{kid} 未绑定分组' + ('且已停用' if inactive else '')
+                           + f'，可绑回原测试组 #{gid}' + ('并启用。' if inactive else '。'))
+            elif status == 'inactive':
+                action = 'activate'
+                message = f'原测试组 #{gid} 唯一的专用 Key #{kid} 已停用，可重新启用。'
+            else:
+                if not self.upstream.usable_probe_key(member, kid, gid, owner_id):
+                    raise ResourceIssue('管理凭证无法读取可用的专用 Key，请在原站核对权限。')
+                action = 'reconcile' if row['stage'] != 'ready' else None
+                message = f'测试组 #{gid} 和专用 Key #{kid} 绑定正常。' + ('可确认更新本地登记，不写原站。' if action else '')
+        if action and action != 'reconcile' and gid not in await self._call(binding, self.upstream.available_groups, token):
+            raise ResourceIssue(f'当前管理员无测试组 #{gid} 的使用权限，请先在原站核对，不会自动授权。')
+        if self._load(binding, account_id) != row:
+            raise ResourceIssue('检查期间资源已更改，请重新检查。')
+        # Version only the whitelisted metadata, never the key or the raw response.
+        state = {k: key.get(k) for k in ('group_id', 'status', 'updated_at', 'expires_at', 'quota', 'quota_used')} if key else None
+        revision = _digest([binding, row, action, state, sorted(existing)])
+        return ResourceCheck(message, action, revision, existing)
+
+    async def repair(self, account_id, owner_id, token, action, revision):
+        """Called under the engine lock. Revalidate, record intent, write once and read back."""
+        binding = self._binding()
+        row = self._load(binding, account_id)
+        check = await self.check(account_id, owner_id, token)
+        if (not action or check.action != action or check.revision != revision
+                or self._load(binding, account_id) != row):
+            raise ResourceIssue('专用 Key 状态已变化，请重新检查并确认。')
+        gid, kid = row['group_id'], row['key_id']
+        if action != 'reconcile':
+            # Final narrow read after potentially paginated ownership checks.
+            member = await self._route_keys(binding, row)
+            if action == 'activate':
+                if not member or self._registered_state(row, member) != (gid, 'inactive'):
+                    raise ResourceIssue('专用 Key 状态已变化，请重新检查。')
+            elif member:
+                raise ResourceIssue('测试组已有 Key，不能继续修复。')
+            if action != 'replace':
+                key = await self._request(binding, 'GET', f'{_KEYS}/{kid}', token=token)
+                expected = (gid if action == 'activate' else None, 'active' if action == 'bind' else 'inactive')
+                if self._registered_state(row, key) != expected:
+                    raise ResourceIssue('专用 Key 已更改，请重新检查。')
+            if self._load(binding, account_id) != row:
+                raise ResourceIssue('资源登记已变化，请重新检查。')
+            previous = row.copy()
+            intent = secrets.token_hex(16)
+            self._save(binding, row, 'repair_pending', repair_action=action, repair_intent=intent)
+            try:
+                if action == 'replace':
+                    created = await self._request(binding, 'POST', _KEYS, token=token,
+                        json={'name': _public(row)['key_name'], 'group_id': gid},
+                        headers={'Idempotency-Key': 'helper-fpd-' + _digest([binding[0], account_id, gid, kid, intent])})
+                    new_id = created.get('id') if isinstance(created, dict) else None
+                    if (not _id(new_id) or new_id == kid or new_id in check.existing_ids
+                            or self._registered_state(row | {'key_id': new_id}, created) != (gid, 'active')):
+                        raise ResourceIssue('无法确认新 Key 编号')
+                    self._save(binding, row, 'repair_pending', repair_key_id=new_id)
+                else:
+                    changes = {} if action == 'activate' else {'group_id': gid}
+                    if action != 'bind':
+                        changes['status'] = 'active'
+                    await self._request(binding, 'PUT', f'{_KEYS}/{kid}', token=token, json=changes)
+                verified = await self.check(account_id, owner_id, token)
+                if verified.action != 'reconcile':
+                    raise ResourceIssue('专用 Key 尚未就绪')
+            except UserKeyWriteRejected:
+                # Explicit pre-write rejection only. A 429 during GET readback is
+                # still uncertain and must leave the intent in place.
+                if self._load(binding, account_id) == row:
+                    self._save(binding, previous, previous['stage'])
+                raise
+            except UpstreamError:
+                raise UpstreamError('修复结果尚未确认，请重新检查测试资源并核对原站，切勿重复创建。') from None
+        if self._load(binding, account_id) != row:
+            raise ResourceIssue('资源登记已变化，请重新检查。')
+        row['key_id'] = row.pop('repair_key_id', kid)
+        row.pop('repair_action', None)
+        row.pop('repair_intent', None)
+        self._save(binding, row, 'ready', repaired=secrets.token_hex(12))
 
     async def _live(self, binding, row):
         await self._routing(binding, row)

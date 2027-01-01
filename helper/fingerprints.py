@@ -5,6 +5,7 @@ subprocess and its usage checks deliberately do not hold up unrelated schedules.
 """
 
 import asyncio
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 import hashlib
 import math
@@ -19,13 +20,17 @@ from pydantic import Field
 from . import fingerprint_cli
 from .engine import in_window, parse_time
 from .fingerprint_alerts import FingerprintAlerts
-from .fingerprint_resources import ProbePaused, ProbeResources, check_dispatch
+from .fingerprint_dispatch import ProbePaused, check_dispatch
+from .fingerprint_resources import ProbeResources, ResourceIssue
 from .schemas import Input
 from .upstream import UpstreamError
 
 
 MODEL = r'^[a-zA-Z0-9][a-zA-Z0-9_./:+-]{0,149}$'
-THRESHOLD = 0.95
+DEFAULT_STRATEGY = 'pessimistic'
+DEFAULT_THRESHOLD = 95
+RECHECK_DELAY = timedelta(minutes=10)
+FAILURE_LIMIT = 3
 ROOT = '/_helper/api/accounts/{account_id}/fingerprint'
 STOPPED = '账号已被指纹验证隔离，请先在「定时 → 定时指纹验证」中手动解除。'
 
@@ -35,11 +40,41 @@ class Selection(Input):
     api: Literal['responses', 'cc', 'message', 'gemini']
     method: Literal['text', 'image', 'double']
     interval_minutes: Literal[30, 60, 120, 360, 720, 1440]
+    strategy: Literal['pessimistic', 'optimistic'] = DEFAULT_STRATEGY
+    threshold: int = Field(default=DEFAULT_THRESHOLD, strict=True, ge=1, le=100)
     action: Literal['enable', 'test']
+
+
+def policy(settings):
+    """Older jobs did not store either field. Never infer a policy from a past trial."""
+    return {'strategy': settings.get('strategy', DEFAULT_STRATEGY),
+            'threshold': settings.get('threshold', DEFAULT_THRESHOLD)}
 
 
 class Confirmation(Input):
     token: str = Field(pattern=r'^[a-zA-Z0-9_-]{32,64}$')
+
+
+class Repair(Input):
+    action: Literal['activate', 'bind', 'bind_activate', 'replace', 'reconcile']
+
+
+@contextmanager
+def _probe_errors():
+    """Only report confirmed pre-dispatch rejections as such; unknown writes stay 502."""
+    try:
+        yield
+    except ProbePaused as exc:
+        raise HTTPException(409, {'code': 'dispatch_paused', 'message': exc.detail,
+                                  'reason': exc.reason, 'until': exc.until}) from None
+    except ResourceIssue as exc:
+        raise HTTPException(409, {'code': 'resource_issue', 'message': exc.detail}) from None
+    except UpstreamError as exc:
+        if exc.status == 429 and exc.retry_after:
+            raise HTTPException(429, exc.detail, headers={'Retry-After': str(exc.retry_after)}) from None
+        if exc.status in (401, 403, 423):
+            raise HTTPException(403, exc.detail) from None
+        raise
 
 
 def _now():
@@ -58,6 +93,7 @@ class Fingerprints:
         self.previews = {}
         self.worker = None
         self.running_id = None
+        self.running_streak = 0
         self.started_at = _now()
 
     def site(self):
@@ -99,11 +135,15 @@ class Fingerprints:
     def reserved(self):
         rows = self.resources.inventory()
         return ({r['group_id'] for r in rows if r.get('group_id')},
-                {r['key_id'] for r in rows if r.get('key_id')})
+                {r[k] for r in rows for k in ('key_id', 'repair_key_id') if r.get(k)})
 
     def state(self, account_id, job):
-        return {'enabled': job.get('enabled') is True, 'needs_reselection': self._needs_reselection(job),
-                'running': self.running_id == account_id, 'isolated': bool(job.get('isolated')),
+        running = self.running_id == account_id
+        rechecking = running and self.running_streak and job.get('enabled') and not job.get('isolated')
+        return {**policy(job.get('settings', {})),
+                'streak': self.running_streak if rechecking else job.get('streak', 0), 'rechecking': bool(rechecking),
+                'enabled': job.get('enabled') is True, 'needs_reselection': self._needs_reselection(job),
+                'running': running, 'isolated': bool(job.get('isolated')),
                 'stop_unconfirmed': bool(job.get('stop_unconfirmed'))}
 
     def alert_summary(self, job, summaries=None):
@@ -130,7 +170,7 @@ class Fingerprints:
         resource = next((r for r in self.resources.inventory() if r['account_id'] == account_id), None)
         settings = job.get('settings', {})
         return {**state, **{k: settings[k] for k in ('model', 'api', 'method', 'interval_minutes') if k in settings},
-                'threshold': 95, 'last': last, 'last_skip': job.get('last_skip'),
+                'last': last, 'last_skip': job.get('last_skip'),
                 'alert': self.alert_summary(job),
                 'next_at': None if state['needs_reselection'] else job.get('next_at'),
                 'resource': {k: resource.get(k) for k in ('stage', 'ready', 'group_id', 'key_id',
@@ -187,7 +227,7 @@ class Fingerprints:
             if (await self._account(account_id))['schedulable'] != desired:
                 raise HTTPException(502, '调度恢复未确认，仍保留指纹隔离，请核对原站')
         next_at = self._next(now, job['settings']) if job.get('enabled') and not self._needs_reselection(job) else None
-        self._save(account_id, isolated=False, stop_unconfirmed=False, next_at=next_at, revision=secrets.token_hex(12))
+        self._save(account_id, isolated=False, stop_unconfirmed=False, next_at=next_at, streak=0, revision=secrets.token_hex(12))
         self.store.audit('fingerprint.release', account_id, detail=f'actor={actor_id} schedulable={desired}')
 
     @staticmethod
@@ -197,7 +237,7 @@ class Fingerprints:
     def disable(self, account_id, actor_id):
         if self.running_id == account_id:
             self.worker.cancel()
-        self._save(account_id, enabled=False, next_at=None, revision=secrets.token_hex(12))
+        self._save(account_id, enabled=False, next_at=None, streak=0, revision=secrets.token_hex(12))
         self.store.audit('fingerprint.disable', account_id, detail=f'actor={actor_id}')
 
     async def models(self, account_id):
@@ -214,29 +254,78 @@ class Fingerprints:
         if selection.model not in fingerprint_cli.reference_ids():
             raise HTTPException(422, '当前指纹库尚未收录该模型，请重新选择。')
         binding = self.site(), self.generation()
-        revision = self.jobs().get(str(account_id), {}).get('revision')
+        job = self.jobs().get(str(account_id), {})
+        revision = job.get('revision')
+        # A pre-upgrade tab cannot show (or confirm) a change to a custom policy.
+        if selection.action == 'enable' and any(
+                name not in selection.model_fields_set and getattr(selection, name) != value
+                for name, value in policy(job.get('settings', {})).items()):
+            raise HTTPException(409, '请刷新账号页，确认当前指纹策略和阈值后再保存。')
         if selection.action == 'test':
             await self._dispatch_target(account_id)
         if selection.model not in await self.models(account_id):
             raise HTTPException(422, '该账号不支持所选模型，请重新打开账号选择。')
         info = await self.resources.preview(account_id, actor_id, jwt)
+        token = self._remember(binding, account_id, actor_id, revision, selection, info['revision'])
+        return {k: info[k] for k in ('original_groups', 'group_name', 'key_name', 'ready')} | {
+            'token': token, 'requests': 6 if selection.method == 'double' else 3}
+
+    def _remember(self, binding, account_id, actor_id, revision, selection, resource_revision):
         now = time.monotonic()
         self.previews = {k: v for k, v in self.previews.items() if v[0] > now}
         if len(self.previews) >= 64:
             self.previews.pop(next(iter(self.previews)))
         token = secrets.token_urlsafe(32)
-        self.previews[token] = (now + 300, binding, account_id, actor_id, revision, selection, info['revision'])
-        return {k: info[k] for k in ('original_groups', 'group_name', 'key_name', 'ready')} | {
-            'token': token, 'requests': 6 if selection.method == 'double' else 3}
+        self.previews[token] = (now + 300, binding, account_id, actor_id, revision, selection, resource_revision)
+        return token
 
-    async def confirm(self, account_id, actor_id, jwt, token):
+    def _consume(self, account_id, actor_id, token, kind):
         saved = self.previews.pop(token, None)
         job = self.jobs().get(str(account_id), {})
         if (not saved or saved[0] <= time.monotonic() or saved[1] != (self.site(), self.generation())
-                or saved[2:5] != (account_id, actor_id, job.get('revision'))):
+                or saved[2:5] != (account_id, actor_id, job.get('revision')) or not isinstance(saved[5], kind)):
             raise HTTPException(409, '指纹验证预览已失效，请重新预览')
         self.guard(account_id)
-        selection, revision = saved[-2:]
+        return job, saved[5], saved[6]
+
+    async def resource_check(self, account_id, actor_id, jwt, repair=None):
+        binding = self.site(), self.generation()
+        job = self.jobs().get(str(account_id), {})
+        try:
+            check = await self.resources.check(account_id, actor_id, jwt)
+        except ResourceIssue as exc:
+            if repair:
+                raise
+            return {'message': exc.detail, 'action': None, 'ok': False}
+        if binding != (self.site(), self.generation()) or job != self.jobs().get(str(account_id), {}):
+            raise HTTPException(409, '连接或验证状态已变化，请重新检查。')
+        result = {'action': check.action, 'message': check.message}
+        if not repair:
+            result['ok'] = not check.action
+            if check.action and (job.get('isolated') or self.running_id == account_id):
+                result.update(action=None, message='账号隔离或验证期间不能修复专用 Key。' + check.message)
+            return result
+        self.guard(account_id)
+        if self.running_id == account_id or repair.action != check.action:
+            raise ResourceIssue('测试资源或验证状态已变化，请重新检查。')
+        result['token'] = self._remember(binding, account_id, actor_id, job.get('revision'), repair, check.revision)
+        result['message'] += ' 仅修复专用 Key，不修改账号调度或计划，不发起试测。'
+        return result
+
+    async def confirm_repair(self, account_id, actor_id, jwt, token):
+        _, repair, revision = self._consume(account_id, actor_id, token, Repair)
+        if self.running_id == account_id:
+            raise ResourceIssue('账号正在验证，请在结束后重新检查。')
+        detail = f'actor={actor_id} action={repair.action}'
+        try:
+            await self.resources.repair(account_id, actor_id, jwt, repair.action, revision)
+        except (UpstreamError, asyncio.CancelledError):
+            self.store.audit('fingerprint.repair', account_id, 'error', detail)
+            raise
+        self.store.audit('fingerprint.repair', account_id, detail=detail)
+
+    async def confirm(self, account_id, actor_id, jwt, token):
+        job, selection, revision = self._consume(account_id, actor_id, token, Selection)
         manual = selection.action == 'test'
         if self.running_id == account_id or (manual and self.worker is not None):
             raise HTTPException(409, '已有正在进行的指纹验证，请稍后再试')
@@ -250,7 +339,7 @@ class Fingerprints:
             self._start(account_id, settings, job.get('revision'), manual=True)
         else:
             self._save(account_id, settings=settings, enabled=True, revision=secrets.token_hex(12),
-                       next_at=self._next(_now(), settings), last_skip=None)
+                       next_at=self._next(_now(), settings), last_skip=None, streak=0)
         self.store.audit('fingerprint.' + selection.action, account_id, detail=f'actor={actor_id}')
 
     @staticmethod
@@ -281,8 +370,8 @@ class Fingerprints:
         else:
             selected = self._reserve(jobs, due, now, accounts)
             if selected:
-                account_id, job = selected
-                self._start(account_id, job['settings'], job['revision'], manual=False)
+                account_id, job, previous = selected
+                self._start(account_id, job['settings'], job['revision'], manual=False, previous=previous)
 
     async def _select_batch(self, now, binding):
         try:
@@ -297,7 +386,7 @@ class Fingerprints:
             selected = self._reserve(jobs, self._due(jobs, now), now, accounts)
             if not selected:
                 return
-            self.running_id, job = selected
+            self.running_id, job, self.running_streak = selected
         await self._run(self.running_id, job['settings'], job['revision'], False, binding)
 
     def _reserve(self, jobs, due, now, accounts):
@@ -307,21 +396,25 @@ class Fingerprints:
         changed = False
         for at, account_id, job in sorted(due):
             if at < self.started_at:
-                job.update(next_at=self._next(now, job['settings']), last_skip=self._skip(now, '错过原计划时间'))
+                job.update(next_at=self._next(now, job['settings']), streak=0, last_skip=self._skip(now, '错过原计划时间'))
                 changed = True
                 continue
             if accounts and account_id in accounts:
                 try:
                     check_dispatch(accounts[account_id], account_id, now)
                 except ProbePaused as exc:
-                    job.update(next_at=self._next(now, job['settings']), last_skip=self._skip(now, exc.reason))
+                    job.update(next_at=self._next(now, job['settings']), streak=0, last_skip=self._skip(now, exc.reason))
                     changed = True
                     continue
                 except UpstreamError:
                     pass
             if selected is None:
-                selected = account_id, job
-                job['next_at'] = self._next(now, job['settings'])
+                # Consume the pending check durably before dispatch. Only this worker
+                # may extend its streak. A crash, skip or inconclusive result leaves
+                # a regular interval, not a replay or an old strike for the next run.
+                previous = job.get('streak', 0)
+                selected = account_id, job, previous if type(previous) is int and previous in (1, 2) else 0
+                job.update(streak=0, next_at=self._next(now, job['settings']))
                 changed = True
         if changed:
             self.store.set_setting(self._key(), jobs)
@@ -331,17 +424,20 @@ class Fingerprints:
         self.worker = asyncio.create_task(coroutine)
         self.worker.add_done_callback(self._finished)
 
-    def _start(self, account_id, settings, revision, *, manual):
+    def _start(self, account_id, settings, revision, *, manual, previous=0):
         binding = self.site(), self.generation()
-        self.running_id = account_id
+        self.running_id, self.running_streak = account_id, previous
         self._spawn(self._run(account_id, settings, revision, manual, binding))
 
     def _finished(self, task):
         if not task.cancelled() and task.exception():
             self.store.audit('fingerprint.worker', self.running_id, 'error', type(task.exception()).__name__)
         self.worker = self.running_id = None
+        self.running_streak = 0
 
     async def _run(self, account_id, settings, revision, manual, binding):
+        previous = self.running_streak
+
         def current():
             if binding != (self.site(), self.generation()):
                 return False
@@ -349,12 +445,17 @@ class Fingerprints:
             return job.get('revision') == revision and not job.get('isolated')
 
         probe = settings['method']
+        rule = policy(settings)
+        threshold = rule['threshold']
         started = time.monotonic()
         round_no = 0
         dispatched = False
         try:
             if not current():
                 return
+            if (rule['strategy'] not in ('pessimistic', 'optimistic') or type(threshold) is not int
+                    or not 1 <= threshold <= 100):
+                raise UpstreamError('指纹验证策略或阈值无效，请重新保存计划。')
             await self._dispatch_target(account_id)
             if settings['model'] not in fingerprint_cli.reference_ids():
                 raise UpstreamError('当前指纹库尚未收录该模型，请重新选择。')
@@ -384,10 +485,10 @@ class Fingerprints:
                     raise ValueError('unranked')
                 await self.resources.verify(evidence)
                 mismatch = prediction != settings['model']
-                failed = mismatch or probability < THRESHOLD
+                failed = mismatch or probability < threshold / 100
                 result = {'status': 'failed' if failed else 'passed', 'prediction': prediction,
                           'probability': probability, 'message': '模型指纹不符' if mismatch else
-                          '置信度低于 95%' if failed else '指纹匹配'}
+                          f'置信度低于 {threshold}%' if failed else '指纹匹配'}
                 if failed:
                     break
         except ProbePaused as exc:
@@ -397,8 +498,11 @@ class Fingerprints:
                         reason = exc.reason if round_no < 2 else f'第 2 轮开始前{exc.reason}，第 1 轮已发出请求'
                         self._save(account_id, last_skip=self._skip(_now(), reason))
                 return
-            # If a paid round has already started, a failed verification is not a free skip.
-            result = {'status': 'error', 'message': '请求发出后账号已不可调度，无法核实本轮结果' if dispatched else exc.detail}
+            # A manual double check can be paused before the second round even though
+            # the first has already incurred charges. Never describe it as a free skip.
+            reason = (f'本轮请求发出后{exc.reason}，无法核实结果' if dispatched else
+                      f'第 2 轮开始前{exc.reason}，第 1 轮已发出请求' if round_no == 2 else exc.detail)
+            result = {'status': 'error', 'message': reason}
         except fingerprint_cli.ProbeError as exc:
             result = {'status': 'error', 'message': exc.message, 'diagnostic': exc.diagnostic}
         except UpstreamError as exc:
@@ -412,16 +516,29 @@ class Fingerprints:
                 return
             changes = {}
             if not manual and result['status'] == 'failed':
-                try:
-                    await self.resources.before_stop(evidence)
-                except Exception:
-                    result = {'status': 'error', 'message': '停调度前未能再次核实目标账号，未执行隔离'}
+                # Score one completed scheduled verification, not each CLI sample
+                # or round. Mismatches and low confidence share the same streak.
+                optimistic = rule['strategy'] == 'optimistic'
+                streak = previous + 1 if optimistic else 1
+                if optimistic and streak < FAILURE_LIMIT:
+                    result['status'] = 'recheck'
+                    changes['streak'] = streak
                 else:
+                    try:
+                        await self.resources.before_stop(evidence)
+                    except Exception:
+                        result = {'status': 'error', 'message': '停调度前未能再次核实目标账号，未执行隔离'}
+                    else:
+                        changes.update(isolated=True, next_at=None, stop_unconfirmed=True, streak=streak)
                     if not current():
                         return
-                    changes.update(isolated=True, next_at=None, stop_unconfirmed=True)
-            result.update(at=_now().isoformat(), manual=manual, model=settings['model'], api=settings['api'],
-                          method=probe, elapsed_ms=elapsed_ms)
+            completed = _now()
+            if result['status'] == 'recheck':
+                changes['next_at'] = (completed + RECHECK_DELAY).isoformat()
+            if not manual:
+                result['streak'] = changes.get('streak', 0)
+            result.update(at=completed.isoformat(), manual=manual, model=settings['model'], api=settings['api'],
+                          method=probe, elapsed_ms=elapsed_ms, **rule)
             if round_no:
                 result['round'] = round_no
             if changes.get('isolated'):
@@ -437,7 +554,7 @@ class Fingerprints:
                 await self.stop_account(account_id)
                 self.alerts.kick()
             else:
-                self._save(account_id, last=result)
+                self._save(account_id, last=result, **changes)
             detail = f"manual={manual} method={probe} result={result['status']} elapsed_ms={elapsed_ms}"
             if 'diagnostic' in result:
                 detail += f" reason={result['diagnostic']['code']} round={round_no}"
@@ -483,10 +600,33 @@ def install_fingerprints(app, service, native_admin, limit):
             raise HTTPException(503, '当前 Helper 缺少指纹检测工具或参考库，请检查安装。')
         return {'items': [{'id': model, 'supported': model in bank} for model in await service.models(account_id)]}
 
+    @app.post(ROOT + '/resources/check')
+    async def check_resources(request: Request, account_id: int = Path(gt=0, lt=2**53), actor=Depends(identify)):
+        limit(request, 'fingerprint.check', 15)
+        with _probe_errors():
+            return await service.resource_check(account_id, actor[0], request.headers['authorization'][7:])
+
+    @app.post(ROOT + '/resources/preview')
+    async def preview_repair(value: Repair, request: Request, account_id: int = Path(gt=0, lt=2**53), actor=Depends(identify)):
+        limit(request, 'fingerprint.repair.preview', 10)
+        with _probe_errors():
+            return await service.resource_check(account_id, actor[0], request.headers['authorization'][7:], value)
+
+    @app.post(ROOT + '/resources/confirm')
+    async def confirm_repair(value: Confirmation, request: Request, account_id: int = Path(gt=0, lt=2**53), actor=Depends(identify)):
+        limit(request, 'fingerprint.repair.confirm', 10)
+        async with service.engine._tick_lock:
+            if service.generation() != actor[1]:
+                raise HTTPException(409, '连接已变更，请重新预览')
+            with _probe_errors():
+                await service.confirm_repair(account_id, actor[0], request.headers['authorization'][7:], value.token)
+            return service.describe(account_id)
+
     @app.post(ROOT + '/preview')
     async def preview(value: Selection, request: Request, account_id: int = Path(gt=0, lt=2**53), actor=Depends(identify)):
         limit(request, 'fingerprint.preview', 20)
-        return await service.preview(account_id, actor[0], request.headers['authorization'][7:], value)
+        with _probe_errors():
+            return await service.preview(account_id, actor[0], request.headers['authorization'][7:], value)
 
     @app.post(ROOT + '/confirm')
     async def confirm(value: Confirmation, request: Request, account_id: int = Path(gt=0, lt=2**53), actor=Depends(identify)):
@@ -494,7 +634,8 @@ def install_fingerprints(app, service, native_admin, limit):
         async with service.engine._tick_lock:
             if service.generation() != actor[1]:
                 raise HTTPException(409, '连接已变更，请重新打开账号')
-            await service.confirm(account_id, actor[0], request.headers['authorization'][7:], value.token)
+            with _probe_errors():
+                await service.confirm(account_id, actor[0], request.headers['authorization'][7:], value.token)
             return service.describe(account_id)
 
     async def change(action, request, account_id, actor):

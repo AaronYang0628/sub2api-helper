@@ -138,6 +138,9 @@ const { chromium } = requireDependency(process.env.HELPER_PLAYWRIGHT_PATH || 'pl
         }
         if (!['Bearer fixture-admin-jwt', 'Bearer fixture-admin-two'].includes(request.headers.authorization)) return send(403, { detail: '需要管理员身份' });
         if (fingerprint.reply && url.pathname.startsWith('/_helper/api/accounts/1/fingerprint')) return fingerprint.reply(call, send);
+        if (fingerprint.reply && url.pathname.startsWith('/_helper/api/accounts/2/fingerprint') && request.method === 'GET') {
+          return send(200, url.pathname.endsWith('/models') ? { items: [] } : { enabled: true, isolated: false });
+        }
         // Only an administrator, as for every other management route of the Helper.
         const groupImageUpload = url.pathname.match(/^\/_helper\/api\/native\/groups\/(\d+)\/key-guide\/images$/);
         if (groupImageUpload) {
@@ -199,6 +202,7 @@ const { chromium } = requireDependency(process.env.HELPER_PLAYWRIGHT_PATH || 'pl
           return send(200, {
             account_id: id === 99 ? 100 : id,
             fingerprint: id === 1 ? fingerprint.summary : undefined,
+            dispatch_block: id === 1 ? fingerprint.block : undefined,
             account_name: id === 33 ? '循环复用后的账号' : '示例账号 ' + id,
             schedulable: observed.get(id) ?? false,
             managed: !!value && (value.mode === 'window' || inShared),
@@ -345,7 +349,7 @@ const { chromium } = requireDependency(process.env.HELPER_PLAYWRIGHT_PATH || 'pl
     assert.equal(await dialog.locator('.helper-native-advanced, iframe').count(), 0, 'schedule dialog has no advanced-console launcher');
     assert.deepEqual(await dialog.locator('.modal-footer button').allTextContents(), ['取消', '保存设置']);
     assert(!(await dialog.textContent()).includes('高级功能'));
-    await dialog.getByText(/当前参与调度：关闭/).waitFor();
+    await dialog.getByText(/原站调度开关：关闭/).waitFor();
     assert.equal(calls.filter(c => c.method === 'PUT').length, 0, 'default/opening performs no writes');
     assert.equal(calls.filter(c => c.path.endsWith('/session')).length, 0, 'opening a dialog never requests a console session');
     await page.screenshot({ path: path.join(directory, 'accounts-default-all-day.png'), fullPage: true });

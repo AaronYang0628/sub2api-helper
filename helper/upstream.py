@@ -49,6 +49,17 @@ class UpstreamError(RuntimeError):
         self.retry_after = retry_after
 
 
+class UserKeyWriteRejected(UpstreamError):
+    """A documented rejection before the personal key mutation, not a transport error."""
+
+
+class UserKeyNotFound(UpstreamError):
+    """Official missing-key reason, distinct from an opaque ownership/route 404."""
+
+    def __init__(self):
+        super().__init__('sub2api 接口或对象不存在，请检查版本兼容性', 404)
+
+
 def _rate_limit(seconds: int) -> UpstreamError:
     return UpstreamError(f"sub2api 请求过于频繁，请在 {seconds} 秒后重试", 429, retry_after=seconds)
 
@@ -209,6 +220,28 @@ class Upstream:
         except httpx.HTTPError:
             # Exception strings can contain URLs or credentials. Do not echo.
             raise UpstreamError("无法连接 sub2api，请检查服务地址、网络及证书") from None
+        # Only the official key endpoints' explicit, pre-write refusals are safe
+        # to distinguish from a proxy error or a failed post-write readback.
+        if (token and response.status_code in (403, 404, 429) and len(response.content) <= 4096
+                and (path == '/api/v1/keys' and method == 'POST' or
+                     method in ('GET', 'PUT') and re.fullmatch(r'/api/v1/keys/[1-9][0-9]*', path))):
+            try:
+                error = response.json()
+            except (ValueError, RecursionError):
+                error = None
+            if isinstance(error, dict):
+                if method == 'GET':
+                    # The opaque ownership 404 has no reason and cannot prove deletion.
+                    if response.status_code == 404 and error.get('code') == 404 and error.get('reason') == 'API_KEY_NOT_FOUND':
+                        raise UserKeyNotFound()
+                elif response.status_code == 429 and error.get('code') == 'RATE_LIMITED':
+                    delay = _retry_seconds(response.headers.get('Retry-After', '').strip())
+                    raise UserKeyWriteRejected('原站请求过于频繁，未修改专用 Key', 429, retry_after=delay)
+                elif response.status_code == 403 and error.get('code') == 403:
+                    if error.get('reason') == 'GROUP_NOT_ALLOWED':
+                        raise UserKeyWriteRejected('原站不允许绑定该测试组，未修改专用 Key', 403)
+                    if error.get('reason') == 'API_KEY_COUNT_EXCEEDED':
+                        raise UserKeyWriteRejected('原站 Key 数量已达上限，未补建专用 Key', 403)
         if response.status_code == 429:
             seconds = _retry_seconds(response.headers.get("Retry-After", "").strip())
             usage_read = (path in _MONTHLY_PATHS.values() or path == '/api/v1/admin/dashboard/user-breakdown'
@@ -252,6 +285,8 @@ class Upstream:
                 raise UpstreamError('分页期间原站连接发生变化，请刷新后重试', 409)
             if not isinstance(payload, dict) or not isinstance(payload.get("items"), list) or type(payload.get("total")) is not int or payload["total"] < 0:
                 raise UpstreamError("sub2api 分页响应不兼容，已停止操作以避免遗漏对象")
+            if path == '/api/v1/keys' and payload.get('total_is_lower_bound', False) is not False:
+                raise UpstreamError('原站密钥清单总数不确定，无法确认完整列表')
             if expected_total is None:
                 expected_total = payload["total"]
             if expected_total != payload["total"]:
@@ -799,13 +834,19 @@ class Upstream:
         if binding != (self.base_url, self.binding_generation) or not self.probe_owns(owner_id, group_id, key_id):
             raise UpstreamError('原站连接或测试资源已变更，请重试', 409)
         rows = page.get('items') if isinstance(page, dict) else None
-        if (isinstance(rows, list) and len(rows) == 1 and isinstance(rows[0], dict)
-                and type(page.get('total')) is int and page['total'] == 1
-                and type(rows[0].get('id')) is int and rows[0]['id'] == key_id
-                and type(rows[0].get('user_id')) is int and rows[0].get('group_id') == group_id
-                and self._usable_benchmark_keys(rows, owner_id) and '*' not in rows[0]['key']):
+        if (isinstance(rows, list) and len(rows) == 1 and type(page.get('total')) is int and page['total'] == 1
+                and page.get('total_is_lower_bound', False) is False
+                and self.usable_probe_key(rows[0], key_id, group_id, owner_id)):
             return rows[0]['key']
         raise UpstreamError('无法核实指纹验证专用 Key，请检查测试分组和密钥', 409)
+
+    @classmethod
+    def usable_probe_key(cls, row, key_id, group_id, owner_id):
+        """Also usable for readback before registering a repaired key. Never returns the key."""
+        return (isinstance(row, dict) and type(row.get('id')) is int and row['id'] == key_id
+                and type(row.get('user_id')) is int and type(row.get('group_id')) is int
+                and row['group_id'] == group_id and bool(cls._usable_benchmark_keys([row], owner_id))
+                and '*' not in row['key'])
 
     @staticmethod
     def _usable_benchmark_keys(keys: list[dict[str, Any]], owner_id: int) -> list[dict[str, Any]]:

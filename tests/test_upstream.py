@@ -7,7 +7,7 @@ from zoneinfo import ZoneInfoNotFoundError
 
 import httpx
 
-from helper.upstream import Upstream, UpstreamError, canonical_locale, localized_group_name, safe_locale
+from helper.upstream import Upstream, UpstreamError, UserKeyNotFound, canonical_locale, localized_group_name, safe_locale
 
 
 def success(data):
@@ -144,6 +144,21 @@ class UpstreamTests(unittest.IsolatedAsyncioTestCase):
         rows[0]['user_id'] = 8
         with self.assertRaises(UpstreamError):
             await adapter.user_key_group_ids('user-jwt', 7)
+
+    async def test_only_reason_coded_personal_detail_404_is_missing_key_evidence(self):
+        adapter = await self.use_adapter(lambda _: httpx.Response(404, json=body))
+        valid = {'code': 404, 'reason': 'API_KEY_NOT_FOUND', 'message': 'do-not-echo'}
+        for body, path, method, missing in [
+            (valid, '/api/v1/keys/5', 'GET', True), (valid, '/api/v1/keys/5', 'PUT', False),
+            (valid, '/api/v1/keys', 'GET', False), ({'code': 404}, '/api/v1/keys/5', 'GET', False),
+            (valid | {'reason': 'NOT_FOUND'}, '/api/v1/keys/5', 'GET', False),
+            (valid | {'code': 0}, '/api/v1/keys/5', 'GET', False),
+        ]:
+            with self.assertRaises(UpstreamError) as error:
+                await adapter.request(method, path, token='ordinary')
+            self.assertEqual(isinstance(error.exception, UserKeyNotFound), missing)
+            self.assertEqual(error.exception.status, 404)
+            self.assertNotIn('do-not-echo', str(error.exception))
 
     async def test_user_key_group_reads_the_key_detail_with_the_callers_jwt_only(self):
         detail = {"id": 51, "user_id": 7, "key": "ordinary-key-secret", "name": "private Key label", "group_id": 3,

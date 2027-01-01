@@ -197,20 +197,26 @@
       el('div', { class: 'card table-scroll-container' },
         el('div', { class: 'card-header' }, el('div', {}, el('h2', {}, '测评配置'), catalogSummary), add),
         catalogControls, list, pagination));
-    const logs = { items: [], before: null, revision: 0, timezone: state.timezone };
+    const logSize = 10;
+    const logs = { items: [], cursors: [null], page: 0, revision: 0, timezone: state.timezone };
     const logCount = el('span', { class: 'caption' });
     const logConfig = el('select', { class: 'input', 'aria-label': '配置', onchange: () => invalidateLogs(true) }, el('option', { value: '' }, '全部配置'));
     const logFailures = el('input', { type: 'checkbox', checked: true, onchange: () => invalidateLogs(true) });
     const logOutput = el('div', { class: 'overflow-x-auto' });
     const logFeedback = el('p', { class: 'helper-gallery-admin-feedback', role: 'status' }, '滚动到此处加载生成日志…');
-    const copyFailures = button('复制全部失败', () => copyLogs(logs.items.filter(row => row.status === 'failed')), 'button small', 'clipboard');
-    copyFailures.title = '复制当前已加载的所有失败记录'; copyFailures.disabled = true;
-    const earlier = button('加载更早记录', () => loadLogs(logs.before), 'button small'); earlier.hidden = true;
+    const copyFailures = button('复制本页失败', () => copyLogs(logs.items.filter(row => row.status === 'failed')), 'button small', 'clipboard');
+    copyFailures.disabled = true;
+    const previousLog = button('上一页', () => loadLogs(logs.page - 1), 'button small');
+    const nextLog = button('下一页', () => loadLogs(logs.page + 1), 'button small');
+    const logPage = el('span', { class: 'table-pagination-summary', 'aria-current': 'page' });
+    const logPager = el('nav', { class: 'table-pagination', 'aria-label': '生成日志分页', hidden: true },
+      el('span', { class: 'table-pagination-info' }, `每页 ${logSize} 条`),
+      el('div', { class: 'button-group' }, previousLog, logPage, nextLog));
     const logPanel = el('section', { id: 'gallery-logs', class: 'card helper-gallery-logs', 'aria-label': '生成日志' },
       el('div', { class: 'card-header' }, el('div', {}, el('h2', {}, '生成日志'), el('p', { class: 'caption' }, '查看近期生成任务状态、错误信息与可复制的诊断摘要。')), copyFailures),
       el('div', { class: 'helper-gallery-log-bar' },
         el('div', { class: 'helper-gallery-log-filters' }, field('配置', logConfig), el('label', { class: 'check-row' }, logFailures, '仅看失败'), logCount)),
-      logOutput, logFeedback, earlier);
+      logOutput, logFeedback, logPager);
     const gallery = el('div', { class: 'helper-gallery-admin-gallery' }, el('p', { class: 'caption', role: 'status' }, '滚动到此处加载作品预览…'));
     const comparisonSummary = el('p', { class: 'caption' });
     const comparisonBody = el('div', { class: 'card-body' });
@@ -303,37 +309,47 @@
       if (findConfig(id(selected))) logConfig.value = selected;
       if (changed || selected !== logConfig.value) invalidateLogs();
     }
-    async function loadLogs(before = null) {
+    async function loadLogs(target) {
+      // A filter change starts a new cursor chain. Navigating back to page one is
+      // different: keep the current rows and cursor until the request succeeds.
+      const reset = target === undefined;
+      if (reset) {
+        target = 0; lazy.logsDirty = false;
+        logs.page = 0; logs.cursors = [null]; logs.items = [];
+        logOutput.replaceChildren(); logPager.hidden = true; logCount.textContent = '正在读取…';
+      }
+      if (target < 0 || target >= logs.cursors.length) return;
       const revision = ++logs.revision;
-      if (!before) lazy.logsDirty = false;
-      const query = new URLSearchParams({ failures: String(logFailures.checked), limit: '50' });
+      const query = new URLSearchParams({ failures: String(logFailures.checked), limit: String(logSize) });
       if (logConfig.value) query.set('config_id', logConfig.value);
-      if (before) query.set('before_id', before);
-      else { logOutput.replaceChildren(); logs.items = []; logs.before = null; earlier.hidden = true; logCount.textContent = '正在读取…'; }
-      copyFailures.disabled = true; earlier.disabled = true;
+      if (target) query.set('before_id', logs.cursors[target]);
+      copyFailures.disabled = previousLog.disabled = nextLog.disabled = true;
       say('正在读取生成日志…', '', logFeedback);
       try {
         const page = await request(`/gallery/logs?${query}`);
         if (state.destroyed || revision !== logs.revision) return;
-        if (!Array.isArray(page?.items)) throw new Error('生成日志响应不兼容。');
+        if (!Array.isArray(page?.items) || page.items.length > logSize) throw new Error('生成日志响应不兼容。');
         logs.timezone = page.timezone || state.timezone;
-        logs.items = before ? logs.items.concat(page.items) : page.items; logs.before = page.next_before_id;
+        logs.items = page.items; logs.page = target;
+        logs.cursors.length = target + 1;
+        if (page.next_before_id != null) logs.cursors.push(page.next_before_id);
         const failed = logs.items.filter(row => row.status === 'failed').length;
-        logCount.textContent = `最近 ${logs.items.length} 条 · 失败 ${failed} 条`;
-        if (logs.items.length) logOutput.replaceChildren(logTable());
+        logCount.textContent = `本页 ${logs.items.length} 条 · 失败 ${failed} 条`;
+        logOutput.replaceChildren(...(logs.items.length ? [logTable()] : []));
+        logPage.textContent = `第 ${target + 1} 页`;
+        logPager.hidden = !target && logs.cursors.length === 1;
         say(logs.items.length ? '' : '没有符合条件的生成记录。', '', logFeedback);
-        copyFailures.disabled = failed === 0; earlier.hidden = logs.before == null; earlier.disabled = false;
+        if (!reset) scrollToSection(logPanel);
       } catch (error) {
         if (state.destroyed || revision !== logs.revision) return;
-        if (before) {
-          // A failed later page keeps the loaded rows and the cursor, so the same click retries it.
-          copyFailures.disabled = !logs.items.some(row => row.status === 'failed'); earlier.hidden = !logs.before; earlier.disabled = false;
-        } else {
-          // Allow scrolling back into view to retry a failed initial load.
-          lazy.logsDirty = true;
-          logCount.textContent = '读取失败';
-        }
+        if (reset) { lazy.logsDirty = true; logCount.textContent = '读取失败'; }
         say(`生成日志读取失败：${errorText(error)}`, 'error', logFeedback);
+      } finally {
+        if (!state.destroyed && revision === logs.revision) {
+          copyFailures.disabled = !logs.items.some(row => row.status === 'failed');
+          previousLog.disabled = logs.page === 0;
+          nextLog.disabled = logs.page + 1 >= logs.cursors.length;
+        }
       }
     }
     const findConfig = configID => state.groups.find(config => id(config.config_id) === configID);

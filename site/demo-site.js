@@ -216,7 +216,7 @@
       placeholder: '搜索账号...', action: '添加账号', search: account => `${account.name} demo-account-${account.id}`, rows: () => data.accounts, pin: [1],
       columns: [
         ['ID', account => '#' + account.id],
-        ['账号名称', account => node('div', { class: 'ds-cell-main' },
+        ['名称', account => node('div', { class: 'flex flex-col' },
           node('div', { class: 'flex items-center gap-1' }, node('span', { class: TEXT_NAME }, account.name),
             account.type === 'apikey' ? node('button', { type: 'button', class: 'inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-lg text-primary-600 hover:bg-gray-100 dark:text-primary-400 dark:hover:bg-dark-700', title: SYNC, 'aria-label': SYNC, onclick: original }, icon('refresh', 'xs')) : null),
           node('span', { class: 'ds-cell-sub' }, `demo-account-${account.id}@example.invalid`))],

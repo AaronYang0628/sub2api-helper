@@ -139,6 +139,37 @@ class NativeApiTests(unittest.TestCase):
         self.assertEqual(self.upstream.writes, [])
         self.assertFalse(self.upstream.accounts[0]["schedulable"])
 
+    def test_native_dispatch_hint_without_job_uses_only_the_current_directory(self):
+        row = self.upstream.accounts[0]
+        row.update(status='active', schedulable=True, temp_unschedulable_until='2027-01-01T18:00:00+08:00',
+                   temp_unschedulable_reason='{"source":"account_scheduling_threshold","threshold_percent":95,'
+                                             '"window":"5h","error_message":"private"}',
+                   credentials={'secret': 'private'}, error_message='private')
+        with patch('helper.native_api.datetime') as clock:
+            clock.now.return_value = datetime(2027, 1, 1, 9, 30, tzinfo=timezone.utc)
+            response = self.client.get(self.path)
+            self.assertEqual(response.status_code, 200)
+            self.assertTrue(response.json()['schedulable'])
+            self.assertNotIn('fingerprint', response.json())
+            self.assertNotIn('private', response.text)
+            self.assertEqual(response.json()['dispatch_block'], {
+                'reason': '账号用量已达到原站 95% 自动停调阈值（5 小时窗口）', 'until': '2027-01-01T10:00:00+00:00'})
+            self.assertEqual(self.upstream.account_reads, 1)
+            clock.now.return_value = datetime(2027, 1, 1, 10, tzinfo=timezone.utc)
+            self.assertNotIn('dispatch_block', self.client.get(self.path).json())
+            self.assertEqual(self.upstream.account_reads, 2)
+        self.assertEqual(self.store.list('schedules'), [])
+        self.assertEqual(self.upstream.writes, [])
+
+    def test_native_unknown_dispatch_status_does_not_leak_account_errors(self):
+        self.upstream.accounts[0].update(status='private', schedulable=True, error_message='private')
+        response = self.client.get(self.path)
+        self.assertEqual(response.status_code, 200)
+        self.assertNotIn('private', response.text)
+        self.assertIn('无法确认', response.json()['dispatch_block']['reason'])
+        self.assertIsNone(response.json()['dispatch_block']['until'])
+        self.assertEqual(self.upstream.writes, [])
+
     def test_authentication_dependency_applies_to_every_action(self):
         self.client.headers.clear()
         calls = [("get", self.path, None), ("put", self.path, {"mode": "all_day"}),

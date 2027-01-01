@@ -313,7 +313,7 @@
     const locale = path.startsWith(EXCHANGE) && exchangeLocale();
     if (!credential) throw new Error('请先登录 sub2api。');
     // First-time provisioning verifies the group, account and Key in several upstream round trips.
-    const timeout = path.endsWith('/fingerprint/confirm') ? 60000 : 15000;
+    const timeout = path.endsWith('/fingerprint/confirm') || path.includes('/fingerprint/resources/') ? 60000 : 15000;
     const controller = new AbortController(), timer = setTimeout(() => controller.abort(), timeout);
     // A caller may abandon a read it no longer waits for; an answer that still comes back changes nothing.
     const abandon = () => controller.abort();
@@ -334,7 +334,11 @@
         // A notice can appear above any list. Its access errors belong to the
         // poll, not to the scheduling or mail buttons underneath the popup.
         if (!path.startsWith('/native/') && !path.includes('/fingerprint') && (kind === 'accounts' || kind === 'users') && !signal?.aborted && currentKind() === kind && token() === credential && (response.status === 401 || response.status === 403)) { state.phase = 'error'; state.error = detail; scheduleScan(); }
-        throw Object.assign(new Error(detail), { status: response.status });
+        const error = Object.assign(new Error(detail), { status: response.status });
+        if (response.status === 409 && path.includes('/fingerprint/') && ['dispatch_paused', 'resource_issue'].includes(data?.detail?.code)) {
+          error.code = data.detail.code; error.until = data.detail.until;
+        }
+        throw error;
       }
       return data;
     } catch (error) {
@@ -632,9 +636,15 @@
       .replaceAll('{last_used_at}', user.last_used_at || '暂无记录')
       .replaceAll('{balance}', balance);
   }
+  // A snapshot, not a local gate: the next manual test checks the upstream account again.
+  function dispatchNote(text, until) {
+    const end = formatMailTime(until);
+    return message(text + (end ? ` 本次限制截至 ${end}（本地时间）。` : ''), 'warning');
+  }
   // This panel is a sibling of the schedule form. Its preview never saves a schedule,
   // and a shared (read-only) time window doesn't prevent managing this account's test.
-  function fingerprintPanel(view, id, submit, initial, saved) {
+  function fingerprintPanel(view, id, submit, schedule, saved, switchNote) {
+    const { fingerprint: initial, dispatch_block: block } = schedule;
     const path = `/accounts/${id}/fingerprint`, identity = state.observedToken;
     const summary = element('summary', {}, '定时指纹验证');
     const status = element('div', { class: 'helper-fp-status', 'aria-live': 'polite' });
@@ -650,12 +660,39 @@
     const api = select('api', [['responses', 'Responses'], ['cc', 'Chat Completions'], ['message', 'Messages'], ['gemini', 'Gemini']]);
     const method = select('method', [['text', '文字指纹'], ['image', '图片指纹（需视觉能力）'], ['double', '连续两轮文字复测']]);
     const interval = select('interval_minutes', [30, 60, 120, 360, 720, 1440].map(n => [n, n === 30 ? '30 分钟' : `${n / 60} 小时`]));
+    const strategies = { pessimistic: '悲观', optimistic: '乐观' };
+    const strategy = select('strategy', Object.entries(strategies));
+    const threshold = input('threshold', '', 'number', { min: 1, max: 100, step: 1, required: true, inputmode: 'numeric' });
+    const policyNote = message('');
+    const draftPolicy = () => ({ strategy: strategy.value, threshold: threshold.valueAsNumber });
+    const validPolicy = item => Object.hasOwn(strategies, item.strategy) && Number.isInteger(item.threshold) && item.threshold >= 1 && item.threshold <= 100;
+    const policyLabel = item => `${strategies[item.strategy]}策略 · 置信度阈值 ${item.threshold}%`;
+    function policyText(item) {
+      const condition = `${strategies[item.strategy]}策略：模型不符或置信度低于 ${item.threshold}% 均算异常。`;
+      const action = item.strategy === 'optimistic'
+        ? '前两次异常后各等 10 分钟复测，两种异常可交替，连续 3 次异常才停止整个账号的新调度。定时验证通过、无有效结果或因原站停调跳过时，计数清零，不补测。'
+        : '定时验证一旦异常，立即停止整个账号的新调度。无有效结果时仅提示。';
+      return condition + action + (item.method === 'double' ? '连续两轮文字复测只算一次验证。' : '');
+    }
     const controls = element('div', { class: 'helper-native-shared-actions' });
     const fields = element('fieldset', { class: 'helper-native-form', hidden: true },
       element('div', { class: 'helper-native-two' }, modelField, field('接口协议', api)),
       element('div', { class: 'helper-native-two' }, field('验证方法', method), field('验证间隔', interval)),
-      message('立即验证只试测，不改调度。定时验证发现模型不符或置信度低于 95% 时，会停止整个账号的新调度。无有效结果时仅提示。'), controls);
-    panel.append(element('div', { class: 'helper-native-more-body' }, status, fields, notice));
+      element('div', { class: 'helper-native-two' }, field('隔离策略', strategy), field('置信度阈值（%）', threshold)),
+      policyNote, message('立即验证仅按当前填写的参数试测，不改调度、连续异常次数或复测安排。'), controls);
+    const content = element('div', { class: 'helper-native-more-body' }, status, fields, notice);
+    panel.append(content);
+    // Keep one notice, including when opening directly from a fingerprint mark or link.
+    let restriction;
+    function showRestriction(note, byControls = false) {
+      restriction?.remove();
+      restriction = note;
+      if (!note) return;
+      if (!panel.open) switchNote.after(note);
+      else if (byControls) notice.before(note);
+      else content.prepend(note);
+    }
+    if (block?.reason) showRestriction(dispatchNote(`${block.reason}。原站不可调度时，Helper 不发起指纹检测。`, block.until));
     let data, busy = false, timer;
     const primary = (text, action) => button(text, action, 'btn btn-primary btn-sm');
     const secondary = (text, action) => button(text, action, 'btn btn-secondary btn-sm');
@@ -663,9 +700,14 @@
     const test = secondary('立即验证', () => preview('test'));
     const enable = primary('启用定时验证', () => preview('enable'));
     function updateSelection() {
-      test.disabled = enable.disabled = model.disabled || !model.value || model.selectedOptions[0]?.disabled;
+      const policy = draftPolicy(), valid = validPolicy(policy);
+      threshold.setAttribute('aria-invalid', String(!valid));
+      policyNote.classList.toggle('error', !valid);
+      policyNote.textContent = valid ? policyText({ ...policy, method: method.value }) : '请选择隔离策略，置信度阈值须为 1 到 100 的整数。';
+      test.disabled = enable.disabled = !valid || model.disabled || !model.value || model.selectedOptions[0]?.disabled;
     }
-    model.addEventListener('change', updateSelection);
+    for (const picker of [model, strategy, method]) picker.addEventListener('change', updateSelection);
+    threshold.addEventListener('input', updateSelection);
     async function loadModels() {
       if (!live()) return;
       modelNote.replaceChildren();
@@ -696,27 +738,33 @@
       updateSelection();
     }
     const modeLabel = job => !job.enabled ? '未启用' : job.needs_reselection ? '已暂停' : '已启用';
+    // A manual test can replace last without changing the scheduled streak or its deadline.
+    const rechecking = job => job.enabled && !job.needs_reselection && !job.isolated && [1, 2].includes(job.streak);
     const skipped = job => job.enabled && !job.needs_reselection && !job.running && !job.isolated &&
       Date.parse(job.last_skip?.at) > (job.last ? Date.parse(job.last.at) : 0);
     function renderSummary(job) {
       const { last, isolated, running } = job;
       summary.textContent = `定时指纹验证 · ${modeLabel(job)}`;
-      const skippedLatest = skipped(job), failed = last?.status === 'failed' && !skippedLatest;
-      const flag = isolated ? (job.stop_unconfirmed ? '隔离中 · 停调度待确认' : '已隔离')
-        : running ? '正在验证' : skippedLatest ? '最近一轮已跳过' : failed ? `上次${last.manual ? '试测' : '验证'}未通过`
-        : last?.status === 'error' ? '上次无有效结果' : job.needs_reselection ? '请重选模型' : '';
-      if (flag) summary.append(element('span', { class: 'helper-fp-flag', 'data-tone': isolated || failed && !running ? 'failed' : running ? 'running' : 'error' }, flag));
+      const flag = (text, tone = 'error') => summary.append(element('span', { class: 'helper-fp-flag', 'data-tone': tone }, text));
+      if (isolated) flag(job.stop_unconfirmed ? '隔离中 · 停调度待确认' : '已隔离', 'failed');
+      else if (rechecking(job)) flag(`连续异常 ${job.streak}/3 · ${running ? '正在验证' : '待复测'}`, 'recheck');
+      else if (running) flag('正在验证', 'running');
+      else if (skipped(job)) flag('最近一轮已跳过');
+      else if (last?.status === 'failed') flag(`上次${last.manual ? '试测' : '验证'}未通过`, 'failed');
+      else if (last?.status === 'error') flag('上次无有效结果');
+      else if (job.needs_reselection) flag('请重选模型');
     }
     if (initial) renderSummary(initial);
     function resultBox(last) {
-      const passed = last.status === 'passed', failed = last.status === 'failed';
+      const passed = last.status === 'passed', failed = last.status === 'failed', recheck = last.status === 'recheck';
       const source = last.manual === true ? '试测' : last.manual === false ? '定时验证' : '验证';
-      const label = passed ? '通过' : failed ? '未通过' : '无有效结果';
-      const title = `${source}${label}${failed && last.message ? ' · ' + last.message : ''}`;
-      const box = element('div', { class: 'helper-fp-result', 'data-tone': passed ? 'passed' : failed ? 'failed' : 'error' },
+      const label = passed ? '通过' : failed ? '未通过' : recheck ? '异常' : '无有效结果';
+      const title = `上次${source}${label}${(failed || recheck) && last.message ? ' · ' + last.message : ''}`;
+      const tone = passed || failed || recheck ? last.status : 'error';
+      const box = element('div', { class: 'helper-fp-result', 'data-tone': tone },
         element('div', { class: 'helper-fp-heading' }, element('strong', {}, icon(passed ? 'check' : 'alert'), title),
           element('time', {}, time(last.at))));
-      if (!passed && !failed && last.message) box.append(element('p', {}, last.message));
+      if (tone === 'error' && last.message) box.append(element('p', {}, last.message));
       const details = element('dl');
       const add = (key, value) => details.append(element('dt', {}, key), element('dd', {}, value));
       add('请求模型', last.model || '未记录');
@@ -725,13 +773,19 @@
         const label = [...picker.options].find(option => option.value === last[picker.name])?.textContent;
         if (label) add(name, label);
       }
+      if (validPolicy(last)) {
+        add('当次策略', policyLabel(last));
+        if (last.manual === false && last.strategy === 'optimistic' && [1, 2, 3].includes(last.streak)) {
+          add('当时连续异常', `${last.streak}/3`);
+        }
+      }
       if (Number.isSafeInteger(last.round) && last.round > 0) add('验证轮次', `第 ${last.round} 轮`);
       if (Number.isSafeInteger(last.elapsed_ms) && last.elapsed_ms >= 0) add('耗时', `${last.elapsed_ms / 1000} 秒`);
       if (last.prediction) add('识别模型', last.prediction);
       if (Number.isFinite(last.probability)) add('识别置信度', `${+(last.probability * 100).toFixed(6)}%`);
       box.append(details);
-      if (!passed && !failed) box.append(element('p', {}, '无法据此判断模型是否匹配。已发出的请求仍可能计费，不会自动重试。'));
-      if (last.manual) box.append(element('p', {}, '本次试测未改变账号调度。'));
+      if (tone === 'error') box.append(element('p', {}, '无法据此判断模型是否匹配。已发出的请求仍可能计费，不会自动重试。'));
+      if (last.manual) box.append(element('p', {}, '上次试测未改变账号调度、连续异常次数或复测安排。'));
       else if (failed && !data.isolated) box.append(element('p', {}, '当前未隔离此账号。'));
       return box;
     }
@@ -739,18 +793,22 @@
       if (typeof result?.enabled !== 'boolean' || typeof result.isolated !== 'boolean') throw new Error('指纹验证状态不完整。');
       const first = !data, runningChanged = data && !!data.running !== !!result.running;
       if (runningChanged || (first && initial?.running && !result.running)) saved();
-      data = result;
+      data = { strategy: 'pessimistic', threshold: 95, ...result };
       if (first) {
         api.value = result.api || 'responses'; method.value = result.method || 'text'; interval.value = result.interval_minutes || 30;
+        strategy.value = data.strategy; threshold.value = data.threshold;
         loadModels();
       }
       const { enabled, isolated, resource, last, running } = data;
       renderSummary(data);
+      const pending = rechecking(data);
       const named = (name, id) => (name || '未创建') + (id ? `（#${id}）` : '');
-      const lines = [element('div', {}, `定时验证：${modeLabel(data)} · 下次：${time(data.next_at)}`),
+      const lines = [element('div', {}, `定时验证：${modeLabel(data)}${enabled && validPolicy(data) ? ' · ' + policyLabel(data) : ''}${pending ? '' : ' · 下次：' + time(data.next_at)}`),
         element('div', {}, `单账号分组：${named(resource?.group_name, resource?.group_id)}`),
         element('div', {}, `专用普通 Key：${named(resource?.key_name, resource?.key_id)}`)];
       status.replaceChildren();
+      if (pending) status.append(message(`定时验证连续异常 ${data.streak}/3，尚未隔离。` +
+        (data.rechecking ? '正在复测。' : `下次复测：${time(data.next_at)}（本地时间）。`), 'warning'));
       if (running) status.append(loadingMessage('正在验证，完成后将自动更新结果…'));
       if (isolated) status.append(message(`Helper 已隔离此账号。${data.stop_unconfirmed ? '原站停止调度尚未确认，请立即核对调度开关！' : '已确认停止新调度。'}停用验证不会解除隔离。`, 'error'));
       if (data.last_skip) {
@@ -770,7 +828,7 @@
       if (resource && !resource.ready) {
         const stage = { creating_group: '测试组创建结果不明', group_created: '已创建测试组', binding_account: '账号绑定待确认',
           account_bound: '已绑定账号', creating_key: 'Key 创建结果不明', key_created: '已创建 Key', binding_key: 'Key 绑定待确认',
-          disabling_key: 'Key 停用待确认', key_disabled: '未绑定的 Key 已停用' }[resource.stage];
+          disabling_key: 'Key 停用待确认', key_disabled: '未绑定的 Key 已停用', repair_pending: '专用 Key 修复结果待核对' }[resource.stage];
         status.append(message(`资源尚未就绪（${stage || '待核对'}）。请先核对原站的分组和 Key，切勿重复创建。`, 'warning'));
       }
       fields.hidden = false;
@@ -778,6 +836,9 @@
       if (!running && !isolated) {
         enable.textContent = enabled ? '更新定时验证' : resource?.ready ? '启用定时验证' : '创建专属测试组并启用';
         controls.append(test, enable);
+      }
+      if (!running && resource?.key_id && resource.group_id) {
+        controls.append(secondary('检查测试资源', () => load('/resources/check')));
       }
       if (enabled) controls.append(secondary('停用验证', () => confirmChange('disable')));
       if (isolated) controls.append(secondary('解除隔离', () => confirmChange('release')));
@@ -792,16 +853,40 @@
     async function load(operation = '', body) {
       if (!live() || busy || (!operation && !panel.open)) return;
       busy = fields.disabled = true;
+      let rejected = false;
       clearTimeout(timer);
       notice.replaceChildren(loadingMessage(operation ? '正在提交，请勿重复操作…' : '正在读取指纹验证状态…'));
       try {
         let result = await request(path + operation, operation ? 'POST' : 'GET', body);
         if (!live()) return;
+        if (operation === '/resources/check') {
+          fields.disabled = false;
+          if (!result?.message || typeof result.message !== 'string') throw new Error('测试资源检查结果不完整。');
+          notice.replaceChildren(message(result.message, result.action || !result.ok ? 'warning' : 'success'));
+          if (['activate', 'bind', 'bind_activate', 'replace', 'reconcile'].includes(result.action)) {
+            const label = result.action === 'reconcile' ? '核对修复结果' : '修复专用 Key';
+            notice.append(secondary(label, () => load('/resources/preview', { action: result.action })));
+          }
+          if (panel.open) notice.scrollIntoView({ block: 'nearest' });
+          return;
+        }
+        if (operation === '/resources/preview') {
+          if (!result?.token || result.action !== body.action || typeof result.message !== 'string' || !result.message) {
+            throw new Error('修复预览不完整，请重新检查测试资源。');
+          }
+          const label = result.action === 'reconcile' ? '确认更新登记' : '确认修复专用 Key';
+          confirmBox(label, [`账号 #${id}`, result.message, '请勿同时在原站编辑这些资源。'],
+            () => load('/resources/confirm', { token: result.token }));
+          if (panel.open) notice.scrollIntoView({ block: 'nearest' });
+          return;
+        }
         if (operation === '/preview') {
           if (!result?.token || typeof result.ready !== 'boolean' || !Array.isArray(result.original_groups) ||
               !result.group_name || !result.key_name || result.requests !== (body.method === 'double' ? 6 : 3)) {
             throw new Error('预览信息不完整，请重新预览。');
           }
+          // A test preview rechecked dispatch; enabling a plan did not.
+          if (body.action === 'test') showRestriction(null);
           if (body.action !== 'test' || !result.ready) return showPreview(result, body);
           // Keep the same busy lock and single-use token through both requests.
           if (!panel.open) { notice.replaceChildren(); fields.disabled = false; return; }
@@ -810,24 +895,48 @@
           if (!live()) return;
         }
         notice.replaceChildren();
+        const previousResource = data?.resource;
         render(result);
         fields.disabled = false;
-        if (operation && !result.running) notice.append(message('指纹验证设置已更新。', 'success'));
+        if (operation === '/resources/confirm') {
+          notice.append(message('专用 Key 已核对并更新，未发起试测。', 'success'));
+          if (!previousResource?.ready || previousResource.key_id !== result.resource?.key_id) {
+            clearResources(); scheduleScan();
+          }
+        } else if (operation && !result.running) notice.append(message('指纹验证设置已更新。', 'success'));
       } catch (error) {
         if (!live()) return;
+        if (error.code === 'dispatch_paused' && (operation === '/preview' || operation === '/confirm')) {
+          rejected = true;
+          fields.disabled = false;
+          notice.replaceChildren();
+          showRestriction(dispatchNote(errorMessage(error), error.until), true);
+          if (panel.open) restriction.scrollIntoView({ block: 'nearest' });
+          return;
+        }
+        if (operation.startsWith('/resources/') || error.code === 'resource_issue') {
+          fields.disabled = false;
+          const uncertain = operation === '/resources/confirm' && (!error.status || error.status >= 500);
+          if (error.code === 'resource_issue' && body?.action === 'test') showRestriction(null);
+          notice.replaceChildren(message(uncertain ? '修复结果待核对，请检查测试资源，勿重复提交。' : errorMessage(error), 'error'));
+          if (!data?.resource?.key_id) notice.append(secondary('重新读取状态', () => load()));
+          if (panel.open) notice.scrollIntoView({ block: 'nearest' });
+          return;
+        }
         const unknown = operation && operation !== '/preview' && (!error.status || error.status >= 500);
         notice.replaceChildren(message(unknown ? '无法确认操作结果，请先重新读取状态并核对资源，勿重复提交。' : errorMessage(error), 'error'),
           secondary('重新读取状态', () => load()));
         if (operation === '/preview') fields.disabled = false;
       } finally {
-        if (operation && operation !== '/preview') saved();
+        if (['/confirm', '/disable', '/release'].includes(operation) && !rejected) saved();
         busy = false; poll();
       }
     }
     function preview(action) {
-      if (fields.disabled || model.disabled || !model.value || model.selectedOptions[0].disabled) return;
+      const policy = draftPolicy();
+      if (fields.disabled || model.disabled || !model.value || model.selectedOptions[0].disabled || !validPolicy(policy)) return;
       load('/preview', { model: model.value, api: api.value,
-        method: method.value, interval_minutes: Number(interval.value), action });
+        method: method.value, interval_minutes: Number(interval.value), ...policy, action });
     }
     function confirmBox(label, lines, action) {
       fields.disabled = true;
@@ -839,11 +948,13 @@
     }
     function showPreview(result, settings) {
       const test = settings.action === 'test';
+      const extra = !test && settings.strategy === 'optimistic'
+        ? `异常时最多额外复测 2 次，每次都是完整验证，最多发出 ${result.requests} 次模型请求，含首次共计最多 ${result.requests * 3} 次请求。` : '';
       confirmBox(test ? '创建测试资源并验证' : '确认启用定时验证', [
         `账号 #${id} · ${settings.model} · ${method.selectedOptions[0].textContent} · ${api.selectedOptions[0].textContent}`,
         `保留原分组：${result.original_groups.map(n => '#' + n).join('、') || '无'}。${result.ready ? '复用' : '准备'}专属测试组「${result.group_name}」和普通 Key「${result.key_name}」。请勿同时在原站编辑此账号。`,
-        `${test ? '仅本次' : `每 ${settings.interval_minutes} 分钟验证一次，每次`}最多发出 ${result.requests} 次模型请求，消耗真实额度并占用账号并发。`,
-        test ? '本次只显示结果，不改变定时设置或调度。' : '指纹不匹配或置信度低于 95% 时，停止整个账号的新调度，需手动解除隔离。',
+        `${test ? '仅本次' : `每 ${settings.interval_minutes} 分钟验证一次，每次`}最多发出 ${result.requests} 次模型请求，消耗真实额度并占用账号并发。${extra}`,
+        test ? `${policyLabel(settings)}。本次只显示试测结果，不改变定时设置、账号调度、连续异常次数或复测安排。` : policyText(settings) + '隔离后需手动解除。',
       ], () => load('/confirm', { token: result.token }));
     }
     function confirmChange(action) {
@@ -854,6 +965,7 @@
     }
     panel.addEventListener('toggle', () => {
       submit.textContent = panel.open ? '保存启停时段' : '保存设置';
+      if (restriction) showRestriction(restriction);
       if (panel.open && !data) load(); else poll();
     });
     view.dialog.addEventListener('close', () => clearTimeout(timer), { once: true });
@@ -994,7 +1106,8 @@
       start.addEventListener('input', updateSummary); end.addEventListener('input', updateSummary);
       zone.addEventListener('input', updateSummary); weekdays.addEventListener('change', updateSummary);
       updateMode();
-      form.append(...[message(`账号 #${id} · 当前参与调度：${data.schedulable ? '开启' : '关闭'}。打开窗口不会改变当前状态。`),
+      const switchNote = message(`账号 #${id} · 打开时原站调度开关：${data.schedulable ? '开启' : '关闭'}。实际能否调度由原站决定。`);
+      form.append(...[switchNote,
         data.conflict ? message(data.conflict, 'warning') : null,
         sharedCard,
         data.last_error ? message(`最近执行错误：${data.last_error}，请检查执行记录。`, 'warning') : null,
@@ -1029,7 +1142,7 @@
         } catch (error) { if (view.current()) { feedback.textContent = errorMessage(error); feedback.hidden = false; } }
         finally { submit.disabled = readOnly || (useRule.checked && !enabledSchedules.length); saved(); }
       });
-      const panel = fingerprintPanel(view, id, submit, data.fingerprint, saved);
+      const panel = fingerprintPanel(view, id, submit, data, saved, switchNote);
       view.body.replaceChildren(form, panel);
       view.footer.replaceChildren(button('取消', closeDialog), submit);
       if (expand) {
@@ -1170,13 +1283,13 @@
     const content = field.parentElement, actions = content?.lastElementChild;
     if (!id || !actions || actions.hasAttribute('data-field') || actions === field) return null;
     const group = actions.querySelector(':scope > div');
-    return group?.querySelector('button:not([data-helper-native-action])') ? { row: card, group, id, mobile: true } : null;
+    return group?.querySelector('button:not([data-helper-native-action], [data-helper-plan])') ? { row: card, group, id, mobile: true } : null;
   }
   function rows() {
     const result = [];
     for (const row of document.querySelectorAll(`${TABLE} .table-wrapper > table > tbody > tr[data-row-id]`)) {
       const id = validID(row.dataset.rowId), group = row.querySelector(':scope > td:last-child > div');
-      if (id && visible(row) && group?.querySelector('button:not([data-helper-native-action])')) result.push({ row, group, id, mobile: false });
+      if (id && visible(row) && group?.querySelector('button:not([data-helper-native-action], [data-helper-plan])')) result.push({ row, group, id, mobile: false });
     }
     for (const field of document.querySelectorAll(`${TABLE} [data-field="id"]`)) {
       const card = field.parentElement?.parentElement;
@@ -1195,9 +1308,14 @@
     // DataTable can fall back to the row index if its ID is missing. Only in that
     // ambiguous case, corroborate the value using the visible native ID column.
     if (!row.matches('tr[data-index]') || row.dataset.index !== id) return id;
+    const labels = currentKind() === 'accounts' ? ['ID', '账号ID', 'Account ID'] : ['ID'];
+    const cell = columnCell(row, labels);
+    return cell && (currentKind() !== 'accounts' || visible(cell)) && cell.textContent.trim() === `#${id}` ? id : null;
+  }
+  function columnCell(row, labels) {
     const headers = [...(row.closest('table')?.tHead?.rows[0]?.cells || [])];
-    const column = headers.findIndex(h => h.textContent.trim() === 'ID');
-    return column >= 0 && row.cells[column]?.textContent.trim() === `#${id}` ? id : null;
+    const matching = headers.filter(h => labels.includes(h.textContent.trim()));
+    return matching.length === 1 ? row.cells[matching[0].cellIndex] : null;
   }
   function guideAnchor(group, kind) {
     if (kind === 'groups') {
@@ -1447,6 +1565,22 @@
       .filter(b => !b.hasAttribute('data-helper-native-action') && SYNC_LABELS.includes(b.title) && b.getAttribute('aria-label') === b.title && visible(b));
     return found.length === 1 ? found[0] : null;
   }
+  function accountNameAnchor({ row, mobile }) {
+    // OAuth rows have no upstream sync button. Match only the name line of
+    // AccountsView's cell-name slot, never the displayed name or email itself.
+    let cell;
+    if (mobile) {
+      const fields = row.querySelectorAll('[data-field="name"]');
+      if (fields.length === 1) cell = fields[0].lastElementChild;
+    } else cell = columnCell(row, ['名称', 'Name']);
+    if (!cell || !visible(cell)) return null;
+    const lines = cell.querySelectorAll(':scope > .flex.flex-col > .flex.items-center.gap-1');
+    if (lines.length !== 1 || !visible(lines[0]) || lines[0].querySelector('button:not([data-helper-plan])')) return null;
+    const name = lines[0].firstElementChild;
+    // The optional homepage link is inside a tooltip wrapper. Place the mark
+    // beside that wrapper, not inside the link/tooltip's interactive content.
+    return name && visible(name) && (name.matches('span.font-medium, a.font-medium') || name.querySelector('a.font-medium')) ? name : null;
+  }
   function rowPlanID(node) {
     // The ID the mark's row shows now, corroborated like a guide row should DataTable have fallen back to an index.
     const row = node.closest('tr[data-row-id], [data-helper-native-card]');
@@ -1491,9 +1625,10 @@
         markPlan(action, detail, text ? '账号定时设置（已启用）' : '账号定时设置', fp);
         stale.delete(action);
       }
-      // Only the action is highlighted when the native anchor is missing or ambiguous. Reuse
-      // buttons in place: swapping the two on each observer scan would start a mutation loop.
-      let anchor = syncAnchor(info.row);
+      // Preserve the existing clock placement. Fingerprints also work on
+      // OAuth rows, or beside our action if the name column is unavailable.
+      const sync = syncAnchor(info.row);
+      let anchor = sync || (fp && (accountNameAnchor(info) || action));
       if (!anchor) continue;
       function place(css, glyph, detail, label, fingerprint) {
         let node = info.row.querySelector(`.${css}`);
@@ -1505,7 +1640,7 @@
         markPlan(node, detail, label, fingerprint);
         stale.delete(node); anchor = node;
       }
-      if (text) place(ALARM, 'alarm', text, '定时已启用');
+      if (text && sync) place(ALARM, 'alarm', text, '定时已启用');
       if (fp) place(PRINT, fp.kind === 'isolated' ? 'alert' : 'fingerprint', fp.text, fp.title, fp);
     }
     // Includes rows that have lost (or changed) their ID since the previous frame.

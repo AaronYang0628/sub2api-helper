@@ -14,6 +14,7 @@ from pydantic import Field, ValidationError, field_validator, model_validator
 from .balance_marks import BalanceFlagDismiss, WalletDirectory, project_user
 from .email_templates import builtin_templates, resolve_template, template_color
 from .engine import in_window, parse_time
+from .fingerprint_dispatch import dispatch_block
 from .mailer import SEND_FAILED
 from .schemas import Email, Input, Schedule
 from .upstream import UpstreamError
@@ -294,7 +295,10 @@ def install_native_api(app, store, upstream, mailer, engine, config_provider, na
         async with engine._tick_lock:
             row = await account(account_id)
             plan, conflict, shared_plan = ownership(account_id)
-            result = describe(row, plan, conflict, shared_plan)
+            now = datetime.now(timezone.utc)
+            result = describe(row, plan, conflict, shared_plan, now)
+            if block := dispatch_block(row, account_id, now):
+                result['dispatch_block'] = block
             if engine.fingerprints:
                 summary = engine.fingerprints.describe(account_id, summary=True)
                 if summary:

@@ -45,6 +45,10 @@ class FingerprintResourceTests(unittest.IsolatedAsyncioTestCase):
         self.owner, self.role, self.mode = 1, 'admin', 'standard'
         self.intercept = lambda method, path, data: None
         self.bind_error = False
+        self.missing_reason = 'API_KEY_NOT_FOUND'
+        self.created_keys = []
+        self.allowed = [10]
+        self.refusal = None
 
     def reopen(self):
         return ProbeResources(self.store, self.upstream, lambda: self.site, lambda: self.generation)
@@ -55,7 +59,7 @@ class FingerprintResourceTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(request.headers.get('x-api-key'), 'fixture-admin')
             self.assertNotIn('authorization', request.headers)
         else:
-            self.assertTrue(path.startswith(KEYS) or path == '/api/v1/auth/me')
+            self.assertTrue(path.startswith(KEYS) or path in ('/api/v1/auth/me', '/api/v1/groups/available'))
             self.assertNotIn('x-api-key', request.headers)
             self.assertEqual(request.headers.get('authorization'), 'Bearer ' + JWT)
 
@@ -71,6 +75,8 @@ class FingerprintResourceTests(unittest.IsolatedAsyncioTestCase):
             body = json.loads(request.content)
             self.writes.append((method, path, body))
             self.assertFalse(self.resources.inventory()[0]['ready'])  # persisted intent before each mutation
+            if self.refusal:
+                return self.refusal
         else:
             self.reads.append(path)
         if path == '/api/v1/auth/me':
@@ -101,18 +107,26 @@ class FingerprintResourceTests(unittest.IsolatedAsyncioTestCase):
             data = self.groups[10]
         elif path == GROUPS + '/10/api-keys':
             data = page(k for k in self.keys.values() if k['group_id'] == 10)
+        elif path == '/api/v1/groups/available':
+            data = [dict(id=gid, status='active') for gid in self.allowed]
         elif path == KEYS and method == 'POST':
             self.assertRegex(request.headers.get('Idempotency-Key', ''), '^helper-fpd-[0-9a-f]{64}$')
-            self.assertEqual(body, {'name': '指纹测试-A42'})
-            data = self.keys[6] = dict(id=6, user_id=1, name=body['name'], key='fixture-probe',
-                                       group_id=None, status='active')
+            self.created_keys.append(request.headers['Idempotency-Key'])
+            kid = len(self.created_keys) + 5
+            self.assertEqual(body, {'name': '指纹测试-A42'} | ({} if kid == 6 else {'group_id': 10}))
+            data = self.keys[kid] = dict(id=kid, user_id=1, name=body['name'], key='fixture-probe',
+                                         group_id=body.get('group_id'), status='active')
         elif path == KEYS or path == ADMIN + '/users/1/api-keys':
             data = page(self.keys.values())
-        elif path == KEYS + '/6':
+        elif path.startswith(KEYS + '/'):
+            kid = int(path.split('/')[-1])
+            if kid not in self.keys:
+                return httpx.Response(404, json={'code': 404, 'reason': self.missing_reason, 'message': 'private'})
             if method == 'PUT':
-                self.assertEqual(body, {'status': 'inactive'})
-                self.keys[6].update(body)
-            data = self.keys[6]
+                if self.resources.inventory()[0]['stage'] != 'repair_pending':
+                    self.assertEqual(body, {'status': 'inactive'})
+                self.keys[kid].update(body)
+            data = self.keys[kid]
         elif path == ADMIN + '/api-keys/6' and method == 'PUT':
             self.assertEqual(body, {'group_id': 10})
             if not self.bind_error:
@@ -361,6 +375,171 @@ class FingerprintResourceTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(self, 'owner', 2), self.assertRaises(UpstreamError):
             await self.resources.validate_resume(42, 1)
         self.assertFalse(self.writes)
+
+    async def test_confirmed_repair_only_updates_the_original_ordinary_key(self):
+        await self.prepare()
+        self.writes.clear()
+        baseline = deepcopy((self.accounts, self.groups, self.keys[5]))
+        for action, status, gid, changes in (
+            ('activate', 'inactive', 10, {'status': 'active'}),
+            ('bind', 'active', None, {'group_id': 10}),
+            ('bind_activate', 'inactive', None, {'group_id': 10, 'status': 'active'}),
+        ):
+            self.keys[6].update(status=status, group_id=gid, quota=5, quota_used=2)
+            before = self.store.ledger_list('')
+            check = await self.resources.check(42, 1, JWT)
+            self.assertEqual(check.action, action)
+            self.assertFalse(self.writes)
+            self.assertEqual(before, self.store.ledger_list(''))
+            await self.resources.repair(42, 1, JWT, action, check.revision)
+            self.assertEqual(self.writes, [('PUT', KEYS + '/6', changes)])
+            self.writes.clear()
+            self.assertEqual((self.keys[6]['quota'], self.keys[6]['quota_used']), (5, 2))
+            self.assertIsNone((await self.resources.check(42, 1, JWT)).action)
+            self.assertTrue(self.resources.owns(1, 10, 6))
+        self.assertEqual(baseline, (self.accounts, self.groups, self.keys[5]))
+        self.assertNotIn(ADMIN + '/usage', self.reads)
+
+    async def test_repair_rejects_foreign_extra_moved_expired_and_limited_keys(self):
+        await self.prepare()
+        self.writes.clear()
+        for fields, message in [({'status': 'expired'}, '过期'), ({'expires_at': '2025-01-01T00:00:00Z'}, '过期'),
+                                ({'status': 'quota_exhausted'}, '额度已用尽'), ({'quota': 2, 'quota_used': 2}, '额度已用尽'),
+                                ({'group_id': 9}, '改绑'), ({'user_id': 2}, '不属于'), ({'name': 'foreign'}, '名称')]:
+            with self.subTest(fields=fields), patch.dict(self.keys[6], fields), self.assertRaisesRegex(UpstreamError, message):
+                await self.resources.check(42, 1, JWT)
+        with patch.dict(self.keys, {8: dict(self.keys[6], id=8, user_id=2, status='inactive')}):
+            with self.assertRaisesRegex(UpstreamError, '2 把'):
+                await self.resources.check(42, 1, JWT)
+            del self.keys[6]
+            with self.assertRaisesRegex(UpstreamError, '不是登记'):
+                await self.resources.check(42, 1, JWT)
+        with patch.dict(self.groups[10], fallback_group_id=9), self.assertRaises(UpstreamError):
+            await self.resources.check(42, 1, JWT)
+        with self.assertRaises(UpstreamError):
+            await self.resources.check(42, 2, JWT)
+        self.assertFalse(self.writes)
+
+    async def test_repair_never_creates_on_ambiguous_missing_or_incomplete_directory(self):
+        await self.prepare()
+        self.writes.clear()
+        del self.keys[6]
+        for reason in ('', 'NOT_FOUND', 'private'):
+            with patch.object(self, 'missing_reason', reason), self.assertRaisesRegex(UpstreamError, '无权访问'):
+                await self.resources.check(42, 1, JWT)
+        with patch.dict(self.keys[5], name='指纹测试-A42'), self.assertRaisesRegex(UpstreamError, '同名'):
+            await self.resources.check(42, 1, JWT)
+        with patch.object(self, 'allowed', []), self.assertRaisesRegex(UpstreamError, '权限'):
+            await self.resources.check(42, 1, JWT)
+        for fields in ({'total_is_lower_bound': True}, {'total': 0}):
+            self.intercept = lambda m, p, d: d.update(fields) if p == KEYS else None
+            with self.assertRaises(UpstreamError):
+                await self.resources.check(42, 1, JWT)
+        self.assertFalse(self.writes)
+
+    async def test_replace_deleted_key_same_group_only_after_confirmation_and_readback(self):
+        await self.prepare()
+        self.writes.clear()
+        del self.keys[6]
+        check = await self.resources.check(42, 1, JWT)
+        self.assertEqual(check.action, 'replace')
+        self.assertFalse(self.writes)
+        await self.resources.repair(42, 1, JWT, 'replace', check.revision)
+        self.assertEqual(self.writes, [('POST', KEYS, {'name': '指纹测试-A42', 'group_id': 10})])
+        self.assertEqual(len(set(self.created_keys)), 2)
+        self.assertTrue(self.resources.owns(1, 10, 7))
+        self.assertFalse(self.resources.owns(1, 10, 6))
+        self.assertEqual([k['id'] for k in await self.upstream.benchmark_keys()], [5])
+        with self.assertRaises(UpstreamError):
+            await self.resources.repair(42, 1, JWT, 'replace', check.revision)
+        self.assertEqual(len(self.writes), 1)
+        for secret in (JWT, self.keys[7]['key'], 'private'):
+            self.assertNotIn(secret, repr((check, self.store.ledger_list(''))))
+
+    async def test_repair_rechecks_changed_state_before_writing(self):
+        await self.prepare()
+        self.writes.clear()
+        self.keys[6].update(group_id=None)
+        check = await self.resources.check(42, 1, JWT)
+        for fields in ({'status': 'inactive'}, {'group_id': 9}, {'quota': 8}):
+            with patch.dict(self.keys[6], fields), self.assertRaises(UpstreamError):
+                await self.resources.repair(42, 1, JWT, 'bind', check.revision)
+        with patch.dict(self.keys, {8: dict(self.keys[6], group_id=10, id=8)}), self.assertRaises(UpstreamError):
+            await self.resources.repair(42, 1, JWT, 'bind', check.revision)
+        self.generation += 1
+        with self.assertRaises(UpstreamError):
+            await self.resources.repair(42, 1, JWT, 'bind', check.revision)
+        self.assertFalse(self.writes)
+
+    async def test_ambiguous_activation_after_restart_only_reconciles_readback(self):
+        await self.prepare()
+        self.writes.clear()
+        self.keys[6].update(status='inactive')
+        check = await self.resources.check(42, 1, JWT)
+        self.intercept = lambda m, p, d: 503 if m == 'PUT' else None
+        with self.assertRaisesRegex(UpstreamError, '修复结果'):
+            await self.resources.repair(42, 1, JWT, 'activate', check.revision)
+        self.resources = self.reopen()
+        self.assertFalse(self.resources.owns(1, 10, 6))
+        with self.assertRaisesRegex(UpstreamError, '修复结果'):
+            await self.prepare()
+        info = await self.resources.check(42, 1, JWT)
+        self.assertEqual(info.action, 'reconcile')
+        self.assertFalse(self.resources.owns(1, 10, 6))
+        await self.resources.repair(42, 1, JWT, 'reconcile', info.revision)
+        self.assertTrue(self.resources.owns(1, 10, 6))
+        self.assertEqual(len(self.writes), 1)
+
+    async def test_explicit_rate_or_permission_refusal_does_not_strand_a_repair(self):
+        await self.prepare()
+        self.writes.clear()
+        del self.keys[6]
+        for status, body in [(429, {'code': 'RATE_LIMITED'}), (403, {'code': 403, 'reason': 'GROUP_NOT_ALLOWED'}),
+                             (403, {'code': 403, 'reason': 'API_KEY_COUNT_EXCEEDED'})]:
+            self.refusal = httpx.Response(status, json=body)
+            before = self.store.ledger_list('')
+            check = await self.resources.check(42, 1, JWT)
+            self.assertEqual(check.action, 'replace')
+            with self.assertRaises(UpstreamError) as exc:
+                await self.resources.repair(42, 1, JWT, 'replace', check.revision)
+            self.assertEqual(exc.exception.status, status)
+            self.assertEqual(self.store.ledger_list(''), before)
+        self.assertEqual(len(self.writes), 3)
+        self.assertEqual(len(self.created_keys), 1)
+
+    async def test_429_after_replacement_preserves_the_pending_id_for_reconciliation(self):
+        await self.prepare()
+        self.writes.clear()
+        del self.keys[6]
+        check = await self.resources.check(42, 1, JWT)
+        self.intercept = lambda m, p, d: 429 if p == KEYS + '/7' else None
+        with self.assertRaisesRegex(UpstreamError, '待核对|尚未确认'):
+            await self.resources.repair(42, 1, JWT, 'replace', check.revision)
+        self.resources = self.reopen()
+        row, = self.resources.inventory()
+        self.assertEqual((row['key_id'], row['repair_key_id'], row['ready']), (6, 7, False))
+        self.intercept = lambda *_: None
+        check = await self.resources.check(42, 1, JWT)
+        self.assertEqual(check.action, 'reconcile')
+        await self.resources.repair(42, 1, JWT, 'reconcile', check.revision)
+        self.assertTrue(self.resources.owns(1, 10, 7))
+        self.assertEqual(len(self.writes), 1)
+
+    async def test_unknown_replacement_id_never_adopts_or_creates_again(self):
+        await self.prepare()
+        self.writes.clear()
+        del self.keys[6]
+        check = await self.resources.check(42, 1, JWT)
+        self.intercept = lambda m, p, d: 503 if m == 'POST' else None
+        with self.assertRaisesRegex(UpstreamError, '修复结果'):
+            await self.resources.repair(42, 1, JWT, 'replace', check.revision)
+        self.resources = self.reopen()
+        with self.assertRaisesRegex(UpstreamError, '不会按名称'):
+            await self.resources.check(42, 1, JWT)
+        with self.assertRaises(UpstreamError):
+            await self.prepare()
+        self.assertFalse(self.resources.owns(1, 10, 7))
+        self.assertEqual(len(self.writes), 1)
 
     async def test_round_exact_usage_handles_history_delayed_logging_and_repeat(self):
         await self.prepare()

@@ -107,11 +107,20 @@ class FingerprintAlerts:
         def label(text):
             return _redact(text[:512], api_key='', host=urlsplit(site))[:150] if isinstance(text, str) else ''
 
+        # Freeze the rule at isolation time. Do not interpolate the report's message
+        # or consult a possibly updated schedule when the mail worker runs later.
+        threshold = result.get('threshold', 95)
+        if type(threshold) is not int or not 1 <= threshold <= 100:
+            threshold = 95
+        reason = '模型指纹不符' if result['model'] != result['prediction'] else f'置信度低于 {threshold}%'
+        if result.get('strategy') == 'optimistic':
+            rule = f'乐观策略（阈值 {threshold}%），连续 3 次异常，最后一次'
+        else:
+            rule = f'悲观策略（阈值 {threshold}%），首次异常'
         events[alert_id] = {
             'job_key': job_key, 'account_id': account_id, 'name': label(account_name) or '未命名账号',
             'at': result['at'], 'model': label(result['model']), 'prediction': label(result['prediction']),
-            'probability': result['probability'],
-            'reason': '模型指纹不符' if result['model'] != result['prediction'] else '置信度低于 95%',
+            'probability': result['probability'], 'reason': f'{rule}：{reason}',
         }
         self.store.set_settings({job_key: jobs, key: events})
 

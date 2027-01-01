@@ -115,7 +115,7 @@ window.controller=helperGalleryAdmin(document.getElementById('admin'),{request})
         if (failLogs || (failEarlier && query.before_id)) { status = 503; output = { detail: '记录暂时不可用。' }; }
         else {
           const matching = logItems.filter(row => (query.failures === 'false' || row.status === 'failed') && (!query.before_id || row.id < Number(query.before_id)) && (!query.config_id || row.config_id === Number(query.config_id)));
-          const items = matching.slice(0, Math.min(2, Number(query.limit || 50)));
+          const items = matching.slice(0, Number(query.limit || 50));
           output = { items, next_before_id: matching.length > items.length ? items.at(-1).id : null, timezone: 'Asia/Shanghai' };
         }
       } else if (url.pathname === '/_helper/api/admin/gallery/options') {
@@ -437,7 +437,9 @@ window.controller=helperGalleryAdmin(document.getElementById('admin'),{request})
     // The list-area success message of this block must not linger for the later save checks: a refresh clears it.
     await refresh();
     const logs = page.locator('.helper-gallery-logs'), failures = logs.getByLabel('仅看失败'), filter = logs.getByLabel('配置', { exact: true });
-    const earlier = logs.getByRole('button', { name: '加载更早记录' });
+    const logNav = logs.getByRole('navigation', { name: '生成日志分页' });
+    const earlier = logNav.getByRole('button', { name: '下一页' });
+    const newer = logNav.getByRole('button', { name: '上一页' });
     const beforeLogScroll = logRequests.length;
     await Promise.all([page.waitForResponse(response => response.url().includes('/gallery/logs?')), gotoSection('logs')]);
     const failedRow = logs.getByRole('row').filter({ hasText: '保留配置' });
@@ -454,7 +456,7 @@ window.controller=helperGalleryAdmin(document.getElementById('admin'),{request})
     assert.equal(await failedRow.getByText(failedLog.summary.message).getAttribute('title'), failedLog.summary.message);
     assert.equal(await failedRow.locator('code').innerText(), 'req-log-4');
     assert.equal(await logs.locator('.pill.amber').innerText(), '已中断');
-    assert.equal(await logs.getByTitle('网关未返回可识别的错误体').innerText(), '—');
+    assert.deepEqual(await logs.getByTitle('网关未返回可识别的错误体').allInnerTexts(), ['—', '—']);
     await failedRow.getByRole('button', { name: '复制该条诊断' }).click();
     const copiedFailure = '[2026-11-19T05:00:00Z] 配置「保留配置」#2（分组 2） 模型 kept-model · 思考强度 high · 当前接口 responses · 耗时 1000ms\n结果：失败 · HTTP 503 · type=server_error · code=busy · request_id=req-log-4\n原因：模型服务暂不可用\n摘要：服务繁忙，请稍后再试。\n诊断：http=503';
     assert.equal(await page.evaluate(() => window.COPIED), copiedFailure);
@@ -464,22 +466,44 @@ window.controller=helperGalleryAdmin(document.getElementById('admin'),{request})
     const selectable = await failedRow.innerText();
     for (const part of ['生成失败', 'HTTP 503', 'server_error / busy', 'http=503', failedLog.error, failedLog.summary.message, 'req-log-4']) assert.ok(selectable.includes(part), `row text lacks ${part}`);
     await page.evaluate(() => { window.COPY_FAILS = false; });
-    await failures.uncheck(); await logs.locator('.pill.green').waitFor();
-    assert.equal(logRequests.at(-1).failures, 'false'); assert.equal(await logs.locator('tbody tr').count(), 2);
-    // A failed later page keeps the loaded rows and the cursor, and the same click retries it.
-    failEarlier = true; await earlier.click(); await logs.getByText('生成日志读取失败：记录暂时不可用。').waitFor();
-    assert.equal(await logs.locator('tbody tr').count(), 2); assert.equal(logRequests.at(-1).before_id, '3');
-    assert.equal(await earlier.isVisible(), true); assert.equal(await earlier.isEnabled(), true);
-    failEarlier = false; await earlier.click(); await logs.locator('.pill.blue').waitFor();
-    assert.equal(logRequests.at(-1).before_id, '3'); assert.equal(await logs.locator('tbody tr').count(), 4);
-    await earlier.click(); const legacyRow = logs.getByRole('row').filter({ hasText: 'lookup status=403' }); await legacyRow.waitFor();
-    assert.equal(await earlier.isVisible(), false); assert.equal(await logs.locator('tbody tr').count(), 5);
-    assert.match(await legacyRow.innerText(), /未知[\s\S]*old-model · 不传参数 · 当前接口 未知/, 'unknown name and interface are not borrowed from the current configuration');
-    await logs.getByRole('button', { name: '复制全部失败' }).click();
+    const copyPage = logs.getByRole('button', { name: '复制本页失败' });
+    await copyPage.click();
     const blocks = (await page.evaluate(() => window.COPIED)).split('\n\n');
     assert.equal(blocks.length, 3); assert.equal(blocks[0], copiedFailure); assert.match(blocks[1], /结果：已中断\n/);
     assert.match(blocks[2], /配置「未知」#1[\s\S]*当前接口 未知[\s\S]*诊断：lookup status=403$/);
-    await filter.selectOption('2'); await logs.getByText('最近 1 条 · 失败 1 条').waitFor();
+    const successes = Array.from({ length: 16 }, (_, n) => ({ ...otherLog, status: 'success', id: 20 - n }));
+    logItems.unshift(...successes);
+    await failures.uncheck(); await logNav.getByText('第 1 页').waitFor();
+    assert.equal(logRequests.at(-1).limit, '10'); assert.equal(logRequests.at(-1).failures, 'false');
+    assert.equal(await logs.locator('tbody tr').count(), 10); assert(await newer.isDisabled()); assert(await copyPage.isDisabled());
+    failEarlier = true; await earlier.click(); await logs.getByText('生成日志读取失败：记录暂时不可用。').waitFor();
+    assert.equal(await logs.locator('tbody tr').count(), 10); assert.equal(logRequests.at(-1).before_id, '11');
+    assert(await earlier.isEnabled());
+    failEarlier = false; await earlier.click(); await logNav.getByText('第 2 页').waitFor();
+    assert.equal(logRequests.at(-1).before_id, '11'); assert.equal(await logs.locator('tbody tr').count(), 10);
+    await earlier.click(); const legacyRow = logs.getByRole('row').filter({ hasText: 'lookup status=403' }); await legacyRow.waitFor();
+    assert(await earlier.isDisabled()); assert.equal(await logs.locator('tbody tr').count(), 1);
+    assert.match(await legacyRow.innerText(), /未知[\s\S]*old-model · 不传参数 · 当前接口 未知/, 'unknown name and interface are not borrowed from the current configuration');
+    await copyPage.click(); assert.equal(await page.evaluate(() => window.COPIED), blocks[2]);
+    await newer.click(); await logNav.getByText('第 2 页').waitFor();
+    assert.equal(logRequests.at(-1).before_id, '11'); await copyPage.click();
+    assert.equal(await page.evaluate(() => window.COPIED), blocks.slice(0, 2).join('\n\n'));
+    logItems.splice(0, 16);
+    await filter.selectOption('2'); await logs.getByText('本页 1 条 · 失败 1 条').waitFor();
+    assert(await logNav.isHidden());
+    logItems.unshift(...successes.slice(0, 6));
+    await filter.selectOption('1'); await logs.getByText('本页 10 条 · 失败 2 条').waitFor();
+    assert(await logNav.isHidden(), 'exactly ten rows is a single page');
+    logItems.unshift(successes[6]);
+    await filter.selectOption('2'); await failedRow.waitFor(); await filter.selectOption('1');
+    await earlier.click(); await logNav.getByText('第 2 页').waitFor();
+    assert.equal(await logs.locator('tbody tr').count(), 1); assert(await earlier.isDisabled());
+    logItems.splice(0, 7);
+    const savedLogs = logItems.splice(0);
+    await filter.selectOption(''); await logs.getByText('没有符合条件的生成记录。').waitFor();
+    assert(await logNav.isHidden()); assert(await copyPage.isDisabled());
+    logItems.push(...savedLogs);
+    await filter.selectOption('2'); await failedRow.waitFor();
     assert.equal(logRequests.at(-1).config_id, '2'); assert.equal(logRequests.at(-1).before_id, undefined);
     failLogs = true; await failures.check(); await logs.getByText('生成日志读取失败：记录暂时不可用。').waitFor();
     assert.equal(await logs.locator('table').count(), 0, 'a 503 does not display the previous table');

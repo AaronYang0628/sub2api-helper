@@ -124,6 +124,34 @@ class FingerprintAdminTests(unittest.TestCase):
         self.api.request.assert_not_called()
         self.bank.assert_not_called()
 
+    def test_dispatch_hint_is_independent_of_switch_plan_and_historical_error(self):
+        until = (NOW + timedelta(hours=1)).isoformat()
+        self.target.update(temp_unschedulable_until=until, error_message='private',
+                           temp_unschedulable_reason='{"source":"account_scheduling_threshold","window":"7d",'
+                                                     '"threshold_percent":95,"error_message":"private"}')
+        self.api.accounts[0].update(status='private', schedulable=True)
+        self.api.accounts.append(dict(id=48, status='active', schedulable=True,
+                                      temp_unschedulable_until=until, temp_unschedulable_reason='private'))
+        last = dict(at=NOW.isoformat(), status='error', manual=True, message='HTTP 429')
+        self.service._save(2, last=last)
+        first, row, unconfigured = self.read()['items']
+        self.assertIn('无法确认', first['dispatch_block']['reason'])
+        self.assertTrue(row['schedulable'])
+        self.assertEqual(row['dispatch_block'], {'reason': '账号用量已达到原站 95% 自动停调阈值（7 天窗口）', 'until': until})
+        self.assertEqual(row['last'], last)
+        self.assertEqual(row['actions'], ['disable'])
+        self.assertEqual(unconfigured['dispatch_block'], {'reason': '原站已临时停调该账号', 'until': until})
+        self.assertFalse(unconfigured['enabled'])
+        self.api.list_accounts.assert_awaited_once_with()
+        self.target['temp_unschedulable_until'] = NOW.isoformat()
+        current = self.row()
+        self.assertNotIn('dispatch_block', current)
+        self.assertEqual(current['last'], last)
+        self.assertEqual(current['version'], row['version'])
+        self.api.request.assert_not_awaited()
+        self.api.account_model_ids.assert_not_awaited()
+        self.api.set_schedulable.assert_not_awaited()
+
     def test_admin_authorization_cookie_write_guard_and_input_shape(self):
         preview = self.preview('disable')
         payload = {'action': 'disable', 'version': self.row()['version']}
@@ -309,10 +337,32 @@ class FingerprintAdminTests(unittest.TestCase):
         self.api.set_schedulable.assert_not_called()
         self.assertIn('fingerprint.resume', repr(self.service.store.audits()))
 
+    def test_policy_and_streak_project_separately_from_last_measurement(self):
+        row = self.row()
+        self.assertEqual((row['strategy'], row['threshold'], row['streak']), ('pessimistic', 95, 0))
+        measured = dict(status='recheck', at=NOW.isoformat(), threshold=80, strategy='optimistic', streak=2, manual=False)
+        self.service._save(2, settings=SETTINGS | {'strategy': 'optimistic', 'threshold': 80}, streak=2, last=measured)
+        row = self.row()
+        self.assertEqual((row['strategy'], row['threshold'], row['streak']), ('optimistic', 80, 2))
+        self.assertEqual(row['last'], measured)
+        self.confirm(self.preview('disable'))
+        self.assertEqual(self.row()['streak'], 0)
+        preview = self.preview('resume')
+        for text in ('80%', '乐观策略', '10 分钟', '连续 3 次', '付费'):
+            self.assertIn(text, preview['message'])
+        self.assertNotIn('95%', preview['message'])
+        self.confirm(preview)
+        row = self.row()
+        self.assertEqual((row['strategy'], row['threshold'], row['streak']), ('optimistic', 80, 0))
+        self.assertEqual(row['last'], measured)
+        self.assertEqual(row['next_at'], (NOW + timedelta(minutes=30)).isoformat())
+        self.api.set_schedulable.assert_not_called()
+
     def test_manual_only_legacy_running_and_unready_are_not_resumable(self):
         self.service.disable(2, 99)
         for settings in ({}, SETTINGS | {'expected': 'other'}, SETTINGS | {'interval_minutes': 0},
-                         SETTINGS | {'action': 'test'}, SETTINGS | {'interval_minutes': 30.0}):
+                         SETTINGS | {'action': 'test'}, SETTINGS | {'interval_minutes': 30.0},
+                         SETTINGS | {'strategy': 'unknown'}, SETTINGS | {'threshold': True}):
             self.service._save(2, settings=settings, last={'status': 'error', 'manual': True})
             self.assertNotIn('resume', self.row()['actions'])
             self.preview('resume', 409)

@@ -13,6 +13,7 @@ from fastapi import Depends, HTTPException, Path, Request
 from pydantic import Field, ValidationError
 
 from . import fingerprint_cli, fingerprints
+from .fingerprint_dispatch import dispatch_block
 from .schemas import Input
 from .upstream import UpstreamError
 
@@ -21,7 +22,7 @@ ROOT = '/fingerprints'
 SETTINGS = ('model', 'api', 'method', 'interval_minutes')
 MESSAGES = {
     'disable': '停用该账号的定时指纹验证？将取消进行中的验证，已发出的请求仍可能计费。不会删除测试资源、改变调度或解除隔离。',
-    'resume': '恢复原定时指纹验证计划？从下一周期开始，验证会消耗真实额度。模型不符或置信度低于 95% 时会自动停止该账号在所有分组的新调度。本次不会立即验证或开启调度。',
+    'resume': '恢复原定时指纹验证计划？从下一周期开始，验证会消耗真实额度。本次不会立即验证或开启调度。',
     'release': '解除该账号的指纹隔离？将按当前启停时段恢复调度，无时段时恢复全天调度，账号可能立即接单。仍启用的有效验证计划将从下一周期继续。',
 }
 STALE = '账号或验证计划已变更，请刷新后重新确认'
@@ -41,7 +42,7 @@ def _last(row):
     if not row:
         return None
     item = _fields(row, ('at', 'status', 'manual', 'model', 'message', 'prediction', 'probability',
-                         'api', 'method', 'round', 'elapsed_ms'))
+                         'api', 'method', 'round', 'elapsed_ms', 'strategy', 'threshold', 'streak'))
     if row.get('diagnostic'):
         item['diagnostic'] = _fields(row['diagnostic'], ('code', 'valid_samples', 'failed_sample'))
     return item
@@ -53,7 +54,7 @@ def _valid_plan(settings):
     if values['action'] != 'enable' or type(values.get('interval_minutes')) is not int:
         return False
     try:
-        return fingerprints.Selection.model_validate(values).model_dump() == values
+        return fingerprints.Selection.model_validate(values).model_dump(exclude_unset=True) == values
     except ValidationError:
         return False
 
@@ -104,15 +105,18 @@ def install_fingerprint_admin(router, service, admin, limit, menu_parent_origin)
         with _checked('无法读取原站账号目录，请核对连接和权限'):
             rows = await service.upstream.list_accounts()
             check_binding(binding)
+            now = fingerprints._now()
             accounts = {}
             for row in rows:
                 uid = row['id']
                 if type(uid) is not int or not 0 < uid < 2**53 or uid in accounts:
                     raise HTTPException(502, '原站账号目录不完整，请刷新后重试')
-                accounts[uid] = {'account_id': uid, 'account_name': row.get('name') if isinstance(row.get('name'), str) else '',
-                                 'platform': row.get('platform') if isinstance(row.get('platform'), str) else '',
-                                 'status': row.get('status') if isinstance(row.get('status'), str) else '',
-                                 'schedulable': row.get('schedulable') if type(row.get('schedulable')) is bool else None}
+                account = {'account_id': uid, 'account_name': row.get('name') if isinstance(row.get('name'), str) else '',
+                           'platform': row.get('platform') if isinstance(row.get('platform'), str) else '',
+                           'status': row['status'] if row.get('status') in ('active', 'inactive', 'disabled', 'error') else '',
+                           'schedulable': row.get('schedulable') if type(row.get('schedulable')) is bool else None}
+                # A cooldown can expire mid-confirmation. Keep this display hint out of the plan version.
+                accounts[uid] = account, dispatch_block(row, uid, now)
             return accounts
 
     def snapshot(binding, accounts, *, details=False):
@@ -127,7 +131,7 @@ def install_fingerprint_admin(router, service, admin, limit, menu_parent_origin)
                 window = [plan.get(k) for k in ('id', 'start', 'end', 'timezone', 'weekdays')]
                 for uid in plan['account_ids']:
                     windows[uid].append(window)
-        for uid, account in accounts.items():
+        for uid, (account, block) in accounts.items():
             job = jobs.get(str(uid), {})
             state = service.state(uid, job)
             resource = resources.get(uid, {})
@@ -136,6 +140,8 @@ def install_fingerprint_admin(router, service, admin, limit, menu_parent_origin)
             version = hmac.digest(version_key, json.dumps(data, sort_keys=True).encode(), 'sha256').hex()
             item = {**account, **state, 'actions': _actions(native, account, state, job, resource), 'version': version}
             if details:
+                if block:
+                    item['dispatch_block'] = block
                 skip = job.get('last_skip')
                 alert = service.alert_summary(job, alerts)
                 item.update(_fields(job.get('settings', {}), SETTINGS), last=_last(job.get('last')),
@@ -176,13 +182,21 @@ def install_fingerprint_admin(router, service, admin, limit, menu_parent_origin)
     async def preview(value: Preview, request: Request, account_id: int = Path(gt=0, lt=2**53),
                       binding=Depends(stamp), actor=Depends(admin)):
         limit(request, 'fingerprint.admin.preview', 30)
-        owner, _ = await authorize(binding, account_id, value.action, value.version)
+        owner, job = await authorize(binding, account_id, value.action, value.version)
+        message = MESSAGES[value.action]
+        if value.action == 'resume' or (value.action == 'release' and job.get('enabled') and not service._needs_reselection(job)):
+            rule = fingerprints.policy(job['settings'])
+            message += f" 模型不符或置信度低于 {rule['threshold']}% 算一次异常。"
+            if rule['strategy'] == 'optimistic':
+                message += '乐观策略：前两次异常各在 10 分钟后付费复测，连续 3 次异常才停止该账号在所有分组的新调度。'
+            else:
+                message += '悲观策略：一次异常即停止该账号在所有分组的新调度。'
         now = time.monotonic()
         while previews and (next(iter(previews.values()))[0] <= now or len(previews) >= 64):
             previews.pop(next(iter(previews)))
         token = secrets.token_urlsafe(32)
         previews[token] = (now + 300, binding, account_id, owner, value.action, value.version)
-        return {'token': token, 'message': MESSAGES[value.action]}
+        return {'token': token, 'message': message}
 
     async def resume(binding, account_id, owner, job):
         settings = job['settings']
@@ -194,7 +208,7 @@ def install_fingerprint_admin(router, service, admin, limit, menu_parent_origin)
                 raise HTTPException(409, '该账号已不支持原计划的模型，请在原站重新配置')
             await service.resources.validate_resume(account_id, owner)
             check_binding(binding)
-        service._save(account_id, enabled=True, revision=secrets.token_hex(12), last_skip=None,
+        service._save(account_id, enabled=True, revision=secrets.token_hex(12), last_skip=None, streak=0,
                       next_at=service._next(fingerprints._now(), settings))
         service.store.audit('fingerprint.resume', account_id, detail=f'actor={owner}')
 
